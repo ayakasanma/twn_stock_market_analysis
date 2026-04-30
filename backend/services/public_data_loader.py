@@ -1,0 +1,1010 @@
+# backend/services/public_data_loader.py
+from __future__ import annotations
+
+from concurrent.futures import ThreadPoolExecutor, as_completed
+from datetime import date, timedelta
+from io import StringIO
+from typing import Iterable
+
+import pandas as pd
+import requests
+import urllib3
+from sqlalchemy import text
+from sqlalchemy.orm import Session
+
+from backend.models import CustodianShareholders, InstitutionalDaily, KLineTechnical
+
+urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
+
+_UA = {"User-Agent": "Mozilla/5.0 (ChipSoftware/1.0)", "Accept": "*/*"}
+
+
+def _daterange(start: date, end: date) -> Iterable[date]:
+    cur = start
+    while cur <= end:
+        yield cur
+        cur += timedelta(days=1)
+
+
+def _to_int(raw: str | int | float | None) -> int:
+    if raw is None:
+        return 0
+    s = str(raw).strip().replace(",", "")
+    if s in {"", "--", "X", "除權息", "除息", "除權", "N/A"}:
+        return 0
+    try:
+        return int(float(s))
+    except Exception:
+        return 0
+
+
+def _to_float(raw: str | int | float | None) -> float | None:
+    if raw is None:
+        return None
+    s = str(raw).strip().replace(",", "")
+    if s in {"", "--", "X", "除權息", "除息", "除權", "N/A"}:
+        return None
+    try:
+        return float(s)
+    except Exception:
+        return None
+
+
+def _fetch_twse_daily_ohlcv(d: date) -> list[dict]:
+    j = requests.get(
+        "https://www.twse.com.tw/exchangeReport/MI_INDEX",
+        params={"response": "json", "date": d.strftime("%Y%m%d"), "type": "ALLBUT0999"},
+        headers=_UA,
+        timeout=25,
+        verify=False,
+    ).json()
+    if j.get("stat") != "OK":
+        return []
+    tables = j.get("tables") or []
+    if len(tables) < 9:
+        return []
+    rows = tables[8].get("data") or []
+    out = []
+    for r in rows:
+        sid = str(r[0]).strip()
+        if not sid.isdigit() or len(sid) != 4:
+            continue
+        out.append(
+            {
+                "date": d,
+                "stock_id": sid,
+                "open": _to_float(r[5]),
+                "high": _to_float(r[6]),
+                "low": _to_float(r[7]),
+                "close": _to_float(r[8]),
+                "volume": _to_int(r[2]),
+            }
+        )
+    return out
+
+
+def _fetch_twse_institutional(d: date) -> list[InstitutionalDaily]:
+    j = requests.get(
+        "https://www.twse.com.tw/fund/T86",
+        params={"response": "json", "date": d.strftime("%Y%m%d"), "selectType": "ALLBUT0999"},
+        headers=_UA,
+        timeout=25,
+        verify=False,
+    ).json()
+    if j.get("stat") != "OK":
+        return []
+    rows = j.get("data") or []
+    out: list[InstitutionalDaily] = []
+    def cell(row: list, idx: int) -> str:
+        return row[idx] if idx < len(row) else "0"
+    for r in rows:
+        sid = str(r[0]).strip()
+        if not sid.isdigit() or len(sid) != 4:
+            continue
+        foreign_buy = _to_int(cell(r, 2)) + _to_int(cell(r, 5))
+        foreign_sell = _to_int(cell(r, 3)) + _to_int(cell(r, 6))
+        trust_buy = _to_int(cell(r, 8))
+        trust_sell = _to_int(cell(r, 9))
+        dealer_self_buy = _to_int(cell(r, 12))
+        dealer_self_sell = _to_int(cell(r, 13))
+        dealer_hedge_buy = _to_int(cell(r, 15))
+        dealer_hedge_sell = _to_int(cell(r, 16))
+        out.extend(
+            [
+                InstitutionalDaily(date=d, stock_id=sid, name="Foreign_Investor", buy=foreign_buy, sell=foreign_sell),
+                InstitutionalDaily(date=d, stock_id=sid, name="Investment_Trust", buy=trust_buy, sell=trust_sell),
+                InstitutionalDaily(date=d, stock_id=sid, name="Dealer_Self", buy=dealer_self_buy, sell=dealer_self_sell),
+                InstitutionalDaily(date=d, stock_id=sid, name="Dealer_Hedging", buy=dealer_hedge_buy, sell=dealer_hedge_sell),
+            ]
+        )
+    return out
+
+
+def _parse_tpex_roc_date(raw: str) -> date | None:
+    s = str(raw).strip()
+    if len(s) != 7 or not s.isdigit():
+        return None
+    y = int(s[:3]) + 1911
+    m = int(s[3:5])
+    dd = int(s[5:7])
+    try:
+        return date(y, m, dd)
+    except ValueError:
+        return None
+
+
+def _fetch_tpex_daily_ohlcv_range(start: date, end: date) -> list[dict]:
+    rows = requests.get(
+        "https://www.tpex.org.tw/openapi/v1/tpex_mainboard_daily_close_quotes",
+        headers=_UA,
+        timeout=30,
+        verify=False,
+    ).json()
+    parsed: list[tuple[date, dict]] = []
+    for r in rows:
+        d = _parse_tpex_roc_date(str(r.get("Date", "")))
+        if d is None:
+            continue
+        parsed.append((d, r))
+
+    out: list[dict] = []
+    for d, r in parsed:
+        if d < start or d > end:
+            continue
+        sid = str(r.get("SecuritiesCompanyCode", "")).strip()
+        if not sid.isdigit() or len(sid) != 4:
+            continue
+        out.append(
+            {
+                "date": d,
+                "stock_id": sid,
+                "open": _to_float(r.get("Open")),
+                "high": _to_float(r.get("High")),
+                "low": _to_float(r.get("Low")),
+                "close": _to_float(r.get("Close")),
+                "volume": _to_int(r.get("TradingShares")),
+            }
+        )
+    # 若指定區間剛好沒有資料，回退到「最新可得交易日」（限 end 前 7 日內）
+    if not out and parsed:
+        latest = max(d for d, _ in parsed if d <= end) if any(d <= end for d, _ in parsed) else None
+        if latest is not None and (end - latest).days <= 7:
+            for d, r in parsed:
+                if d != latest:
+                    continue
+                sid = str(r.get("SecuritiesCompanyCode", "")).strip()
+                if not sid.isdigit() or len(sid) != 4:
+                    continue
+                out.append(
+                    {
+                        "date": d,
+                        "stock_id": sid,
+                        "open": _to_float(r.get("Open")),
+                        "high": _to_float(r.get("High")),
+                        "low": _to_float(r.get("Low")),
+                        "close": _to_float(r.get("Close")),
+                        "volume": _to_int(r.get("TradingShares")),
+                    }
+                )
+    return out
+
+
+def _month_first(d: date) -> date:
+    return date(d.year, d.month, 1)
+
+
+def _next_month(d: date) -> date:
+    if d.month == 12:
+        return date(d.year + 1, 1, 1)
+    return date(d.year, d.month + 1, 1)
+
+
+def _parse_roc_slash_date(raw: str) -> date | None:
+    """例如 115/04/22 -> 2026-04-22"""
+    s = str(raw).strip()
+    parts = s.split("/")
+    if len(parts) != 3:
+        return None
+    try:
+        y = int(parts[0]) + 1911
+        m = int(parts[1])
+        d = int(parts[2])
+        return date(y, m, d)
+    except Exception:
+        return None
+
+
+def _fetch_twse_stock_day(stock_id: str, start: date, end: date) -> list[dict]:
+    """TWSE 個股月資料（官方 afterTrading/STOCK_DAY）。"""
+    out: list[dict] = []
+    cur = _month_first(start)
+    while cur <= end:
+        j = requests.get(
+            "https://www.twse.com.tw/rwd/zh/afterTrading/STOCK_DAY",
+            params={"date": cur.strftime("%Y%m%d"), "stockNo": stock_id, "response": "json"},
+            headers=_UA,
+            timeout=25,
+            verify=False,
+        ).json()
+        if (j.get("stat") or "").startswith("OK"):
+            for r in (j.get("data") or []):
+                d = _parse_roc_slash_date(r[0] if len(r) > 0 else "")
+                if d is None or d < start or d > end:
+                    continue
+                # 成交股數 -> 張（保留既有 DB 規格）
+                vol_lots = int(_to_int(r[1] if len(r) > 1 else 0) / 1000)
+                out.append(
+                    {
+                        "date": d,
+                        "stock_id": stock_id,
+                        "open": _to_float(r[3] if len(r) > 3 else None),
+                        "high": _to_float(r[4] if len(r) > 4 else None),
+                        "low": _to_float(r[5] if len(r) > 5 else None),
+                        "close": _to_float(r[6] if len(r) > 6 else None),
+                        "volume": vol_lots,
+                    }
+                )
+        cur = _next_month(cur)
+    out.sort(key=lambda x: x["date"])
+    return out
+
+
+def reconcile_stock_kline_from_official(db: Session, stock_id: str, start: date, end: date) -> dict:
+    """
+    用官方來源對帳單一股票 K 線（TWSE: STOCK_DAY；TPEX: openapi），覆寫指定區間。
+    主要用來修正 Yahoo 偶發錯值或微幅偏差。
+    """
+    sid = str(stock_id).strip()
+    if not sid:
+        return {"stock_id": sid, "updated": 0, "source": None, "start": str(start), "end": str(end)}
+
+    market_row = db.execute(
+        text("SELECT type FROM stock_basic WHERE stock_id=:sid LIMIT 1"),
+        {"sid": sid},
+    ).fetchone()
+    market = str(market_row[0] or "").lower() if market_row else ""
+
+    rows: list[dict]
+    source = "twse_stock_day"
+    if market == "tpex":
+        source = "tpex_openapi"
+        rows = [x for x in _fetch_tpex_daily_ohlcv_range(start, end) if x["stock_id"] == sid]
+        # 統一為「張」
+        for x in rows:
+            x["volume"] = int((x.get("volume") or 0) / 1000)
+    else:
+        rows = _fetch_twse_stock_day(sid, start, end)
+
+    updated = 0
+    for x in rows:
+        if x["open"] is None or x["high"] is None or x["low"] is None or x["close"] is None:
+            continue
+        db.merge(
+            KLineTechnical(
+                date=x["date"],
+                stock_id=sid,
+                open=float(x["open"]),
+                high=float(x["high"]),
+                low=float(x["low"]),
+                close=float(x["close"]),
+                volume=int(x["volume"] or 0),
+            )
+        )
+        updated += 1
+    db.commit()
+    if updated > 0:
+        _recompute_kline_indicators(db, [sid])
+
+    return {
+        "stock_id": sid,
+        "source": source,
+        "updated": updated,
+        "start": str(start),
+        "end": str(end),
+    }
+
+
+def _recompute_kline_indicators(db: Session, stock_ids: list[str]) -> int:
+    updated = 0
+    for sid in stock_ids:
+        rows = db.execute(
+            text(
+                """
+                SELECT date, open, high, low, close, volume
+                FROM kline_technical
+                WHERE stock_id = :sid
+                ORDER BY date
+                """
+            ),
+            {"sid": sid},
+        ).fetchall()
+        if len(rows) < 10:
+            continue
+        df = pd.DataFrame(rows, columns=["date", "open", "high", "low", "close", "volume"])
+        c = pd.to_numeric(df["close"], errors="coerce")
+        h = pd.to_numeric(df["high"], errors="coerce")
+        l = pd.to_numeric(df["low"], errors="coerce")
+        low_9 = l.rolling(9).min()
+        high_9 = h.rolling(9).max()
+        rsv = (c - low_9) / (high_9 - low_9 + 1e-10) * 100
+        df["kd_k"] = rsv.ewm(com=2, adjust=False).mean()
+        df["kd_d"] = df["kd_k"].ewm(com=2, adjust=False).mean()
+        df["boll_mid"] = c.rolling(20).mean()
+        std20 = c.rolling(20).std()
+        df["boll_upper"] = df["boll_mid"] + 2 * std20
+        df["boll_lower"] = df["boll_mid"] - 2 * std20
+        df["ma20"] = c.rolling(20).mean()
+        df["ma20_slope_pct"] = (df["ma20"] - df["ma20"].shift(1)) / (df["ma20"].shift(1) + 1e-10) * 100
+        for _, row in df.iterrows():
+            db.execute(
+                text(
+                    """
+                    UPDATE kline_technical
+                    SET kd_k = :kd_k, kd_d = :kd_d,
+                        boll_upper = :boll_upper, boll_mid = :boll_mid, boll_lower = :boll_lower,
+                        ma20 = :ma20, ma20_slope_pct = :ma20_slope_pct
+                    WHERE stock_id = :sid AND date = :d
+                    """
+                ),
+                {
+                    "sid": sid,
+                    "d": row["date"],
+                    "kd_k": None if pd.isna(row["kd_k"]) else float(row["kd_k"]),
+                    "kd_d": None if pd.isna(row["kd_d"]) else float(row["kd_d"]),
+                    "boll_upper": None if pd.isna(row["boll_upper"]) else float(row["boll_upper"]),
+                    "boll_mid": None if pd.isna(row["boll_mid"]) else float(row["boll_mid"]),
+                    "boll_lower": None if pd.isna(row["boll_lower"]) else float(row["boll_lower"]),
+                    "ma20": None if pd.isna(row["ma20"]) else float(row["ma20"]),
+                    "ma20_slope_pct": None if pd.isna(row["ma20_slope_pct"]) else float(row["ma20_slope_pct"]),
+                },
+            )
+            updated += 1
+        db.commit()
+    return updated
+
+
+def _fetch_twse_day_bundle(d: date) -> tuple[date, list[dict], list[dict]]:
+    """單日抓取 K 線 + 法人，回傳純 dict 以便跨執行緒傳遞。"""
+    try:
+        ohlcv = _fetch_twse_daily_ohlcv(d)
+    except Exception:
+        ohlcv = []
+    # 法人部分另外包一份 dict（避免把 ORM 物件帶出執行緒）
+    inst_rows: list[dict] = []
+    try:
+        for r in _fetch_twse_institutional(d):
+            inst_rows.append(
+                {"date": r.date, "stock_id": r.stock_id, "name": r.name, "buy": r.buy, "sell": r.sell}
+            )
+    except Exception:
+        inst_rows = []
+    return d, ohlcv, inst_rows
+
+
+def load_twse_public_data(db: Session, start: date, end: date, max_workers: int = 6) -> dict:
+    kline_upsert = 0
+    inst_upsert = 0
+    touched: set[str] = set()
+    days = list(_daterange(start, end))
+
+    # 並行抓取每日資料，再在主執行緒序列化寫入 DB
+    with ThreadPoolExecutor(max_workers=max(1, min(max_workers, 8))) as pool:
+        futures = [pool.submit(_fetch_twse_day_bundle, d) for d in days]
+        bundles: list[tuple[date, list[dict], list[dict]]] = []
+        for fut in as_completed(futures):
+            try:
+                bundles.append(fut.result())
+            except Exception:
+                continue
+
+    bundles.sort(key=lambda t: t[0])
+    for d, ohlcv, inst in bundles:
+        for x in ohlcv:
+            touched.add(x["stock_id"])
+            db.merge(
+                KLineTechnical(
+                    date=x["date"],
+                    stock_id=x["stock_id"],
+                    open=x["open"],
+                    high=x["high"],
+                    low=x["low"],
+                    close=x["close"],
+                    volume=x["volume"],
+                )
+            )
+            kline_upsert += 1
+        for row in inst:
+            touched.add(row["stock_id"])
+            db.merge(InstitutionalDaily(**row))
+            inst_upsert += 1
+        db.commit()
+
+    # TPEX 公開歷史日線（不含法人）
+    tpex_ohlcv = _fetch_tpex_daily_ohlcv_range(start, end)
+    tpex_upsert = 0
+    for x in tpex_ohlcv:
+        touched.add(x["stock_id"])
+        db.merge(
+            KLineTechnical(
+                date=x["date"],
+                stock_id=x["stock_id"],
+                open=x["open"],
+                high=x["high"],
+                low=x["low"],
+                close=x["close"],
+                volume=x["volume"],
+            )
+        )
+        tpex_upsert += 1
+    db.commit()
+    ind_updated = _recompute_kline_indicators(db, sorted(touched))
+    return {
+        "kline_upserted": kline_upsert,
+        "kline_tpex_upserted": tpex_upsert,
+        "institutional_upserted": inst_upsert,
+        "indicator_rows_updated": ind_updated,
+        "stocks_touched": len(touched),
+        "start": str(start),
+        "end": str(end),
+    }
+
+
+# --- TDCC 集保戶股權分散開放資料（每週五更新一次） ---
+def _fetch_tdcc_custodian_csv() -> list[dict]:
+    r = requests.get(
+        "https://smart.tdcc.com.tw/opendata/getOD.ashx",
+        params={"id": "1-5"},
+        headers=_UA,
+        timeout=45,
+        verify=False,
+        allow_redirects=True,
+    )
+    r.encoding = "utf-8"
+    text_csv = r.text.lstrip("\ufeff")
+    df = pd.read_csv(StringIO(text_csv))
+    # 欄位：資料日期, 證券代號, 持股分級, 人數, 股數, 占集保庫存數比例%
+    df.columns = [c.strip() for c in df.columns]
+    rename = {
+        "資料日期": "date_raw",
+        "證券代號": "stock_id",
+        "持股分級": "level",
+        "人數": "people",
+        "股數": "shares",
+        "占集保庫存數比例%": "percent",
+    }
+    df = df.rename(columns=rename)
+    records: list[dict] = []
+    for _, row in df.iterrows():
+        try:
+            d_raw = str(row["date_raw"]).strip()
+            if len(d_raw) != 8 or not d_raw.isdigit():
+                continue
+            d = date(int(d_raw[:4]), int(d_raw[4:6]), int(d_raw[6:8]))
+            sid = str(row["stock_id"]).strip()
+            if not sid.isdigit() or len(sid) < 4:
+                continue
+            records.append(
+                {
+                    "date": d,
+                    "stock_id": sid,
+                    "level": str(row["level"]).strip(),
+                    "people": _to_int(row["people"]),
+                    "shares": _to_int(row["shares"]),
+                    "percent": _to_float(row["percent"]) or 0.0,
+                }
+            )
+        except Exception:
+            continue
+    return records
+
+
+def load_custodian_tdcc(db: Session) -> dict:
+    """抓取集保中心最新一週股權分散表，匯入 custodian_shareholders。"""
+    records = _fetch_tdcc_custodian_csv()
+    if not records:
+        return {"upserted": 0, "stocks": 0, "dates": []}
+    inserted = 0
+    dates_seen: set[date] = set()
+    stocks: set[str] = set()
+    for rec in records:
+        dates_seen.add(rec["date"])
+        stocks.add(rec["stock_id"])
+        db.merge(
+            CustodianShareholders(
+                date=rec["date"],
+                stock_id=rec["stock_id"],
+                holding_shares_level=rec["level"],
+                people=rec["people"],
+                unit=rec["shares"],
+                percent=rec["percent"],
+            )
+        )
+        inserted += 1
+    db.commit()
+    return {
+        "upserted": inserted,
+        "stocks": len(stocks),
+        "dates": sorted(str(d) for d in dates_seen),
+    }
+
+
+def delete_kline_before(db: Session, cutoff: date) -> int:
+    """刪除指定日期之前的 K 線與法人資料，避免不連續 gap。"""
+    res1 = db.execute(text("DELETE FROM kline_technical WHERE date < :d"), {"d": cutoff})
+    res2 = db.execute(text("DELETE FROM institutional_daily WHERE date < :d"), {"d": cutoff})
+    db.commit()
+    return (res1.rowcount or 0) + (res2.rowcount or 0)
+
+
+# --- TDCC 個股歷史（每週）爬取：提供過去 104 週股權分散表 ---
+_TDCC_BASE = "https://www.tdcc.com.tw"
+_TDCC_QRY_URL = f"{_TDCC_BASE}/portal/zh/smWeb/qryStock"
+
+
+def _tdcc_prepare_session() -> tuple[requests.Session, str, str, list[str]]:
+    """拿取 TDCC 查詢頁 session / SYNCHRONIZER_TOKEN / 可用日期清單。"""
+    import re as _re
+    h = {
+        "User-Agent": "Mozilla/5.0 (Windows NT 10.0) AppleWebKit/537.36 Chrome/124 Safari/537.36",
+        "Accept-Language": "zh-TW,zh;q=0.9",
+        "Referer": _TDCC_QRY_URL,
+    }
+    sess = requests.Session()
+    r = sess.get(_TDCC_QRY_URL, headers=h, timeout=25, verify=False)
+    token_m = _re.search(r'<input[^>]*name="SYNCHRONIZER_TOKEN"[^>]*value="([^"]*)"', r.text)
+    uri_m = _re.search(r'<input[^>]*name="SYNCHRONIZER_URI"[^>]*value="([^"]*)"', r.text)
+    token = token_m.group(1) if token_m else ""
+    uri = uri_m.group(1) if uri_m else "/portal/zh/smWeb/qryStock"
+    date_sel = _re.search(r'<select[^>]*name="scaDate"[^>]*>([\s\S]*?)</select>', r.text)
+    dates: list[str] = []
+    if date_sel:
+        dates = _re.findall(r'<option[^>]*value="(\d{8})"', date_sel.group(1))
+    return sess, token, uri, dates
+
+
+def _tdcc_parse_stock_table(html: str) -> list[dict]:
+    """從查詢結果 HTML 解析各 level；合計行無論原始 level 為 16 或 17，一律正規化為 '17'。"""
+    import re as _re
+    idx = html.find("持股/單位數分級")
+    if idx < 0:
+        return []
+    after = html[idx:]
+    tbl_match = _re.search(r'([\s\S]*?</table>)', after)
+    if not tbl_match:
+        return []
+    tbl = tbl_match.group(1)
+    rows = _re.findall(r"<tr>([\s\S]*?)</tr>", tbl)
+    out: list[dict] = []
+    for tr in rows:
+        tds = _re.findall(r"<td[^>]*>([\s\S]*?)</td>", tr)
+        if len(tds) < 5:
+            continue
+        def clean(s: str) -> str:
+            return _re.sub(r"<[^>]+>", "", s).replace(",", "").replace("\u3000", "").strip()
+        lvl = clean(tds[0])
+        label = clean(tds[1])
+        people = clean(tds[2])
+        units = clean(tds[3])
+        pct = clean(tds[4])
+        if not lvl.isdigit():
+            continue
+        # 合計一律正規化為 '17'
+        if "合計" in label:
+            lvl_norm = "17"
+        else:
+            lvl_norm = lvl
+        try:
+            out.append(
+                {
+                    "level": lvl_norm,
+                    "label": label,
+                    "people": int(people) if people.replace("-", "").isdigit() else _to_int(people),
+                    "shares": _to_int(units),
+                    "percent": _to_float(pct) or 0.0,
+                }
+            )
+        except Exception:
+            continue
+    return out
+
+
+def _tdcc_query_one(stock_id: str, sca_date: str) -> list[dict]:
+    """每次查詢建立獨立 session（含新的 SYNCHRONIZER_TOKEN，因為是單次使用）。"""
+    import re as _re
+    h = {
+        "User-Agent": "Mozilla/5.0 (Windows NT 10.0) AppleWebKit/537.36 Chrome/124 Safari/537.36",
+        "Accept-Language": "zh-TW,zh;q=0.9",
+        "Referer": _TDCC_QRY_URL,
+    }
+    sess = requests.Session()
+    try:
+        r0 = sess.get(_TDCC_QRY_URL, headers=h, timeout=25, verify=False)
+    except Exception:
+        return []
+    token_m = _re.search(r'<input[^>]*name="SYNCHRONIZER_TOKEN"[^>]*value="([^"]*)"', r0.text)
+    uri_m = _re.search(r'<input[^>]*name="SYNCHRONIZER_URI"[^>]*value="([^"]*)"', r0.text)
+    token = token_m.group(1) if token_m else ""
+    uri = uri_m.group(1) if uri_m else "/portal/zh/smWeb/qryStock"
+    data = {
+        "SYNCHRONIZER_TOKEN": token,
+        "SYNCHRONIZER_URI": uri,
+        "method": "submit",
+        "firDate": sca_date,
+        "scaDate": sca_date,
+        "sqlMethod": "StockNo",
+        "stockNo": stock_id,
+        "stockName": "",
+        "StockNo": stock_id,
+        "radioStockNo": "StockNo",
+        "REQ_OPR": "SELECT",
+    }
+    h2 = dict(h)
+    h2["Origin"] = _TDCC_BASE
+    try:
+        r = sess.post(_TDCC_QRY_URL, data=data, headers=h2, timeout=30, verify=False)
+    except Exception:
+        return []
+    if r.status_code != 200:
+        return []
+    return _tdcc_parse_stock_table(r.text)
+
+
+def load_custodian_tdcc_history(
+    db: Session,
+    stock_ids: list[str],
+    weeks: int = 4,
+    max_workers: int = 4,
+) -> dict:
+    """對指定股票清單，從 TDCC 個股查詢頁抓取最近 N 週股權分散表並寫入 DB。"""
+    _, _, _, dates_all = _tdcc_prepare_session()
+    dates = dates_all[: max(1, min(weeks, len(dates_all)))]
+    stock_ids = [s for s in {s.strip() for s in stock_ids} if s and s.isdigit()]
+
+    # 每個 job 拿一個 stock * date
+    jobs = [(sid, d) for sid in stock_ids for d in dates]
+    inserted = 0
+    failed = 0
+    touched: set[str] = set()
+
+    lock_rows: list[tuple[str, str, list[dict]]] = []
+
+    def worker(job: tuple[str, str]) -> tuple[str, str, list[dict]]:
+        sid, d = job
+        try:
+            rows = _tdcc_query_one(sid, d)
+            return sid, d, rows
+        except Exception:
+            return sid, d, []
+
+    with ThreadPoolExecutor(max_workers=max(1, min(max_workers, 6))) as pool:
+        futures = [pool.submit(worker, j) for j in jobs]
+        for fut in as_completed(futures):
+            sid, d, rows = fut.result()
+            if not rows:
+                failed += 1
+                continue
+            lock_rows.append((sid, d, rows))
+
+    # 序列化寫入 DB
+    for sid, d_str, rows in lock_rows:
+        try:
+            dt = date(int(d_str[:4]), int(d_str[4:6]), int(d_str[6:8]))
+        except Exception:
+            continue
+        for rec in rows:
+            db.merge(
+                CustodianShareholders(
+                    date=dt,
+                    stock_id=sid,
+                    holding_shares_level=rec["level"],
+                    people=rec["people"],
+                    unit=rec["shares"],
+                    percent=rec["percent"],
+                )
+            )
+            inserted += 1
+            touched.add(sid)
+        db.commit()
+
+    return {
+        "upserted": inserted,
+        "stocks": len(touched),
+        "dates_used": dates,
+        "failed_jobs": failed,
+        "total_jobs": len(jobs),
+    }
+
+
+# ============================================================
+# Yahoo Finance 日線載入（沒有嚴格 rate limit，可一次抓多年）
+# 端點：https://query1.finance.yahoo.com/v8/finance/chart/{sym}?period1=..&period2=..&interval=1d
+# 符號：上市 .TW  /  上櫃 .TWO
+# ============================================================
+_YAHOO_CHART = "https://query1.finance.yahoo.com/v8/finance/chart/{sym}"
+
+
+def _yahoo_symbols(stock_id: str, market_hint: str | None = None) -> list[str]:
+    """依已知市場（twse/tpex）決定符號順序；若未知則依次嘗試 .TW 再 .TWO。"""
+    m = (market_hint or "").lower()
+    if m == "tpex":
+        return [f"{stock_id}.TWO", f"{stock_id}.TW"]
+    if m == "twse":
+        return [f"{stock_id}.TW", f"{stock_id}.TWO"]
+    return [f"{stock_id}.TW", f"{stock_id}.TWO"]
+
+
+def _sanitize_yahoo_spikes(rows: list[dict], spike_ratio: float = 1.40) -> list[dict]:
+    """
+    過濾 Yahoo 偶發的「還原前後混合假 bar」：
+    - 當日 open/close/low 都 >= 前一日 close * spike_ratio
+    - 且 次一日 close/open 幾乎未跟隨（< prev_close * 1.15 或 > prev_close * 0.85）
+    代表這根 K 是孤立尖峰/孤立深谷，直接剔除。
+    台股單日漲跌停 10%，除權息或合併拆股最多 ~20%，因此 40% 作門檻不會誤殺真實行情。
+    """
+    if len(rows) < 3:
+        return rows
+    rows_sorted = sorted(rows, key=lambda r: r["date"])
+    keep: list[dict] = []
+    for i, r in enumerate(rows_sorted):
+        if i == 0 or i == len(rows_sorted) - 1:
+            keep.append(r)
+            continue
+        prev_close = rows_sorted[i - 1]["close"]
+        next_close = rows_sorted[i + 1]["close"]
+        if not prev_close or prev_close <= 0 or not next_close or next_close <= 0:
+            keep.append(r)
+            continue
+        o, h, l, c = r["open"], r["high"], r["low"], r["close"]
+        # 向上孤立尖峰
+        spike_up = (
+            l >= prev_close * spike_ratio
+            and o >= prev_close * spike_ratio
+            and c >= prev_close * spike_ratio
+            and next_close <= prev_close * 1.15
+        )
+        # 向下孤立深谷
+        spike_down = (
+            h <= prev_close / spike_ratio
+            and o <= prev_close / spike_ratio
+            and c <= prev_close / spike_ratio
+            and next_close >= prev_close * 0.85
+        )
+        if spike_up or spike_down:
+            continue
+        keep.append(r)
+    return keep
+
+
+def _fetch_yahoo_kline(stock_id: str, start: date, end: date, market_hint: str | None = None) -> list[dict]:
+    """抓取 Yahoo Finance 日線。回傳 [{date, stock_id, open, high, low, close, volume(張)}]"""
+    import time as _t
+
+    period1 = int(_t.mktime(start.timetuple()))
+    period2 = int(_t.mktime(end.timetuple())) + 86400
+    for sym in _yahoo_symbols(stock_id, market_hint):
+        try:
+            r = requests.get(
+                _YAHOO_CHART.format(sym=sym),
+                params={"period1": period1, "period2": period2, "interval": "1d", "events": "history"},
+                headers=_UA,
+                timeout=25,
+                verify=False,
+            )
+            if r.status_code != 200:
+                continue
+            data = r.json()
+            res = (data.get("chart") or {}).get("result")
+            if not res:
+                continue
+            res0 = res[0]
+            ts_list = res0.get("timestamp") or []
+            ind = (res0.get("indicators") or {}).get("quote") or [{}]
+            q = ind[0] if ind else {}
+            opens = q.get("open") or []
+            highs = q.get("high") or []
+            lows = q.get("low") or []
+            closes = q.get("close") or []
+            vols = q.get("volume") or []
+            rows: list[dict] = []
+            for i, ts in enumerate(ts_list):
+                if i >= len(closes):
+                    break
+                o, h, l, c = opens[i], highs[i], lows[i], closes[i]
+                if c is None or o is None or h is None or l is None:
+                    continue
+                d = date.fromtimestamp(ts)
+                v = vols[i] if i < len(vols) else 0
+                # Yahoo 回傳股數；換算為 張（1 張 = 1000 股）
+                vol_lots = int((v or 0) / 1000)
+                rows.append(
+                    {
+                        "date": d,
+                        "stock_id": stock_id,
+                        "open": float(o),
+                        "high": float(h),
+                        "low": float(l),
+                        "close": float(c),
+                        "volume": vol_lots,
+                    }
+                )
+            if rows:
+                return _sanitize_yahoo_spikes(rows)
+        except Exception:
+            continue
+    return []
+
+
+def load_yahoo_kline(
+    db: Session,
+    stock_ids: list[str],
+    start: date,
+    end: date,
+    max_workers: int = 10,
+    batch_commit: int = 50,
+) -> dict:
+    """用 Yahoo Finance 補齊日線 K（不含法人）。
+    - stock_ids：股票代號清單（若空，則依 stock_basic 全部抓）
+    - start/end：日期範圍（含）
+    - max_workers：並行抓取數
+    回傳統計資訊。
+    """
+    # 從 stock_basic 取市場別提示
+    market_map: dict[str, str] = {}
+    rows = db.execute(text("SELECT stock_id, type FROM stock_basic")).fetchall()
+    for r in rows:
+        sid = str(r[0]).strip() if r[0] else ""
+        if sid:
+            market_map[sid] = str(r[1] or "").lower()
+    if not stock_ids:
+        stock_ids = list(market_map.keys())
+    stock_ids = [s for s in (x.strip() for x in stock_ids) if s]
+
+    total_rows = 0
+    touched: set[str] = set()
+    failed: list[str] = []
+
+    def _job(sid: str):
+        hint = market_map.get(sid)
+        return sid, _fetch_yahoo_kline(sid, start, end, market_hint=hint)
+
+    pending_commit = 0
+    with ThreadPoolExecutor(max_workers=max(1, min(max_workers, 16))) as pool:
+        futs = [pool.submit(_job, sid) for sid in stock_ids]
+        for fut in as_completed(futs):
+            try:
+                sid, klines = fut.result()
+            except Exception:
+                continue
+            if not klines:
+                failed.append(sid)
+                continue
+            for x in klines:
+                db.merge(
+                    KLineTechnical(
+                        date=x["date"],
+                        stock_id=x["stock_id"],
+                        open=x["open"],
+                        high=x["high"],
+                        low=x["low"],
+                        close=x["close"],
+                        volume=x["volume"],
+                    )
+                )
+                total_rows += 1
+            touched.add(sid)
+            pending_commit += 1
+            if pending_commit >= batch_commit:
+                db.commit()
+                pending_commit = 0
+    if pending_commit:
+        db.commit()
+
+    ind_updated = _recompute_kline_indicators(db, sorted(touched))
+    return {
+        "kline_upserted": total_rows,
+        "indicator_rows_updated": ind_updated,
+        "stocks_touched": len(touched),
+        "stocks_failed": len(failed),
+        "failed_sample": failed[:20],
+        "start": str(start),
+        "end": str(end),
+    }
+
+
+def clean_kline_spikes(db: Session, spike_ratio: float = 1.40, dry_run: bool = False) -> dict:
+    """
+    掃描 kline_technical，清除孤立 spike bar（資料源還原價切換造成的假 bar）。
+    規則：單日 open/close/low 都 >= 前一日 close * spike_ratio 且次日 close 未跟隨（<= 1.15 倍）；
+          或單日 open/close/high 都 <= 前一日 close / spike_ratio 且次日 close 恢復（>= 0.85 倍）。
+    dry_run=True 只回報不刪除。
+    用 SQL LAG/LEAD 一次完成，不依序掃每檔。
+    """
+    up_next = 1.15
+    down_next = 0.85
+    sql = text(
+        f"""
+        WITH ord AS (
+            SELECT
+                stock_id, date, open, high, low, close,
+                LAG(close)  OVER (PARTITION BY stock_id ORDER BY date) AS prev_close,
+                LEAD(close) OVER (PARTITION BY stock_id ORDER BY date) AS next_close
+            FROM kline_technical
+        )
+        SELECT stock_id, date, prev_close, close, next_close, open, high, low
+        FROM ord
+        WHERE prev_close IS NOT NULL
+          AND next_close IS NOT NULL
+          AND prev_close > 0
+          AND next_close > 0
+          AND (
+              (
+                  low  >= prev_close * :up AND
+                  open >= prev_close * :up AND
+                  close >= prev_close * :up AND
+                  next_close <= prev_close * :upn
+              )
+              OR
+              (
+                  high <= prev_close / :up AND
+                  open <= prev_close / :up AND
+                  close <= prev_close / :up AND
+                  next_close >= prev_close * :dn
+              )
+          )
+        ORDER BY stock_id, date
+        """
+    )
+    rows = db.execute(sql, {"up": spike_ratio, "upn": up_next, "dn": down_next}).fetchall()
+    found = [(str(r[0]), r[1], float(r[2]), float(r[3]), float(r[4])) for r in rows]
+
+    total_stocks = db.execute(
+        text("SELECT COUNT(DISTINCT stock_id) FROM kline_technical")
+    ).scalar() or 0
+
+    removed = 0
+    touched: set[str] = set()
+    if not dry_run and found:
+        for sid, d, *_ in found:
+            db.execute(
+                text("DELETE FROM kline_technical WHERE stock_id=:s AND date=:d"),
+                {"s": sid, "d": d},
+            )
+            removed += 1
+            touched.add(sid)
+        db.commit()
+        if touched:
+            _recompute_kline_indicators(db, sorted(touched))
+
+    samples = [
+        {"stock_id": sid, "date": str(d), "prev_close": pc, "close": c, "next_close": nc}
+        for (sid, d, pc, c, nc) in found[:50]
+    ]
+    return {
+        "stocks_scanned": int(total_stocks),
+        "spikes_found": len(found),
+        "spikes_removed": removed,
+        "stocks_recomputed": len(touched),
+        "dry_run": dry_run,
+        "spike_ratio": spike_ratio,
+        "samples": samples,
+    }
+
+
+def select_active_stock_ids(db: Session, min_volume: int = 2000, limit: int = 500) -> list[str]:
+    """挑出最近一個交易日成交量 >= min_volume 的股票代號（最多 limit 檔）作為目標清單。"""
+    latest = db.execute(text("SELECT MAX(date) FROM kline_technical")).fetchone()
+    if not latest or not latest[0]:
+        return []
+    last_d = latest[0]
+    rows = db.execute(
+        text(
+            """
+            SELECT stock_id, volume FROM kline_technical
+            WHERE date = :d AND volume >= :v
+            ORDER BY volume DESC LIMIT :n
+            """
+        ),
+        {"d": last_d, "v": min_volume, "n": limit},
+    ).fetchall()
+    return [str(r[0]) for r in rows]
+

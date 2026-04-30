@@ -1,0 +1,22 @@
+import { createRouter, createWebHistory } from "vue-router";
+
+const routes = [
+  { path: "/", name: "Home", component: () => import("../views/Home.vue") },
+  { path: "/rising", name: "Rising", component: () => import("../views/Rising.vue") },
+  { path: "/high-risk", name: "HighRisk", component: () => import("../views/HighRisk.vue") },
+  { path: "/triple-confirm", name: "TripleConfirm", component: () => import("../views/TripleConfirm.vue") },
+  { path: "/pattern-rankings", name: "PatternRankings", component: () => import("../views/PatternRankings.vue") },
+  { path: "/key-branch", name: "KeyBranch", component: () => import("../views/KeyBranch.vue") },
+  { path: "/watchlist", name: "Watchlist", component: () => import("../views/Watchlist.vue") },
+  { path: "/theme-manager", name: "ThemeManager", component: () => import("../views/ThemeManager.vue") },
+  { path: "/seven-factors", name: "SevenFactors", component: () => import("../views/SevenFactors.vue") },
+  { path: "/dashboard", name: "Dashboard", component: () => import("../views/Dashboard.vue") },
+  { path: "/chart", name: "ChartAnalysis", component: () => import("../views/ChartAnalysis.vue") },
+];
+
+const router = createRouter({
+  history: createWebHistory(),
+  routes,
+});
+
+export default router;

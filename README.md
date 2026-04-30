@@ -1,0 +1,107 @@
+# 籌碼策略選股軟體
+
+依「權證小哥籌碼策略分析與選股軟體開發指南」實作，提供飆風向上股、高危險出貨股篩選及七因子模型（Phase 2）。
+
+## 環境
+
+- Python 3.10+
+- Node 18+（前端）
+
+## 後端
+
+```bash
+cd "籌碼軟體"
+python -m venv venv
+venv\Scripts\activate   # Windows
+pip install -r requirements.txt
+python -m backend.init_db
+uvicorn backend.main:app --host 0.0.0.0 --port 8000
+```
+
+可選：設定 `.env` 中的 `FINMIND_TOKEN`（FinMind 會員 token，用於分點資料與更多資料量）。  
+**免費分點**：僅上櫃可從[櫃買中心](https://www.tpex.org.tw/web/stock/aftertrading/broker_trading/brokerBS.php)手動下載「券商買賣日報」CSV，再以 `POST /api/data/import-tpex-broker-csv` 上傳匯入。詳見 `docs/免費分點資料來源說明.md`。
+
+## 前端
+
+```bash
+cd frontend
+npm install
+npm run dev
+```
+
+瀏覽 `http://localhost:5173`，API 會透過 Vite proxy 轉到 `http://localhost:8000`。
+
+## 資料載入
+
+1. 載入股票清單：`POST /api/data/load-stock-list`
+2. 載入法人進出：`POST /api/data/load-institutional?start=2024-01-01&end=2024-03-01`
+3. 載入 K 線（逐檔）：`POST /api/data/load-kline?stock_id=2330&start=2024-01-01`
+4. 載入集保：`POST /api/data/load-custodian?d=2024-03-01`
+
+篩選結果：`GET /api/screen/rising`、`GET /api/screen/high-risk`、`GET /api/screen/seven-factors`、`GET /api/screen/signal/{stock_id}`。  
+儀表板：`GET /api/dashboard`。  
+分點：`GET /api/branch/list`、`GET /api/branch/explore/{id}`。  
+大戶搜密：`GET /api/screen/next-day-pressure`、`GET /api/screen/swing-main`。  
+籌碼強弱：`GET /api/chip-strength/{stock_id}`。  
+回測：`GET /api/backtest/strong-buy?start=...&end=...&hold_days=5`。  
+告警：`POST /api/alerts/check`、`GET /api/alerts/recent`。
+
+## 櫃買分點（免費）每日匯入自動化
+
+1. 先把每天下載的櫃買分點 CSV 放到同一資料夾（預設 `C:\tpex_csv`）。
+2. 手動執行匯入：
+
+```powershell
+powershell -ExecutionPolicy Bypass -File ".\scripts\import_tpex_daily.ps1" -CsvFolder "C:\tpex_csv"
+```
+
+3. 建立每日排程（預設 15:30）：
+
+```powershell
+powershell -ExecutionPolicy Bypass -File ".\scripts\register_tpex_import_task.ps1" -CsvFolder "C:\tpex_csv" -RunAt "15:30"
+```
+
+4. 手動觸發排程：
+
+```powershell
+Start-ScheduledTask -TaskName "ChipStrategy_TPEX_DailyImport"
+```
+
+## 永豐主力進出（可自動更新 + 歷史回補）
+
+### 1) 開啟軟體自動更新最新日
+
+在 `.env` 設定：
+
+```env
+AUTO_SYNC_SINOTRADE_ON_START=true
+# 可選：指定股票，逗號分隔；不填則用活躍股自動挑選
+AUTO_SYNC_SINOTRADE_STOCK_IDS=2330,2317,1303
+AUTO_SYNC_SINOTRADE_MIN_VOLUME=1000
+AUTO_SYNC_SINOTRADE_LIMIT=200
+```
+
+啟動 `uvicorn` 後會自動抓一次最新可得交易日的分點資料。
+
+### 2) 手動抓最新日
+
+```powershell
+Invoke-RestMethod -Method Post -Uri "http://127.0.0.1:8000/api/data/load-sinotrade-mainforce?stock_ids=1303,2330"
+```
+
+或用自動選股（活躍股）：
+
+```powershell
+Invoke-RestMethod -Method Post -Uri "http://127.0.0.1:8000/api/data/load-sinotrade-mainforce-latest?min_volume=1000&limit=200"
+```
+
+### 3) 回補前幾個月（逐日）
+
+```powershell
+Invoke-RestMethod -Method Post -Uri "http://127.0.0.1:8000/api/data/load-sinotrade-mainforce-history?stock_ids=1303,2330&start=2026-01-01&end=2026-04-22"
+```
+
+## 專案結構
+
+- `backend/`：FastAPI、資料表、FinMind 取得、籌碼篩選引擎
+- `frontend/`：Vue 3 篩選列表與首頁

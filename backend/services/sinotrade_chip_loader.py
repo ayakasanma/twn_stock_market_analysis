@@ -1,0 +1,221 @@
+from __future__ import annotations
+
+import re
+from datetime import date, timedelta
+from urllib.parse import urlparse, parse_qs
+
+import requests
+from lxml import html
+from sqlalchemy.orm import Session
+from urllib3.exceptions import InsecureRequestWarning
+import urllib3
+
+from backend.models import DailyChip
+
+
+SINO_ZCO_URL = "https://stockchannelnew.sinotrade.com.tw/z/zc/zco/zco_{stock_id}.djhtm"
+SINO_ZCO_RANGE_URL = "https://stockchannelnew.sinotrade.com.tw/z/zc/zco/zco.djhtm?a={stock_id}&e={start}&f={end}"
+urllib3.disable_warnings(InsecureRequestWarning)
+
+
+def _to_int(v: str | None) -> int:
+    if not v:
+        return 0
+    s = str(v).replace(",", "").strip()
+    try:
+        return int(float(s))
+    except Exception:
+        return 0
+
+
+def _extract_bhid(href: str | None) -> str:
+    if not href:
+        return ""
+    try:
+        q = parse_qs(urlparse(href).query)
+        bhid = (q.get("BHID") or [""])[0]
+        if bhid:
+            return bhid.strip()
+    except Exception:
+        pass
+    m = re.search(r"BHID=([^&]+)", href)
+    return m.group(1).strip() if m else ""
+
+
+def _parse_mainforce_html(text: str) -> tuple[date | None, list[dict]]:
+    # 例：單位：張　最後更新日：2026/04/22
+    m = re.search(r"最後更新日：\s*([0-9]{4})/([0-9]{2})/([0-9]{2})", text)
+    trade_date = None
+    if m:
+        trade_date = date(int(m.group(1)), int(m.group(2)), int(m.group(3)))
+
+    tree = html.fromstring(text)
+    rows: list[dict] = []
+
+    # 每列同時包含「買超券商」與「賣超券商」
+    tr_nodes = tree.xpath("//table[@id='oMainTable']//tr[td[@class='t4t1']]")
+    agg: dict[str, dict] = {}
+    for tr in tr_nodes:
+        tds = tr.xpath("./td")
+        if len(tds) < 10:
+            continue
+        # 第一組（買超券商）
+        a1 = tds[0].xpath(".//a")
+        n1 = (a1[0].text_content().strip() if a1 else tds[0].text_content().strip())
+        id1 = _extract_bhid(a1[0].get("href") if a1 else "")
+        b1 = _to_int(tds[1].text_content())
+        s1 = _to_int(tds[2].text_content())
+        # 第二組（賣超券商）
+        a2 = tds[5].xpath(".//a")
+        n2 = (a2[0].text_content().strip() if a2 else tds[5].text_content().strip())
+        id2 = _extract_bhid(a2[0].get("href") if a2 else "")
+        b2 = _to_int(tds[6].text_content())
+        s2 = _to_int(tds[7].text_content())
+
+        for tid, name, buy, sell in ((id1, n1, b1, s1), (id2, n2, b2, s2)):
+            tid = (tid or "")[:16]
+            if not tid:
+                # fallback: 用券商名稱切一段當 id
+                tid = (name or "")[:16]
+            if not tid:
+                continue
+            if tid not in agg:
+                agg[tid] = {
+                    "securities_trader_id": tid,
+                    "securities_trader": (name or "")[:64],
+                    "buy": 0,
+                    "sell": 0,
+                }
+            agg[tid]["buy"] += int(buy)
+            agg[tid]["sell"] += int(sell)
+            if name and len(name) > len(agg[tid]["securities_trader"]):
+                agg[tid]["securities_trader"] = name[:64]
+
+    rows = list(agg.values())
+    return trade_date, rows
+
+
+def _fetch_sinotrade_mainforce(stock_id: str) -> tuple[date | None, list[dict]]:
+    """
+    抓永豐主力進出頁（zco_{stock}.djhtm）並解析為券商買賣列表。
+    回傳 (trade_date, rows)。
+    rows 欄位：securities_trader_id, securities_trader, buy, sell
+    """
+    url = SINO_ZCO_URL.format(stock_id=stock_id)
+    r = requests.get(url, timeout=30, verify=False)
+    r.raise_for_status()
+    # 頁面宣告 big5；以 big5 解碼可避免中文亂碼
+    text = r.content.decode("big5", errors="ignore")
+
+    return _parse_mainforce_html(text)
+
+
+def _fetch_sinotrade_mainforce_by_date(stock_id: str, d: date) -> tuple[date | None, list[dict]]:
+    ds = d.isoformat()
+    url = SINO_ZCO_RANGE_URL.format(stock_id=stock_id, start=ds, end=ds)
+    r = requests.get(url, timeout=30, verify=False)
+    r.raise_for_status()
+    text = r.content.decode("big5", errors="ignore")
+    return _parse_mainforce_html(text)
+
+
+def load_sinotrade_daily_chip(
+    db: Session,
+    stock_ids: list[str],
+    trade_date_override: date | None = None,
+) -> dict:
+    """
+    從永豐主力進出頁抓取多檔分點並寫入 daily_chip。
+    """
+    loaded_total = 0
+    details: list[dict] = []
+    for sid in stock_ids:
+        sid = str(sid).strip()
+        if not sid:
+            continue
+        try:
+            trade_date, items = _fetch_sinotrade_mainforce(sid)
+            d = trade_date_override or trade_date
+            if d is None:
+                details.append({"stock_id": sid, "loaded": 0, "error": "無法解析交易日"})
+                continue
+            n = 0
+            for it in items:
+                rec = DailyChip(
+                    date=d,
+                    stock_id=sid,
+                    securities_trader_id=it["securities_trader_id"],
+                    securities_trader=it["securities_trader"],
+                    price=None,
+                    buy=int(it["buy"]),
+                    sell=int(it["sell"]),
+                )
+                db.merge(rec)
+                n += 1
+            db.commit()
+            loaded_total += n
+            details.append({"stock_id": sid, "trade_date": str(d), "loaded": n})
+        except Exception as e:
+            db.rollback()
+            details.append({"stock_id": sid, "loaded": 0, "error": str(e)})
+
+    return {"loaded_total": loaded_total, "items": details}
+
+
+def load_sinotrade_daily_chip_history(
+    db: Session,
+    stock_ids: list[str],
+    start_date: date,
+    end_date: date,
+    weekdays_only: bool = True,
+) -> dict:
+    """
+    依日期區間回補永豐主力進出到 daily_chip。
+    透過 zco.djhtm?a=...&e=YYYY-MM-DD&f=YYYY-MM-DD 單日查詢實作。
+    """
+    if end_date < start_date:
+        return {"loaded_total": 0, "days": 0, "items": [], "error": "end_date 不可早於 start_date"}
+
+    loaded_total = 0
+    day_count = 0
+    details: list[dict] = []
+
+    d = start_date
+    while d <= end_date:
+        if weekdays_only and d.weekday() >= 5:
+            d += timedelta(days=1)
+            continue
+        day_count += 1
+        for sid in stock_ids:
+            sid = str(sid).strip()
+            if not sid:
+                continue
+            try:
+                trade_date, items = _fetch_sinotrade_mainforce_by_date(sid, d)
+                # 非交易日或查無資料時通常抓不到「最後更新日」，直接略過
+                if trade_date is None or trade_date != d:
+                    details.append({"stock_id": sid, "date": str(d), "loaded": 0, "skipped": "no_trade_or_no_data"})
+                    continue
+                n = 0
+                for it in items:
+                    rec = DailyChip(
+                        date=d,
+                        stock_id=sid,
+                        securities_trader_id=it["securities_trader_id"],
+                        securities_trader=it["securities_trader"],
+                        price=None,
+                        buy=int(it["buy"]),
+                        sell=int(it["sell"]),
+                    )
+                    db.merge(rec)
+                    n += 1
+                db.commit()
+                loaded_total += n
+                details.append({"stock_id": sid, "date": str(d), "loaded": n})
+            except Exception as e:
+                db.rollback()
+                details.append({"stock_id": sid, "date": str(d), "loaded": 0, "error": str(e)})
+        d += timedelta(days=1)
+
+    return {"loaded_total": loaded_total, "days": day_count, "items": details}
+

@@ -1,0 +1,970 @@
+# backend/services/screening_engine.py - 飆風向上股、高危險出貨股、七因子
+from datetime import date, timedelta
+from typing import List, Optional, Tuple, Any
+import pandas as pd
+from sqlalchemy import text
+from sqlalchemy.orm import Session
+
+from backend.models import StockBasic, InstitutionalDaily, CustodianShareholders, KLineTechnical, DailyChip
+from backend.services.stock_theme import infer_precise_group, compose_hot_tags
+
+
+# --- 法人名稱對照（FinMind）---
+FOREIGN = "Foreign_Investor"
+TRUST = "Investment_Trust"
+DEALER_HEDGE = "Dealer_Hedging"
+DEALER_SELF = "Dealer_Self"
+
+
+def _safe_pos(v: Optional[float]) -> float:
+    return float(v) if v is not None and v > 0 else 0.0
+
+
+def _safe_neg_abs(v: Optional[float]) -> float:
+    return float(abs(v)) if v is not None and v < 0 else 0.0
+
+
+def _load_stock_meta(db: Session) -> dict[str, dict[str, str]]:
+    rows = db.execute(text("SELECT stock_id, name, industry FROM stock_basic")).fetchall()
+    return {
+        str(r[0]): {
+            "name": str(r[1] or ""),
+            "industry": str(r[2] or "未知"),
+        }
+        for r in rows
+        if r and r[0]
+    }
+
+
+def _load_theme_cache_map(db: Session) -> dict[str, dict[str, Any]]:
+    try:
+        rows = db.execute(
+            text(
+                """
+                SELECT stock_id, precise_group, hot_tags
+                FROM stock_theme_cache
+                """
+            )
+        ).fetchall()
+    except Exception:
+        return {}
+    out: dict[str, dict[str, Any]] = {}
+    for r in rows:
+        sid = str(r[0] or "").strip()
+        if not sid:
+            continue
+        grp = str(r[1] or "").strip()
+        tags_raw = str(r[2] or "[]")
+        tags: list[str] = []
+        try:
+            parsed = __import__("json").loads(tags_raw)
+            if isinstance(parsed, list):
+                tags = [str(x).strip() for x in parsed if str(x).strip()]
+        except Exception:
+            tags = []
+        out[sid] = {"precise_group": grp, "hot_tags": tags}
+    return out
+
+
+def _get_institutional_net(db: Session, stock_id: str, as_of: date, lookback: int) -> Optional[float]:
+    """外資+投信 淨買超合計（張數），lookback 日累計。"""
+    start = as_of - timedelta(days=lookback * 2)
+    rows = db.execute(
+        text("""
+            SELECT date, name, buy, sell FROM institutional_daily
+            WHERE stock_id = :sid AND date <= :ed AND date > :sd
+            ORDER BY date
+        """),
+        {"sid": stock_id, "ed": as_of, "sd": start},
+    ).fetchall()
+    if not rows:
+        return None
+    df = pd.DataFrame(rows, columns=["date", "name", "buy", "sell"])
+    df["net"] = df["buy"] - df["sell"]
+    # 只算外資+投信
+    df = df[df["name"].isin([FOREIGN, TRUST])]
+    if df.empty:
+        return None
+    by_date = df.groupby("date")["net"].sum()
+    by_date = by_date.sort_index()
+    # 取最近 lookback 個交易日
+    recent = by_date.tail(lookback)
+    return float(recent.sum()) if len(recent) >= lookback else None
+
+
+def _get_volume(db: Session, stock_id: str, d: date) -> Optional[int]:
+    row = db.execute(
+        text("SELECT volume FROM kline_technical WHERE stock_id = :sid AND date = :d"),
+        {"sid": stock_id, "d": d},
+    ).fetchone()
+    return int(row[0]) if row and row[0] is not None else None
+
+
+def _get_custodian_change(db: Session, stock_id: str, as_of: date, lookback_weeks: int = 2) -> Optional[float]:
+    """集保戶數變化：用 level='17'（合計）行計算，最近 - 較早。正=增加，負=減少。"""
+    rows = db.execute(
+        text("""
+            SELECT date, people FROM custodian_shareholders
+            WHERE stock_id = :sid AND holding_shares_level = '17' AND date <= :ed
+            ORDER BY date DESC
+            LIMIT :n
+        """),
+        {"sid": stock_id, "ed": as_of, "n": lookback_weeks + 2},
+    ).fetchall()
+    if len(rows) < 2:
+        return None
+    return float(rows[0][1] - rows[-1][1])
+
+
+def _get_custodian_people(db: Session, stock_id: str, as_of: date) -> Optional[int]:
+    """取得最近一期集保戶數合計（level='17'）。"""
+    row = db.execute(
+        text("""
+            SELECT people FROM custodian_shareholders
+            WHERE stock_id = :sid AND holding_shares_level = '17' AND date <= :ed
+            ORDER BY date DESC LIMIT 1
+        """),
+        {"sid": stock_id, "ed": as_of},
+    ).fetchone()
+    return int(row[0]) if row and row[0] is not None else None
+
+
+def _get_price_change_pct(db: Session, stock_id: str, as_of: date, lookback: int) -> Optional[float]:
+    """近 lookback 日漲跌幅 %。"""
+    start = as_of - timedelta(days=lookback * 3)
+    rows = db.execute(
+        text("""
+            SELECT date, close FROM kline_technical
+            WHERE stock_id = :sid AND date <= :ed AND date > :sd
+            ORDER BY date
+        """),
+        {"sid": stock_id, "ed": as_of, "sd": start},
+    ).fetchall()
+    if len(rows) < lookback:
+        return None
+    df = pd.DataFrame(rows, columns=["date", "close"])
+    df = df.sort_values("date").tail(lookback + 1)
+    if len(df) < 2:
+        return None
+    old_c = df["close"].iloc[0]
+    new_c = df["close"].iloc[-1]
+    if old_c and old_c > 0:
+        return (new_c - old_c) / old_c * 100
+    return None
+
+
+def _main_force_net_from_chips(db: Session, stock_id: str, as_of: date, lookback: int) -> Optional[float]:
+    """從分點資料計算主力淨買超：前十大買超分點淨買超 - 前十大賣超分點淨賣超（lookback 日累計）。"""
+    start = as_of - timedelta(days=lookback * 2)
+    rows = db.execute(
+        text("""
+            SELECT date, securities_trader_id, buy, sell FROM daily_chip
+            WHERE stock_id = :sid AND date <= :ed AND date > :sd
+        """),
+        {"sid": stock_id, "ed": as_of, "sd": start},
+    ).fetchall()
+    if not rows:
+        return None
+    df = pd.DataFrame(rows, columns=["date", "securities_trader_id", "buy", "sell"])
+    df["net"] = df["buy"] - df["sell"]
+    by_branch = df.groupby("securities_trader_id")["net"].sum()
+    by_branch = by_branch.sort_values(ascending=False)
+    buy_top = by_branch[by_branch > 0].head(10).sum()
+    sell_top = by_branch[by_branch < 0].tail(10).sum()
+    return float(buy_top + sell_top)  # sell_top 已是負數
+
+
+def screening_rising_storm(
+    db: Session,
+    as_of: date,
+    min_volume: int = 1000,
+    use_branch_for_main: bool = False,
+) -> List[dict]:
+    """
+    飆風向上股：主力短多 + 成交量 > min_volume + 籌碼集中（集保戶數減少為佳）。
+    主力：有分點資料時用分點前十大淨買超；否則用外資+投信淨買超代替。
+    """
+    # 取有 K 線的股票
+    stocks = db.execute(
+        text("""
+            SELECT DISTINCT stock_id FROM kline_technical WHERE date = :d
+        """),
+        {"d": as_of},
+    ).fetchall()
+    stock_meta = _load_stock_meta(db)
+    result = []
+    for (stock_id,) in stocks:
+        stock_id = str(stock_id)
+        vol = _get_volume(db, stock_id, as_of)
+        if vol is None or vol < min_volume:
+            continue
+        if use_branch_for_main:
+            main_1 = _main_force_net_from_chips(db, stock_id, as_of, 1)
+            main_5 = _main_force_net_from_chips(db, stock_id, as_of, 5)
+            main_10 = _main_force_net_from_chips(db, stock_id, as_of, 10)
+        else:
+            main_1 = _get_institutional_net(db, stock_id, as_of, 1)
+            main_5 = _get_institutional_net(db, stock_id, as_of, 5)
+            main_10 = _get_institutional_net(db, stock_id, as_of, 10)
+        if main_1 is None or main_5 is None or main_10 is None:
+            continue
+        if main_1 <= 0 or main_5 <= 0 or main_10 <= 0:
+            continue
+        cust_delta = _get_custodian_change(db, stock_id, as_of)
+        cust_people = _get_custodian_people(db, stock_id, as_of)
+        name = stock_meta.get(stock_id, {}).get("name", "")
+        industry = stock_meta.get(stock_id, {}).get("industry", "未知")
+        precise_group = infer_precise_group(stock_id, industry, name)
+        hot_tags = compose_hot_tags(
+            stock_id=stock_id,
+            stock_name=name,
+            industry=industry,
+            precise_group=precise_group,
+            trust_recent3_net=main_1,
+        )
+        # 排序分數：主力越強、短天期越強於長天期、量能越足、集保戶數下降越多 -> 越前面
+        main_strength = _safe_pos(main_1) * 1.0 + _safe_pos(main_5) * 0.7 + _safe_pos(main_10) * 0.5
+        momentum_bonus = max(0.0, _safe_pos(main_1) - (_safe_pos(main_5) / 5.0)) * 0.8
+        volume_score = max(0.0, float(vol - min_volume)) * 0.03
+        cust_focus_bonus = max(0.0, float(-(cust_delta or 0))) * 0.2
+        ranking_score = round(main_strength + momentum_bonus + volume_score + cust_focus_bonus, 2)
+        ranking_reason = (
+            f"主力強度={main_strength:.1f}、主力加速={momentum_bonus:.1f}、"
+            f"量能加分={volume_score:.1f}、籌碼集中={cust_focus_bonus:.1f}"
+        )
+        result.append({
+            "stock_id": stock_id,
+            "name": name,
+            "industry": industry,
+            "precise_group": precise_group,
+            "hot_tags": hot_tags,
+            "volume": vol,
+            "main_1": main_1,
+            "main_5": main_5,
+            "main_10": main_10,
+            "custodian_change": cust_delta,
+            "custodian_people": cust_people,
+            "ranking_score": ranking_score,
+            "ranking_reason": ranking_reason,
+        })
+    result.sort(
+        key=lambda x: (
+            x.get("ranking_score", 0),
+            _safe_pos(x.get("main_1")),
+            _safe_pos(x.get("main_5")),
+            _safe_pos(x.get("main_10")),
+            x.get("volume", 0),
+        ),
+        reverse=True,
+    )
+    return result
+
+
+def screening_high_risk(
+    db: Session,
+    as_of: date,
+    lookback_short: int = 5,
+    rise_threshold_pct: float = 20.0,
+    min_volume: int = 1000,
+    use_branch_for_main: bool = False,
+) -> List[dict]:
+    """
+    高危險出貨股：四特徵中至少三項。
+    1. 短線漲幅過大  2. 主力持續賣超  3. 散戶持續買超（暫用融資或略過）  4. 集保戶數大增
+    """
+    stocks = db.execute(
+        text("SELECT DISTINCT stock_id FROM kline_technical WHERE date = :d"),
+        {"d": as_of},
+    ).fetchall()
+    stock_meta = _load_stock_meta(db)
+    result = []
+    for (stock_id,) in stocks:
+        stock_id = str(stock_id)
+        vol = _get_volume(db, stock_id, as_of)
+        if vol is None or vol < min_volume:
+            continue
+        if use_branch_for_main:
+            main_1 = _main_force_net_from_chips(db, stock_id, as_of, 1)
+            main_5 = _main_force_net_from_chips(db, stock_id, as_of, 5)
+            main_10 = _main_force_net_from_chips(db, stock_id, as_of, 10)
+        else:
+            main_1 = _get_institutional_net(db, stock_id, as_of, 1)
+            main_5 = _get_institutional_net(db, stock_id, as_of, 5)
+            main_10 = _get_institutional_net(db, stock_id, as_of, 10)
+        # 1. 短線漲多
+        rise = _get_price_change_pct(db, stock_id, as_of, lookback_short)
+        cond_rise = rise is not None and rise >= rise_threshold_pct
+        # 2. 主力持續賣超
+        cond_main_sell = (
+            main_1 is not None and main_5 is not None and main_10 is not None
+            and main_1 < 0 and main_5 < 0 and main_10 < 0
+        )
+        # 3. 散戶持續買超：暫不實作（需融資或分點散戶） -> 以 None 表示「不可得」
+        cond_retail_buy = None
+        # 4. 集保戶數大增
+        cust_delta = _get_custodian_change(db, stock_id, as_of)
+        cond_cust_up = None if cust_delta is None else (cust_delta > 0)
+        # 僅以「有資料」的因子計分，避免資料缺口導致永遠無結果
+        checks = [cond_rise, cond_main_sell, cond_retail_buy, cond_cust_up]
+        available = [x for x in checks if x is not None]
+        score = sum(1 for x in available if x)
+        # 原規則為 4 項至少 3 項；當部分因子不可得時，採 2/3 比例門檻
+        need = 3 if len(available) >= 4 else max(1, int((len(available) * 2 + 2) // 3))
+        if score >= need:
+            cust_people = _get_custodian_people(db, stock_id, as_of)
+            name = stock_meta.get(stock_id, {}).get("name", "")
+            industry = stock_meta.get(stock_id, {}).get("industry", "未知")
+            precise_group = infer_precise_group(stock_id, industry, name)
+            rise_excess = max(0.0, float((rise or 0) - rise_threshold_pct))
+            main_sell_strength = _safe_neg_abs(main_1) * 1.0 + _safe_neg_abs(main_5) * 0.7 + _safe_neg_abs(main_10) * 0.5
+            cust_up_strength = max(0.0, float(cust_delta or 0))
+            # 命中條件數優先，其次看超標幅度（漲多幅度/主力賣超強度/戶數增加）
+            ranking_score = round(
+                score * 1000.0
+                + rise_excess * 6.0
+                + main_sell_strength * 0.12
+                + cust_up_strength * 0.25,
+                2,
+            )
+            ranking_reason = (
+                f"命中={score}/{need}、漲幅超標={rise_excess:.1f}% 、"
+                f"主力賣超強度={main_sell_strength:.1f}、戶數增加={cust_up_strength:.1f}"
+            )
+            hot_tags = compose_hot_tags(
+                stock_id=stock_id,
+                stock_name=name,
+                industry=industry,
+                precise_group=precise_group,
+                trust_recent3_net=main_1,
+            )
+            result.append({
+                "stock_id": stock_id,
+                "name": name,
+                "industry": industry,
+                "precise_group": precise_group,
+                "hot_tags": hot_tags,
+                "volume": vol,
+                "rise_pct": rise,
+                "main_1": main_1,
+                "main_5": main_5,
+                "main_10": main_10,
+                "custodian_change": cust_delta,
+                "custodian_people": cust_people,
+                "score": score,
+                "required": need,
+                "cond_rise": bool(cond_rise),
+                "cond_main_sell": bool(cond_main_sell),
+                "cond_cust_up": (None if cond_cust_up is None else bool(cond_cust_up)),
+                "ranking_score": ranking_score,
+                "ranking_reason": ranking_reason,
+            })
+    result.sort(
+        key=lambda x: (
+            x.get("score", 0),
+            x.get("ranking_score", 0),
+            _safe_neg_abs(x.get("main_1")),
+            _safe_neg_abs(x.get("main_5")),
+            _safe_neg_abs(x.get("main_10")),
+            x.get("rise_pct") or 0,
+            x.get("custodian_change") or 0,
+        ),
+        reverse=True,
+    )
+    return result
+
+
+# --- 七因子：1 最大主力 2 前十大主力 3 外資連續 4 投信連續 5 外資轉向 6 投信轉向 7 KD 交叉 ---
+def _foreign_trust_series(db: Session, stock_id: str, as_of: date, n_days: int) -> Tuple[Optional[pd.Series], Optional[pd.Series]]:
+    """外資、投信 每日淨買超（張）序列。"""
+    start = as_of - timedelta(days=n_days * 3)
+    rows = db.execute(
+        text("""
+            SELECT date, name, buy, sell FROM institutional_daily
+            WHERE stock_id = :sid AND date <= :ed AND date > :sd ORDER BY date
+        """),
+        {"sid": stock_id, "ed": as_of, "sd": start},
+    ).fetchall()
+    if not rows:
+        return None, None
+    df = pd.DataFrame(rows, columns=["date", "name", "buy", "sell"])
+    df["net"] = df["buy"] - df["sell"]
+    f = df[df["name"] == FOREIGN].groupby("date")["net"].sum()
+    t = df[df["name"] == TRUST].groupby("date")["net"].sum()
+    return f.reindex(sorted(f.index)), t.reindex(sorted(t.index))
+
+
+def _kd_cross(db: Session, stock_id: str, as_of: date) -> Optional[str]:
+    """黃金交叉=golden, 死亡交叉=death, 無=neutral。"""
+    start = as_of - timedelta(days=30)
+    rows = db.execute(
+        text("""
+            SELECT date, kd_k, kd_d FROM kline_technical
+            WHERE stock_id = :sid AND date <= :ed AND date > :sd ORDER BY date
+        """),
+        {"sid": stock_id, "ed": as_of, "sd": start},
+    ).fetchall()
+    if len(rows) < 3:
+        return None
+    df = pd.DataFrame(rows, columns=["date", "k", "d"])
+    df = df.dropna(subset=["k", "d"])
+    if len(df) < 2:
+        return None
+    prev, cur = df.iloc[-2], df.iloc[-1]
+    if prev["k"] <= prev["d"] and cur["k"] > cur["d"]:
+        return "golden"
+    if prev["k"] >= prev["d"] and cur["k"] < cur["d"]:
+        return "death"
+    return "neutral"
+
+
+def _max_branch_ratio(db: Session, stock_id: str, d: date) -> Optional[Tuple[float, str]]:
+    """單一券商分點占當日買賣量比例，回傳 (ratio, 'buy'|'sell')。>0.2 為最大主力。"""
+    rows = db.execute(
+        text("""
+            SELECT securities_trader_id, buy, sell FROM daily_chip
+            WHERE stock_id = :sid AND date = :d
+        """),
+        {"sid": stock_id, "d": d},
+    ).fetchall()
+    if not rows:
+        return None
+    df = pd.DataFrame(rows, columns=["tid", "buy", "sell"])
+    total_buy = df["buy"].sum()
+    total_sell = df["sell"].sum()
+    total = total_buy + total_sell
+    if total <= 0:
+        return None
+    df["buy_ratio"] = df["buy"] / total
+    df["sell_ratio"] = df["sell"] / total
+    max_buy_ratio = df["buy_ratio"].max()
+    max_sell_ratio = df["sell_ratio"].max()
+    if max_buy_ratio >= 0.2 and max_buy_ratio >= max_sell_ratio:
+        return (float(max_buy_ratio), "buy")
+    if max_sell_ratio >= 0.2:
+        return (float(max_sell_ratio), "sell")
+    return None
+
+
+def _top10_main_force(db: Session, stock_id: str, d: date) -> Optional[Tuple[float, float]]:
+    """前十大買超合計、前十大賣超合計（張）。回傳 (buy_total, sell_total)。"""
+    rows = db.execute(
+        text("""
+            SELECT buy, sell FROM daily_chip WHERE stock_id = :sid AND date = :d
+        """),
+        {"sid": stock_id, "d": d},
+    ).fetchall()
+    if not rows:
+        return None
+    df = pd.DataFrame(rows, columns=["buy", "sell"])
+    df["net"] = df["buy"] - df["sell"]
+    buy_top = df.nlargest(10, "net")["net"].sum()
+    sell_bottom = df.nsmallest(10, "net")["net"].sum()
+    return (float(buy_top), float(sell_bottom))
+
+
+def screening_seven_factors(
+    db: Session,
+    as_of: date,
+    min_volume: int = 1000,
+    consecutive_days: int = 3,
+    use_branch: bool = False,
+) -> List[dict]:
+    """
+    七因子篩選：每檔股票回傳 7 個因子的多空符合與計數。
+    多頭條件：f1 最大主力買>20%, f2 前十大買氣強, f3 外資連買, f4 投信連買, f5 外資轉買, f6 投信轉買, f7 KD 黃金交叉。
+    """
+    stocks = db.execute(
+        text("SELECT DISTINCT stock_id FROM kline_technical WHERE date = :d"),
+        {"d": as_of},
+    ).fetchall()
+    result = []
+    for (stock_id,) in stocks:
+        stock_id = str(stock_id)
+        vol = _get_volume(db, stock_id, as_of)
+        if vol is None or vol < min_volume:
+            continue
+        # 法人序列
+        f_series, t_series = _foreign_trust_series(db, stock_id, as_of, 15)
+        # 因子 3 4：連續買超
+        f_consec_buy = 0
+        f_consec_sell = 0
+        if f_series is not None and len(f_series) >= consecutive_days:
+            tail = f_series.tail(consecutive_days)
+            if (tail > 0).all():
+                f_consec_buy = consecutive_days
+            elif (tail < 0).all():
+                f_consec_sell = consecutive_days
+        t_consec_buy = 0
+        t_consec_sell = 0
+        if t_series is not None and len(t_series) >= consecutive_days:
+            tail = t_series.tail(consecutive_days)
+            if (tail > 0).all():
+                t_consec_buy = consecutive_days
+            elif (tail < 0).all():
+                t_consec_sell = consecutive_days
+        # 因子 5 6：轉向（連賣後轉買 / 連買後轉賣）
+        f_turn_buy = False
+        f_turn_sell = False
+        if f_series is not None and len(f_series) >= consecutive_days + 1:
+            last = f_series.iloc[-1]
+            prev_tail = f_series.iloc[-1 - consecutive_days : -1]
+            if (prev_tail < 0).all() and last > 0:
+                f_turn_buy = True
+            if (prev_tail > 0).all() and last < 0:
+                f_turn_sell = True
+        t_turn_buy = False
+        t_turn_sell = False
+        if t_series is not None and len(t_series) >= consecutive_days + 1:
+            last = t_series.iloc[-1]
+            prev_tail = t_series.iloc[-1 - consecutive_days : -1]
+            if (prev_tail < 0).all() and last > 0:
+                t_turn_buy = True
+            if (prev_tail > 0).all() and last < 0:
+                t_turn_sell = True
+        # 因子 7
+        kd = _kd_cross(db, stock_id, as_of)
+        f1_bull, f1_bear = False, False
+        f2_bull, f2_bear = False, False
+        if use_branch:
+            r = _max_branch_ratio(db, stock_id, as_of)
+            if r:
+                ratio, side = r
+                if side == "buy" and ratio >= 0.2:
+                    f1_bull = True
+                elif side == "sell" and ratio >= 0.2:
+                    f1_bear = True
+            top = _top10_main_force(db, stock_id, as_of)
+            if top:
+                buy_t, sell_t = top
+                if buy_t > abs(sell_t) * 1.5:
+                    f2_bull = True
+                elif abs(sell_t) > buy_t * 1.5:
+                    f2_bear = True
+        f3_bull = f_consec_buy >= consecutive_days
+        f3_bear = f_consec_sell >= consecutive_days
+        f4_bull = t_consec_buy >= consecutive_days
+        f4_bear = t_consec_sell >= consecutive_days
+        f5_bull = f_turn_buy
+        f5_bear = f_turn_sell
+        f6_bull = t_turn_buy
+        f6_bear = t_turn_sell
+        f7_bull = kd == "golden"
+        f7_bear = kd == "death"
+        factors_bull = [f1_bull, f2_bull, f3_bull, f4_bull, f5_bull, f6_bull, f7_bull]
+        factors_bear = [f1_bear, f2_bear, f3_bear, f4_bear, f5_bear, f6_bear, f7_bear]
+        count_bull = sum(factors_bull)
+        count_bear = sum(factors_bear)
+        name_row = db.execute(text("SELECT name FROM stock_basic WHERE stock_id = :sid"), {"sid": stock_id}).fetchone()
+        result.append({
+            "stock_id": stock_id,
+            "name": name_row[0] if name_row else "",
+            "volume": vol,
+            "factors_bull": factors_bull,
+            "factors_bear": factors_bear,
+            "count_bull": count_bull,
+            "count_bear": count_bear,
+            "f3_f_consec": f_consec_buy or -f_consec_sell,
+            "f4_t_consec": t_consec_buy or -t_consec_sell,
+            "kd": kd,
+        })
+    return result
+
+
+def generate_signal(
+    db: Session,
+    stock_id: str,
+    as_of: date,
+    seven_result: Optional[dict] = None,
+    high_risk_result: Optional[dict] = None,
+    stop_loss_pct: float = 6.0,
+) -> dict:
+    """
+    依七因子與高危險結果產生買賣訊號與建議倉位、停損。
+    強勢買進：七因子>=5 多頭；一般：主力短多+技術確認；觀察：部分符合。
+    強勢賣出：高危險四特徵>=3；一般：主力轉賣+技術轉弱；停利：達目標或籌碼鬆動。
+    """
+    stock_id = str(stock_id)
+    name_row = db.execute(text("SELECT name FROM stock_basic WHERE stock_id = :sid"), {"sid": stock_id}).fetchone()
+    name = name_row[0] if name_row else ""
+    close_row = db.execute(
+        text("SELECT close FROM kline_technical WHERE stock_id = :sid AND date = :d"),
+        {"sid": stock_id, "d": as_of},
+    ).fetchone()
+    close = float(close_row[0]) if close_row and close_row[0] is not None else None
+    # 預設
+    out = {
+        "stock_id": stock_id,
+        "name": name,
+        "as_of": str(as_of),
+        "close": close,
+        "signal_type": "neutral",
+        "position_pct_min": 0,
+        "position_pct_max": 0,
+        "target_price": None,
+        "stop_loss_price": None,
+        "stop_loss_pct": stop_loss_pct,
+        "reason": [],
+    }
+    if close is None or close <= 0:
+        return out
+    # 強勢賣出優先
+    if high_risk_result and high_risk_result.get("stock_id") == stock_id:
+        out["signal_type"] = "strong_sell"
+        out["position_pct_min"] = 0
+        out["position_pct_max"] = 0
+        out["reason"].append("高危險出貨特徵")
+        out["stop_loss_price"] = round(close * (1 - stop_loss_pct / 100), 2)
+        return out
+    # 七因子
+    count_bull = 0
+    if seven_result and seven_result.get("stock_id") == stock_id:
+        count_bull = seven_result.get("count_bull", 0)
+        count_bear = seven_result.get("count_bear", 0)
+        if count_bear >= 5:
+            out["signal_type"] = "strong_sell"
+            out["reason"].append("七因子空頭>=5")
+            out["stop_loss_price"] = round(close * (1 - stop_loss_pct / 100), 2)
+            return out
+    if count_bull >= 5:
+        out["signal_type"] = "strong_buy"
+        out["position_pct_min"] = 70
+        out["position_pct_max"] = 100
+        out["reason"].append("七因子多頭>=5")
+        out["target_price"] = round(close * 1.15, 2)
+        out["stop_loss_price"] = round(close * (1 - stop_loss_pct / 100), 2)
+        return out
+    main_1 = _get_institutional_net(db, stock_id, as_of, 1)
+    main_5 = _get_institutional_net(db, stock_id, as_of, 5)
+    main_10 = _get_institutional_net(db, stock_id, as_of, 10)
+    kd = _kd_cross(db, stock_id, as_of)
+    if main_1 and main_5 and main_10 and main_1 > 0 and main_5 > 0 and main_10 > 0 and kd == "golden":
+        out["signal_type"] = "normal_buy"
+        out["position_pct_min"] = 40
+        out["position_pct_max"] = 70
+        out["reason"].append("主力短多+KD黃金交叉")
+        out["target_price"] = round(close * 1.10, 2)
+        out["stop_loss_price"] = round(close * (1 - stop_loss_pct / 100), 2)
+        return out
+    if count_bull >= 1 or (main_1 and main_1 > 0):
+        out["signal_type"] = "observe_buy"
+        out["position_pct_min"] = 0
+        out["position_pct_max"] = 20
+        out["reason"].append("部分條件符合")
+        out["stop_loss_price"] = round(close * (1 - 5 / 100), 2)
+        return out
+    if main_1 is not None and main_5 is not None and main_1 < 0 and main_5 < 0 and kd == "death":
+        out["signal_type"] = "normal_sell"
+        out["reason"].append("主力轉賣+KD死亡交叉")
+        out["stop_loss_price"] = round(close * (1 - stop_loss_pct / 100), 2)
+        return out
+    return out
+
+
+def screening_triple_confirmation(
+    db: Session,
+    as_of: date,
+    min_volume: int = 1500,
+    breakout_lookback: int = 100,
+    min_industry_breadth: float = 0.35,
+) -> List[dict]:
+    """
+    三重客觀驗證（全台股）：
+    1) 技術面領先表態：長區間壓力突破 + 趨勢轉強 + 量能放大
+    2) 投信剛介入：最近 3 日有連續買超，且此前 7 日尚未大幅連買
+    3) 族群共識：所屬產業同日「熱度」達門檻
+
+    註：目前資料庫無月營收表，fundamental 欄位先保留為 None，
+    等月營收資料源接上後可直接升級為「營收年增 > 0」條件。
+    """
+    k_start = as_of - timedelta(days=260)
+    inst_start = as_of - timedelta(days=40)
+
+    k_rows = db.execute(
+        text(
+            """
+            SELECT stock_id, date, open, high, low, close, volume, ma20, ma20_slope_pct
+            FROM kline_technical
+            WHERE date BETWEEN :sd AND :ed
+            ORDER BY stock_id, date
+            """
+        ),
+        {"sd": k_start, "ed": as_of},
+    ).fetchall()
+    if not k_rows:
+        return []
+
+    stock_rows = db.execute(
+        text("SELECT stock_id, name, industry FROM stock_basic")
+    ).fetchall()
+    stock_meta = {
+        str(r[0]): {"name": str(r[1] or ""), "industry": str(r[2] or "未知")}
+        for r in stock_rows
+        if r[0]
+    }
+    theme_cache = _load_theme_cache_map(db)
+
+    # 基本面：最新月營收 YOY + 最新 EPS
+    try:
+        rev_rows = db.execute(
+            text(
+                """
+                WITH x AS (
+                  SELECT stock_id, date, yoy_pct,
+                         ROW_NUMBER() OVER (PARTITION BY stock_id ORDER BY date DESC) AS rn
+                  FROM monthly_revenue
+                  WHERE date <= :as_of
+                )
+                SELECT stock_id, date, yoy_pct
+                FROM x WHERE rn = 1
+                """
+            ),
+            {"as_of": str(as_of)},
+        ).fetchall()
+    except Exception:
+        rev_rows = []
+    rev_map = {
+        str(r[0]): {
+            "date": str(r[1]),
+            "yoy_pct": (float(r[2]) if r[2] is not None else None),
+        }
+        for r in rev_rows
+        if r and r[0]
+    }
+    try:
+        eps_rows = db.execute(
+            text(
+                """
+                WITH x AS (
+                  SELECT stock_id, date, eps_basic, eps_diluted,
+                         ROW_NUMBER() OVER (PARTITION BY stock_id ORDER BY date DESC) AS rn
+                  FROM quarterly_eps
+                  WHERE date <= :as_of
+                )
+                SELECT stock_id, date, eps_basic, eps_diluted
+                FROM x WHERE rn = 1
+                """
+            ),
+            {"as_of": str(as_of)},
+        ).fetchall()
+    except Exception:
+        eps_rows = []
+    eps_map = {
+        str(r[0]): {
+            "date": str(r[1]),
+            "eps_basic": (float(r[2]) if r[2] is not None else None),
+            "eps_diluted": (float(r[3]) if r[3] is not None else None),
+        }
+        for r in eps_rows
+        if r and r[0]
+    }
+
+    inst_rows = db.execute(
+        text(
+            """
+            SELECT stock_id, date, buy, sell
+            FROM institutional_daily
+            WHERE name = :n AND date BETWEEN :sd AND :ed
+            ORDER BY stock_id, date
+            """
+        ),
+        {"n": TRUST, "sd": inst_start, "ed": as_of},
+    ).fetchall()
+
+    kdf = pd.DataFrame(
+        k_rows,
+        columns=["stock_id", "date", "open", "high", "low", "close", "volume", "ma20", "ma20_slope_pct"],
+    )
+    kdf["stock_id"] = kdf["stock_id"].astype(str)
+    kdf["date"] = pd.to_datetime(kdf["date"])
+    for c in ["open", "high", "low", "close", "volume", "ma20", "ma20_slope_pct"]:
+        kdf[c] = pd.to_numeric(kdf[c], errors="coerce")
+
+    idf = pd.DataFrame(inst_rows, columns=["stock_id", "date", "buy", "sell"]) if inst_rows else pd.DataFrame(
+        columns=["stock_id", "date", "buy", "sell"]
+    )
+    if not idf.empty:
+        idf["stock_id"] = idf["stock_id"].astype(str)
+        idf["date"] = pd.to_datetime(idf["date"])
+        idf["buy"] = pd.to_numeric(idf["buy"], errors="coerce").fillna(0.0)
+        idf["sell"] = pd.to_numeric(idf["sell"], errors="coerce").fillna(0.0)
+        idf["net"] = idf["buy"] - idf["sell"]
+
+    # 先算每檔「技術熱度」供產業廣度使用
+    stock_hot: dict[str, bool] = {}
+    stock_signal: dict[str, dict[str, Any]] = {}
+    for sid, g in kdf.groupby("stock_id"):
+        g = g.sort_values("date").tail(170).reset_index(drop=True)
+        if len(g) < 80:
+            continue
+        cur = g.iloc[-1]
+        if pd.Timestamp(cur["date"]).date() != as_of:
+            continue
+
+        close = float(cur["close"])
+        vol = float(cur["volume"] or 0)
+        ma20 = float(cur["ma20"]) if pd.notna(cur["ma20"]) else None
+        slope = float(cur["ma20_slope_pct"]) if pd.notna(cur["ma20_slope_pct"]) else 0.0
+
+        base = g.iloc[:-5].tail(breakout_lookback)
+        if base.empty:
+            continue
+        pressure = float(base["high"].max())
+        avg20_vol = float(g["volume"].tail(20).mean() or 0.0)
+        vol_ratio = (vol / avg20_vol) if avg20_vol > 0 else 0.0
+        breakout_recent = float(g["close"].tail(3).max()) >= pressure * 0.98
+        breakout_ok = close >= pressure * 0.98 or breakout_recent
+        trend_ok = (ma20 is not None) and (close >= ma20 * 0.98) and (slope >= -0.05)
+        hot = trend_ok and vol_ratio >= 1.0
+        stock_hot[str(sid)] = bool(hot)
+
+        stock_signal[str(sid)] = {
+            "close": close,
+            "volume": int(vol),
+            "ma20": ma20,
+            "ma20_slope_pct": slope,
+            "pressure_break_price": round(pressure, 2),
+            "volume_ratio": round(vol_ratio, 2),
+            "tech_breakout_ok": bool((breakout_ok and vol_ratio >= 0.9) or (trend_ok and vol_ratio >= 1.2)),
+            "tech_hot": bool(hot),
+        }
+
+    # 族群熱度（嚴格使用精細族群，不混用 coarse industry）
+    industry_total: dict[str, int] = {}
+    industry_hot: dict[str, int] = {}
+    sid_group_map: dict[str, str] = {}
+    for sid, hot in stock_hot.items():
+        coarse = stock_meta.get(sid, {}).get("industry", "未知")
+        nm = stock_meta.get(sid, {}).get("name", "")
+        precise = str(theme_cache.get(sid, {}).get("precise_group") or "").strip()
+        if not precise:
+            # 嚴格同族群比較：沒有精細族群就不納入群組比較分母
+            continue
+        sid_group_map[sid] = precise
+        industry_total[precise] = industry_total.get(precise, 0) + 1
+        if hot:
+            industry_hot[precise] = industry_hot.get(precise, 0) + 1
+
+    # 投信剛介入 + 三重交集
+    out: list[dict[str, Any]] = []
+    for sid, sig in stock_signal.items():
+        if sig["volume"] < min_volume:
+            continue
+
+        trust_ok = False
+        trust_recent3 = 0.0
+        trust_prior7 = 0.0
+        if not idf.empty:
+            t = idf[idf["stock_id"] == sid].sort_values("date")
+            if not t.empty:
+                by_d = t.groupby("date")["net"].sum().tail(12)
+                recent3 = by_d.tail(3)
+                recent5 = by_d.tail(5)
+                prior7 = by_d.iloc[max(0, len(by_d) - 10): max(0, len(by_d) - 3)]
+                trust_recent3 = float(recent3.sum()) if len(recent3) else 0.0
+                trust_prior7 = float(prior7.sum()) if len(prior7) else 0.0
+                trust_ok = (
+                    len(recent3) >= 2
+                    and (recent3 > 0).sum() >= 1
+                    and float(recent5.sum()) > 0
+                    and (trust_prior7 <= 0 or float(recent5.sum()) >= trust_prior7 * 0.2)
+                )
+
+        coarse_industry = stock_meta.get(sid, {}).get("industry", "未知")
+        stock_name = stock_meta.get(sid, {}).get("name", "")
+        precise_group = sid_group_map.get(sid) or str(theme_cache.get(sid, {}).get("precise_group") or "").strip()
+        if not precise_group:
+            # 未有精細族群者不納入，避免族群熱度失真
+            continue
+        total_n = industry_total.get(precise_group, 0)
+        hot_n = industry_hot.get(precise_group, 0)
+        breadth = (hot_n / total_n) if total_n > 0 else 0.0
+        industry_ok = total_n >= 3 and breadth >= min_industry_breadth
+        rev = rev_map.get(sid, {})
+        eps = eps_map.get(sid, {})
+        yoy = rev.get("yoy_pct")
+        eps_basic = eps.get("eps_basic")
+        fundamental_ok = (yoy is not None and yoy > 0) and (eps_basic is not None and eps_basic > 0)
+
+        # 三重策略硬條件：三層都要成立（技術 + 投信 + 基本面&族群）
+        third_layer_ok = bool(industry_ok and fundamental_ok)
+        pillar_ok = int(bool(sig["tech_breakout_ok"])) + int(bool(trust_ok)) + int(bool(third_layer_ok))
+        if pillar_ok < 3:
+            continue
+
+        # 綜合分數
+        tech_score = (40.0 if sig["tech_breakout_ok"] else 20.0) + min(max((sig["volume_ratio"] - 1.0) * 10.0, 0.0), 15.0)
+        trust_score = (25.0 if trust_ok else 8.0) + min(max(trust_recent3 / 1000.0, 0.0), 18.0) - min(max(trust_prior7 / 1500.0, 0.0), 8.0)
+        group_score = (20.0 if industry_ok else 6.0) + min(max((breadth - min_industry_breadth) * 35.0, 0.0), 12.0)
+        fundamental_score = 10.0 + min(max((yoy or 0.0) / 10.0, 0.0), 12.0) + min(max((eps_basic or 0.0), 0.0), 8.0)
+        ranking_score = round(min(100.0, tech_score + trust_score + group_score + fundamental_score), 2)
+
+        reasons = [
+            f"壓力突破：收盤 {sig['close']:.2f} > 壓力 {sig['pressure_break_price']:.2f}",
+            f"量能放大：量比 {sig['volume_ratio']:.2f}",
+            f"投信剛介入：近3日淨買 {int(trust_recent3)} 張（前7日 {int(trust_prior7)} 張）",
+            f"族群熱度：{precise_group} {hot_n}/{total_n}（{breadth*100:.1f}%）",
+            f"月營收YOY：{yoy:.1f}%；EPS：{eps_basic:.2f}",
+        ]
+        if not sig["tech_breakout_ok"]:
+            reasons.append("技術面：未完全突破，先列觀察")
+        if not trust_ok:
+            reasons.append("投信：連買力道偏弱")
+        if not industry_ok:
+            reasons.append("族群熱度：尚未全面共振")
+
+        hot_tags = compose_hot_tags(
+            stock_id=sid,
+            stock_name=stock_name,
+            industry=coarse_industry,
+            precise_group=precise_group,
+            volume_ratio=sig.get("volume_ratio"),
+            trust_recent3_net=trust_recent3,
+            breadth=breadth,
+            yoy=yoy,
+            eps=eps_basic,
+            tech_breakout_ok=bool(sig.get("tech_breakout_ok")),
+        )
+        cached_tags = theme_cache.get(sid, {}).get("hot_tags") or []
+        for t in cached_tags:
+            if t not in hot_tags:
+                hot_tags.insert(0, t)
+        hot_tags = hot_tags[:8]
+
+        out.append(
+            {
+                "stock_id": sid,
+                "name": stock_name,
+                "industry": coarse_industry,
+                "precise_group": precise_group,
+                "hot_tags": hot_tags,
+                "close": sig["close"],
+                "volume": sig["volume"],
+                "ma20": sig["ma20"],
+                "ma20_slope_pct": round(sig["ma20_slope_pct"], 3),
+                "pressure_break_price": sig["pressure_break_price"],
+                "volume_ratio": sig["volume_ratio"],
+                "trust_recent3_net": int(round(trust_recent3)),
+                "trust_prior7_net": int(round(trust_prior7)),
+                "industry_hot_count": hot_n,
+                "industry_total_count": total_n,
+                "industry_breadth": round(breadth, 4),
+                "fundamental_revenue_yoy": round(yoy, 2) if yoy is not None else None,
+                "fundamental_revenue_date": rev.get("date"),
+                "fundamental_eps_basic": round(eps_basic, 4) if eps_basic is not None else None,
+                "fundamental_eps_date": eps.get("date"),
+                "pillar_ok_count": pillar_ok,
+                "ranking_score": ranking_score,
+                "ranking_reason": "；".join(reasons),
+            }
+        )
+
+    out.sort(
+        key=lambda x: (
+            x.get("ranking_score", 0),
+            x.get("industry_breadth", 0),
+            x.get("trust_recent3_net", 0),
+            x.get("volume_ratio", 0),
+        ),
+        reverse=True,
+    )
+    return out

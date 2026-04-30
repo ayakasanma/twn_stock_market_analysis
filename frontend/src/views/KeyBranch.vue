@@ -1,0 +1,874 @@
+<template>
+  <div class="key-branch">
+    <div class="tabs card">
+      <button :class="{ active: tab === 'screen' }" @click="tab = 'screen'">關鍵分點（每日掃描）</button>
+      <button :class="{ active: tab === 'deep' }" @click="tab = 'deep'">個股深度分析（回測驗證）</button>
+    </div>
+
+    <!-- ============== TAB 1 : 每日掃描 ============== -->
+    <div v-if="tab === 'screen'" class="card">
+      <h2>關鍵分點（每日掃描）</h2>
+      <p class="muted">
+        依關鍵分點心法篩選：連續買超、Top3 分點集中度、累積淨買，並避開隔日沖分點主導（會扣分）。
+      </p>
+      <div class="filters">
+        <label>觀察天數
+          <input type="number" min="5" max="30" v-model.number="lookback" />
+        </label>
+        <label>累積淨買門檻(張)
+          <input type="number" min="50" step="50" v-model.number="minTotalNet" />
+        </label>
+        <label>集中度下限
+          <input type="number" min="0.05" max="0.95" step="0.05" v-model.number="minConcentration" />
+        </label>
+        <button :disabled="loading" @click="fetchData(true)">{{ loading ? "載入中…" : "重新載入" }}</button>
+      </div>
+      <p v-if="error" class="error">{{ error }}</p>
+      <p v-else-if="asOf" class="muted">基準日：{{ asOf }}（共 {{ items.length }} 檔）</p>
+
+      <table v-if="items.length">
+        <thead>
+          <tr>
+            <th>代碼</th>
+            <th>名稱</th>
+            <th>機會分數</th>
+            <th>排序依據說明</th>
+            <th>累積淨買</th>
+            <th>連續買超日</th>
+            <th>Top3 集中度</th>
+            <th>Top1 分點</th>
+            <th>分點屬性</th>
+            <th>隔日沖風險</th>
+            <th>深度分析</th>
+          </tr>
+        </thead>
+        <tbody>
+          <tr v-for="r in items" :key="r.stock_id + ':' + r.top_branch_id">
+            <td>{{ r.stock_id }}</td>
+            <td>
+              <router-link :to="`/chart?stock_id=${r.stock_id}&auto=1`" class="stock-link">{{ r.name }}</router-link>
+            </td>
+            <td class="score">{{ r.key_score?.toFixed(2) }}</td>
+            <td class="reason">{{ r.reason }}</td>
+            <td class="positive">{{ r.total_net?.toLocaleString() }}</td>
+            <td>{{ r.buy_days }}/{{ r.active_days }}</td>
+            <td>{{ pct(r.top3_concentration) }}</td>
+            <td>
+              <button
+                v-if="r.top_branch_id"
+                class="link-btn"
+                @click="openOverlay(r.stock_id, r.top_branch_id, r.top_branch_name)"
+              >
+                {{ r.top_branch_name || "-" }}
+              </button>
+              <span v-else>-</span>
+              <span class="muted">({{ r.top_branch_id }})</span>
+            </td>
+            <td>{{ labelNature(r.top_branch_nature) }}</td>
+            <td :class="r.next_day_risk ? 'negative' : 'positive'">{{ r.next_day_risk ? "高" : "低" }}</td>
+            <td><button class="mini" @click="openDeep(r.stock_id)">回測</button></td>
+          </tr>
+        </tbody>
+      </table>
+      <p v-else-if="!loading && !error" class="muted">
+        尚無符合條件的標的，或目前尚未載入分點資料（`daily_chip`）。可先匯入分點資料後再篩選。
+      </p>
+    </div>
+
+    <!-- ============== TAB 2 : 個股深度分析 ============== -->
+    <div v-else class="card">
+      <h2>個股深度分析（回測驗證）</h2>
+      <p class="muted">
+        對單一股票回看歷史 daily_chip，逐分點算「隔日沖率、T+5 / T+10 前瞻報酬、勝率、近成本分數、集中度」，
+        依權證小哥心法綜合打分，找出真正關鍵的分點。
+      </p>
+
+      <div class="filters">
+        <label>股票代號
+          <input v-model.trim="deep.stockId" placeholder="例如 2330" @keyup.enter="runDeep()" />
+        </label>
+        <label>回看天數
+          <input type="number" min="60" max="720" step="30" v-model.number="deep.lookbackDays" />
+        </label>
+        <label>前瞻短
+          <input type="number" min="1" max="20" v-model.number="deep.fwdShort" />
+        </label>
+        <label>前瞻長
+          <input type="number" min="1" max="40" v-model.number="deep.fwdLong" />
+        </label>
+        <label>Top N
+          <input type="number" min="5" max="60" step="5" v-model.number="deep.limit" />
+        </label>
+        <button :disabled="deep.loading || !deep.stockId" @click="runDeep(true)">
+          {{ deep.loading ? "分析中…" : "開始分析" }}
+        </button>
+        <button :disabled="deep.loading || !deep.stockId"
+                class="secondary" @click="backfillOne()" title="從永豐主力進出回補該股最近 6 個月歷史">
+          補抓歷史
+        </button>
+      </div>
+
+      <p v-if="deep.error" class="error">{{ deep.error }}</p>
+
+      <div v-if="deep.result" class="deep-result">
+        <div class="summary">
+          <div>
+            <span class="label">{{ deep.result.stock_id }} {{ deep.result.name }}</span>
+            <span class="muted">
+              · 基準日 {{ deep.result.as_of }}
+              · 回看 {{ deep.result.lookback_days }} 日
+              <template v-if="deep.result.current_close">
+                · 現價 {{ Number(deep.result.current_close).toFixed(2) }}
+              </template>
+            </span>
+          </div>
+          <div class="muted note">{{ deep.result.note }}</div>
+          <div class="coverage">
+            <span :class="coverageClass">分點歷史覆蓋：{{ deep.result.coverage?.days || 0 }} 天
+              ({{ deep.result.coverage?.first || "-" }} ~ {{ deep.result.coverage?.last || "-" }})</span>
+            <span v-if="needBackfill" class="warn">
+              &nbsp;建議先點「補抓歷史」以取得足夠樣本
+            </span>
+          </div>
+        </div>
+
+        <table v-if="deep.result.branches?.length">
+          <thead>
+            <tr>
+              <th>關鍵度</th>
+              <th>分點</th>
+              <th>事件數</th>
+              <th>T+{{ deep.fwdShort }} 報酬</th>
+              <th>T+{{ deep.fwdShort }} 勝率</th>
+              <th>T+{{ deep.fwdLong }} 報酬</th>
+              <th>T+{{ deep.fwdLong }} 勝率</th>
+              <th>隔日沖率</th>
+              <th>累積淨買</th>
+              <th>分點均價</th>
+              <th>近成本</th>
+              <th>屬性</th>
+              <th>評分依據</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr v-for="b in deep.result.branches" :key="b.securities_trader_id"
+                :class="{ keyRow: b.is_key, flipRow: isFlip(b) }">
+              <td class="score">
+                {{ b.key_score?.toFixed(0) }}
+                <span v-if="b.is_key" class="badge">關鍵</span>
+                <span v-else-if="isFlip(b)" class="badge flip">隔日沖</span>
+              </td>
+              <td>
+                <button
+                  class="link-btn"
+                  @click="openOverlay(deep.result.stock_id, b.securities_trader_id, b.securities_trader)"
+                >
+                  {{ b.securities_trader || "-" }}
+                </button>
+                <span class="muted">({{ b.securities_trader_id }})</span>
+              </td>
+              <td>{{ b.events }}</td>
+              <td :class="classForReturn(b.edge_t5)">{{ fmtPct(b.edge_t5) }}</td>
+              <td>{{ fmtRate(b.win_rate_t5) }}</td>
+              <td :class="classForReturn(b.edge_t10)">{{ fmtPct(b.edge_t10) }}</td>
+              <td>{{ fmtRate(b.win_rate_t10) }}</td>
+              <td :class="classForFlip(b.overnight_flip_rate)">{{ fmtRate(rateToPct(b.overnight_flip_rate)) }}</td>
+              <td :class="b.total_net >= 0 ? 'positive' : 'negative'">
+                {{ b.total_net?.toLocaleString() }}
+              </td>
+              <td>{{ b.branch_vwap ? b.branch_vwap.toFixed(2) : "-" }}</td>
+              <td>{{ b.near_cost_score == null ? "-" : (b.near_cost_score * 100).toFixed(0) + "%" }}</td>
+              <td>{{ labelNature(b.nature_tag) }}</td>
+              <td class="reason">{{ (b.reasons || []).join("；") || "-" }}</td>
+            </tr>
+          </tbody>
+        </table>
+        <p v-else class="muted">
+          區間內沒有該股的分點資料。請先用「補抓歷史」或在 K 線 AI 頁面的「永豐主力進出」載入資料。
+        </p>
+      </div>
+
+      <div v-else class="muted" style="padding-top:.75rem">
+        輸入股票代號並按「開始分析」。建議先搭配「補抓歷史」，有 120~180 天樣本才會穩定。
+      </div>
+    </div>
+
+    <!-- ============== 分點疊圖彈窗 ============== -->
+    <div v-if="overlay.open" class="ov-mask" @click.self="closeOverlay">
+      <div class="ov-panel">
+        <div class="ov-header">
+          <div>
+            <strong>{{ overlay.stockId }}</strong>
+            <span class="muted">／{{ overlay.branchName || "-" }} ({{ overlay.branchId }})</span>
+            <span v-if="overlay.result?.anomalies?.length" class="anomaly-summary">
+              ｜偵測到
+              <span class="sev strong">強 {{ countBySev("strong") }}</span>
+              <span class="sev moderate">中 {{ countBySev("moderate") }}</span>
+              <span class="sev normal">一般 {{ countBySev("normal") }}</span>
+            </span>
+          </div>
+          <button class="secondary mini" @click="closeOverlay">關閉</button>
+        </div>
+        <p class="muted ov-sub">
+          顯示最近 {{ overlay.lookbackDays }} 天：上方 K 線、下方分點淨買賣（張），點下方清單可捲動並高亮該事件。
+        </p>
+
+        <div v-if="overlay.result" class="ov-filters">
+          <div class="fg">
+            <span class="fg-label">類型：</span>
+            <label v-for="t in overlay.result.type_catalog" :key="t.type" class="chip">
+              <input type="checkbox" v-model="overlay.typeFilter[t.type]" @change="applyMarkers" />
+              <span :class="['chip-dot', t.direction]"></span>
+              {{ t.label }}
+            </label>
+          </div>
+          <div class="fg">
+            <span class="fg-label">嚴重度：</span>
+            <label v-for="s in overlay.result.severity_catalog" :key="s.severity" class="chip">
+              <input type="checkbox" v-model="overlay.sevFilter[s.severity]" @change="applyMarkers" />
+              <span :class="['chip-dot', 'sev-' + s.severity]"></span>
+              {{ s.label }}
+            </label>
+          </div>
+        </div>
+
+        <p v-if="overlay.error" class="error">{{ overlay.error }}</p>
+        <p v-if="overlay.loading" class="loading">載入疊圖資料中…</p>
+
+        <!-- 無論 loading 或 result，容器都保留以便 chart 建立 -->
+        <div v-show="overlay.result" ref="overlayKEl" class="ov-chart"></div>
+        <div v-show="overlay.result" ref="overlayNetEl" class="ov-chart net"></div>
+
+        <template v-if="overlay.result">
+          <div class="ov-events card" v-if="filteredAnomalies.length">
+            <h3>異常標註（{{ filteredAnomalies.length }} 筆，點擊定位）</h3>
+            <ul class="ev-list">
+              <li
+                v-for="(a, i) in filteredAnomalies"
+                :key="`${a.date}:${a.type}:${i}`"
+                :class="[
+                  'ev-row',
+                  a.direction,
+                  `sev-${a.severity}`,
+                  { active: overlay.highlightDate === a.date },
+                ]"
+                @click="focusAnomaly(a)"
+              >
+                <span class="ev-date">{{ a.date }}</span>
+                <span :class="['ev-sev', `sev-${a.severity}`]">{{ a.severity_label }}</span>
+                <span :class="['ev-type', a.direction]">{{ a.label }}</span>
+                <span class="ev-detail muted">{{ a.detail }}</span>
+              </li>
+            </ul>
+          </div>
+          <p v-else-if="overlay.result.anomalies?.length" class="muted">
+            此類型 / 嚴重度組合目前無事件，請調整篩選。
+          </p>
+          <p v-else class="muted">此區間未偵測到明顯異常事件。</p>
+        </template>
+      </div>
+    </div>
+  </div>
+</template>
+
+<script setup>
+import { ref, onMounted, onUnmounted, computed, reactive, nextTick } from "vue";
+import { createChart, ColorType } from "lightweight-charts";
+import { cachedFetch, fetchJson, invalidatePrefix } from "../stores/apiCache";
+
+// ---------- Tab 1: 掃描 ----------
+const tab = ref("screen");
+const loading = ref(false);
+const error = ref("");
+const asOf = ref("");
+const items = ref([]);
+
+const lookback = ref(10);
+const minTotalNet = ref(50);
+const minConcentration = ref(0.25);
+
+const apiUrl = computed(
+  () =>
+    `/api/screen/key-branch?lookback=${lookback.value}&min_total_net=${minTotalNet.value}&min_concentration=${minConcentration.value}`
+);
+
+function pct(v) {
+  if (v == null) return "-";
+  return `${(Number(v) * 100).toFixed(1)}%`;
+}
+
+function labelNature(v) {
+  const m = {
+    next_day: "隔日沖",
+    retail: "散戶",
+    company: "公司派",
+    accumulate: "囤貨主力",
+    swing: "波段主力",
+    foreign: "外資",
+    trust: "投信",
+    dealer: "自營",
+  };
+  return m[v] || (v || "-");
+}
+
+async function fetchData(force = false) {
+  loading.value = true;
+  error.value = "";
+  try {
+    const url = apiUrl.value;
+    const data = await cachedFetch(`key-branch:${url}`, () => fetchJson(url), { force });
+    asOf.value = data.as_of;
+    items.value = data.items || [];
+  } catch (e) {
+    error.value = e.message || "載入失敗";
+    items.value = [];
+  } finally {
+    loading.value = false;
+  }
+}
+
+// ---------- Tab 2: 個股深度分析 ----------
+const deep = reactive({
+  stockId: "",
+  lookbackDays: 180,
+  fwdShort: 5,
+  fwdLong: 10,
+  limit: 20,
+  loading: false,
+  error: "",
+  result: null,
+  fwdShortUsed: 5,
+  fwdLongUsed: 10,
+});
+
+const overlayKEl = ref(null);
+const overlayNetEl = ref(null);
+const overlay = reactive({
+  open: false,
+  loading: false,
+  error: "",
+  stockId: "",
+  branchId: "",
+  branchName: "",
+  lookbackDays: 180,
+  result: null,
+  typeFilter: {},
+  sevFilter: {},
+  highlightDate: "",
+});
+
+let ovKChart = null;
+let ovKSeries = null;
+let ovNetChart = null;
+let ovNetSeries = null;
+let ovRo = null;
+
+// 異常配色（K 線 markers 與清單 badge 共用）
+const SEV_STRENGTH = { strong: 2, moderate: 1, normal: 0 };
+const COLOR = {
+  buy: { strong: "#3fb950", moderate: "#26a269", normal: "#2f8645" },
+  sell: { strong: "#f85149", moderate: "#d1383a", normal: "#8e2a23" },
+  highlight: "#ffd43b",
+};
+function shortTypeText(type) {
+  return {
+    low_accumulation: "囤",
+    defense_buy: "防",
+    high_distribution: "出",
+    rebound_sell: "倒",
+  }[type] || "*";
+}
+
+const filteredAnomalies = computed(() => {
+  const list = overlay.result?.anomalies || [];
+  return list.filter(
+    (a) => overlay.typeFilter[a.type] !== false && overlay.sevFilter[a.severity] !== false
+  );
+});
+
+function countBySev(sev) {
+  return (overlay.result?.anomalies || []).filter((a) => a.severity === sev).length;
+}
+
+const needBackfill = computed(() => {
+  const d = deep.result?.coverage?.days || 0;
+  return d > 0 && d < 40;
+});
+const coverageClass = computed(() => {
+  const d = deep.result?.coverage?.days || 0;
+  if (d >= 60) return "positive";
+  if (d >= 20) return "warn";
+  return "negative";
+});
+
+function openDeep(sid) {
+  tab.value = "deep";
+  deep.stockId = sid;
+  runDeep(true);
+}
+
+function destroyOverlayCharts() {
+  if (ovRo) {
+    ovRo.disconnect();
+    ovRo = null;
+  }
+  if (ovKChart) {
+    ovKChart.remove();
+    ovKChart = null;
+    ovKSeries = null;
+  }
+  if (ovNetChart) {
+    ovNetChart.remove();
+    ovNetChart = null;
+    ovNetSeries = null;
+  }
+}
+
+function closeOverlay() {
+  overlay.open = false;
+  overlay.loading = false;
+  overlay.error = "";
+  overlay.result = null;
+  overlay.highlightDate = "";
+  overlay.typeFilter = {};
+  overlay.sevFilter = {};
+  destroyOverlayCharts();
+}
+
+function buildMarkers() {
+  const list = filteredAnomalies.value;
+  return list.map((a) => {
+    const colorMap = COLOR[a.direction] || COLOR.buy;
+    const color = overlay.highlightDate === a.date ? COLOR.highlight : (colorMap[a.severity] || colorMap.normal);
+    const label = (overlay.highlightDate === a.date ? "★" : "") + shortTypeText(a.type);
+    return {
+      time: a.date,
+      position: a.direction === "buy" ? "belowBar" : "aboveBar",
+      color,
+      shape: a.direction === "buy" ? "arrowUp" : "arrowDown",
+      text: label,
+      size: SEV_STRENGTH[a.severity] ?? 1,
+    };
+  });
+}
+
+function applyMarkers() {
+  if (!ovKSeries) return;
+  try { ovKSeries.setMarkers(buildMarkers()); } catch (_) {}
+}
+
+function buildOverlayCharts() {
+  destroyOverlayCharts();
+  const kEl = overlayKEl.value;
+  const netEl = overlayNetEl.value;
+  if (!overlay.result?.bars?.length || !kEl || !netEl) return;
+
+  const baseOpts = {
+    layout: {
+      background: { type: ColorType.Solid, color: "#0f1419" },
+      textColor: "#c9d1d9",
+    },
+    grid: {
+      vertLines: { color: "#21262d" },
+      horzLines: { color: "#21262d" },
+    },
+    rightPriceScale: { borderColor: "#30363d" },
+    timeScale: { borderColor: "#30363d" },
+  };
+  const kWidth = kEl.clientWidth || kEl.offsetWidth || 900;
+  const netWidth = netEl.clientWidth || netEl.offsetWidth || 900;
+
+  ovKChart = createChart(kEl, { ...baseOpts, width: kWidth, height: 320 });
+  ovKSeries = ovKChart.addCandlestickSeries({
+    upColor: "#f85149",
+    downColor: "#3fb950",
+    borderVisible: false,
+    wickUpColor: "#f85149",
+    wickDownColor: "#3fb950",
+  });
+  const kData = overlay.result.bars
+    .map((b) => ({
+      time: b.date,
+      open: Number(b.open),
+      high: Number(b.high),
+      low: Number(b.low),
+      close: Number(b.close),
+    }))
+    .sort((a, b) => (a.time < b.time ? -1 : a.time > b.time ? 1 : 0));
+  const kUniq = [];
+  for (const b of kData) {
+    if (!kUniq.length || kUniq[kUniq.length - 1].time !== b.time) kUniq.push(b);
+  }
+  ovKSeries.setData(kUniq);
+  applyMarkers();
+  ovKChart.timeScale().fitContent();
+
+  ovNetChart = createChart(netEl, { ...baseOpts, width: netWidth, height: 180 });
+  ovNetSeries = ovNetChart.addHistogramSeries({
+    priceFormat: { type: "volume" },
+    priceLineVisible: false,
+    lastValueVisible: false,
+  });
+  const netData = (overlay.result.net_series || [])
+    .map((x) => ({
+      time: x.date,
+      value: Number(x.net || 0),
+      color: Number(x.net || 0) >= 0 ? "#3fb950" : "#f85149",
+    }))
+    .sort((a, b) => (a.time < b.time ? -1 : a.time > b.time ? 1 : 0));
+  const netUniq = [];
+  for (const n of netData) {
+    if (!netUniq.length || netUniq[netUniq.length - 1].time !== n.time) netUniq.push(n);
+  }
+  ovNetSeries.setData(netUniq);
+  ovNetChart.timeScale().fitContent();
+
+  // 雙圖時間軸同步
+  ovKChart.timeScale().subscribeVisibleLogicalRangeChange((r) => {
+    if (!r || !ovNetChart) return;
+    try { ovNetChart.timeScale().setVisibleLogicalRange(r); } catch (_) {}
+  });
+  ovNetChart.timeScale().subscribeVisibleLogicalRangeChange((r) => {
+    if (!r || !ovKChart) return;
+    try { ovKChart.timeScale().setVisibleLogicalRange(r); } catch (_) {}
+  });
+
+  ovRo = new ResizeObserver(() => {
+    if (ovKChart && overlayKEl.value) ovKChart.applyOptions({ width: overlayKEl.value.clientWidth });
+    if (ovNetChart && overlayNetEl.value) ovNetChart.applyOptions({ width: overlayNetEl.value.clientWidth });
+  });
+  ovRo.observe(kEl);
+  ovRo.observe(netEl);
+}
+
+function focusAnomaly(a) {
+  if (!ovKChart || !a?.date) return;
+  overlay.highlightDate = overlay.highlightDate === a.date ? "" : a.date;
+  applyMarkers();
+  if (!overlay.highlightDate) return;
+  const bars = overlay.result?.bars || [];
+  const idx = bars.findIndex((b) => b.date === a.date);
+  if (idx < 0) return;
+  const win = 18;
+  const from = bars[Math.max(0, idx - win)].date;
+  const to = bars[Math.min(bars.length - 1, idx + win)].date;
+  try { ovKChart.timeScale().setVisibleRange({ from, to }); } catch (_) {}
+  try { ovNetChart?.timeScale()?.setVisibleRange({ from, to }); } catch (_) {}
+}
+
+async function openOverlay(stockId, branchId, branchName) {
+  if (!stockId || !branchId) return;
+  destroyOverlayCharts();
+  overlay.open = true;
+  overlay.loading = true;
+  overlay.error = "";
+  overlay.stockId = stockId;
+  overlay.branchId = branchId;
+  overlay.branchName = branchName || "";
+  overlay.result = null;
+  overlay.highlightDate = "";
+  try {
+    const qs = new URLSearchParams({
+      securities_trader_id: branchId,
+      lookback_days: String(overlay.lookbackDays),
+    }).toString();
+    const url = `/api/stocks/${encodeURIComponent(stockId)}/branch-overlay?${qs}`;
+    const data = await cachedFetch(`branch-overlay:${url}`, () => fetchJson(url), { force: true });
+
+    // 初始化 type/severity 篩選（預設全開）
+    const tf = {};
+    for (const t of data.type_catalog || []) tf[t.type] = true;
+    const sf = {};
+    for (const s of data.severity_catalog || []) sf[s.severity] = true;
+    overlay.typeFilter = tf;
+    overlay.sevFilter = sf;
+
+    overlay.result = data;
+  } catch (e) {
+    overlay.error = e.message || "載入分點疊圖失敗";
+    overlay.result = null;
+  } finally {
+    overlay.loading = false;
+  }
+
+  // 關閉 loading 後 DOM 才會掛上 ov-chart 容器；先等兩個 tick + rAF，再建圖
+  if (overlay.result) {
+    await nextTick();
+    await new Promise((r) => requestAnimationFrame(r));
+    await nextTick();
+    buildOverlayCharts();
+  }
+}
+
+async function runDeep(force = false) {
+  if (!deep.stockId) return;
+  deep.loading = true;
+  deep.error = "";
+  deep.fwdShortUsed = deep.fwdShort;
+  deep.fwdLongUsed = deep.fwdLong;
+  const qs = new URLSearchParams({
+    lookback_days: deep.lookbackDays,
+    fwd_short: deep.fwdShort,
+    fwd_long: deep.fwdLong,
+    limit: deep.limit,
+  }).toString();
+  const url = `/api/stocks/${encodeURIComponent(deep.stockId)}/key-branches?${qs}`;
+  try {
+    const data = await cachedFetch(`key-branch-deep:${url}`, () => fetchJson(url), { force });
+    deep.result = data;
+  } catch (e) {
+    deep.error = e.message || "分析失敗";
+    deep.result = null;
+  } finally {
+    deep.loading = false;
+  }
+}
+
+async function backfillOne() {
+  if (!deep.stockId) return;
+  deep.loading = true;
+  deep.error = "";
+  try {
+    const end = new Date();
+    const start = new Date();
+    start.setMonth(start.getMonth() - 6);
+    const s = start.toISOString().slice(0, 10);
+    const e = end.toISOString().slice(0, 10);
+    const url = `/api/data/load-sinotrade-mainforce-history?stock_ids=${encodeURIComponent(
+      deep.stockId
+    )}&start=${s}&end=${e}&weekdays_only=true`;
+    await fetchJson(url, { method: "POST" });
+    invalidatePrefix(`key-branch-deep:/api/stocks/${deep.stockId}`);
+    await runDeep(true);
+  } catch (err) {
+    deep.error = err.message || "補抓失敗";
+  } finally {
+    deep.loading = false;
+  }
+}
+
+function fmtPct(v) {
+  if (v == null) return "-";
+  const n = Number(v);
+  return `${n >= 0 ? "+" : ""}${n.toFixed(2)}%`;
+}
+function fmtRate(v) {
+  if (v == null) return "-";
+  return `${Number(v).toFixed(1)}%`;
+}
+function rateToPct(v) {
+  return v == null ? null : Number(v) * 100;
+}
+function classForReturn(v) {
+  if (v == null) return "muted";
+  return Number(v) >= 0 ? "positive" : "negative";
+}
+function classForFlip(v) {
+  if (v == null) return "muted";
+  if (Number(v) >= 0.7) return "negative";
+  if (Number(v) >= 0.5) return "warn";
+  return "positive";
+}
+function isFlip(b) {
+  return (b?.overnight_flip_rate ?? 0) >= 0.7;
+}
+
+// ---------- 初始化：支援 ?stock_id=xxxx#deep ----------
+onMounted(() => {
+  fetchData(false);
+  const params = new URLSearchParams(window.location.search);
+  const sid = params.get("stock_id");
+  if (sid) {
+    deep.stockId = sid;
+    tab.value = "deep";
+    runDeep(false);
+  }
+});
+
+onUnmounted(() => {
+  destroyOverlayCharts();
+});
+</script>
+
+<style scoped>
+.tabs { display: flex; gap: .5rem; padding: .35rem .5rem; }
+.tabs button {
+  background: transparent; color: #8b949e; border: 1px solid #30363d;
+  padding: .4rem .9rem; border-radius: 999px; cursor: pointer; font-size: .9rem;
+}
+.tabs button.active { background: #0d1117; color: #e6edf3; border-color: #58a6ff; }
+
+.filters { display: flex; gap: 0.75rem; align-items: center; flex-wrap: wrap; margin-bottom: 0.75rem; }
+.filters label { font-size: 0.85rem; color: #8b949e; display: inline-flex; align-items: center; gap: 0.3rem; }
+.filters input {
+  width: 110px; background: #0d1117; color: #c9d1d9;
+  border: 1px solid #30363d; border-radius: 6px; padding: 0.3rem 0.4rem;
+}
+.stock-link { color: #4ea1ff; text-decoration: none; }
+.stock-link:hover { text-decoration: underline; }
+.score { color: #e3b341; font-weight: 700; }
+.reason { color: #8b949e; font-size: 0.82rem; max-width: 360px; white-space: normal; line-height: 1.4; }
+
+button.mini {
+  padding: .25rem .6rem; font-size: .8rem; background: #1f6feb;
+}
+button.mini:hover { background: #388bfd; }
+button.secondary {
+  background: #30363d; color: #c9d1d9;
+}
+button.secondary:hover { background: #454c56; }
+
+.deep-result .summary {
+  padding: .5rem .25rem .75rem; border-bottom: 1px dashed #30363d;
+  margin-bottom: .75rem; display: flex; flex-direction: column; gap: .25rem;
+}
+.deep-result .summary .label { font-weight: 700; font-size: 1.05rem; margin-right: .5rem; }
+.deep-result .summary .note { font-size: .85rem; }
+.coverage { font-size: .85rem; }
+
+.warn { color: #e3b341; }
+tr.keyRow { background: rgba(63, 185, 80, 0.08); }
+tr.flipRow { background: rgba(248, 81, 73, 0.07); }
+.badge {
+  display: inline-block; padding: 1px 6px; margin-left: 4px;
+  border-radius: 8px; font-size: .7rem; background: #238636; color: #fff;
+}
+.badge.flip { background: #a93b3b; }
+
+.link-btn {
+  background: transparent;
+  border: none;
+  color: #58a6ff;
+  text-decoration: underline;
+  cursor: pointer;
+  padding: 0;
+  font-size: inherit;
+}
+.link-btn:hover { color: #7ab8ff; }
+
+.ov-mask {
+  position: fixed;
+  inset: 0;
+  background: rgba(0, 0, 0, 0.55);
+  display: flex;
+  justify-content: center;
+  align-items: flex-start;
+  padding: 3vh 16px;
+  z-index: 1200;
+}
+.ov-panel {
+  width: min(1100px, 96vw);
+  max-height: 94vh;
+  overflow: auto;
+  background: #11161d;
+  border: 1px solid #30363d;
+  border-radius: 10px;
+  padding: 12px;
+}
+.ov-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+.ov-sub { margin: 6px 0 10px; font-size: 0.85rem; }
+.ov-chart {
+  width: 100%;
+  height: 320px;
+  border: 1px solid #30363d;
+  border-radius: 8px;
+  margin-bottom: 10px;
+}
+.ov-chart.net { height: 180px; }
+.ov-events h3 {
+  margin: 0 0 6px;
+  font-size: 0.92rem;
+}
+.ov-events ul.ev-list {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  max-height: 240px;
+  overflow: auto;
+}
+.ev-row {
+  display: grid;
+  grid-template-columns: 96px 54px 110px 1fr;
+  gap: 8px;
+  align-items: center;
+  padding: 4px 8px;
+  border-radius: 6px;
+  cursor: pointer;
+  font-size: 0.85rem;
+  border: 1px solid transparent;
+}
+.ev-row:hover { background: rgba(88, 166, 255, 0.08); }
+.ev-row.active {
+  background: rgba(255, 212, 59, 0.12);
+  border-color: rgba(255, 212, 59, 0.45);
+}
+.ev-row.buy .ev-type { color: #3fb950; }
+.ev-row.sell .ev-type { color: #f85149; }
+.ev-date { color: #c9d1d9; font-variant-numeric: tabular-nums; }
+.ev-sev {
+  display: inline-block;
+  text-align: center;
+  padding: 1px 8px;
+  border-radius: 10px;
+  font-size: 0.7rem;
+  font-weight: 700;
+}
+.ev-sev.sev-strong { background: #a93b3b; color: #fff; }
+.ev-sev.sev-moderate { background: #b9741f; color: #fff; }
+.ev-sev.sev-normal { background: #30363d; color: #c9d1d9; }
+.ev-type { font-weight: 600; }
+.ev-detail { font-size: 0.8rem; }
+
+.anomaly-summary { margin-left: 8px; font-size: 0.85rem; }
+.anomaly-summary .sev {
+  margin-left: 6px;
+  padding: 1px 8px;
+  border-radius: 10px;
+  font-size: 0.75rem;
+}
+.anomaly-summary .sev.strong { background: #a93b3b; color: #fff; }
+.anomaly-summary .sev.moderate { background: #b9741f; color: #fff; }
+.anomaly-summary .sev.normal { background: #30363d; color: #c9d1d9; }
+
+.ov-filters {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px 16px;
+  margin: 6px 0 10px;
+  padding: 8px 10px;
+  background: #0d1117;
+  border: 1px solid #30363d;
+  border-radius: 8px;
+}
+.ov-filters .fg { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; }
+.ov-filters .fg-label { color: #8b949e; font-size: 0.82rem; margin-right: 4px; }
+.ov-filters label.chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 2px 8px;
+  border: 1px solid #30363d;
+  border-radius: 14px;
+  background: #161b22;
+  font-size: 0.8rem;
+  cursor: pointer;
+}
+.ov-filters label.chip input { margin: 0; }
+.ov-filters label.chip .chip-dot {
+  width: 8px; height: 8px; border-radius: 50%;
+  display: inline-block; background: #6e7681;
+}
+.ov-filters label.chip .chip-dot.buy { background: #3fb950; }
+.ov-filters label.chip .chip-dot.sell { background: #f85149; }
+.ov-filters label.chip .chip-dot.sev-strong { background: #a93b3b; }
+.ov-filters label.chip .chip-dot.sev-moderate { background: #b9741f; }
+.ov-filters label.chip .chip-dot.sev-normal { background: #6e7681; }
+</style>

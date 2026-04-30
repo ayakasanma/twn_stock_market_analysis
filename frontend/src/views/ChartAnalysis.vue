@@ -1,0 +1,1577 @@
+<template>
+  <div class="chart-page">
+    <div class="card controls">
+      <div class="title-row">
+        <h2>K 線與 AI 技術判讀</h2>
+        <span class="ai-lamp" :class="aiLampClass">
+          <i class="dot"></i>{{ aiLampText }}
+        </span>
+      </div>
+      <p class="muted">
+        資料來自本機資料庫。可選設定環境變數
+        <code>OPENAI_API_KEY</code> 啟用 OpenAI 分析；未設定時使用內建規則引擎。
+      </p>
+      <div class="row">
+        <label>股票代號</label>
+        <input v-model.trim="stockId" maxlength="10" placeholder="例如 2330" @keyup.enter="loadKline(false)" />
+        <div class="tf-group" role="group" aria-label="timeframe">
+          <button type="button" v-for="t in ['D','W','M']" :key="t" :class="['tf', tf===t && 'active']" @click="switchTf(t)">{{ tfLabel(t) }}</button>
+        </div>
+        <button type="button" :disabled="loading" @click="loadKline(false)">載入 K 線</button>
+        <button type="button" class="secondary" :disabled="loading" @click="loadKline(true)">強制重抓</button>
+        <button type="button" class="secondary" :disabled="loading || !bars.length" @click="runAi(false)">AI / 規則分析</button>
+        <button type="button" class="secondary" :disabled="loading || !bars.length" @click="detectPatterns(true)">偵測型態</button>
+      </div>
+      <div class="row overlays">
+        <span class="muted small">疊加型態線：</span>
+        <label class="chk"><input type="checkbox" v-model="showMA20" @change="redrawOverlays" />月線 MA20</label>
+        <label class="chk"><input type="checkbox" v-model="showBoll" @change="redrawOverlays" />布林上/下軌</label>
+        <label class="chk"><input type="checkbox" v-model="showSR" @change="redrawOverlays" />量價壓力/支撐</label>
+        <label class="chk"><input type="checkbox" v-model="showTrend" @change="redrawOverlays" />趨勢線</label>
+        <span class="muted small" style="margin-left:auto">SR 區間 <input v-model.number="srLookback" type="number" min="10" max="120" class="numin" @change="redrawOverlays" /> 日</span>
+      </div>
+      <p v-if="error" class="error">{{ error }}</p>
+      <p v-else-if="loading" class="loading">載入中…</p>
+      <p v-else-if="metaLine" class="muted">{{ metaLine }}</p>
+      <div v-if="themeInfo" class="theme-box">
+        <p class="muted small">
+          精細族群：<b>{{ themeInfo.precise_group || themeInfo.industry || "—" }}</b>
+          <span v-if="themeInfo.industry">（原產業：{{ themeInfo.industry }}）</span>
+        </p>
+        <p class="muted small" v-if="themeInfo.hot_tags?.length">
+          熱門標籤：{{ themeInfo.hot_tags.join(" / ") }}
+        </p>
+      </div>
+    </div>
+
+    <div class="card chart-wrap">
+      <div ref="chartEl" class="chart-el"></div>
+    </div>
+
+    <div v-if="chip || chipLoading || chipError" class="card chip-block">
+      <h3>籌碼強弱（輔助判讀）</h3>
+      <p v-if="chipLoading" class="muted">籌碼資料讀取中…</p>
+      <p v-else-if="chipError" class="error">{{ chipError }}</p>
+      <template v-else-if="chip">
+        <p class="muted">
+          資料日：{{ chip.as_of || "—" }}
+          <span v-if="chipAsOfMismatch" class="chip-warn">（與 K 線最新日不同）</span>
+        </p>
+        <div class="chip-metrics">
+          <div class="chip-item">
+            <p class="k">主力買賣超比</p>
+            <p class="v" :class="metricTone(chip.main_force_ratio_pct, true)">
+              {{ fmtPct(chip.main_force_ratio_pct) }}
+            </p>
+            <p v-if="mainForceSub" class="chip-sub">{{ mainForceSub }}</p>
+            <p class="d">法人合計淨額佔當日成交量；若無法人則改以分點合計淨額。數值越高偏買盤、越低偏賣壓。</p>
+          </div>
+          <div class="chip-item">
+            <p class="k">集保戶數變化</p>
+            <p class="v" :class="metricTone(chip.custodian_change_rate_pct, false)">
+              {{ fmtPct(chip.custodian_change_rate_pct) }}
+            </p>
+            <p class="d">戶數下降常見於籌碼集中；上升偏向分散。</p>
+          </div>
+          <div class="chip-item">
+            <p class="k">主力成本獲利比</p>
+            <p class="v" :class="metricTone(chip.profit_ratio_pct, false)">
+              {{ fmtPct(chip.profit_ratio_pct) }}
+            </p>
+            <p class="d">股價相對近 20 日量加權成本。過高要留意獲利了結。</p>
+          </div>
+        </div>
+        <div class="chip-conclusion">
+          <span class="tag-chip" :class="chipSummary.level">{{ chipSummary.label }}</span>
+          <span class="chip-reason">{{ chipSummary.reason }}</span>
+        </div>
+        <div v-if="tf === 'D' && (chipSeries?.items?.length || chipSeriesLoading)" class="chip-series-block">
+          <h4>近 20 交易日籌碼走勢</h4>
+          <p v-if="chipSeriesLoading" class="muted">走勢圖載入中…</p>
+          <div v-else class="chip-mini-grid">
+            <div class="chip-mini">
+              <p class="chip-mini-t">主力佔比 %（法人或分點）</p>
+              <div ref="chipChartMainEl" class="chip-mini-el"></div>
+            </div>
+            <div class="chip-mini">
+              <p class="chip-mini-t">集保戶數變化 %</p>
+              <div ref="chipChartCustEl" class="chip-mini-el"></div>
+            </div>
+            <div class="chip-mini">
+              <p class="chip-mini-t">量加權成本獲利比 %</p>
+              <div ref="chipChartProfitEl" class="chip-mini-el"></div>
+            </div>
+          </div>
+        </div>
+      </template>
+    </div>
+
+    <div v-if="bars.length" class="card kb-block">
+      <div class="kb-head">
+        <h3>關鍵分點（回測驗證）</h3>
+        <div class="kb-actions">
+          <button v-if="!kbResult && !kbLoading" class="secondary" @click="loadKeyBranches(false)">分析分點</button>
+          <button v-if="kbResult && !kbLoading" class="secondary" @click="loadKeyBranches(true)">重新分析</button>
+          <router-link :to="`/key-branch?stock_id=${stockId}`" class="secondary kb-link" v-if="stockId">
+            深度頁面 →
+          </router-link>
+        </div>
+      </div>
+      <p class="muted small">
+        對該股歷史 {{ kbLookback }} 日分點逐一回測：隔日沖率、T+5 / T+10 前瞻報酬、勝率、近成本分數，依權證小哥心法綜合打分。
+      </p>
+      <p v-if="kbLoading" class="loading">分點回測中…</p>
+      <p v-if="kbError" class="error">{{ kbError }}</p>
+      <template v-if="kbResult && !kbLoading">
+        <p class="muted small">
+          基準日 {{ kbResult.as_of }}
+          · 分點總數 {{ kbResult.branches_total }}
+          · 核心 {{ kbResult.key_branch_count }}
+          · 隔日沖 {{ kbResult.next_day_flip_count }}
+          · 資料涵蓋 {{ kbResult.coverage?.days || 0 }} 天
+          <span v-if="kbNeedBackfill" class="chip-warn">（樣本偏少，可到關鍵分點頁面按「補抓歷史」）</span>
+        </p>
+        <table v-if="kbResult.branches?.length" class="kb-table">
+          <thead>
+            <tr>
+              <th>關鍵度</th>
+              <th>分點</th>
+              <th>事件</th>
+              <th>T+5</th>
+              <th>勝率</th>
+              <th>T+10</th>
+              <th>勝率</th>
+              <th>隔日沖</th>
+              <th>淨買</th>
+              <th>近成本</th>
+              <th>評分</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr v-for="b in kbResult.branches.slice(0, 10)"
+                :key="b.securities_trader_id"
+                :class="{ keyRow: b.is_key, flipRow: (b.overnight_flip_rate || 0) >= 0.7 }">
+              <td><span class="kb-score">{{ b.key_score?.toFixed(0) }}</span>
+                <span v-if="b.is_key" class="kb-badge ok">關鍵</span>
+                <span v-else-if="(b.overnight_flip_rate || 0) >= 0.7" class="kb-badge bad">隔日沖</span>
+              </td>
+              <td class="kb-name">{{ b.securities_trader || "-" }}</td>
+              <td>{{ b.events }}</td>
+              <td :class="kbClassRet(b.edge_t5)">{{ kbFmtPct(b.edge_t5) }}</td>
+              <td>{{ kbFmtRate(b.win_rate_t5) }}</td>
+              <td :class="kbClassRet(b.edge_t10)">{{ kbFmtPct(b.edge_t10) }}</td>
+              <td>{{ kbFmtRate(b.win_rate_t10) }}</td>
+              <td :class="kbClassFlip(b.overnight_flip_rate)">{{ kbFmtRate(b.overnight_flip_rate == null ? null : b.overnight_flip_rate * 100) }}</td>
+              <td :class="(b.total_net || 0) >= 0 ? 'positive' : 'negative'">
+                {{ (b.total_net || 0).toLocaleString() }}
+              </td>
+              <td>{{ b.near_cost_score == null ? "-" : (b.near_cost_score * 100).toFixed(0) + "%" }}</td>
+              <td class="kb-reason">{{ (b.reasons || []).join("；") || "-" }}</td>
+            </tr>
+          </tbody>
+        </table>
+        <p v-else class="muted">沒有足夠分點資料，請到「關鍵分點」頁面按「補抓歷史」。</p>
+      </template>
+    </div>
+
+    <div v-if="aiError" class="card"><p class="error">{{ aiError }}</p></div>
+
+    <div v-if="patternsTried || patterns.length || patternsLoading || patternsError" class="card">
+      <h3>技術型態偵測（{{ tf }}）</h3>
+      <p v-if="patternsLoading" class="muted">型態分析中…</p>
+      <p v-if="patternsError" class="error">{{ patternsError }}</p>
+      <div v-if="patterns.length" class="pattern-list">
+        <div
+          v-for="(p, idx) in patterns"
+          :key="idx"
+          :class="['pattern-item', activeIdx === idx && 'active', 'dir-' + (p.direction || 'both')]"
+          @click="selectPattern(idx)"
+        >
+          <div class="ph">
+            <span class="tag" :class="'cat-' + p.category">{{ catLabel(p.category) }}</span>
+            <span class="tag" :class="'dir-' + p.direction">{{ dirLabel(p.direction) }}</span>
+            <span class="src" v-if="p.source">· {{ p.source === 'ai' ? 'AI' : '規則' }}</span>
+            <strong class="pname">{{ p.name_zh || p.pattern_id }}</strong>
+            <span class="en">{{ p.name_en }}</span>
+            <span class="conf" :title="'信賴度'">{{ Math.round((p.confidence || 0) * 100) }}%</span>
+          </div>
+          <p class="desc" v-if="p.description">{{ p.description }}</p>
+          <div class="levels" v-if="p.entry_price != null || p.target_price != null || p.stop_loss != null">
+            <span v-if="p.entry_price != null" class="lvl lvl-entry"><b>進場</b>{{ p.entry_price }}</span>
+            <span v-if="p.target_price != null" class="lvl lvl-target" :class="{ up: p.direction==='bullish', dn: p.direction==='bearish' }">
+              <b>滿足點</b>{{ p.target_price }}
+              <em v-if="p.entry_price">({{ pct(p.target_price, p.entry_price) }})</em>
+            </span>
+            <span v-if="p.stop_loss != null" class="lvl lvl-stop"><b>停損</b>{{ p.stop_loss }}</span>
+            <span v-if="p.confirmed != null" class="lvl" :class="p.confirmed ? 'lvl-ok' : 'lvl-pending'">
+              {{ p.confirmed ? '已確認' : '待確認' }}
+            </span>
+          </div>
+          <div class="volbar" v-if="p.volume_ratio != null || p.volume_confirmed != null">
+            <span class="lvl" :class="p.volume_confirmed ? 'lvl-ok' : 'lvl-warn'">
+              <b>量能</b>
+              <span v-if="p.volume_ratio != null">{{ p.volume_ratio }}x</span>
+              <em>{{ p.volume_confirmed ? '✓ 符合' : '✗ 未符合' }}</em>
+            </span>
+            <span v-if="p.volume_note" class="vnote">{{ p.volume_note }}</span>
+          </div>
+          <p class="meta" v-if="p.confirmation"><b>確認條件：</b>{{ p.confirmation }}</p>
+          <p class="meta" v-if="p.typical_move"><b>典型後續：</b>{{ p.typical_move }}</p>
+          <p class="meta" v-if="p.target_rule"><b>目標估算：</b>{{ p.target_rule }}</p>
+          <p class="meta" v-if="p.success_rate"><b>統計成功率：</b>{{ p.success_rate }}</p>
+          <p class="meta ai-rat" v-if="p.rationale"><b>AI 判讀：</b>{{ p.rationale }}</p>
+        </div>
+      </div>
+      <p v-else-if="!patternsLoading && !patternsError" class="muted">尚無明確型態，嘗試切換週期或延長 K 線區間。</p>
+    </div>
+
+    <div v-if="aiResult" class="card ai-block">
+      <h3>型態與結論</h3>
+      <p class="engine">
+        引擎：<strong>{{ aiResult.engine === "gemini" ? "Gemini" : (aiResult.engine === "openai" ? "OpenAI" : "規則引擎") }}</strong>
+        <span v-if="aiResult.model">／模型 {{ aiResult.model }}</span>
+      </p>
+      <p v-if="aiResult.engine === 'rules' && aiResult.ai_trace" class="engine">
+        AI 診斷：Gemini={{ aiResult.ai_trace.gemini_error || '未啟用/成功' }}，
+        OpenAI={{ aiResult.ai_trace.openai_error || '未啟用/成功' }}
+      </p>
+      <ul class="patterns">
+        <li v-for="(p, i) in aiResult.patterns_observed" :key="'p' + i">{{ p }}</li>
+      </ul>
+      <p class="summary">{{ aiResult.pattern_summary }}</p>
+      <h4>風險因子</h4>
+      <ul class="risks">
+        <li v-for="(r, i) in aiResult.risk_factors" :key="'r' + i">{{ r }}</li>
+      </ul>
+      <div class="horizons">
+        <div class="hz">
+          <h4>短線（數日～數週）</h4>
+          <p class="stance" :class="stanceClass(aiResult.short_term?.stance)">{{ stanceLabel(aiResult.short_term?.stance) }}</p>
+          <p class="conf">信心度 {{ fmtConf(aiResult.short_term?.confidence) }}</p>
+          <p class="rat">{{ aiResult.short_term?.rationale }}</p>
+        </div>
+        <div class="hz">
+          <h4>中線（數週～數月）</h4>
+          <p class="stance" :class="stanceClass(aiResult.medium_term?.stance)">{{ stanceLabel(aiResult.medium_term?.stance) }}</p>
+          <p class="conf">信心度 {{ fmtConf(aiResult.medium_term?.confidence) }}</p>
+          <p class="rat">{{ aiResult.medium_term?.rationale }}</p>
+        </div>
+        <div class="hz">
+          <h4>長線（數月以上）</h4>
+          <p class="stance" :class="stanceClass(aiResult.long_term?.stance)">{{ stanceLabel(aiResult.long_term?.stance) }}</p>
+          <p class="conf">信心度 {{ fmtConf(aiResult.long_term?.confidence) }}</p>
+          <p class="rat">{{ aiResult.long_term?.rationale }}</p>
+        </div>
+      </div>
+      <p class="disc">{{ aiResult.disclaimer }}</p>
+    </div>
+  </div>
+</template>
+
+<script setup>
+import { ref, onMounted, onUnmounted, nextTick, watch, computed } from "vue";
+import { useRoute } from "vue-router";
+import { createChart, ColorType, LineStyle } from "lightweight-charts";
+import { cachedFetch, fetchJson } from "../stores/apiCache";
+
+const route = useRoute();
+const stockId = ref("2330");
+const tf = ref("D");
+const chartEl = ref(null);
+const loading = ref(false);
+const error = ref("");
+const bars = ref([]);
+const name = ref("");
+const metaLine = ref("");
+const themeInfo = ref(null);
+const aiResult = ref(null);
+const aiError = ref("");
+const aiAvail = ref(null);
+const aiAvailLoading = ref(false);
+const chip = ref(null);
+const chipLoading = ref(false);
+const chipError = ref("");
+const chipSeries = ref(null);
+const chipSeriesLoading = ref(false);
+const chipChartMainEl = ref(null);
+const chipChartCustEl = ref(null);
+const chipChartProfitEl = ref(null);
+let chipMiniCharts = [];
+
+// 型態偵測狀態
+const patterns = ref([]);
+const patternsLoading = ref(false);
+const patternsError = ref("");
+const patternsTried = ref(false);
+const activeIdx = ref(-1);
+
+// 疊加型態線選項
+const showMA20 = ref(true);
+const showBoll = ref(false);
+const showSR = ref(true);
+const showTrend = ref(false);
+const srLookback = ref(60);
+
+let chart = null;
+let series = null;
+let ro = null;
+// overlay series list (便於切換時移除)
+let overlays = [];
+// 型態專用 overlay（可單獨清除）
+let patternOverlays = [];
+
+function tfLabel(t) { return t === "D" ? "日" : t === "W" ? "週" : "月"; }
+function catLabel(c) {
+  return { reversal: "反轉", continuation: "整理", bilateral: "雙向", candlestick: "K線組合" }[c] || c;
+}
+function dirLabel(d) { return d === "bullish" ? "看多" : d === "bearish" ? "看空" : "雙向"; }
+
+function stanceLabel(s) {
+  if (s === "buy") return "偏多／買進訊號";
+  if (s === "sell") return "偏空／賣出訊號";
+  return "觀望／持有";
+}
+
+function stanceClass(s) {
+  if (s === "buy") return "positive";
+  if (s === "sell") return "negative";
+  return "muted";
+}
+
+function fmtConf(c) {
+  if (c == null || Number.isNaN(Number(c))) return "—";
+  return `${Math.round(Number(c) * 100)}%`;
+}
+
+const aiLampClass = computed(() => {
+  if (aiAvailLoading.value) return "loading";
+  const eng = aiAvail.value?.selected_engine;
+  if (eng === "gemini" || eng === "openai") return "ok";
+  const hasAny = aiAvail.value?.gemini?.enabled || aiAvail.value?.openai_compatible?.enabled;
+  return hasAny ? "warn" : "bad";
+});
+
+const aiLampText = computed(() => {
+  if (aiAvailLoading.value) return "AI 檢測中";
+  if (!aiAvail.value) return "AI 未檢測";
+  const eng = aiAvail.value.selected_engine;
+  if (eng === "gemini") return `AI可用：Gemini（${aiAvail.value.gemini?.model || ""}）`;
+  if (eng === "openai") return `AI可用：OpenRouter/OpenAI（${aiAvail.value.openai_compatible?.model || ""}）`;
+  const freeCnt = aiAvail.value.openrouter?.free_models?.length || 0;
+  if (freeCnt > 0) return `AI不可用（可選免費模型 ${freeCnt} 個）`;
+  return "AI不可用（目前回退規則引擎）";
+});
+
+async function loadAiAvailability(force = false) {
+  aiAvailLoading.value = true;
+  try {
+    const key = "ai-availability";
+    const json = await cachedFetch(key, () => fetchJson("/api/ai/availability"), { force, ttlMs: 30000 });
+    aiAvail.value = json || null;
+  } catch (_) {
+    aiAvail.value = null;
+  } finally {
+    aiAvailLoading.value = false;
+  }
+}
+
+function pct(target, entry) {
+  if (!entry || !target) return "";
+  const d = ((Number(target) - Number(entry)) / Number(entry)) * 100;
+  const sign = d >= 0 ? "+" : "";
+  return `${sign}${d.toFixed(1)}%`;
+}
+
+function fmtPct(v) {
+  if (v == null || Number.isNaN(Number(v))) return "—";
+  const n = Number(v);
+  const sign = n > 0 ? "+" : "";
+  return `${sign}${n.toFixed(2)}%`;
+}
+
+function metricTone(v, positiveGood = true) {
+  if (v == null || Number.isNaN(Number(v))) return "tone-na";
+  const n = Number(v);
+  if (n === 0) return "tone-na";
+  const isPos = n > 0;
+  if (positiveGood) return isPos ? "tone-good" : "tone-bad";
+  return isPos ? "tone-bad" : "tone-good";
+}
+
+const chipAsOfMismatch = computed(() => {
+  const a = chip.value?.as_of;
+  const last = bars.value?.[bars.value.length - 1]?.date;
+  return !!a && !!last && a !== last;
+});
+
+const mainForceSub = computed(() => {
+  const c = chip.value;
+  if (!c) return "";
+  if (c.main_force_ratio_pct == null || Number.isNaN(Number(c.main_force_ratio_pct))) {
+    return "尚無法人／分點資料可計算此比例（請先匯入法人或分點日報）";
+  }
+  const d = c.main_force_ratio_date;
+  const src = c.main_force_ratio_source;
+  const s = src === "institutional" ? "法人" : src === "branch" ? "分點" : "";
+  if (d && s) return `數值基準日 ${d}（${s}淨額佔比）`;
+  if (d) return `數值基準日 ${d}`;
+  return "";
+});
+
+const chipSummary = computed(() => {
+  const c = chip.value;
+  if (!c) return { level: "neutral", label: "中性", reason: "尚無資料" };
+  let score = 0;
+  const reasons = [];
+  const main = Number(c.main_force_ratio_pct);
+  const cust = Number(c.custodian_change_rate_pct);
+  const prof = Number(c.profit_ratio_pct);
+  if (!Number.isNaN(main)) {
+    if (main >= 1.5) { score += 2; reasons.push("主力買盤偏強"); }
+    else if (main >= 0.3) { score += 1; reasons.push("主力略偏多"); }
+    else if (main <= -1.5) { score -= 2; reasons.push("主力賣壓偏重"); }
+    else if (main <= -0.3) { score -= 1; reasons.push("主力偏空"); }
+  }
+  if (!Number.isNaN(cust)) {
+    if (cust <= -0.5) { score += 1; reasons.push("戶數下降偏集中"); }
+    else if (cust >= 0.8) { score -= 1; reasons.push("戶數增加偏分散"); }
+  }
+  if (!Number.isNaN(prof)) {
+    if (prof >= 12) { score -= 1; reasons.push("短線獲利高，留意調節"); }
+    else if (prof <= -5) { score += 1; reasons.push("價格接近/低於成本區"); }
+  }
+  if (score >= 2) return { level: "good", label: "偏多籌碼", reason: reasons.join("、") || "籌碼結構偏正向" };
+  if (score <= -2) return { level: "bad", label: "偏空籌碼", reason: reasons.join("、") || "籌碼結構偏弱勢" };
+  return { level: "neutral", label: "中性籌碼", reason: reasons.join("、") || "多空訊號尚未一致" };
+});
+
+function destroyChipMiniCharts() {
+  for (const o of chipMiniCharts) {
+    try { o.ro?.disconnect(); } catch (_) {}
+    try { o.chart?.remove(); } catch (_) {}
+  }
+  chipMiniCharts = [];
+}
+
+function toLineData(items, key) {
+  if (!items?.length) return [];
+  const out = [];
+  for (const row of items) {
+    const t = row.date;
+    const v = row[key];
+    if (t == null || v == null || Number.isNaN(Number(v))) continue;
+    out.push({ time: t, value: Number(v) });
+  }
+  return out;
+}
+
+function buildChipMiniCharts() {
+  destroyChipMiniCharts();
+  if (tf.value !== "D" || !chipSeries.value?.items?.length) return;
+  const items = chipSeries.value.items;
+  const dMain = toLineData(items, "main_force_ratio_pct");
+  const dCust = toLineData(items, "custodian_change_rate_pct");
+  const dProf = toLineData(items, "profit_ratio_pct");
+
+  const baseOpts = (el) => ({
+    width: el.clientWidth || 300,
+    height: 120,
+    layout: {
+      background: { type: ColorType.Solid, color: "#0f1419" },
+      textColor: "#8b949e",
+    },
+    grid: { vertLines: { color: "#21262d" }, horzLines: { color: "#21262d" } },
+    rightPriceScale: { borderColor: "#30363d" },
+    timeScale: { borderColor: "#30363d" },
+  });
+  const add = (el, data, color) => {
+    if (!el || !data.length) return;
+    const c = createChart(el, baseOpts(el));
+    const s = c.addLineSeries({
+      color,
+      lineWidth: 2,
+      priceLineVisible: true,
+      lastValueVisible: true,
+    });
+    s.setData(data);
+    c.timeScale().fitContent();
+    const ro = new ResizeObserver(() => c.applyOptions({ width: el.clientWidth }));
+    ro.observe(el);
+    chipMiniCharts.push({ chart: c, ro });
+  };
+  add(chipChartMainEl.value, dMain, "#58a6ff");
+  add(chipChartCustEl.value, dCust, "#a371f7");
+  add(chipChartProfitEl.value, dProf, "#e3b341");
+}
+
+async function loadChipStrength(force = false) {
+  chipError.value = "";
+  chipLoading.value = true;
+  const id = stockId.value || "";
+  if (!id) {
+    chipLoading.value = false;
+    return;
+  }
+  const lastD = bars.value.length ? bars.value[bars.value.length - 1].date : "";
+  try {
+    const key = `chip:${id}:${lastD || "x"}`;
+    const q = lastD ? `?as_of=${encodeURIComponent(lastD)}` : "";
+    const url = `/api/chip-strength/${encodeURIComponent(id)}${q}`;
+    const json = await cachedFetch(key, () => fetchJson(url), { force });
+    chip.value = json || null;
+  } catch (e) {
+    chipError.value = e.message || "籌碼資料載入失敗";
+    chip.value = null;
+  } finally {
+    chipLoading.value = false;
+  }
+}
+
+async function loadChipSeries(force = false) {
+  chipSeries.value = null;
+  destroyChipMiniCharts();
+  if (tf.value !== "D") return;
+  const id = stockId.value || "";
+  const lastD = bars.value.length ? bars.value[bars.value.length - 1].date : "";
+  if (!id || !lastD) return;
+  chipSeriesLoading.value = true;
+  try {
+    const key = `chipSeries:${id}:${lastD}:20`;
+    const url = `/api/chip-strength/${encodeURIComponent(id)}/series?days=20&as_of=${encodeURIComponent(lastD)}`;
+    const json = await cachedFetch(key, () => fetchJson(url), { force });
+    chipSeries.value = json || null;
+  } catch (_) {
+    chipSeries.value = null;
+  } finally {
+    chipSeriesLoading.value = false;
+  }
+}
+
+// ---------- 關鍵分點（回測）區塊 ----------
+const kbResult = ref(null);
+const kbLoading = ref(false);
+const kbError = ref("");
+const kbLookback = ref(180);
+
+const kbNeedBackfill = computed(() => {
+  const d = kbResult.value?.coverage?.days || 0;
+  return d > 0 && d < 40;
+});
+
+async function loadKeyBranches(force = false) {
+  const id = stockId.value || "";
+  if (!id) return;
+  kbError.value = "";
+  kbLoading.value = true;
+  try {
+    const qs = new URLSearchParams({
+      lookback_days: kbLookback.value,
+      fwd_short: 5,
+      fwd_long: 10,
+      limit: 20,
+    }).toString();
+    const url = `/api/stocks/${encodeURIComponent(id)}/key-branches?${qs}`;
+    const key = `keyBranches:${id}:${kbLookback.value}`;
+    const json = await cachedFetch(key, () => fetchJson(url), { force });
+    kbResult.value = json;
+  } catch (e) {
+    kbResult.value = null;
+    kbError.value = e.message || "分點回測失敗";
+  } finally {
+    kbLoading.value = false;
+  }
+}
+
+function kbFmtPct(v) {
+  if (v == null) return "-";
+  const n = Number(v);
+  return `${n >= 0 ? "+" : ""}${n.toFixed(2)}%`;
+}
+function kbFmtRate(v) {
+  if (v == null) return "-";
+  return `${Number(v).toFixed(1)}%`;
+}
+function kbClassRet(v) {
+  if (v == null) return "muted";
+  return Number(v) >= 0 ? "positive" : "negative";
+}
+function kbClassFlip(v) {
+  if (v == null) return "muted";
+  if (Number(v) >= 0.7) return "negative";
+  if (Number(v) >= 0.5) return "chip-warn-text";
+  return "positive";
+}
+
+function clearOverlays() {
+  if (!chart) return;
+  for (const s of overlays) {
+    try { chart.removeSeries(s); } catch (_) {}
+  }
+  overlays = [];
+}
+
+function addLine(data, color, opts = {}) {
+  if (!chart || !data || !data.length) return;
+  // 排序 + 去除同一時間點的重複值，避免 lightweight-charts 的 ASC 斷言
+  const sorted = data
+    .filter((p) => p && p.time && p.value != null && !Number.isNaN(Number(p.value)))
+    .slice()
+    .sort((a, b) => (a.time < b.time ? -1 : a.time > b.time ? 1 : 0));
+  const dedup = [];
+  for (const p of sorted) {
+    if (!dedup.length || dedup[dedup.length - 1].time !== p.time) dedup.push(p);
+  }
+  if (!dedup.length) return;
+  const s = chart.addLineSeries({
+    color,
+    lineWidth: opts.width || 2,
+    lineStyle: opts.style || LineStyle.Solid,
+    priceLineVisible: false,
+    lastValueVisible: false,
+    crosshairMarkerVisible: false,
+  });
+  s.setData(dedup);
+  overlays.push(s);
+}
+
+function median(nums) {
+  const xs = nums.filter((v) => Number.isFinite(v)).slice().sort((a, b) => a - b);
+  if (!xs.length) return 0;
+  const mid = Math.floor(xs.length / 2);
+  return xs.length % 2 ? xs[mid] : (xs[mid - 1] + xs[mid]) / 2;
+}
+
+function avgVolume(data, idx, win = 20) {
+  const start = Math.max(0, idx - win);
+  const vols = data.slice(start, idx).map((b) => Number(b.volume || 0)).filter((v) => v > 0);
+  return vols.length ? vols.reduce((a, b) => a + b, 0) / vols.length : 0;
+}
+
+function volumeRatioAt(data, idx) {
+  const avg = avgVolume(data, idx, 20);
+  const cur = Number(data[idx]?.volume || 0);
+  return avg > 0 ? cur / avg : 0;
+}
+
+function pivotIndexes(data, side, win = 3) {
+  const out = [];
+  for (let i = win; i < data.length - win; i++) {
+    const v = Number(side === "high" ? data[i].high : data[i].low);
+    let ok = true;
+    for (let k = 1; k <= win; k++) {
+      const left = Number(side === "high" ? data[i - k].high : data[i - k].low);
+      const right = Number(side === "high" ? data[i + k].high : data[i + k].low);
+      if (side === "high" && (left > v || right > v)) { ok = false; break; }
+      if (side === "low" && (left < v || right < v)) { ok = false; break; }
+    }
+    if (ok) out.push(i);
+  }
+  return out;
+}
+
+function clusterLevels(levels, tolerancePct) {
+  const sorted = levels.filter((v) => Number.isFinite(v) && v > 0).slice().sort((a, b) => a - b);
+  const groups = [];
+  for (const lv of sorted) {
+    const last = groups[groups.length - 1];
+    if (!last || Math.abs(lv - last.avg) / last.avg > tolerancePct) {
+      groups.push({ values: [lv], avg: lv });
+    } else {
+      last.values.push(lv);
+      last.avg = last.values.reduce((a, b) => a + b, 0) / last.values.length;
+    }
+  }
+  return groups.map((g) => g.avg);
+}
+
+function scoreSRLevel(data, level, type, tolerancePct) {
+  const n = data.length;
+  let touches = 0;
+  let score = 0;
+  let lastTouchIdx = -1;
+  let failedBreaks = 0;
+  let realBreaks = 0;
+
+  for (let i = 0; i < n; i++) {
+    const b = data[i];
+    const open = Number(b.open);
+    const high = Number(b.high);
+    const low = Number(b.low);
+    const close = Number(b.close);
+    const range = Math.max(high - low, level * 0.001);
+    const body = Math.abs(close - open);
+    const upper = high - Math.max(open, close);
+    const lower = Math.min(open, close) - low;
+    const nearHigh = Math.abs(high - level) / level <= tolerancePct || (high >= level && close <= level);
+    const nearLow = Math.abs(low - level) / level <= tolerancePct || (low <= level && close >= level);
+    const recency = 0.55 + 0.45 * (i + 1) / n;
+    const volRatio = volumeRatioAt(data, i);
+    const volScore = Math.min(Math.max(volRatio - 0.8, 0), 1.8) * 0.18;
+
+    if (type === "resistance") {
+      const rejected = nearHigh && close <= level * (1 + tolerancePct * 0.25);
+      const wickReject = upper >= Math.max(body * 0.8, range * 0.25);
+      const failedBreak = high > level * (1 + tolerancePct * 0.35) && close < level;
+      if (rejected) {
+        touches += 1;
+        lastTouchIdx = i;
+        score += recency * (1 + volScore + (wickReject ? 0.45 : 0) + (failedBreak ? 0.65 : 0));
+        if (failedBreak) failedBreaks += 1;
+      }
+      if (close > level * (1 + tolerancePct * 1.25)) realBreaks += 1;
+    } else {
+      const bounced = nearLow && close >= level * (1 - tolerancePct * 0.25);
+      const wickBounce = lower >= Math.max(body * 0.8, range * 0.25);
+      const failedBreak = low < level * (1 - tolerancePct * 0.35) && close > level;
+      if (bounced) {
+        touches += 1;
+        lastTouchIdx = i;
+        score += recency * (1 + volScore + (wickBounce ? 0.45 : 0) + (failedBreak ? 0.65 : 0));
+        if (failedBreak) failedBreaks += 1;
+      }
+      if (close < level * (1 - tolerancePct * 1.25)) realBreaks += 1;
+    }
+  }
+
+  if (touches < 2) return null;
+  score += Math.min(touches, 6) * 0.35 + failedBreaks * 0.5;
+  score -= realBreaks * 0.7;
+  if (lastTouchIdx >= 0) score += ((lastTouchIdx + 1) / n) * 0.6;
+  if (score <= 0) return null;
+  return { level, type, touches, score, failedBreaks, realBreaks };
+}
+
+function detectSRZones(data, lookback) {
+  const recent = data.slice(-lookback);
+  if (recent.length < 20) return { supports: [], resistances: [], tolerancePct: 0.008 };
+  const ranges = recent
+    .map((b) => (Number(b.high) - Number(b.low)) / Math.max(Number(b.close), 1))
+    .filter((v) => Number.isFinite(v) && v > 0);
+  const tolerancePct = Math.min(0.025, Math.max(0.006, median(ranges) * 0.55));
+  const highIdx = pivotIndexes(recent, "high", 3);
+  const lowIdx = pivotIndexes(recent, "low", 3);
+  const resistanceCandidates = [];
+  const supportCandidates = [];
+
+  for (const i of highIdx) {
+    resistanceCandidates.push(Number(recent[i].high));
+    resistanceCandidates.push(Math.max(Number(recent[i].open), Number(recent[i].close)));
+  }
+  for (const i of lowIdx) {
+    supportCandidates.push(Number(recent[i].low));
+    supportCandidates.push(Math.min(Number(recent[i].open), Number(recent[i].close)));
+  }
+
+  // 收回/反彈本身也是有效價位來源：高過收回看壓力、低過收回看支撐。
+  for (let i = 1; i < recent.length; i++) {
+    const b = recent[i];
+    const high = Number(b.high), low = Number(b.low), close = Number(b.close), open = Number(b.open);
+    if (high > Math.max(open, close) * (1 + tolerancePct)) resistanceCandidates.push(high, Math.max(open, close));
+    if (low < Math.min(open, close) * (1 - tolerancePct)) supportCandidates.push(low, Math.min(open, close));
+  }
+
+  const resistanceLevels = clusterLevels(resistanceCandidates, tolerancePct);
+  const supportLevels = clusterLevels(supportCandidates, tolerancePct);
+  const resistances = resistanceLevels
+    .map((lv) => scoreSRLevel(recent, lv, "resistance", tolerancePct))
+    .filter(Boolean)
+    .sort((a, b) => b.score - a.score)
+    .slice(0, 2);
+  const supports = supportLevels
+    .map((lv) => scoreSRLevel(recent, lv, "support", tolerancePct))
+    .filter(Boolean)
+    .sort((a, b) => b.score - a.score)
+    .slice(0, 2);
+  return { supports, resistances, tolerancePct };
+}
+
+function drawSRZone(recent, zone, tolerancePct) {
+  const t0 = recent[0].date;
+  const t1 = recent[recent.length - 1].date;
+  if (t0 === t1) return;
+  const color = zone.type === "resistance" ? "#f85149" : "#3fb950";
+  const lv = Number(zone.level);
+  const upper = lv * (1 + tolerancePct);
+  const lower = lv * (1 - tolerancePct);
+  addLine([{ time: t0, value: lv }, { time: t1, value: lv }], color, { style: LineStyle.Dashed, width: 2 });
+  addLine([{ time: t0, value: upper }, { time: t1, value: upper }], color, { style: LineStyle.Dotted, width: 1 });
+  addLine([{ time: t0, value: lower }, { time: t1, value: lower }], color, { style: LineStyle.Dotted, width: 1 });
+}
+
+function redrawOverlays() {
+  if (!chart || !bars.value.length) return;
+  clearOverlays();
+  const data = bars.value;
+
+  if (showMA20.value) {
+    const ma = data.map((b) => (b.ma20 != null ? { time: b.date, value: Number(b.ma20) } : null)).filter(Boolean);
+    addLine(ma, "#e3b341");
+  }
+  if (showBoll.value) {
+    const up = data.map((b) => (b.boll_upper != null ? { time: b.date, value: Number(b.boll_upper) } : null)).filter(Boolean);
+    const lo = data.map((b) => (b.boll_lower != null ? { time: b.date, value: Number(b.boll_lower) } : null)).filter(Boolean);
+    addLine(up, "#a371f7", { style: LineStyle.Dashed, width: 1 });
+    addLine(lo, "#a371f7", { style: LineStyle.Dashed, width: 1 });
+  }
+  if (showSR.value && data.length >= 2) {
+    const win = Math.max(20, Math.min(srLookback.value || 60, data.length));
+    const recent = data.slice(-win);
+    const sr = detectSRZones(data, win);
+    for (const z of sr.resistances) drawSRZone(recent, z, sr.tolerancePct);
+    for (const z of sr.supports) drawSRZone(recent, z, sr.tolerancePct);
+  }
+  if (showTrend.value) {
+    // 連接最近兩個擺動高點 / 擺動低點，簡易趨勢線
+    const N = data.length;
+    const W = 3; // 左右幾根做為擺動判定
+    const highs = [], lows = [];
+    for (let i = W; i < N - W; i++) {
+      const h = Number(data[i].high);
+      let isHigh = true;
+      for (let k = 1; k <= W; k++) {
+        if (Number(data[i - k].high) > h || Number(data[i + k].high) > h) { isHigh = false; break; }
+      }
+      if (isHigh) highs.push(i);
+      const l = Number(data[i].low);
+      let isLow = true;
+      for (let k = 1; k <= W; k++) {
+        if (Number(data[i - k].low) < l || Number(data[i + k].low) < l) { isLow = false; break; }
+      }
+      if (isLow) lows.push(i);
+    }
+    if (highs.length >= 2) {
+      const a = highs[highs.length - 2], b = highs[highs.length - 1];
+      addLine([
+        { time: data[a].date, value: Number(data[a].high) },
+        { time: data[b].date, value: Number(data[b].high) },
+      ], "#f85149");
+    }
+    if (lows.length >= 2) {
+      const a = lows[lows.length - 2], b = lows[lows.length - 1];
+      addLine([
+        { time: data[a].date, value: Number(data[a].low) },
+        { time: data[b].date, value: Number(data[b].low) },
+      ], "#3fb950");
+    }
+  }
+}
+
+function destroyChart() {
+  if (ro && chartEl.value) {
+    try { ro.disconnect(); } catch (_) {}
+    ro = null;
+  }
+  if (chart) {
+    chart.remove();
+    chart = null;
+    series = null;
+    overlays = [];
+  }
+}
+
+function buildChart() {
+  destroyChart();
+  if (!chartEl.value || !bars.value.length) return;
+
+  chart = createChart(chartEl.value, {
+    layout: {
+      background: { type: ColorType.Solid, color: "#0f1419" },
+      textColor: "#c9d1d9",
+    },
+    grid: {
+      vertLines: { color: "#21262d" },
+      horzLines: { color: "#21262d" },
+    },
+    rightPriceScale: { borderColor: "#30363d" },
+    timeScale: { borderColor: "#30363d" },
+    width: chartEl.value.clientWidth,
+    height: 440,
+  });
+
+  series = chart.addCandlestickSeries({
+    upColor: "#f85149",
+    downColor: "#3fb950",
+    borderVisible: false,
+    wickUpColor: "#f85149",
+    wickDownColor: "#3fb950",
+  });
+
+  const data = bars.value
+    .map((b) => ({
+      time: b.date,
+      open: Number(b.open),
+      high: Number(b.high),
+      low: Number(b.low),
+      close: Number(b.close),
+    }))
+    .sort((a, b) => (a.time < b.time ? -1 : a.time > b.time ? 1 : 0));
+  // 同一日期只保留第一筆
+  const uniq = [];
+  for (const b of data) {
+    if (!uniq.length || uniq[uniq.length - 1].time !== b.time) uniq.push(b);
+  }
+  series.setData(uniq);
+  chart.timeScale().fitContent();
+
+  redrawOverlays();
+
+  ro = new ResizeObserver(() => {
+    if (!chart || !chartEl.value) return;
+    chart.applyOptions({ width: chartEl.value.clientWidth });
+  });
+  ro.observe(chartEl.value);
+}
+
+let loadedStockId = "";
+let loadedTf = "";
+const LAST_VIEW_KEY = "chartAnalysis:lastView";
+
+function saveLastView() {
+  const sid = (stockId.value || "").trim();
+  if (!sid) return;
+  const payload = { stock_id: sid, tf: tf.value || "D" };
+  try {
+    localStorage.setItem(LAST_VIEW_KEY, JSON.stringify(payload));
+  } catch (_) {}
+}
+
+function loadLastView() {
+  try {
+    const raw = localStorage.getItem(LAST_VIEW_KEY);
+    if (!raw) return null;
+    const obj = JSON.parse(raw);
+    const sid = String(obj?.stock_id || "").trim();
+    const t = String(obj?.tf || "D").toUpperCase();
+    if (!sid) return null;
+    return { stock_id: sid, tf: ["D", "W", "M"].includes(t) ? t : "D" };
+  } catch (_) {
+    return null;
+  }
+}
+async function loadKline(force = false) {
+  error.value = "";
+  aiError.value = "";
+  loading.value = true;
+  const id = stockId.value || "";
+  if (!id) {
+    error.value = "請輸入股票代號";
+    loading.value = false;
+    return;
+  }
+  if (id !== loadedStockId || tf.value !== loadedTf) {
+    bars.value = [];
+    metaLine.value = "";
+    themeInfo.value = null;
+    aiResult.value = null;
+    chip.value = null;
+    chipError.value = "";
+    chipSeries.value = null;
+    destroyChipMiniCharts();
+    patterns.value = [];
+    patternsTried.value = false;
+    patternsError.value = "";
+    clearPatternOverlays();
+    activeIdx.value = -1;
+    kbResult.value = null;
+    kbError.value = "";
+    destroyChart();
+  }
+  try {
+    // 日線預設 360 根（約 18 個月）；週線 200 根（約 4 年）；月線 120 根（約 10 年）
+    const limit = tf.value === "M" ? 120 : (tf.value === "W" ? 200 : 360);
+    const url = `/api/stocks/${encodeURIComponent(id)}/kline?limit=${limit}&tf=${tf.value}`;
+    const json = await cachedFetch(`kline:${id}:${tf.value}:${limit}`, () => fetchJson(url), { force });
+    bars.value = json.bars || [];
+    name.value = json.name || "";
+    themeInfo.value = json.theme || null;
+    metaLine.value = `${json.stock_id} ${name.value ? "／" + name.value : ""}，${tfLabel(tf.value)}線，共 ${json.count} 根`;
+    loadedStockId = id;
+    loadedTf = tf.value;
+    saveLastView();
+    await loadChipStrength(force);
+    await loadChipSeries(force);
+    await loadAiAvailability(force);
+    await nextTick();
+    buildChart();
+    buildChipMiniCharts();
+  } catch (e) {
+    error.value = e.message || "載入失敗";
+  } finally {
+    loading.value = false;
+  }
+}
+
+async function switchTf(t) {
+  if (t === tf.value) return;
+  tf.value = t;
+  await loadKline(false);
+}
+
+async function runAi(force = false) {
+  aiError.value = "";
+  const id = stockId.value || "";
+  if (!id || !bars.value.length) return;
+  loading.value = true;
+  try {
+    const url = `/api/stocks/${encodeURIComponent(id)}/ai-chart-analysis?limit=200&tail_for_prompt=72`;
+    const json = await cachedFetch(`ai:${id}:200`, () => fetchJson(url), { force });
+    aiResult.value = json;
+    if (json?.theme) themeInfo.value = json.theme;
+  } catch (e) {
+    aiError.value = e.message || "分析失敗";
+  } finally {
+    loading.value = false;
+  }
+}
+
+// ==== 技術型態偵測 ====
+function clearPatternOverlays() {
+  if (!chart) return;
+  for (const s of patternOverlays) {
+    try { chart.removeSeries(s); } catch (_) {}
+  }
+  patternOverlays = [];
+  try { series?.setMarkers([]); } catch (_) {}
+}
+
+function addPatternLine(points, color, opts = {}) {
+  if (!chart || !points || points.length < 2) return;
+  const sorted = points
+    .filter((p) => p && p.time && p.value != null && !Number.isNaN(Number(p.value)))
+    .slice()
+    .sort((a, b) => (a.time < b.time ? -1 : a.time > b.time ? 1 : 0));
+  // 依時間去重：同一日期只保留第一筆，避免 "data must be asc ordered" 斷言
+  const dedup = [];
+  for (const p of sorted) {
+    if (!dedup.length || dedup[dedup.length - 1].time !== p.time) dedup.push(p);
+  }
+  if (dedup.length < 2) return;
+  const s = chart.addLineSeries({
+    color,
+    lineWidth: opts.width || 2,
+    lineStyle: opts.style || LineStyle.Solid,
+    priceLineVisible: false,
+    lastValueVisible: false,
+    crosshairMarkerVisible: false,
+  });
+  s.setData(dedup);
+  patternOverlays.push(s);
+}
+
+const DIR_COLOR = { bullish: "#3fb950", bearish: "#f85149", both: "#58a6ff" };
+function colorOf(p) { return DIR_COLOR[p.direction || "both"]; }
+
+function drawPattern(p) {
+  if (!chart || !p || !p.anchors || !p.anchors.length) return;
+  clearPatternOverlays();
+  const color = colorOf(p);
+
+  // 若多個錨點落在同一天，依照 role 分配不同的 position，避免 markers 重疊
+  const seenDate = new Map();
+  const markers = p.anchors.map((a) => {
+    const cnt = (seenDate.get(a.date) || 0);
+    seenDate.set(a.date, cnt + 1);
+    const isDown = a.role && /^(T|Trough|Bot|Flag_Bot|Pole_Start|LS|H|RS)/i.test(a.role);
+    return {
+      time: a.date,
+      position: isDown ? "belowBar" : "aboveBar",
+      color,
+      shape: "circle",
+      text: a.role || "",
+    };
+  });
+  try { series?.setMarkers(markers); } catch (_) {}
+
+  const id = p.pattern_id;
+  // 依時間遞增排序，並依 (date, role) 去重
+  const points = p.anchors
+    .slice()
+    .sort((a, b) => (a.date < b.date ? -1 : a.date > b.date ? 1 : 0));
+  const first = points[0];
+  const last = points[points.length - 1];
+  // 取 bars 最後一根日期當延伸終點；若和 last.date 相同就退回用 last.date
+  const lastBarDate = bars.value[bars.value.length - 1]?.date || last.date;
+  const extendEnd = lastBarDate > last.date ? lastBarDate : last.date;
+
+  const drawNeckline = (value) => {
+    if (first.date === last.date) return; // 無法畫線
+    addPatternLine(
+      [
+        { time: first.date, value },
+        { time: last.date, value },
+      ],
+      color,
+      { style: LineStyle.Dashed, width: 2 }
+    );
+  };
+
+  if (
+    id === "double_top" ||
+    id === "double_bottom" ||
+    id === "head_and_shoulders_top" ||
+    id === "inverse_head_and_shoulders" ||
+    id === "triple_top" ||
+    id === "triple_bottom"
+  ) {
+    if (p.neckline != null) drawNeckline(p.neckline);
+    if (p.target != null && extendEnd !== last.date) {
+      addPatternLine(
+        [
+          { time: last.date, value: p.target },
+          { time: extendEnd, value: p.target },
+        ],
+        color,
+        { style: LineStyle.Dotted, width: 1 }
+      );
+    }
+  }
+  if (
+    id === "symmetric_triangle" ||
+    id === "ascending_triangle" ||
+    id === "descending_triangle" ||
+    id === "rising_wedge" ||
+    id === "falling_wedge" ||
+    id === "rectangle"
+  ) {
+    const getAnchor = (role) => points.find((x) => x.role === role);
+    const P1 = getAnchor("P1"),
+      P2 = getAnchor("P2"),
+      T1 = getAnchor("T1"),
+      T2 = getAnchor("T2");
+    if (P1 && P2 && P1.date !== P2.date) {
+      addPatternLine(
+        [
+          { time: P1.date, value: P1.price },
+          { time: P2.date, value: P2.price },
+        ],
+        color,
+        { style: LineStyle.Solid }
+      );
+    }
+    if (T1 && T2 && T1.date !== T2.date) {
+      addPatternLine(
+        [
+          { time: T1.date, value: T1.price },
+          { time: T2.date, value: T2.price },
+        ],
+        color,
+        { style: LineStyle.Solid }
+      );
+    }
+  }
+  if (id === "bull_flag" || id === "bear_flag" || id === "pennant") {
+    const PS = points.find((x) => x.role === "Pole_Start");
+    const PE = points.find((x) => x.role === "Pole_End");
+    if (PS && PE && PS.date !== PE.date) {
+      addPatternLine(
+        [
+          { time: PS.date, value: PS.price },
+          { time: PE.date, value: PE.price },
+        ],
+        color,
+        { style: LineStyle.Solid, width: 3 }
+      );
+    }
+    const FT = points.find((x) => x.role === "Flag_Top");
+    const FB = points.find((x) => x.role === "Flag_Bot");
+    if (FT && extendEnd !== FT.date) {
+      addPatternLine(
+        [
+          { time: FT.date, value: FT.price },
+          { time: extendEnd, value: FT.price },
+        ],
+        color,
+        { style: LineStyle.Dashed }
+      );
+    }
+    if (FB && extendEnd !== FB.date) {
+      addPatternLine(
+        [
+          { time: FB.date, value: FB.price },
+          { time: extendEnd, value: FB.price },
+        ],
+        color,
+        { style: LineStyle.Dashed }
+      );
+    }
+    if (p.target != null && extendEnd !== last.date) {
+      addPatternLine(
+        [
+          { time: last.date, value: p.target },
+          { time: extendEnd, value: p.target },
+        ],
+        color,
+        { style: LineStyle.Dotted }
+      );
+    }
+  }
+
+  // 通用：為所有型態畫出 進場 / 滿足點 / 停損 水平參考線（從最後錨點延伸到圖右）
+  const drawLevel = (value, col, style, widthLine = 2) => {
+    if (value == null) return;
+    if (first.date === last.date) return;
+    const startDate = last.date;
+    const endDate = extendEnd !== startDate ? extendEnd : last.date;
+    if (startDate === endDate) return;
+    addPatternLine(
+      [
+        { time: startDate, value },
+        { time: endDate, value },
+      ],
+      col,
+      { style, width: widthLine }
+    );
+  };
+  drawLevel(p.entry_price, "#eac54f", LineStyle.Solid, 2);        // 進場：金黃
+  drawLevel(p.target_price, p.direction === "bearish" ? "#f85149" : "#3fb950", LineStyle.Dashed, 2);
+  drawLevel(p.stop_loss, "#8b949e", LineStyle.Dotted, 1);         // 停損：灰虛線
+}
+
+function selectPattern(idx) {
+  activeIdx.value = idx;
+  const p = patterns.value[idx];
+  drawPattern(p);
+}
+
+async function detectPatterns(force = false) {
+  patternsError.value = "";
+  const id = stockId.value || "";
+  if (!id || !bars.value.length) return;
+  patternsTried.value = true;
+  patternsLoading.value = true;
+  patterns.value = [];
+  activeIdx.value = -1;
+  try {
+    const n = Math.min(bars.value.length, tf.value === "D" ? 240 : 200);
+    const url = `/api/stocks/${encodeURIComponent(id)}/patterns?tf=${tf.value}&bars=${n}&use_ai=true`;
+    const key = `patterns:${id}:${tf.value}:${n}`;
+    const json = await cachedFetch(key, () => fetchJson(url, { method: "POST" }), { force });
+    patterns.value = json.patterns || [];
+    if (patterns.value.length > 0) {
+      // 自動顯示第一個（信賴度最高）
+      selectPattern(0);
+    } else {
+      clearPatternOverlays();
+    }
+  } catch (e) {
+    patternsError.value = e.message || "型態分析失敗";
+  } finally {
+    patternsLoading.value = false;
+  }
+}
+
+async function applyQuery() {
+  const qid = route.query.stock_id;
+  const auto = route.query.auto;
+  if (qid && typeof qid === "string") {
+    stockId.value = qid;
+    if (route.query.tf && typeof route.query.tf === "string") {
+      const qtf = route.query.tf.toUpperCase();
+      if (["D", "W", "M"].includes(qtf)) tf.value = qtf;
+    }
+    await loadKline(false);
+    if (auto && bars.value.length) {
+      await runAi(false);
+      // 自動跑型態偵測
+      await detectPatterns(false);
+    }
+    return;
+  }
+  const last = loadLastView();
+  if (last) {
+    stockId.value = last.stock_id;
+    tf.value = last.tf;
+    await loadKline(false);
+  }
+}
+
+onMounted(applyQuery);
+watch(() => route.query, applyQuery);
+onMounted(() => { loadAiAvailability(false); });
+
+onUnmounted(() => {
+  destroyChart();
+  destroyChipMiniCharts();
+});
+</script>
+
+<style scoped>
+.chart-page {
+  display: flex;
+  flex-direction: column;
+  gap: 1rem;
+}
+.controls .row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.75rem;
+  margin-top: 0.75rem;
+}
+.theme-box {
+  margin-top: 0.5rem;
+  padding: 0.5rem 0.6rem;
+  border: 1px solid #30363d;
+  border-radius: 6px;
+  background: #0d1117;
+}
+.title-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.6rem;
+}
+.ai-lamp {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.35rem;
+  font-size: 0.8rem;
+  color: #8b949e;
+  padding: 0.2rem 0.45rem;
+  border: 1px solid #30363d;
+  border-radius: 999px;
+}
+.ai-lamp .dot {
+  width: 8px;
+  height: 8px;
+  border-radius: 999px;
+  background: #8b949e;
+}
+.ai-lamp.ok .dot { background: #3fb950; }
+.ai-lamp.warn .dot { background: #f0b429; }
+.ai-lamp.bad .dot { background: #f85149; }
+.ai-lamp.loading .dot { background: #58a6ff; }
+.controls .overlays { border-top: 1px dashed #30363d; padding-top: 0.6rem; }
+.controls label {
+  color: #8b949e;
+  font-size: 0.9rem;
+}
+.controls input {
+  background: #0d1117;
+  border: 1px solid #30363d;
+  color: #e6edf3;
+  padding: 0.45rem 0.65rem;
+  border-radius: 6px;
+  min-width: 8rem;
+}
+.chk { display: inline-flex; align-items: center; gap: 0.35rem; color: #c9d1d9; }
+.chk input { min-width: unset; }
+.numin { min-width: unset !important; width: 4rem; padding: 0.2rem 0.4rem !important; }
+.small { font-size: 0.85rem; }
+button.secondary {
+  background: #21262d;
+  color: #e6edf3;
+}
+button.secondary:hover {
+  background: #30363d;
+}
+.chart-wrap {
+  padding: 0.75rem;
+}
+.chart-el {
+  width: 100%;
+  min-height: 440px;
+}
+.ai-block h3 {
+  margin-top: 0;
+}
+.engine {
+  color: #8b949e;
+  font-size: 0.9rem;
+}
+.patterns,
+.risks {
+  margin: 0.5rem 0 0 1.1rem;
+  color: #c9d1d9;
+}
+.summary {
+  margin: 0.75rem 0;
+  line-height: 1.5;
+}
+.horizons {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(200px, 1fr));
+  gap: 1rem;
+  margin-top: 1rem;
+}
+.hz {
+  background: #0d1117;
+  border: 1px solid #30363d;
+  border-radius: 8px;
+  padding: 0.75rem;
+}
+.hz h4 {
+  margin: 0 0 0.5rem 0;
+  font-size: 0.95rem;
+  color: #8b949e;
+}
+.stance {
+  font-weight: 700;
+  margin: 0.25rem 0;
+}
+.conf {
+  font-size: 0.85rem;
+  color: #8b949e;
+  margin: 0 0 0.5rem 0;
+}
+.rat {
+  font-size: 0.9rem;
+  line-height: 1.45;
+  margin: 0;
+}
+.disc {
+  margin-top: 1rem;
+  font-size: 0.8rem;
+  color: #8b949e;
+}
+.chip-block h3 { margin-top: 0; }
+.chip-metrics {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
+  gap: 0.75rem;
+  margin-top: 0.5rem;
+}
+.chip-item {
+  background: #0d1117;
+  border: 1px solid #30363d;
+  border-radius: 8px;
+  padding: 0.7rem;
+}
+.chip-item .k { margin: 0; color: #8b949e; font-size: 0.86rem; }
+.chip-item .v { margin: 0.25rem 0; font-weight: 700; font-size: 1.05rem; }
+.chip-item .d { margin: 0; color: #8b949e; font-size: 0.8rem; line-height: 1.4; }
+.tone-good { color: #3fb950; }
+.tone-bad { color: #f85149; }
+.tone-na { color: #8b949e; }
+.chip-conclusion {
+  margin-top: 0.7rem;
+  display: flex;
+  align-items: center;
+  gap: 0.55rem;
+  flex-wrap: wrap;
+}
+.tag-chip {
+  display: inline-block;
+  padding: 0.15rem 0.5rem;
+  border-radius: 6px;
+  font-size: 0.8rem;
+  font-weight: 700;
+}
+.tag-chip.good { background: #1f3a28; color: #7ee787; }
+.tag-chip.bad { background: #4a2225; color: #ff7b72; }
+.tag-chip.neutral { background: #20304a; color: #79c0ff; }
+.chip-reason { color: #c9d1d9; font-size: 0.88rem; }
+.chip-warn { color: #f0883e; }
+.chip-sub { margin: 0.2rem 0 0.35rem; font-size: 0.8rem; color: #8b949e; line-height: 1.35; }
+.chip-series-block { margin-top: 1rem; padding-top: 0.75rem; border-top: 1px dashed #30363d; }
+.chip-series-block h4 { margin: 0 0 0.5rem; font-size: 0.95rem; color: #c9d1d9; }
+.chip-mini-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(240px, 1fr));
+  gap: 0.75rem;
+}
+.chip-mini { background: #0d1117; border: 1px solid #21262d; border-radius: 6px; padding: 0.4rem; }
+.chip-mini-t { margin: 0 0 0.25rem; font-size: 0.75rem; color: #8b949e; }
+.chip-mini-el { width: 100%; min-height: 120px; }
+ code {
+  font-size: 0.85rem;
+  background: #0d1117;
+  padding: 0.1rem 0.35rem;
+  border-radius: 4px;
+}
+
+/* Timeframe 切換按鈕 */
+.tf-group { display: inline-flex; border: 1px solid #30363d; border-radius: 6px; overflow: hidden; }
+.tf-group .tf {
+  background: #0d1117; color: #8b949e; border: none; padding: 0.4rem 0.8rem; cursor: pointer;
+}
+.tf-group .tf + .tf { border-left: 1px solid #30363d; }
+.tf-group .tf.active { background: #1f6feb; color: white; }
+.tf-group .tf:hover:not(.active) { background: #21262d; color: #e6edf3; }
+
+/* 型態清單 */
+.pattern-list { display: grid; grid-template-columns: repeat(auto-fit, minmax(320px, 1fr)); gap: 0.75rem; margin-top: 0.5rem; }
+.pattern-item {
+  background: #0d1117; border: 1px solid #30363d; border-radius: 8px; padding: 0.75rem; cursor: pointer;
+  transition: border-color 0.15s, background 0.15s;
+}
+.pattern-item:hover { border-color: #58a6ff; }
+.pattern-item.active { border-color: #1f6feb; background: #10223f; }
+.pattern-item .ph { display: flex; align-items: center; flex-wrap: wrap; gap: 0.4rem; }
+.pattern-item .pname { font-size: 1rem; color: #e6edf3; }
+.pattern-item .en { color: #8b949e; font-size: 0.8rem; }
+.pattern-item .conf { margin-left: auto; font-weight: 700; color: #58a6ff; }
+.pattern-item .src { color: #8b949e; font-size: 0.8rem; }
+.pattern-item .desc { margin: 0.45rem 0 0.3rem; color: #c9d1d9; font-size: 0.88rem; line-height: 1.45; }
+.pattern-item .meta { margin: 0.2rem 0; color: #8b949e; font-size: 0.82rem; line-height: 1.4; }
+.pattern-item .meta b { color: #c9d1d9; font-weight: 600; }
+.pattern-item .ai-rat { color: #e3b341; }
+.pattern-item .levels,
+.pattern-item .volbar {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.35rem;
+  margin: 0.45rem 0;
+  align-items: center;
+}
+.pattern-item .lvl {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.25rem;
+  padding: 0.15rem 0.5rem;
+  border-radius: 4px;
+  font-size: 0.82rem;
+  background: #0d1117;
+  border: 1px solid #30363d;
+  color: #c9d1d9;
+}
+.pattern-item .lvl b { color: #8b949e; font-weight: 600; margin-right: 0.1rem; }
+.pattern-item .lvl em { font-style: normal; color: #8b949e; font-size: 0.75rem; }
+.pattern-item .lvl-entry { border-color: #eac54f; color: #eac54f; }
+.pattern-item .lvl-target.up { border-color: #3fb950; color: #3fb950; }
+.pattern-item .lvl-target.dn { border-color: #f85149; color: #f85149; }
+.pattern-item .lvl-target { border-color: #58a6ff; color: #58a6ff; }
+.pattern-item .lvl-stop { border-color: #8b949e; color: #8b949e; }
+.pattern-item .lvl-ok { border-color: #3fb950; color: #3fb950; }
+.pattern-item .lvl-warn { border-color: #f0883e; color: #f0883e; }
+.pattern-item .lvl-pending { border-color: #8b949e; color: #8b949e; }
+.pattern-item .vnote { color: #8b949e; font-size: 0.78rem; flex: 1; }
+
+/* 標籤 */
+.tag { display: inline-block; padding: 0.1rem 0.45rem; border-radius: 4px; font-size: 0.7rem; font-weight: 700; }
+.tag.cat-reversal { background: #4a2225; color: #ff7b72; }
+.tag.cat-continuation { background: #1f3a28; color: #7ee787; }
+.tag.cat-bilateral { background: #1d3a56; color: #79c0ff; }
+.tag.cat-candlestick { background: #3f2f13; color: #f0b86c; }
+.tag.dir-bullish { background: #1f3a28; color: #7ee787; }
+.tag.dir-bearish { background: #4a2225; color: #ff7b72; }
+.tag.dir-both { background: #20304a; color: #79c0ff; }
+
+/* 關鍵分點（回測）區塊 */
+.kb-block .kb-head {
+  display: flex; align-items: center; justify-content: space-between; gap: .5rem;
+  margin-bottom: .25rem;
+}
+.kb-block .kb-head h3 { margin: 0; }
+.kb-block .kb-actions { display: flex; gap: .5rem; align-items: center; }
+.kb-block .kb-link {
+  display: inline-block; padding: .4rem .85rem; border-radius: 6px;
+  text-decoration: none; background: #30363d; color: #c9d1d9; font-size: .85rem;
+}
+.kb-block .kb-link:hover { background: #454c56; }
+.kb-block .small { font-size: .82rem; }
+.kb-block .kb-table { font-size: .82rem; }
+.kb-block .kb-table th, .kb-block .kb-table td { padding: .35rem .5rem; }
+.kb-block .kb-name { max-width: 180px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.kb-block .kb-reason { color: #8b949e; max-width: 240px; white-space: normal; line-height: 1.35; }
+.kb-block .kb-score { font-weight: 700; color: #e3b341; }
+.kb-block .kb-badge {
+  display: inline-block; padding: 1px 6px; margin-left: 4px;
+  border-radius: 8px; font-size: .7rem; color: #fff;
+}
+.kb-block .kb-badge.ok { background: #238636; }
+.kb-block .kb-badge.bad { background: #a93b3b; }
+.kb-block tr.keyRow { background: rgba(63, 185, 80, 0.08); }
+.kb-block tr.flipRow { background: rgba(248, 81, 73, 0.07); }
+.chip-warn-text { color: #f0883e; }
+</style>

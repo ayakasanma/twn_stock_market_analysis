@@ -1,0 +1,65 @@
+// 簡易前端 API 快取：避免切頁重新抓取資料
+// - cachedFetch(key, fetcher, { force, ttlMs }) 會先看快取命中
+// - 同一個 key 若有 in-flight request 會共用 promise，避免重複打 API
+// - 使用者按「重新載入」時傳 force: true 重新抓
+const cache = new Map(); // key -> { data, ts, promise }
+const DEFAULT_TTL = 10 * 60 * 1000; // 10 分鐘
+
+export async function cachedFetch(key, fetcher, options = {}) {
+  const { force = false, ttlMs = DEFAULT_TTL } = options;
+  const now = Date.now();
+  const entry = cache.get(key);
+
+  if (!force && entry) {
+    // 有回傳完成的資料且尚未過期
+    if (entry.data !== undefined && now - entry.ts < ttlMs) {
+      return entry.data;
+    }
+    // 正在抓取中（共享 promise）
+    if (entry.promise) {
+      return entry.promise;
+    }
+  }
+
+  const p = Promise.resolve()
+    .then(() => fetcher())
+    .then((data) => {
+      cache.set(key, { data, ts: Date.now(), promise: null });
+      return data;
+    })
+    .catch((err) => {
+      // 失敗不寫入快取，下一次會重試
+      const cur = cache.get(key);
+      if (cur && cur.promise === p) cache.set(key, { ...cur, promise: null });
+      throw err;
+    });
+
+  cache.set(key, { data: entry?.data, ts: entry?.ts || 0, promise: p });
+  return p;
+}
+
+export function invalidate(key) {
+  cache.delete(key);
+}
+
+export function invalidatePrefix(prefix) {
+  for (const k of Array.from(cache.keys())) {
+    if (k.startsWith(prefix)) cache.delete(k);
+  }
+}
+
+export function peek(key) {
+  const e = cache.get(key);
+  return e?.data;
+}
+
+export async function fetchJson(url, init) {
+  const res = await fetch(url, init);
+  const json = await res.json().catch(() => ({}));
+  if (!res.ok) {
+    const err = new Error(json.detail || `HTTP ${res.status}`);
+    err.status = res.status;
+    throw err;
+  }
+  return json;
+}

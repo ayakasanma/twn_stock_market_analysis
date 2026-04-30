@@ -1,0 +1,42 @@
+{
+  "2408": {
+    "precise_group": "記憶體-DRAM",
+    "theme_tags": ["DDR4", "記憶體報價", "AI記憶體受惠"]
+  },
+  "2337": {
+    "precise_group": "記憶體-Flash",
+    "theme_tags": ["NOR Flash", "車用記憶體", "工控儲存"]
+  },
+  "8096": {
+    "precise_group": "IC通路-手機/記憶體",
+    "theme_tags": ["三星通路商", "手機零組件", "記憶體通路"]
+  },
+  "3017": {
+    "precise_group": "伺服器散熱-液冷",
+    "theme_tags": ["AI Server液冷散熱", "高速風扇", "散熱模組"]
+  },
+  "2383": {
+    "precise_group": "PCB上游-銅箔基板(CCL)",
+    "theme_tags": ["CCL", "伺服器板材", "高速傳輸材料"]
+  },
+  "2382": {
+    "precise_group": "PCB上游-銅箔基板(CCL)",
+    "theme_tags": ["CCL", "高速板材", "AI伺服器材料"]
+  },
+  "3189": {
+    "precise_group": "PCB上游-銅箔",
+    "theme_tags": ["銅箔", "高頻高速銅箔", "伺服器板材受惠"]
+  },
+  "3037": {
+    "precise_group": "伺服器代工-ODM",
+    "theme_tags": ["伺服器代工", "雲端資料中心", "AI伺服器"]
+  },
+  "6669": {
+    "precise_group": "伺服器代工-ODM",
+    "theme_tags": ["伺服器代工", "白牌伺服器", "AI伺服器"]
+  },
+  "3231": {
+    "precise_group": "伺服器代工-ODM",
+    "theme_tags": ["伺服器代工", "企業伺服器", "雲端基礎設施"]
+  }
+}

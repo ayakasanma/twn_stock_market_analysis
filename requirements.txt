@@ -1,0 +1,23 @@
+# Backend
+FastAPI==0.109.2
+uvicorn[standard]==0.27.1
+python-multipart==0.0.9
+pydantic==2.6.1
+pydantic-settings==2.1.0
+
+# Data & DB
+SQLAlchemy>=2.0.25
+pandas>=2.0
+numpy>=1.24
+
+# FinMind (optional: set FINMIND_TOKEN for sponsor features e.g. 分點)
+FinMind>=1.5
+requests==2.31.0
+tqdm>=4.67
+
+# Scheduler
+APScheduler==3.10.4
+
+# Utils
+python-dotenv==1.0.1
+playwright>=1.50

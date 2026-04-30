@@ -1,0 +1,416 @@
+<template>
+  <div class="pattern-rankings">
+    <div class="card">
+      <h2>技術型態篩選排行</h2>
+      <p class="muted">
+        每天依資料庫最新 K 線，掃描全台股日線 / 週線型態，列出各型態最符合的前 20 檔。
+      </p>
+      <div class="tools-row">
+        <label>排行模式
+          <select v-model="rankMode">
+            <option value="pattern">各型態排行</option>
+            <option value="weighted">總加權排行</option>
+          </select>
+        </label>
+        <label>時間框架
+          <select v-model="tfFilter">
+            <option value="">全部</option>
+            <option v-if="rankMode === 'weighted'" value="ALL">日+週合計</option>
+            <option value="D">日線</option>
+            <option value="W">週線</option>
+          </select>
+        </label>
+        <label>方向
+          <select v-model="dirFilter">
+            <option value="">{{ rankMode === "weighted" ? "多空皆列" : "全部" }}</option>
+            <option value="bullish">多方</option>
+            <option value="bearish">空方</option>
+            <option v-if="rankMode === 'pattern'" value="both">雙向</option>
+          </select>
+        </label>
+        <label>最低成交量(張)
+          <input type="number" min="0" step="100" v-model.number="minVolume" />
+        </label>
+        <button :disabled="loading" @click="load(true)">{{ loading ? "重算中…" : "強制重算排行" }}</button>
+        <button class="secondary" :disabled="loading" @click="load(false)">重新載入</button>
+      </div>
+
+      <p v-if="error" class="error">{{ error }}</p>
+      <div v-if="meta" class="status-grid">
+        <span>今天：<b>{{ meta.today }}</b></span>
+        <span>是否交易日：<b>{{ meta.is_trading_day ? "是" : "否" }}</b></span>
+        <span>排行基準日：<b>{{ meta.as_of || "-" }}</b></span>
+        <span>資料是否當日：<b :class="meta.data_is_today ? 'positive' : 'negative'">{{ meta.data_is_today ? "是" : "否" }}</b></span>
+        <span>本次是否重算：<b>{{ meta.rebuilt ? "是" : "否（使用快取）" }}</b></span>
+      </div>
+      <p v-if="meta && meta.is_trading_day && !meta.data_is_today" class="warn">
+        今天是交易日，但 K 線資料尚未更新到今天；排行先以資料庫最新日 {{ meta.as_of }} 為準。
+      </p>
+    </div>
+
+    <div v-if="loading" class="card"><p class="muted">掃描全市場型態中，第一次建立快取會比較久…</p></div>
+    <div class="card">
+      <h3>一鍵型態回測</h3>
+      <p class="muted">
+        使用已保存的每日型態排行：隔日開盤進場，持有指定交易日後以收盤出場；空方型態以反向報酬計算。
+      </p>
+      <div class="tools-row">
+        <label>起始排行日
+          <input type="date" v-model="btStartDate" />
+        </label>
+        <label>結束排行日
+          <input type="date" v-model="btEndDate" />
+        </label>
+        <label>持有交易日
+          <input type="number" min="1" max="60" v-model.number="btHoldDays" />
+        </label>
+        <label>最低符合分數
+          <input type="number" min="0" max="1" step="0.05" v-model.number="btMinScore" />
+        </label>
+        <label>每型態前幾名
+          <input type="number" min="1" max="50" v-model.number="btRankLimit" />
+        </label>
+        <button :disabled="btLoading" @click="runBacktest">{{ btLoading ? "回測中…" : "一鍵回測" }}</button>
+      </div>
+      <p v-if="btError" class="error">{{ btError }}</p>
+      <div v-if="btResult" class="bt-summary">
+        <span>Run #<b>{{ btResult.run_id }}</b></span>
+        <span>區間：<b>{{ btResult.params.start_date || "不限" }} ～ {{ btResult.params.end_date || "不限" }}</b></span>
+        <span>樣本：<b>{{ btResult.summary.trade_count }}</b></span>
+        <span>勝率：<b :class="btResult.summary.win_rate >= 0.5 ? 'positive' : 'negative'">{{ pct(btResult.summary.win_rate) }}</b></span>
+        <span>平均報酬：<b :class="btResult.summary.avg_return_pct >= 0 ? 'positive' : 'negative'">{{ pctRaw(btResult.summary.avg_return_pct) }}</b></span>
+        <span>中位數報酬：<b :class="btResult.summary.median_return_pct >= 0 ? 'positive' : 'negative'">{{ pctRaw(btResult.summary.median_return_pct) }}</b></span>
+        <span>平均最大有利：<b class="positive">{{ pctRaw(btResult.summary.avg_mfe_pct) }}</b></span>
+        <span>平均最大不利：<b class="negative">{{ pctRaw(btResult.summary.avg_mae_pct) }}</b></span>
+        <span>未來資料不足：<b>{{ btResult.pending_no_future_data }}</b></span>
+      </div>
+      <div v-if="btResult?.groups?.length" class="table-wrap">
+        <table class="bt-table">
+          <thead>
+            <tr>
+              <th>週期</th>
+              <th>方向</th>
+              <th>型態</th>
+              <th>樣本</th>
+              <th>勝率</th>
+              <th>平均報酬</th>
+              <th>中位數</th>
+              <th>平均MFE</th>
+              <th>平均MAE</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr v-for="g in btResult.groups" :key="`${g.timeframe}-${g.direction}-${g.pattern_id}`">
+              <td>{{ tfLabel(g.timeframe) }}</td>
+              <td>{{ dirLabel(g.direction) }}</td>
+              <td>{{ g.pattern_id }}</td>
+              <td>{{ g.trade_count }}</td>
+              <td>{{ pct(g.win_rate) }}</td>
+              <td :class="g.avg_return_pct >= 0 ? 'positive' : 'negative'">{{ pctRaw(g.avg_return_pct) }}</td>
+              <td :class="g.median_return_pct >= 0 ? 'positive' : 'negative'">{{ pctRaw(g.median_return_pct) }}</td>
+              <td class="positive">{{ pctRaw(g.avg_mfe_pct) }}</td>
+              <td class="negative">{{ pctRaw(g.avg_mae_pct) }}</td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+    </div>
+
+    <template v-if="rankMode === 'weighted'">
+      <div v-for="s in filteredWeightedSections" :key="`weighted-${s.timeframe}-${s.direction}`" class="card section-card">
+        <div class="section-head">
+          <h3>{{ weightedTfLabel(s.timeframe) }}｜{{ dirLabel(s.direction) }}總加權排行</h3>
+          <span class="muted">多方總分 - 空方總分；空方排行反向計算，共 {{ s.items.length }} 檔</span>
+        </div>
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th>排名</th>
+                <th>代碼</th>
+                <th>名稱</th>
+                <th>淨加權分</th>
+                <th>多方總分</th>
+                <th>空方總分</th>
+                <th>成交量</th>
+                <th>多/空型態數</th>
+                <th>主要貢獻型態</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr v-for="(r, idx) in s.items" :key="`${s.timeframe}-${s.direction}-${r.stock_id}`">
+                <td>{{ idx + 1 }}</td>
+                <td>{{ r.stock_id }}</td>
+                <td><router-link class="stock-link" :to="`/chart?stock_id=${r.stock_id}&tf=${chartTf(s.timeframe)}&auto=1`">{{ r.name || "-" }}</router-link></td>
+                <td class="score">{{ scoreFmt(r.weighted_score) }}</td>
+                <td class="positive">{{ scoreFmt(r.bullish_score) }}</td>
+                <td class="negative">{{ scoreFmt(r.bearish_score) }}</td>
+                <td>{{ fmtInt(r.volume) }}</td>
+                <td>{{ r.bullish_count }} / {{ r.bearish_count }}</td>
+                <td class="reason">{{ patternSummary(r.top_patterns) }}</td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+      </div>
+    </template>
+
+    <template v-else>
+    <div v-for="s in filteredSections" :key="sectionKey(s)" class="card section-card">
+      <div class="section-head">
+        <h3>{{ tfLabel(s.timeframe) }}｜{{ dirLabel(s.direction) }}｜{{ s.name_zh }}</h3>
+        <span class="muted">{{ s.pattern_id }}，共 {{ s.items.length }} 檔</span>
+      </div>
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr>
+              <th>排名</th>
+              <th>代碼</th>
+              <th>名稱</th>
+              <th>符合分數</th>
+              <th>信賴度</th>
+              <th>型態日期</th>
+              <th>收盤</th>
+              <th>成交量</th>
+              <th>進場</th>
+              <th>滿足點</th>
+              <th>停損</th>
+              <th>量比</th>
+              <th>量能</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr v-for="r in s.items" :key="`${s.pattern_id}-${r.stock_id}`">
+              <td>{{ r.rank_no }}</td>
+              <td>{{ r.stock_id }}</td>
+              <td><router-link class="stock-link" :to="`/chart?stock_id=${r.stock_id}&tf=${s.timeframe}&auto=1`">{{ r.name || "-" }}</router-link></td>
+              <td class="score">{{ pct(r.score) }}</td>
+              <td>{{ pct(r.confidence) }}</td>
+              <td>{{ r.last_anchor_date || "-" }}</td>
+              <td>{{ fmt(r.close_price) }}</td>
+              <td>{{ fmtInt(r.volume) }}</td>
+              <td>{{ fmt(r.entry_price) }}</td>
+              <td :class="targetClass(s.direction)">{{ fmt(r.target_price) }}</td>
+              <td>{{ fmt(r.stop_loss) }}</td>
+              <td>{{ r.volume_ratio == null ? "-" : Number(r.volume_ratio).toFixed(2) + "x" }}</td>
+              <td :class="r.volume_confirmed ? 'positive' : 'muted'">{{ r.volume_confirmed ? "符合" : "未確認" }}</td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+    </div>
+    <div v-if="!loading && meta && !filteredSections.length" class="card">
+      <p class="muted">目前沒有符合篩選條件的型態排行。</p>
+    </div>
+    </template>
+  </div>
+</template>
+
+<script setup>
+import { computed, ref, watch } from "vue";
+import { fetchJson } from "../stores/apiCache";
+
+const FILTER_KEY = "patternRankings:filters";
+const loading = ref(false);
+const error = ref("");
+const meta = ref(null);
+const sections = ref([]);
+const weightedRankings = ref([]);
+const rankMode = ref("pattern");
+const tfFilter = ref("");
+const dirFilter = ref("");
+const minVolume = ref(0);
+const btStartDate = ref("");
+const btEndDate = ref("");
+const btHoldDays = ref(5);
+const btMinScore = ref(0);
+const btRankLimit = ref(20);
+const btLoading = ref(false);
+const btError = ref("");
+const btResult = ref(null);
+
+function tfLabel(tf) {
+  return tf === "D" ? "日線" : tf === "W" ? "週線" : tf;
+}
+
+function weightedTfLabel(tf) {
+  return tf === "ALL" ? "日+週合計" : tfLabel(tf);
+}
+
+function dirLabel(d) {
+  return { bullish: "多方", bearish: "空方", both: "雙向" }[d] || d;
+}
+
+function sectionKey(s) {
+  return `${s.timeframe}:${s.direction}:${s.pattern_id}`;
+}
+
+function pct(v) {
+  if (v == null) return "-";
+  return `${(Number(v) * 100).toFixed(1)}%`;
+}
+
+function pctRaw(v) {
+  if (v == null) return "-";
+  return `${Number(v).toFixed(2)}%`;
+}
+
+function fmt(v) {
+  if (v == null) return "-";
+  return Number(v).toFixed(2);
+}
+
+function fmtInt(v) {
+  if (v == null) return "-";
+  return Number(v).toLocaleString();
+}
+
+function targetClass(direction) {
+  return direction === "bearish" ? "negative" : direction === "bullish" ? "positive" : "";
+}
+
+function scoreFmt(v) {
+  if (v == null) return "-";
+  return Number(v).toFixed(3);
+}
+
+function chartTf(tf) {
+  return tf === "W" ? "W" : "D";
+}
+
+function patternSummary(items) {
+  if (!items?.length) return "-";
+  return items.map((p) => `${tfLabel(p.timeframe)} ${p.name_zh || p.pattern_id}(${scoreFmt(p.score)})`).join(" / ");
+}
+
+function loadSavedFilters() {
+  try {
+    const raw = localStorage.getItem(FILTER_KEY);
+    if (!raw) return;
+    const obj = JSON.parse(raw);
+    if (["pattern", "weighted"].includes(obj?.rankMode)) rankMode.value = obj.rankMode;
+    if (["", "ALL", "D", "W"].includes(obj?.tfFilter)) tfFilter.value = obj.tfFilter;
+    if (["", "bullish", "bearish", "both"].includes(obj?.dirFilter)) dirFilter.value = obj.dirFilter;
+    if (obj?.minVolume != null && !Number.isNaN(Number(obj.minVolume))) minVolume.value = Number(obj.minVolume);
+  } catch (_) {}
+}
+
+function saveFilters() {
+  try {
+    localStorage.setItem(FILTER_KEY, JSON.stringify({
+      rankMode: rankMode.value,
+      tfFilter: tfFilter.value,
+      dirFilter: dirFilter.value,
+      minVolume: minVolume.value || 0,
+    }));
+  } catch (_) {}
+}
+
+const filteredSections = computed(() => {
+  return sections.value.filter((s) => {
+    if (tfFilter.value && s.timeframe !== tfFilter.value) return false;
+    if (dirFilter.value && s.direction !== dirFilter.value) return false;
+    return true;
+  });
+});
+
+const filteredWeightedSections = computed(() => {
+  return weightedRankings.value.filter((s) => {
+    if (tfFilter.value && s.timeframe !== tfFilter.value) return false;
+    if (dirFilter.value && s.direction !== dirFilter.value) return false;
+    return true;
+  });
+});
+
+async function load(force = false) {
+  loading.value = true;
+  error.value = "";
+  try {
+    const q = new URLSearchParams({
+      top_n: "20",
+      force: force ? "true" : "false",
+      min_volume: String(minVolume.value || 0),
+    });
+    const json = await fetchJson(`/api/screen/pattern-rankings?${q.toString()}`);
+    meta.value = {
+      as_of: json.as_of,
+      today: json.today,
+      is_trading_day: json.is_trading_day,
+      data_is_today: json.data_is_today,
+      rebuilt: json.rebuilt,
+    };
+    sections.value = json.sections || [];
+    weightedRankings.value = json.weighted_rankings || [];
+  } catch (e) {
+    error.value = e.message || "載入失敗";
+    sections.value = [];
+    weightedRankings.value = [];
+  } finally {
+    loading.value = false;
+  }
+}
+
+async function runBacktest() {
+  btLoading.value = true;
+  btError.value = "";
+  try {
+    const q = new URLSearchParams({
+      hold_days: String(btHoldDays.value || 5),
+      min_score: String(btMinScore.value || 0),
+      rank_limit: String(btRankLimit.value || 20),
+    });
+    if (btStartDate.value) q.set("start_date", btStartDate.value);
+    if (btEndDate.value) q.set("end_date", btEndDate.value);
+    btResult.value = await fetchJson(`/api/screen/pattern-rankings/backtest?${q.toString()}`, { method: "POST" });
+  } catch (e) {
+    btError.value = e.message || "回測失敗";
+    btResult.value = null;
+  } finally {
+    btLoading.value = false;
+  }
+}
+
+watch([rankMode, tfFilter, dirFilter, minVolume], () => {
+  if (rankMode.value === "pattern" && tfFilter.value === "ALL") tfFilter.value = "";
+  if (rankMode.value === "weighted" && dirFilter.value === "both") dirFilter.value = "";
+  saveFilters();
+});
+
+loadSavedFilters();
+load(false);
+</script>
+
+<style scoped>
+.tools-row { display: flex; gap: .6rem; align-items: center; flex-wrap: wrap; margin-bottom: .75rem; }
+.tools-row label { color: #8b949e; display: inline-flex; align-items: center; gap: .35rem; }
+.tools-row select {
+  background: #0d1117; color: #c9d1d9; border: 1px solid #30363d;
+  border-radius: 6px; padding: .35rem .5rem;
+}
+.secondary { background: #30363d; }
+.secondary:hover { background: #484f58; }
+.status-grid { display: flex; flex-wrap: wrap; gap: .75rem 1.25rem; color: #8b949e; }
+.status-grid b { color: #c9d1d9; }
+.tools-row input {
+  width: 90px;
+  background: #0d1117;
+  color: #c9d1d9;
+  border: 1px solid #30363d;
+  border-radius: 6px;
+  padding: .35rem .5rem;
+}
+.bt-summary { display: flex; flex-wrap: wrap; gap: .75rem 1.25rem; color: #8b949e; margin: .75rem 0; }
+.bt-summary b { color: #c9d1d9; }
+.warn { color: #e3b341; }
+.section-card { overflow: hidden; }
+.section-head { display: flex; align-items: baseline; justify-content: space-between; gap: 1rem; flex-wrap: wrap; }
+.section-head h3 { margin: 0 0 .75rem; font-size: 1rem; }
+.table-wrap { overflow-x: auto; }
+table { min-width: 1120px; }
+.bt-table { min-width: 860px; }
+.stock-link { color: #58a6ff; text-decoration: none; }
+.stock-link:hover { text-decoration: underline; }
+.score { color: #e3b341; font-weight: 700; }
+.reason { color: #8b949e; max-width: 520px; white-space: normal; line-height: 1.35; }
+</style>
