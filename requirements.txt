@@ -21,3 +21,5 @@ APScheduler==3.10.4
 # Utils
 python-dotenv==1.0.1
 playwright>=1.50
+lxml>=5.0
+html5lib>=1.1

@@ -209,7 +209,7 @@
 
 <script setup>
 import { computed, ref, watch } from "vue";
-import { fetchJson } from "../stores/apiCache";
+import { cachedFetch, fetchJson } from "../stores/apiCache";
 
 const FILTER_KEY = "patternRankings:filters";
 const loading = ref(false);
@@ -332,7 +332,7 @@ async function load(force = false) {
       force: force ? "true" : "false",
       min_volume: String(minVolume.value || 0),
     });
-    const json = await fetchJson(`/api/screen/pattern-rankings?${q.toString()}`);
+    const json = await cachedFetch(`/api/screen/pattern-rankings?${q.toString()}`);
     meta.value = {
       as_of: json.as_of,
       today: json.today,

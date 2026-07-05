@@ -1,5 +1,5 @@
 # backend/services/branch_classifier.py - 分點性質辨識與探索
-from datetime import date, timedelta
+from datetime import date, datetime, timedelta
 from typing import List, Optional
 import pandas as pd
 from sqlalchemy import text
@@ -17,6 +17,21 @@ NATURE_TRUST = "trust"
 NATURE_DEALER = "dealer"
 
 
+def _persist_branch_nature(db: Session, securities_trader_id: str, nature: str) -> None:
+    db.execute(
+        text(
+            """
+            INSERT INTO branch_point_nature(securities_trader_id, nature)
+            VALUES(:tid, :n)
+            ON CONFLICT(securities_trader_id) DO UPDATE SET
+              nature=excluded.nature
+            """
+        ),
+        {"tid": securities_trader_id, "n": nature},
+    )
+    db.commit()
+
+
 def classify_branch_from_history(
     db: Session,
     securities_trader_id: str,
@@ -26,6 +41,18 @@ def classify_branch_from_history(
     依歷史進出紀錄推測分點性質。
     簡化規則：高周轉、當買次日賣相關性高 -> 隔日沖；持續淨買、持有久 -> 囤貨/波段；小額分散 -> 散戶。
     """
+    cached = db.execute(
+        text(
+            """
+            SELECT nature FROM branch_point_nature
+            WHERE securities_trader_id = :tid AND nature IS NOT NULL
+            """
+        ),
+        {"tid": securities_trader_id},
+    ).fetchone()
+    if cached and cached[0]:
+        return str(cached[0])
+
     start = date.today() - timedelta(days=lookback_days)
     rows = db.execute(
         text("""
@@ -41,11 +68,11 @@ def classify_branch_from_history(
     df["date"] = pd.to_datetime(df["date"])
     df["net"] = df["buy"] - df["sell"]
     df["volume"] = df["buy"] + df["sell"]
-    # 平均每筆金額（張數）小 -> 散戶
     avg_vol = df["volume"].mean()
     if avg_vol < 50:
-        return NATURE_RETAIL
-    # 按 (stock_id, date) 看隔日是否反手：同一股票連續兩天，第一天淨買、第二天淨賣
+        result = NATURE_RETAIL
+        _persist_branch_nature(db, securities_trader_id, result)
+        return result
     by_stock = df.groupby("stock_id")
     next_day_sell_count = 0
     buy_then_sell_count = 0
@@ -66,15 +93,22 @@ def classify_branch_from_history(
             if net0 > 0:
                 buy_then_sell_count += 1
     if buy_then_sell_count > 0 and next_day_sell_count / buy_then_sell_count > 0.5:
-        return NATURE_NEXT_DAY
-    # 長期淨買、低周轉 -> 囤貨
+        result = NATURE_NEXT_DAY
+        _persist_branch_nature(db, securities_trader_id, result)
+        return result
     total_net = df["net"].sum()
     total_vol = df["volume"].sum()
     if total_vol > 0 and total_net / total_vol > 0.3 and df["date"].nunique() > 20:
-        return NATURE_ACCUMULATE
+        result = NATURE_ACCUMULATE
+        _persist_branch_nature(db, securities_trader_id, result)
+        return result
     if total_net > 0 and df["date"].nunique() >= 5:
-        return NATURE_SWING
-    return NATURE_RETAIL
+        result = NATURE_SWING
+        _persist_branch_nature(db, securities_trader_id, result)
+        return result
+    result = NATURE_RETAIL
+    _persist_branch_nature(db, securities_trader_id, result)
+    return result
 
 
 def get_branch_recent_trades(

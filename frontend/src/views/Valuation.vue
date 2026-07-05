@@ -1,0 +1,294 @@
+<template>
+  <div class="valuation">
+    <div class="card">
+      <h2>量化估值表</h2>
+      <p class="muted">
+        以歷史月均本益比六等分位 × 預估 EPS，計算六階合理價區間（仿 freemanstock 方法論）。
+      </p>
+      <form class="search-row" @submit.prevent="loadStock">
+        <input
+          v-model.trim="searchId"
+          type="text"
+          inputmode="numeric"
+          placeholder="股票代號，例如 2330"
+          maxlength="8"
+        />
+        <button type="submit" :disabled="loading">查詢估值</button>
+        <button type="button" class="secondary" :disabled="rebuildLoading" @click="rebuildAll">
+          {{ rebuildLoading ? "重建中..." : "重建全市場估值" }}
+        </button>
+      </form>
+      <p v-if="error" class="error">{{ error }}</p>
+      <p v-if="message" class="positive">{{ message }}</p>
+    </div>
+
+    <div v-if="detail" class="card valuation-card">
+      <h2>{{ detail.name }}（{{ detail.stock_id }}）</h2>
+      <p class="muted">基準日 {{ detail.as_of }} · 預估法 {{ detail.estimates?.forecast_method }}</p>
+
+      <div class="tier-bar" v-if="detail.snapshot?.tier">
+        <div
+          v-for="(t, i) in detail.tiers"
+          :key="t"
+          class="tier-seg"
+          :class="['tier-' + i, { active: detail.snapshot.tier === t }]"
+        >
+          <span class="tier-label">{{ t }}</span>
+          <span class="tier-price" v-if="priceLabels[i]">{{ priceLabels[i] }}</span>
+        </div>
+        <div
+          v-if="detail.snapshot.current_close"
+          class="price-marker"
+          :style="{ left: markerLeft + '%' }"
+        >
+          ▲ {{ detail.snapshot.current_close }}
+        </div>
+      </div>
+
+      <div class="metrics">
+        <div><span class="muted">目前價</span><strong>{{ detail.snapshot?.current_close ?? "-" }}</strong></div>
+        <div><span class="muted">估值帶</span><strong :class="tierClass(detail.snapshot?.tier)">{{ detail.snapshot?.tier ?? "-" }}</strong></div>
+        <div><span class="muted">預估 EPS</span><strong>{{ fmt(detail.snapshot?.forecast_eps) }}</strong></div>
+        <div><span class="muted">TTM EPS</span><strong>{{ fmt(detail.estimates?.ttm) }}</strong></div>
+        <div><span class="muted">EPS 分級</span><strong>{{ detail.snapshot?.eps_grade ?? "-" }}</strong></div>
+        <div><span class="muted">PE 百分位</span><strong>{{ fmt(detail.snapshot?.pe_percentile, 1) }}%</strong></div>
+      </div>
+
+      <div class="eps-methods">
+        <button
+          v-for="m in methods"
+          :key="m.key"
+          :class="{ active: forecastMethod === m.key }"
+          @click="forecastMethod = m.key"
+        >
+          {{ m.label }}: {{ fmt(methodValue(m.key)) }}
+        </button>
+      </div>
+
+      <div class="eps-chart" v-if="detail.estimates?.recent_quarters?.length">
+        <h3>近季 EPS</h3>
+        <div class="bars">
+          <div
+            v-for="q in detail.estimates.recent_quarters"
+            :key="q.date"
+            class="bar-wrap"
+          >
+            <div
+              class="bar"
+              :style="{ height: barHeight(q.eps) + 'px' }"
+              :title="`${q.date}: ${q.eps}`"
+            />
+            <span class="bar-label">{{ q.quarter ? 'Q'+q.quarter : q.date.slice(5) }}</span>
+          </div>
+        </div>
+      </div>
+    </div>
+
+    <div class="card">
+      <h2>EPS 精選排行榜</h2>
+      <div class="tabs">
+        <button
+          v-for="g in grades"
+          :key="g"
+          :class="{ active: activeGrade === g }"
+          @click="setGrade(g)"
+        >
+          {{ g === "ALL" ? "全部" : g + "級" }}
+        </button>
+      </div>
+      <table v-if="rankItems.length">
+        <thead>
+          <tr>
+            <th>代碼</th>
+            <th>名稱</th>
+            <th>EPS 分級</th>
+            <th>預估 EPS</th>
+            <th>目前價</th>
+            <th>估值帶</th>
+            <th>PE 百分位</th>
+            <th>操作</th>
+          </tr>
+        </thead>
+        <tbody>
+          <tr v-for="r in rankItems" :key="r.stock_id" @click="selectRow(r.stock_id)">
+            <td>{{ r.stock_id }}</td>
+            <td>{{ r.name || "-" }}</td>
+            <td>{{ r.eps_grade || "-" }}</td>
+            <td>{{ fmt(r.forecast_eps) }}</td>
+            <td>{{ fmt(r.current_close) }}</td>
+            <td :class="tierClass(r.tier)">{{ r.tier || "-" }}</td>
+            <td>{{ fmt(r.pe_percentile, 1) }}%</td>
+            <td><button class="linkish" @click.stop="selectRow(r.stock_id)">估值卡</button></td>
+          </tr>
+        </tbody>
+      </table>
+      <p v-else class="muted">尚無估值資料，請先按「重建全市場估值」。</p>
+    </div>
+  </div>
+</template>
+
+<script setup>
+import { ref, computed, onMounted } from "vue";
+import { useRoute, useRouter } from "vue-router";
+import { cachedFetch, fetchJson } from "../stores/apiCache";
+
+const route = useRoute();
+const router = useRouter();
+
+const searchId = ref("2330");
+const detail = ref(null);
+const rankItems = ref([]);
+const loading = ref(false);
+const rebuildLoading = ref(false);
+const error = ref("");
+const message = ref("");
+const activeGrade = ref("ALL");
+const forecastMethod = ref("ttm");
+const grades = ["ALL", "S", "AA", "A", "B"];
+
+const methods = [
+  { key: "ttm", label: "TTM" },
+  { key: "ytd_annualized", label: "YTD年化" },
+  { key: "revenue_adjusted", label: "營收修正" },
+];
+
+const bounds = computed(() => {
+  const s = detail.value?.snapshot || {};
+  return [s.price_b1, s.price_b2, s.price_b3, s.price_b4, s.price_b5].filter((x) => x != null);
+});
+
+const priceLabels = computed(() => {
+  const s = detail.value?.snapshot || {};
+  return [s.price_b1, s.price_b2, s.price_b3, s.price_b4, s.price_b5].map((x) =>
+    x != null ? Number(x).toFixed(0) : ""
+  );
+});
+
+const markerLeft = computed(() => {
+  const price = detail.value?.snapshot?.current_close;
+  const b = bounds.value;
+  if (!price || !b.length) return 50;
+  const lo = Math.min(...b, price) * 0.9;
+  const hi = Math.max(...b, price) * 1.1;
+  return Math.min(98, Math.max(2, ((price - lo) / (hi - lo)) * 100));
+});
+
+function fmt(v, digits = 2) {
+  if (v == null || Number.isNaN(Number(v))) return "-";
+  return Number(v).toFixed(digits);
+}
+
+function methodValue(key) {
+  const e = detail.value?.estimates || {};
+  if (key === "ttm") return e.ttm;
+  if (key === "ytd_annualized") return e.ytd_annualized;
+  return e.revenue_adjusted;
+}
+
+function tierClass(tier) {
+  if (!tier) return "muted";
+  if (tier === "特價" || tier === "便宜") return "positive";
+  if (tier === "昂貴" || tier === "瘋狂") return "negative";
+  return "";
+}
+
+function barHeight(eps) {
+  const max = Math.max(...(detail.value?.estimates?.recent_quarters || []).map((q) => Math.abs(q.eps)), 1);
+  return Math.max(4, (Math.abs(eps) / max) * 80);
+}
+
+async function loadStock() {
+  const sid = searchId.value.trim();
+  if (!sid) return;
+  loading.value = true;
+  error.value = "";
+  try {
+    detail.value = await cachedFetch(`/api/valuation/${encodeURIComponent(sid)}`);
+    router.replace({ query: { stock_id: sid } });
+  } catch (e) {
+    error.value = e.message || "載入失敗";
+  } finally {
+    loading.value = false;
+  }
+}
+
+async function loadRank() {
+  const q = new URLSearchParams({ sort: "annual_eps_est", limit: "200" });
+  if (activeGrade.value !== "ALL") q.set("grade", activeGrade.value);
+  if (activeGrade.value === "ALL") q.set("min_eps", "10");
+  rankItems.value = (await cachedFetch(`/api/valuation?${q}`)).items || [];
+}
+
+function setGrade(g) {
+  activeGrade.value = g;
+  loadRank();
+}
+
+function selectRow(sid) {
+  searchId.value = sid;
+  loadStock();
+}
+
+async function rebuildAll() {
+  rebuildLoading.value = true;
+  message.value = "";
+  error.value = "";
+  try {
+    const r = await fetch(`/api/valuation/rebuild?background=true`, { method: "POST" });
+    const data = await r.json();
+    if (!r.ok) throw new Error(data?.detail || "重建失敗");
+    const jobId = data.job_id;
+    message.value = `背景重建中（job: ${jobId}）...`;
+    for (let i = 0; i < 120; i++) {
+      await new Promise((res) => setTimeout(res, 2000));
+      const st = await fetchJson(`/api/jobs/${jobId}`);
+      if (st.status === "completed") {
+        message.value = "估值快照重建完成";
+        await loadRank();
+        if (searchId.value) await loadStock();
+        break;
+      }
+      if (st.status === "failed") throw new Error(st.error || "重建失敗");
+    }
+  } catch (e) {
+    error.value = e.message || "重建失敗";
+  } finally {
+    rebuildLoading.value = false;
+  }
+}
+
+onMounted(async () => {
+  const qid = route.query.stock_id;
+  if (qid) searchId.value = String(qid);
+  await loadRank();
+  if (searchId.value) await loadStock();
+});
+</script>
+
+<style scoped>
+.search-row, .tabs { display: flex; gap: 0.5rem; flex-wrap: wrap; margin-bottom: 0.75rem; }
+.search-row input { flex: 1; min-width: 140px; padding: 0.5rem; border-radius: 6px; border: 1px solid #30363d; background: #0d1117; color: #e6edf3; }
+button.secondary { background: #21262d; }
+button.active { outline: 2px solid #58a6ff; }
+.tier-bar { position: relative; display: grid; grid-template-columns: repeat(6, 1fr); gap: 2px; margin: 1rem 0; min-height: 56px; }
+.tier-seg { padding: 0.5rem 0.25rem; text-align: center; border-radius: 4px; font-size: 0.75rem; }
+.tier-0 { background: #1a4d2e; }
+.tier-1 { background: #2d6a4f; }
+.tier-2 { background: #40916c; }
+.tier-3 { background: #b08968; }
+.tier-4 { background: #9d4edd; }
+.tier-5 { background: #c9184a; }
+.tier-seg.active { outline: 2px solid #fff; font-weight: 700; }
+.tier-label { display: block; }
+.tier-price { display: block; font-size: 0.65rem; opacity: 0.85; }
+.price-marker { position: absolute; top: -1.2rem; transform: translateX(-50%); font-size: 0.75rem; color: #ffd60a; white-space: nowrap; }
+.metrics { display: grid; grid-template-columns: repeat(3, 1fr); gap: 0.75rem; margin: 1rem 0; }
+.metrics div { background: #0d1117; padding: 0.5rem; border-radius: 6px; }
+.eps-methods { display: flex; gap: 0.5rem; flex-wrap: wrap; margin-bottom: 1rem; }
+.bars { display: flex; align-items: flex-end; gap: 0.5rem; height: 100px; }
+.bar { width: 28px; background: #58a6ff; border-radius: 4px 4px 0 0; }
+.bar-wrap { display: flex; flex-direction: column; align-items: center; }
+.bar-label { font-size: 0.65rem; color: #8b949e; }
+button.linkish { background: transparent; color: #58a6ff; padding: 0; }
+tr { cursor: pointer; }
+</style>

@@ -305,7 +305,17 @@ def reconcile_stock_kline_from_official(db: Session, stock_id: str, start: date,
 
 
 def _recompute_kline_indicators(db: Session, stock_ids: list[str]) -> int:
+    from backend.services.bulk_write import upsert_many
+
     updated = 0
+    update_sql = """
+    UPDATE kline_technical
+    SET kd_k = :kd_k, kd_d = :kd_d,
+        boll_upper = :boll_upper, boll_mid = :boll_mid, boll_lower = :boll_lower,
+        ma20 = :ma20, ma20_slope_pct = :ma20_slope_pct
+    WHERE stock_id = :sid AND date = :d
+    """
+    batch: list[dict] = []
     for sid in stock_ids:
         rows = db.execute(
             text(
@@ -336,16 +346,7 @@ def _recompute_kline_indicators(db: Session, stock_ids: list[str]) -> int:
         df["ma20"] = c.rolling(20).mean()
         df["ma20_slope_pct"] = (df["ma20"] - df["ma20"].shift(1)) / (df["ma20"].shift(1) + 1e-10) * 100
         for _, row in df.iterrows():
-            db.execute(
-                text(
-                    """
-                    UPDATE kline_technical
-                    SET kd_k = :kd_k, kd_d = :kd_d,
-                        boll_upper = :boll_upper, boll_mid = :boll_mid, boll_lower = :boll_lower,
-                        ma20 = :ma20, ma20_slope_pct = :ma20_slope_pct
-                    WHERE stock_id = :sid AND date = :d
-                    """
-                ),
+            batch.append(
                 {
                     "sid": sid,
                     "d": row["date"],
@@ -356,10 +357,13 @@ def _recompute_kline_indicators(db: Session, stock_ids: list[str]) -> int:
                     "boll_lower": None if pd.isna(row["boll_lower"]) else float(row["boll_lower"]),
                     "ma20": None if pd.isna(row["ma20"]) else float(row["ma20"]),
                     "ma20_slope_pct": None if pd.isna(row["ma20_slope_pct"]) else float(row["ma20_slope_pct"]),
-                },
+                }
             )
-            updated += 1
-        db.commit()
+        if len(batch) >= 8000:
+            updated += upsert_many(db, update_sql, batch, commit=True)
+            batch.clear()
+    if batch:
+        updated += upsert_many(db, update_sql, batch, commit=True)
     return updated
 
 

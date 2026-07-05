@@ -1,7 +1,8 @@
 # backend/main.py
 from datetime import date, datetime, timedelta
-from fastapi import FastAPI, Depends, Query, UploadFile, File, HTTPException
+from fastapi import FastAPI, Depends, Query, UploadFile, File, HTTPException, BackgroundTasks
 from fastapi.middleware.cors import CORSMiddleware
+from starlette.middleware.gzip import GZipMiddleware
 from fastapi.staticfiles import StaticFiles
 from fastapi.responses import FileResponse
 from pathlib import Path
@@ -77,6 +78,15 @@ from backend.services.financial_loader import (
     load_financial_two_years,
     ensure_financial_tables,
 )
+from backend.services.eps_loader import load_real_eps
+from backend.services.valuation_engine import (
+    build_monthly_pe,
+    rebuild_valuation_snapshot,
+    get_valuation,
+    list_valuations,
+)
+from backend.services.screen_cache import cached_screen, invalidate_as_of
+from backend.services.job_registry import create_job, get_job, run_in_background
 from backend.services.stock_theme import rebuild_stock_theme_cache
 from backend.services.stock_theme import list_stock_themes, upsert_stock_theme
 from backend.services.stock_theme import get_stock_theme
@@ -88,7 +98,8 @@ from backend.services.stock_external_class_loader import enrich_from_twstock_cod
 from backend.services.stock_theme_ai_labeler import ai_label_remaining_others
 from backend.models import AlertLog
 
-app = FastAPI(title="籌碼策略選股軟體", version="0.1.0")
+app = FastAPI(title="籌碼策略選股軟體", version="0.2.0")
+app.add_middleware(GZipMiddleware, minimum_size=500)
 app.add_middleware(
     CORSMiddleware,
     allow_origins=["*"],
@@ -173,6 +184,39 @@ def _collect_page_stock_ids(
     # 去重且保留順序
     uniq = list(dict.fromkeys(ids))
     return uniq[:limit]
+
+
+@app.on_event("startup")
+def startup_migrations_and_scheduler():
+    """啟動遷移與可選排程。"""
+    from backend.database import engine
+    from backend.services.db_migrations import run_migrations
+
+    run_migrations(engine)
+    try:
+        from apscheduler.schedulers.background import BackgroundScheduler
+        from backend.database import SessionLocal
+        from backend.services.public_data_loader import load_yahoo_kline, select_active_stock_ids
+        from backend.services.valuation_engine import rebuild_valuation_snapshot
+        from backend.services.screen_cache import invalidate_as_of
+
+        scheduler = BackgroundScheduler()
+
+        def _daily_post_close():
+            db = SessionLocal()
+            try:
+                ids = select_active_stock_ids(db, min_volume=500, limit=300)
+                if ids:
+                    load_yahoo_kline(db, ids, date.today() - timedelta(days=5), date.today())
+                invalidate_as_of(db)
+                rebuild_valuation_snapshot(db)
+            finally:
+                db.close()
+
+        scheduler.add_job(_daily_post_close, "cron", hour=15, minute=35, id="daily_post_close")
+        scheduler.start()
+    except Exception:
+        pass
 
 
 @app.on_event("startup")
@@ -290,16 +334,108 @@ def api_load_yahoo_kline(
 @app.post("/api/data/load-financials")
 def api_load_financials(
     years: int = Query(2, ge=1, le=5, description="回補近幾年（月營收與EPS）"),
-    batch_size: int = Query(120, ge=20, le=300, description="每批股票數"),
+    batch_size: int = Query(120, ge=20, le=300, description="保留參數（相容舊版）"),
     db: Session = Depends(get_db),
 ):
     """
     建立並載入財務資料表：
     - monthly_revenue（含 yoy_pct）
-    - quarterly_eps
+    - quarterly_eps（PE 反推近似值；真實 EPS 請用 /api/data/load-real-eps）
     """
     ensure_financial_tables(db)
     return load_financial_two_years(db, years=years, batch_size=batch_size)
+
+
+@app.post("/api/data/load-real-eps")
+def api_load_real_eps(
+    years: int = Query(5, ge=1, le=10),
+    source: str = Query("auto", description="auto | mops | finmind | openapi"),
+    background: bool = Query(False),
+    db: Session = Depends(get_db),
+):
+    """載入真實季 EPS（MOPS 優先，FinMind 備援）。"""
+    if background:
+        job_id = create_job("load_real_eps")
+
+        def _work():
+            return load_real_eps(db, years=years, source=source)
+
+        run_in_background(job_id, _work)
+        return {"job_id": job_id, "status": "pending"}
+    return load_real_eps(db, years=years, source=source)
+
+
+@app.post("/api/data/build-monthly-pe")
+def api_build_monthly_pe(
+    years: int = Query(5, ge=1, le=10),
+    background: bool = Query(False),
+    db: Session = Depends(get_db),
+):
+    if background:
+        job_id = create_job("build_monthly_pe")
+
+        def _work():
+            return build_monthly_pe(db, years=years)
+
+        run_in_background(job_id, _work)
+        return {"job_id": job_id, "status": "pending"}
+    return build_monthly_pe(db, years=years)
+
+
+@app.post("/api/valuation/rebuild")
+def api_valuation_rebuild(
+    as_of: date | None = Query(None),
+    background: bool = Query(True),
+    db: Session = Depends(get_db),
+):
+    if background:
+        job_id = create_job("valuation_rebuild")
+
+        def _work():
+            return rebuild_valuation_snapshot(db, as_of=as_of)
+
+        run_in_background(job_id, _work)
+        return {"job_id": job_id, "status": "pending"}
+    return rebuild_valuation_snapshot(db, as_of=as_of)
+
+
+@app.get("/api/valuation")
+def api_valuation_list(
+    tier: str | None = Query(None),
+    min_eps: float | None = Query(None),
+    grade: str | None = Query(None),
+    stock_ids: str | None = Query(None),
+    sort: str = Query("annual_eps_est"),
+    limit: int = Query(200, ge=1, le=500),
+    db: Session = Depends(get_db),
+):
+    items = list_valuations(
+        db,
+        tier=tier,
+        min_eps=min_eps,
+        grade=grade,
+        stock_ids=stock_ids,
+        sort=sort,
+        limit=limit,
+    )
+    return {"count": len(items), "items": items}
+
+
+@app.get("/api/valuation/{stock_id}")
+def api_valuation_stock(
+    stock_id: str,
+    as_of: date | None = Query(None),
+    db: Session = Depends(get_db),
+):
+    return get_valuation(db, stock_id, as_of=as_of)
+
+
+@app.get("/api/jobs/{job_id}")
+def api_job_status(job_id: str):
+    job = get_job(job_id)
+    if not job:
+        raise HTTPException(status_code=404, detail="job not found")
+    return job
 
 
 @app.post("/api/data/rebuild-stock-themes")
@@ -666,7 +802,16 @@ def api_screen_rising(
 ):
     if as_of is None:
         as_of = _latest_common_kline_institutional_date(db)
-    items = screening_rising_storm(db, as_of, min_volume=min_volume, use_branch_for_main=use_branch)
+    params = {"min_volume": min_volume, "use_branch": use_branch}
+    items = cached_screen(
+        db,
+        "rising",
+        as_of,
+        params,
+        lambda: screening_rising_storm(
+            db, as_of, min_volume=min_volume, use_branch_for_main=use_branch
+        ),
+    )
     return {"as_of": str(as_of), "count": len(items), "items": items}
 
 
@@ -681,12 +826,25 @@ def api_screen_high_risk(
 ):
     if as_of is None:
         as_of = _latest_common_kline_institutional_date(db)
-    items = screening_high_risk(
-        db, as_of,
-        lookback_short=lookback,
-        rise_threshold_pct=rise_threshold,
-        min_volume=min_volume,
-        use_branch_for_main=use_branch,
+    params = {
+        "lookback": lookback,
+        "rise_threshold": rise_threshold,
+        "min_volume": min_volume,
+        "use_branch": use_branch,
+    }
+    items = cached_screen(
+        db,
+        "high_risk",
+        as_of,
+        params,
+        lambda: screening_high_risk(
+            db,
+            as_of,
+            lookback_short=lookback,
+            rise_threshold_pct=rise_threshold,
+            min_volume=min_volume,
+            use_branch_for_main=use_branch,
+        ),
     )
     return {"as_of": str(as_of), "count": len(items), "items": items}
 
@@ -778,11 +936,24 @@ def api_screen_seven_factors(
 ):
     if as_of is None:
         as_of = _latest_common_kline_institutional_date(db)
-    items = screening_seven_factors(
-        db, as_of,
-        min_volume=min_volume,
-        consecutive_days=consecutive_days,
-        use_branch=use_branch,
+    params = {
+        "min_volume": min_volume,
+        "consecutive_days": consecutive_days,
+        "use_branch": use_branch,
+        "min_bull": min_bull,
+    }
+    items = cached_screen(
+        db,
+        "seven_factors",
+        as_of,
+        params,
+        lambda: screening_seven_factors(
+            db,
+            as_of,
+            min_volume=min_volume,
+            consecutive_days=consecutive_days,
+            use_branch=use_branch,
+        ),
     )
     if min_bull > 0:
         items = [x for x in items if x.get("count_bull", 0) >= min_bull]
@@ -798,9 +969,21 @@ def api_signal(
 ):
     if as_of is None:
         as_of = _latest_common_kline_institutional_date(db)
-    seven_items = screening_seven_factors(db, as_of, min_volume=0)
+    seven_items = cached_screen(
+        db,
+        "seven_factors",
+        as_of,
+        {"min_volume": 0, "consecutive_days": 3, "use_branch": False, "min_bull": 0},
+        lambda: screening_seven_factors(db, as_of, min_volume=0),
+    )
     seven_result = next((x for x in seven_items if x["stock_id"] == stock_id), None)
-    high_items = screening_high_risk(db, as_of, min_volume=0)
+    high_items = cached_screen(
+        db,
+        "high_risk",
+        as_of,
+        {"lookback": 5, "rise_threshold": 20.0, "min_volume": 0, "use_branch": False},
+        lambda: screening_high_risk(db, as_of, min_volume=0),
+    )
     high_risk_result = next((x for x in high_items if x["stock_id"] == stock_id), None)
     sig = generate_signal(
         db, stock_id, as_of,
@@ -829,12 +1012,18 @@ def api_stock_kline(
         theme = get_stock_theme(db, stock_id)
     except ValueError:
         theme = None
+    val_row = db.execute(
+        text("SELECT tier FROM valuation_snapshot WHERE stock_id=:sid"),
+        {"sid": stock_id},
+    ).fetchone()
+    valuation_tier = str(val_row[0]) if val_row and val_row[0] else None
     return {
         "stock_id": stock_id,
         "name": name,
         "tf": tf.upper(),
         "count": len(bars),
         "theme": theme,
+        "valuation_tier": valuation_tier,
         "bars": bars,
     }
 
@@ -1146,9 +1335,20 @@ def api_dashboard(
     """全方位監控：彙總飆風、高危險、七因子多頭前幾名、隔日賣壓、波段主力。"""
     if as_of is None:
         as_of = _latest_common_kline_institutional_date(db)
-    rising = screening_rising_storm(db, as_of, min_volume=1000)[:20]
-    high_risk = screening_high_risk(db, as_of, min_volume=1000)[:20]
-    seven = screening_seven_factors(db, as_of, min_volume=1000)
+    rising = cached_screen(
+        db, "rising", as_of, {"min_volume": 1000, "use_branch": False},
+        lambda: screening_rising_storm(db, as_of, min_volume=1000),
+    )[:20]
+    high_risk = cached_screen(
+        db, "high_risk", as_of,
+        {"lookback": 5, "rise_threshold": 20.0, "min_volume": 1000, "use_branch": False},
+        lambda: screening_high_risk(db, as_of, min_volume=1000),
+    )[:20]
+    seven = cached_screen(
+        db, "seven_factors", as_of,
+        {"min_volume": 1000, "consecutive_days": 3, "use_branch": False, "min_bull": 0},
+        lambda: screening_seven_factors(db, as_of, min_volume=1000),
+    )
     seven_top = sorted(seven, key=lambda x: x.get("count_bull", 0), reverse=True)[:15]
     pressure = next_day_pressure_stocks(db, as_of, min_net_buy=300)[:15]
     swing = swing_main_stocks(db, as_of, lookback=20, min_net=1500)[:15]

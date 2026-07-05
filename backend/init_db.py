@@ -17,9 +17,18 @@ from backend.models import (
     BranchPointNature,
     AlertLog,
 )
+from backend.services.db_migrations import run_migrations
+from backend.services.financial_loader import ensure_financial_tables
+from backend.database import SessionLocal
 
 def init_db():
     Base.metadata.create_all(bind=engine)
+    run_migrations(engine)
+    db = SessionLocal()
+    try:
+        ensure_financial_tables(db)
+    finally:
+        db.close()
     print("Tables created.")
 
 if __name__ == "__main__":

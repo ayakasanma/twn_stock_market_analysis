@@ -7,6 +7,14 @@ from sqlalchemy.orm import Session
 
 from backend.models import StockBasic, InstitutionalDaily, CustodianShareholders, KLineTechnical, DailyChip
 from backend.services.stock_theme import infer_precise_group, compose_hot_tags
+from backend.services.screening_bulk import (
+    bulk_kline_on_date,
+    bulk_institutional_nets,
+    bulk_custodian_change,
+    bulk_price_change_pct,
+    bulk_foreign_trust_series,
+    bulk_kd_cross,
+)
 
 
 # --- 法人名稱對照（FinMind）---
@@ -184,45 +192,54 @@ def screening_rising_storm(
     飆風向上股：主力短多 + 成交量 > min_volume + 籌碼集中（集保戶數減少為佳）。
     主力：有分點資料時用分點前十大淨買超；否則用外資+投信淨買超代替。
     """
-    # 取有 K 線的股票
-    stocks = db.execute(
-        text("""
-            SELECT DISTINCT stock_id FROM kline_technical WHERE date = :d
-        """),
-        {"d": as_of},
-    ).fetchall()
+    kdf = bulk_kline_on_date(db, as_of)
+    if kdf.empty:
+        return []
     stock_meta = _load_stock_meta(db)
+    theme_cache = _load_theme_cache_map(db)
+    if use_branch_for_main:
+        inst_nets: dict[str, dict[int, float | None]] = {}
+        for (stock_id,) in kdf[["stock_id"]].drop_duplicates().itertuples(index=False):
+            sid = str(stock_id)
+            inst_nets[sid] = {
+                1: _main_force_net_from_chips(db, sid, as_of, 1),
+                5: _main_force_net_from_chips(db, sid, as_of, 5),
+                10: _main_force_net_from_chips(db, sid, as_of, 10),
+            }
+    else:
+        inst_nets = bulk_institutional_nets(db, as_of, (1, 5, 10))
+    cust_map = bulk_custodian_change(db, as_of)
     result = []
-    for (stock_id,) in stocks:
-        stock_id = str(stock_id)
-        vol = _get_volume(db, stock_id, as_of)
-        if vol is None or vol < min_volume:
+    for _, row in kdf.iterrows():
+        stock_id = str(row["stock_id"])
+        vol = row["volume"]
+        if vol is None or pd.isna(vol) or int(vol) < min_volume:
             continue
-        if use_branch_for_main:
-            main_1 = _main_force_net_from_chips(db, stock_id, as_of, 1)
-            main_5 = _main_force_net_from_chips(db, stock_id, as_of, 5)
-            main_10 = _main_force_net_from_chips(db, stock_id, as_of, 10)
-        else:
-            main_1 = _get_institutional_net(db, stock_id, as_of, 1)
-            main_5 = _get_institutional_net(db, stock_id, as_of, 5)
-            main_10 = _get_institutional_net(db, stock_id, as_of, 10)
+        vol = int(vol)
+        nets = inst_nets.get(stock_id, {})
+        main_1 = nets.get(1)
+        main_5 = nets.get(5)
+        main_10 = nets.get(10)
         if main_1 is None or main_5 is None or main_10 is None:
             continue
         if main_1 <= 0 or main_5 <= 0 or main_10 <= 0:
             continue
-        cust_delta = _get_custodian_change(db, stock_id, as_of)
-        cust_people = _get_custodian_people(db, stock_id, as_of)
+        cust = cust_map.get(stock_id, {})
+        cust_delta = cust.get("delta")
+        cust_people = cust.get("people")
         name = stock_meta.get(stock_id, {}).get("name", "")
         industry = stock_meta.get(stock_id, {}).get("industry", "未知")
-        precise_group = infer_precise_group(stock_id, industry, name)
-        hot_tags = compose_hot_tags(
+        tc = theme_cache.get(stock_id, {})
+        precise_group = str(tc.get("precise_group") or "").strip() or infer_precise_group(
+            stock_id, industry, name
+        )
+        hot_tags = tc.get("hot_tags") or compose_hot_tags(
             stock_id=stock_id,
             stock_name=name,
             industry=industry,
             precise_group=precise_group,
             trust_recent3_net=main_1,
         )
-        # 排序分數：主力越強、短天期越強於長天期、量能越足、集保戶數下降越多 -> 越前面
         main_strength = _safe_pos(main_1) * 1.0 + _safe_pos(main_5) * 0.7 + _safe_pos(main_10) * 0.5
         momentum_bonus = max(0.0, _safe_pos(main_1) - (_safe_pos(main_5) / 5.0)) * 0.8
         volume_score = max(0.0, float(vol - min_volume)) * 0.03
@@ -272,53 +289,60 @@ def screening_high_risk(
     高危險出貨股：四特徵中至少三項。
     1. 短線漲幅過大  2. 主力持續賣超  3. 散戶持續買超（暫用融資或略過）  4. 集保戶數大增
     """
-    stocks = db.execute(
-        text("SELECT DISTINCT stock_id FROM kline_technical WHERE date = :d"),
-        {"d": as_of},
-    ).fetchall()
+    kdf = bulk_kline_on_date(db, as_of)
+    if kdf.empty:
+        return []
     stock_meta = _load_stock_meta(db)
+    theme_cache = _load_theme_cache_map(db)
+    if use_branch_for_main:
+        inst_nets: dict[str, dict[int, float | None]] = {}
+        for sid in kdf["stock_id"].unique():
+            sid = str(sid)
+            inst_nets[sid] = {
+                1: _main_force_net_from_chips(db, sid, as_of, 1),
+                5: _main_force_net_from_chips(db, sid, as_of, 5),
+                10: _main_force_net_from_chips(db, sid, as_of, 10),
+            }
+    else:
+        inst_nets = bulk_institutional_nets(db, as_of, (1, 5, 10))
+    cust_map = bulk_custodian_change(db, as_of)
+    rise_map = bulk_price_change_pct(db, as_of, lookback_short)
     result = []
-    for (stock_id,) in stocks:
-        stock_id = str(stock_id)
-        vol = _get_volume(db, stock_id, as_of)
-        if vol is None or vol < min_volume:
+    for _, row in kdf.iterrows():
+        stock_id = str(row["stock_id"])
+        vol = row["volume"]
+        if vol is None or pd.isna(vol) or int(vol) < min_volume:
             continue
-        if use_branch_for_main:
-            main_1 = _main_force_net_from_chips(db, stock_id, as_of, 1)
-            main_5 = _main_force_net_from_chips(db, stock_id, as_of, 5)
-            main_10 = _main_force_net_from_chips(db, stock_id, as_of, 10)
-        else:
-            main_1 = _get_institutional_net(db, stock_id, as_of, 1)
-            main_5 = _get_institutional_net(db, stock_id, as_of, 5)
-            main_10 = _get_institutional_net(db, stock_id, as_of, 10)
-        # 1. 短線漲多
-        rise = _get_price_change_pct(db, stock_id, as_of, lookback_short)
+        vol = int(vol)
+        nets = inst_nets.get(stock_id, {})
+        main_1 = nets.get(1)
+        main_5 = nets.get(5)
+        main_10 = nets.get(10)
+        rise = rise_map.get(stock_id)
         cond_rise = rise is not None and rise >= rise_threshold_pct
-        # 2. 主力持續賣超
         cond_main_sell = (
             main_1 is not None and main_5 is not None and main_10 is not None
             and main_1 < 0 and main_5 < 0 and main_10 < 0
         )
-        # 3. 散戶持續買超：暫不實作（需融資或分點散戶） -> 以 None 表示「不可得」
         cond_retail_buy = None
-        # 4. 集保戶數大增
-        cust_delta = _get_custodian_change(db, stock_id, as_of)
+        cust = cust_map.get(stock_id, {})
+        cust_delta = cust.get("delta")
         cond_cust_up = None if cust_delta is None else (cust_delta > 0)
-        # 僅以「有資料」的因子計分，避免資料缺口導致永遠無結果
         checks = [cond_rise, cond_main_sell, cond_retail_buy, cond_cust_up]
         available = [x for x in checks if x is not None]
         score = sum(1 for x in available if x)
-        # 原規則為 4 項至少 3 項；當部分因子不可得時，採 2/3 比例門檻
         need = 3 if len(available) >= 4 else max(1, int((len(available) * 2 + 2) // 3))
         if score >= need:
-            cust_people = _get_custodian_people(db, stock_id, as_of)
+            cust_people = cust.get("people")
             name = stock_meta.get(stock_id, {}).get("name", "")
             industry = stock_meta.get(stock_id, {}).get("industry", "未知")
-            precise_group = infer_precise_group(stock_id, industry, name)
+            tc = theme_cache.get(stock_id, {})
+            precise_group = str(tc.get("precise_group") or "").strip() or infer_precise_group(
+                stock_id, industry, name
+            )
             rise_excess = max(0.0, float((rise or 0) - rise_threshold_pct))
             main_sell_strength = _safe_neg_abs(main_1) * 1.0 + _safe_neg_abs(main_5) * 0.7 + _safe_neg_abs(main_10) * 0.5
             cust_up_strength = max(0.0, float(cust_delta or 0))
-            # 命中條件數優先，其次看超標幅度（漲多幅度/主力賣超強度/戶數增加）
             ranking_score = round(
                 score * 1000.0
                 + rise_excess * 6.0
@@ -330,7 +354,7 @@ def screening_high_risk(
                 f"命中={score}/{need}、漲幅超標={rise_excess:.1f}% 、"
                 f"主力賣超強度={main_sell_strength:.1f}、戶數增加={cust_up_strength:.1f}"
             )
-            hot_tags = compose_hot_tags(
+            hot_tags = tc.get("hot_tags") or compose_hot_tags(
                 stock_id=stock_id,
                 stock_name=name,
                 industry=industry,
@@ -473,19 +497,23 @@ def screening_seven_factors(
     七因子篩選：每檔股票回傳 7 個因子的多空符合與計數。
     多頭條件：f1 最大主力買>20%, f2 前十大買氣強, f3 外資連買, f4 投信連買, f5 外資轉買, f6 投信轉買, f7 KD 黃金交叉。
     """
-    stocks = db.execute(
-        text("SELECT DISTINCT stock_id FROM kline_technical WHERE date = :d"),
-        {"d": as_of},
-    ).fetchall()
+    kdf = bulk_kline_on_date(db, as_of)
+    if kdf.empty:
+        return []
+    stock_meta = _load_stock_meta(db)
+    fdf, tdf = bulk_foreign_trust_series(db, as_of, 15)
+    kd_map = bulk_kd_cross(db, as_of)
     result = []
-    for (stock_id,) in stocks:
-        stock_id = str(stock_id)
-        vol = _get_volume(db, stock_id, as_of)
-        if vol is None or vol < min_volume:
+    for _, row in kdf.iterrows():
+        stock_id = str(row["stock_id"])
+        vol = row["volume"]
+        if vol is None or pd.isna(vol) or int(vol) < min_volume:
             continue
-        # 法人序列
-        f_series, t_series = _foreign_trust_series(db, stock_id, as_of, 15)
-        # 因子 3 4：連續買超
+        vol = int(vol)
+        f_sub = fdf[fdf["stock_id"] == stock_id].sort_values("date")["net"] if not fdf.empty else pd.Series(dtype=float)
+        t_sub = tdf[tdf["stock_id"] == stock_id].sort_values("date")["net"] if not tdf.empty else pd.Series(dtype=float)
+        f_series = f_sub if len(f_sub) else None
+        t_series = t_sub if len(t_sub) else None
         f_consec_buy = 0
         f_consec_sell = 0
         if f_series is not None and len(f_series) >= consecutive_days:
@@ -502,7 +530,6 @@ def screening_seven_factors(
                 t_consec_buy = consecutive_days
             elif (tail < 0).all():
                 t_consec_sell = consecutive_days
-        # 因子 5 6：轉向（連賣後轉買 / 連買後轉賣）
         f_turn_buy = False
         f_turn_sell = False
         if f_series is not None and len(f_series) >= consecutive_days + 1:
@@ -521,8 +548,7 @@ def screening_seven_factors(
                 t_turn_buy = True
             if (prev_tail > 0).all() and last < 0:
                 t_turn_sell = True
-        # 因子 7
-        kd = _kd_cross(db, stock_id, as_of)
+        kd = kd_map.get(stock_id)
         f1_bull, f1_bear = False, False
         f2_bull, f2_bear = False, False
         if use_branch:
@@ -554,10 +580,9 @@ def screening_seven_factors(
         factors_bear = [f1_bear, f2_bear, f3_bear, f4_bear, f5_bear, f6_bear, f7_bear]
         count_bull = sum(factors_bull)
         count_bear = sum(factors_bear)
-        name_row = db.execute(text("SELECT name FROM stock_basic WHERE stock_id = :sid"), {"sid": stock_id}).fetchone()
         result.append({
             "stock_id": stock_id,
-            "name": name_row[0] if name_row else "",
+            "name": stock_meta.get(stock_id, {}).get("name", ""),
             "volume": vol,
             "factors_bull": factors_bull,
             "factors_bear": factors_bear,

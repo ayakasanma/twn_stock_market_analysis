@@ -84,6 +84,7 @@
           <tr>
             <th>股票代號</th>
             <th>股票名稱</th>
+            <th>估值帶</th>
             <th>加入時間</th>
             <th>操作</th>
           </tr>
@@ -92,6 +93,7 @@
           <tr v-for="item in watchlist" :key="item.stock_id">
             <td>{{ item.stock_id }}</td>
             <td>{{ item.name || "-" }}</td>
+            <td :class="tierClass(item.valuation_tier)">{{ item.valuation_tier || "-" }}</td>
             <td>{{ formatTime(item.added_at) }}</td>
             <td class="ops">
               <router-link :to="`/chart?stock_id=${item.stock_id}`">K 線</router-link>
@@ -108,7 +110,7 @@
 
 <script setup>
 import { ref, onMounted } from "vue";
-import { fetchJson } from "../stores/apiCache";
+import { cachedFetch, fetchJson } from "../stores/apiCache";
 
 const WATCHLIST_KEY = "chip_strategy_watchlist_v1";
 const WATCHLIST_LEGACY_BACKUP_KEY = "chip_strategy_watchlist_v1_migrated_backup";
@@ -143,8 +145,34 @@ function readLegacyWatchlist() {
 }
 
 async function loadWatchlistFromApi() {
-  const data = await fetchJson("/api/watchlist");
-  watchlist.value = data.items || [];
+  const data = await cachedFetch("/api/watchlist");
+  const items = data.items || [];
+  if (!items.length) {
+    watchlist.value = [];
+    return;
+  }
+  const ids = items.map((x) => x.stock_id).join(",");
+  try {
+    const val = await cachedFetch(
+      `/api/valuation?stock_ids=${encodeURIComponent(ids)}&limit=50`
+    );
+    const tierMap = Object.fromEntries(
+      (val.items || []).map((v) => [v.stock_id, v.tier])
+    );
+    watchlist.value = items.map((x) => ({
+      ...x,
+      valuation_tier: tierMap[x.stock_id] || null,
+    }));
+  } catch {
+    watchlist.value = items;
+  }
+}
+
+function tierClass(tier) {
+  if (!tier) return "muted";
+  if (tier === "特價" || tier === "便宜") return "positive";
+  if (tier === "昂貴" || tier === "瘋狂") return "negative";
+  return "";
 }
 
 async function migrateLegacyWatchlistIfNeeded() {
