@@ -332,7 +332,8 @@ async function load(force = false) {
       force: force ? "true" : "false",
       min_volume: String(minVolume.value || 0),
     });
-    const json = await cachedFetch(`/api/screen/pattern-rankings?${q.toString()}`);
+    const url = `/api/screen/pattern-rankings?${q.toString()}`;
+    const json = await cachedFetch(url, () => fetchJson(url), { force });
     meta.value = {
       as_of: json.as_of,
       today: json.today,

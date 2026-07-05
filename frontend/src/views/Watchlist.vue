@@ -145,7 +145,7 @@ function readLegacyWatchlist() {
 }
 
 async function loadWatchlistFromApi() {
-  const data = await cachedFetch("/api/watchlist");
+  const data = await cachedFetch("/api/watchlist", () => fetchJson("/api/watchlist"));
   const items = data.items || [];
   if (!items.length) {
     watchlist.value = [];
@@ -153,9 +153,8 @@ async function loadWatchlistFromApi() {
   }
   const ids = items.map((x) => x.stock_id).join(",");
   try {
-    const val = await cachedFetch(
-      `/api/valuation?stock_ids=${encodeURIComponent(ids)}&limit=50`
-    );
+    const valUrl = `/api/valuation?stock_ids=${encodeURIComponent(ids)}&limit=50`;
+    const val = await cachedFetch(valUrl, () => fetchJson(valUrl));
     const tierMap = Object.fromEntries(
       (val.items || []).map((v) => [v.stock_id, v.tier])
     );

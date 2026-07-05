@@ -5,8 +5,14 @@
 const cache = new Map(); // key -> { data, ts, promise }
 const DEFAULT_TTL = 10 * 60 * 1000; // 10 分鐘
 
-export async function cachedFetch(key, fetcher, options = {}) {
-  const { force = false, ttlMs = DEFAULT_TTL } = options;
+export async function cachedFetch(key, fetcherOrOptions, options = {}) {
+  let fetcher = fetcherOrOptions;
+  let opts = options;
+  if (typeof fetcherOrOptions !== "function") {
+    opts = fetcherOrOptions || {};
+    fetcher = () => fetchJson(key);
+  }
+  const { force = false, ttlMs = DEFAULT_TTL } = opts;
   const now = Date.now();
   const entry = cache.get(key);
 

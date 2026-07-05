@@ -203,7 +203,9 @@ async function loadStock() {
   loading.value = true;
   error.value = "";
   try {
-    detail.value = await cachedFetch(`/api/valuation/${encodeURIComponent(sid)}`);
+    detail.value = await cachedFetch(`/api/valuation/${encodeURIComponent(sid)}`, () =>
+      fetchJson(`/api/valuation/${encodeURIComponent(sid)}`)
+    );
     router.replace({ query: { stock_id: sid } });
   } catch (e) {
     error.value = e.message || "載入失敗";
@@ -216,7 +218,8 @@ async function loadRank() {
   const q = new URLSearchParams({ sort: "annual_eps_est", limit: "200" });
   if (activeGrade.value !== "ALL") q.set("grade", activeGrade.value);
   if (activeGrade.value === "ALL") q.set("min_eps", "10");
-  rankItems.value = (await cachedFetch(`/api/valuation?${q}`)).items || [];
+  const url = `/api/valuation?${q}`;
+  rankItems.value = (await cachedFetch(url, () => fetchJson(url))).items || [];
 }
 
 function setGrade(g) {
