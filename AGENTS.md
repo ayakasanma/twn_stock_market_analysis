@@ -1,0 +1,33 @@
+# AGENTS.md
+
+## Cursor Cloud specific instructions
+
+This repo is a Taiwan stock "chip strategy" screener: a **FastAPI backend** (`backend/`, Python) plus a **Vue 3 + Vite frontend** (`frontend/`). Data lives in an embedded SQLite file (`chip_strategy.db`). Standard setup/run commands are in `README.md`; only the non-obvious caveats are captured here.
+
+### Services
+
+| Service | Dev command (from repo root) | Port | Notes |
+| --- | --- | --- | --- |
+| Backend API | `./venv/bin/uvicorn backend.main:app --host 0.0.0.0 --port 8000 --loop asyncio` | 8000 | Swagger UI at `/docs`. Serves the built SPA if `frontend/dist` exists. |
+| Frontend (Vite dev) | `npm run dev` in `frontend/` | 5173 | Proxies `/api` → `http://localhost:8000` (see `frontend/vite.config.js`). |
+
+The Python virtualenv lives at `./venv` (created by the startup update script). Activate with `source venv/bin/activate` or call binaries directly as `./venv/bin/...`.
+
+### Critical caveat: run uvicorn with `--loop asyncio`
+
+`uvicorn[standard]` defaults to **uvloop**, but `FinMind` calls `nest_asyncio.apply()`, which cannot patch a uvloop event loop. If you start the backend without `--loop asyncio`, every FinMind-backed endpoint (`/api/data/load-stock-list`, `/api/data/load-institutional`, `/api/data/load-kline`, etc.) returns HTTP 500 with `Can't patch loop of type <class 'uvloop.Loop'>`. Always start the backend with `--loop asyncio`.
+
+### Loading data (the DB starts empty)
+
+Screeners return empty results until data is loaded. Order that works without any API token:
+1. `curl -X POST http://localhost:8000/api/data/load-stock-list` (FinMind free tier; needs `--loop asyncio`).
+2. `curl -X POST "http://localhost:8000/api/data/load-public-twse?start=YYYY-MM-DD&end=YYYY-MM-DD"` — pulls whole-market K-line + institutional data from TWSE public API (no token, one request per date; load ~3–4 months so moving averages compute).
+3. Verify: `GET /api/dashboard`, `GET /api/screen/rising`, `GET /api/screen/high-risk`.
+
+External data source notes: TWSE public API and FinMind free tier are reachable. The Yahoo K-line endpoint (`/api/data/load-yahoo-kline`) is frequently rate-limited (HTTP 429); prefer `load-public-twse`. All API keys in `.env` (FinMind sponsor token, Gemini, OpenAI) are optional enhancements only.
+
+### Gotchas
+
+- `scripts/seed_sample_data.py` has a broken import (`from backend.models import Base` — `Base` lives in `backend.database`) and fails immediately. Load data via the API endpoints above instead.
+- There is **no lint or automated-test tooling** in this repo (no pytest/eslint/pyproject config). "Build" for the frontend is `npm run build` in `frontend/`.
+- The PowerShell scripts under `scripts/` are Windows-only operational automation and are not used in this Linux dev environment.
