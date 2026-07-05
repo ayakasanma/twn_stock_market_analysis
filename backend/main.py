@@ -79,6 +79,12 @@ from backend.services.financial_loader import (
     ensure_financial_tables,
 )
 from backend.services.eps_loader import load_real_eps
+from backend.services.sinotrade_market_loader import (
+    load_stock_list_free,
+    load_sinotrade_kline,
+    load_real_eps_sinotrade,
+    bootstrap_free_data,
+)
 from backend.services.valuation_engine import (
     build_monthly_pe,
     rebuild_valuation_snapshot,
@@ -346,6 +352,83 @@ def api_load_financials(
     return load_financial_two_years(db, years=years, batch_size=batch_size)
 
 
+@app.post("/api/data/bootstrap-free")
+def api_bootstrap_free(
+    limit: int = Query(0, ge=0, description="只處理前 N 檔（0=全市場）"),
+    bars: int = Query(1280, ge=240, le=1280, description="每檔抓幾根日K（1280≈5年）"),
+    max_workers: int = Query(6, ge=1, le=10),
+    db: Session = Depends(get_db),
+):
+    """
+    全免費資料一鍵初始化（不需任何付費 token）：
+    1. TWSE/TPEx OpenAPI 股票清單
+    2. 永豐證券(DJ) 日 K 約 5 年 + 技術指標
+    3. 永豐證券(DJ) 季 EPS 20 季
+    4. 月均 PE + 六階估值快照
+    以背景 job 執行，回傳 job_id 供輪詢 /api/jobs/{id}。
+    """
+    job_id = create_job("bootstrap_free")
+
+    def _work():
+        from backend.database import SessionLocal
+        from backend.services.job_registry import update_job
+        session = SessionLocal()
+        try:
+            return bootstrap_free_data(
+                session,
+                limit=limit,
+                bars=bars,
+                max_workers=max_workers,
+                progress_cb=lambda stage, pct: update_job(job_id, message=stage, progress=pct),
+            )
+        finally:
+            session.close()
+
+    run_in_background(job_id, _work)
+    return {"job_id": job_id, "status": "pending"}
+
+
+@app.post("/api/data/load-stock-list-free")
+def api_load_stock_list_free(db: Session = Depends(get_db)):
+    """TWSE/TPEx OpenAPI 股票清單（免 FinMind）。"""
+    return load_stock_list_free(db)
+
+
+@app.post("/api/data/load-sinotrade-kline")
+def api_load_sinotrade_kline(
+    stock_ids: str | None = Query(None, description="逗號分隔；空=全部 stock_basic"),
+    bars: int = Query(1280, ge=60, le=1280),
+    max_workers: int = Query(6, ge=1, le=10),
+    db: Session = Depends(get_db),
+):
+    """永豐(DJ) 日 K 載入，一次最多約 5 年。"""
+    if stock_ids:
+        ids = [s.strip() for s in stock_ids.split(",") if s.strip()]
+    else:
+        rows = db.execute(
+            text("SELECT stock_id FROM stock_basic WHERE stock_id GLOB '[0-9][0-9][0-9][0-9]'")
+        ).fetchall()
+        ids = [str(r[0]) for r in rows]
+    return load_sinotrade_kline(db, ids, bars=bars, max_workers=max_workers)
+
+
+@app.post("/api/data/load-eps-sinotrade")
+def api_load_eps_sinotrade(
+    stock_ids: str | None = Query(None, description="逗號分隔；空=全部 stock_basic"),
+    max_workers: int = Query(6, ge=1, le=10),
+    db: Session = Depends(get_db),
+):
+    """永豐(DJ) 季損益頁抓真實單季 EPS（20 季）。"""
+    if stock_ids:
+        ids = [s.strip() for s in stock_ids.split(",") if s.strip()]
+    else:
+        rows = db.execute(
+            text("SELECT stock_id FROM stock_basic WHERE stock_id GLOB '[0-9][0-9][0-9][0-9]'")
+        ).fetchall()
+        ids = [str(r[0]) for r in rows]
+    return load_real_eps_sinotrade(db, ids, max_workers=max_workers)
+
+
 @app.post("/api/data/load-real-eps")
 def api_load_real_eps(
     years: int = Query(5, ge=1, le=10),
@@ -358,7 +441,12 @@ def api_load_real_eps(
         job_id = create_job("load_real_eps")
 
         def _work():
-            return load_real_eps(db, years=years, source=source)
+            from backend.database import SessionLocal
+            session = SessionLocal()
+            try:
+                return load_real_eps(session, years=years, source=source)
+            finally:
+                session.close()
 
         run_in_background(job_id, _work)
         return {"job_id": job_id, "status": "pending"}
@@ -375,7 +463,12 @@ def api_build_monthly_pe(
         job_id = create_job("build_monthly_pe")
 
         def _work():
-            return build_monthly_pe(db, years=years)
+            from backend.database import SessionLocal
+            session = SessionLocal()
+            try:
+                return build_monthly_pe(session, years=years)
+            finally:
+                session.close()
 
         run_in_background(job_id, _work)
         return {"job_id": job_id, "status": "pending"}
@@ -392,7 +485,12 @@ def api_valuation_rebuild(
         job_id = create_job("valuation_rebuild")
 
         def _work():
-            return rebuild_valuation_snapshot(db, as_of=as_of)
+            from backend.database import SessionLocal
+            session = SessionLocal()
+            try:
+                return rebuild_valuation_snapshot(session, as_of=as_of)
+            finally:
+                session.close()
 
         run_in_background(job_id, _work)
         return {"job_id": job_id, "status": "pending"}

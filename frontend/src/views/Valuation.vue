@@ -17,7 +17,13 @@
         <button type="button" class="secondary" :disabled="rebuildLoading" @click="rebuildAll">
           {{ rebuildLoading ? "重建中..." : "重建全市場估值" }}
         </button>
+        <button type="button" class="secondary" :disabled="bootstrapLoading" @click="bootstrapFree">
+          {{ bootstrapLoading ? bootstrapStage : "一鍵載入免費資料（K線+EPS）" }}
+        </button>
       </form>
+      <div v-if="bootstrapLoading" class="progress-outer">
+        <div class="progress-inner" :style="{ width: bootstrapPct + '%' }"></div>
+      </div>
       <p v-if="error" class="error">{{ error }}</p>
       <p v-if="message" class="positive">{{ message }}</p>
     </div>
@@ -140,6 +146,9 @@ const detail = ref(null);
 const rankItems = ref([]);
 const loading = ref(false);
 const rebuildLoading = ref(false);
+const bootstrapLoading = ref(false);
+const bootstrapStage = ref("");
+const bootstrapPct = ref(0);
 const error = ref("");
 const message = ref("");
 const activeGrade = ref("ALL");
@@ -232,6 +241,38 @@ function selectRow(sid) {
   loadStock();
 }
 
+async function bootstrapFree() {
+  bootstrapLoading.value = true;
+  bootstrapStage.value = "啟動中...";
+  bootstrapPct.value = 0;
+  message.value = "";
+  error.value = "";
+  try {
+    const r = await fetch(`/api/data/bootstrap-free`, { method: "POST" });
+    const data = await r.json();
+    if (!r.ok) throw new Error(data?.detail || "初始化失敗");
+    const jobId = data.job_id;
+    // 全市場載入約需數分鐘，輪詢最多 30 分鐘
+    for (let i = 0; i < 900; i++) {
+      await new Promise((res) => setTimeout(res, 2000));
+      const st = await fetchJson(`/api/jobs/${jobId}`);
+      bootstrapStage.value = st.message || "執行中...";
+      bootstrapPct.value = st.progress || 0;
+      if (st.status === "completed") {
+        message.value = "免費資料初始化完成，估值表已可使用";
+        await loadRank();
+        if (searchId.value) await loadStock();
+        break;
+      }
+      if (st.status === "failed") throw new Error(st.error || "初始化失敗");
+    }
+  } catch (e) {
+    error.value = e.message || "初始化失敗";
+  } finally {
+    bootstrapLoading.value = false;
+  }
+}
+
 async function rebuildAll() {
   rebuildLoading.value = true;
   message.value = "";
@@ -294,4 +335,6 @@ button.active { outline: 2px solid #58a6ff; }
 .bar-label { font-size: 0.65rem; color: #8b949e; }
 button.linkish { background: transparent; color: #58a6ff; padding: 0; }
 tr { cursor: pointer; }
+.progress-outer { height: 8px; background: #21262d; border-radius: 4px; overflow: hidden; margin-top: 0.5rem; }
+.progress-inner { height: 100%; background: #238636; transition: width 0.5s; }
 </style>
