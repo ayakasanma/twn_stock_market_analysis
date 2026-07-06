@@ -4,12 +4,12 @@
 # 資料來源（全免費、穩定）：
 #   1. ETF 清單：TWSE OpenAPI t187ap47_L（上市 ETF 基本資料，含主動式標記）
 #   2. 每日持股：MoneyDJ ETF 持股明細頁 Basic0007B（每日更新，含權重與持有股數）
-#   3. 進出估值：增減股數 × 當日收盤價（近似 VWAP）
-#
-# 主動式 ETF 依法每日揭露全部持股，MoneyDJ 彙整各投信公告，
-# 為目前免登入、免 token、最穩定的免費彙整來源。
+#   3. 歷史回補：GitHub active-etf-crawler 公開 CSV 快照（4 檔主動式 ETF，約 40 個交易日）
+#   4. 進出估值：增減股數 × 當日收盤價（近似 VWAP）
 from __future__ import annotations
 
+import csv
+import io
 import re
 import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
@@ -32,6 +32,11 @@ _HEADERS = {
 
 TWSE_ETF_LIST_URL = "https://openapi.twse.com.tw/v1/opendata/t187ap47_L"
 MONEYDJ_HOLDINGS_URL = "https://www.moneydj.com/ETF/X/Basic/Basic0007B.xdjhtm?etfid={etf_id}.TW"
+GITHUB_ACTIVE_ETF_REPO = "https://api.github.com/repos/zrkluke/active-etf-crawler/contents/data"
+GITHUB_ACTIVE_ETF_RAW = (
+    "https://raw.githubusercontent.com/zrkluke/active-etf-crawler/main/data/{sym}/snapshots/{fname}"
+)
+GITHUB_TRACKED_ETFS = ("00981A", "00991A", "00992A", "00403A")
 
 _ETF_UPSERT_SQL = """
 INSERT INTO etf_basic(etf_id, name, full_name, issuer, fund_type, is_active, is_domestic,
@@ -598,3 +603,151 @@ def cleanup_old_holdings(db: Session, keep_days: int = 90) -> int:
     ).rowcount
     db.commit()
     return int(r or 0)
+
+
+# ---------------------------------------------------------------------------
+# 5) 歷史回補（GitHub active-etf-crawler CSV）+ 每日加減倉彙總
+# ---------------------------------------------------------------------------
+
+def import_etf_snapshot_csv(db: Session, etf_id: str, csv_text: str) -> dict[str, Any]:
+    """匯入單一 ETF 快照 CSV（active-etf-crawler 格式）。"""
+    now_s = datetime.now().isoformat(timespec="seconds")
+    reader = csv.DictReader(io.StringIO(csv_text.lstrip("\ufeff")))
+    batch: list[dict[str, Any]] = []
+    snap_date: str | None = None
+    for row in reader:
+        raw_date = str(row.get("date") or "").strip()
+        if not raw_date:
+            continue
+        snap_date = raw_date[:10]
+        sym = str(row.get("symbol") or "").strip().replace(".TW", "").replace(".tw", "")
+        if not sym:
+            continue
+        batch.append({
+            "date": snap_date,
+            "etf_id": etf_id,
+            "stock_id": sym,
+            "stock_name": str(row.get("name") or "").strip(),
+            "weight_pct": float(row.get("weight_percent") or 0),
+            "shares": float(str(row.get("shares") or "0").replace(",", "")),
+            "updated_at": now_s,
+        })
+    if not batch:
+        return {"etf_id": etf_id, "upserted": 0, "date": None}
+    upsert_many(db, _HOLDING_UPSERT_SQL, batch)
+    db.commit()
+    return {"etf_id": etf_id, "upserted": len(batch), "date": snap_date}
+
+
+def _github_list_snapshot_files(etf_id: str) -> list[str]:
+    sym = f"{etf_id}.TW"
+    url = f"{GITHUB_ACTIVE_ETF_REPO}/{sym}/snapshots"
+    resp = requests.get(url, timeout=30, headers=_HEADERS)
+    resp.raise_for_status()
+    data = resp.json()
+    if not isinstance(data, list):
+        return []
+    return sorted(
+        x["name"] for x in data if isinstance(x, dict) and str(x.get("name", "")).endswith(".csv")
+    )
+
+
+def import_github_active_etf_history(
+    db: Session,
+    etf_ids: list[str] | None = None,
+    max_files_per_etf: int = 60,
+) -> dict[str, Any]:
+    """
+    從 GitHub active-etf-crawler 回補歷史每日快照（免費公開 CSV）。
+    目前涵蓋 00981A / 00991A / 00992A / 00403A 約 40 個交易日。
+    """
+    ids = etf_ids or list(GITHUB_TRACKED_ETFS)
+    imported_files = 0
+    imported_rows = 0
+    errors: list[dict[str, str]] = []
+    for eid in ids:
+        try:
+            files = _github_list_snapshot_files(eid)[-max_files_per_etf:]
+            for fname in files:
+                sym = f"{eid}.TW"
+                raw_url = GITHUB_ACTIVE_ETF_RAW.format(sym=sym, fname=fname)
+                csv_text = requests.get(raw_url, timeout=30, headers=_HEADERS).text
+                res = import_etf_snapshot_csv(db, eid, csv_text)
+                imported_files += 1
+                imported_rows += int(res.get("upserted") or 0)
+        except Exception as exc:
+            errors.append({"etf_id": eid, "error": str(exc)[:200]})
+    return {
+        "etf_ids": ids,
+        "imported_files": imported_files,
+        "imported_rows": imported_rows,
+        "errors": errors,
+    }
+
+
+def daily_etf_changes(
+    db: Session,
+    as_of: str | None = None,
+    only_active: bool = True,
+    limit: int = 200,
+) -> dict[str, Any]:
+    """
+    彙總所有 ETF 相對前一快照日的持股加減碼明細（每日加減倉）。
+    """
+    cond = ""
+    if only_active:
+        cond = "AND b.is_active=1"
+    etfs = db.execute(
+        text(
+            f"""
+            SELECT DISTINCT h.etf_id, b.name
+            FROM etf_holdings h
+            JOIN etf_basic b ON b.etf_id = h.etf_id
+            WHERE 1=1 {cond}
+            ORDER BY h.etf_id
+            """
+        )
+    ).fetchall()
+    items: list[dict[str, Any]] = []
+    as_of_used: str | None = None
+    prev_used: str | None = None
+    for eid, ename in etfs:
+        diff = etf_holdings_diff(db, str(eid), as_of=as_of)
+        if diff.get("is_baseline") or not diff.get("items"):
+            continue
+        as_of_used = as_of_used or diff.get("as_of")
+        prev_used = prev_used or diff.get("prev_date")
+        for row in diff["items"]:
+            if row.get("status") in ("unchanged", "baseline"):
+                continue
+            items.append({
+                "etf_id": str(eid),
+                "etf_name": ename,
+                "as_of": diff.get("as_of"),
+                "prev_date": diff.get("prev_date"),
+                **row,
+            })
+    items.sort(key=lambda x: abs(x.get("change_value") or 0), reverse=True)
+    if limit > 0:
+        items = items[:limit]
+    return {
+        "as_of": as_of_used,
+        "prev_date": prev_used,
+        "count": len(items),
+        "items": items,
+        "message": None if items else "尚無可加減倉比較（需至少兩個快照日；可執行 import-github-history 回補）",
+    }
+
+
+def ensure_etf_history_ready(db: Session) -> dict[str, Any]:
+    """若快照不足兩日，自動回補 GitHub 歷史並抓取最新 MoneyDJ。"""
+    st = etf_data_status(db)
+    out: dict[str, Any] = {"status_before": st}
+    if db.execute(text("SELECT COUNT(*) FROM etf_basic")).fetchone()[0] == 0:
+        load_etf_list(db)
+    if int(st.get("snapshot_days") or 0) < 2:
+        out["github_import"] = import_github_active_etf_history(db)
+    if int(st.get("etf_with_holdings") or 0) < 10:
+        out["moneydj_load"] = load_etf_holdings(db, max_workers=4)
+    out["status_after"] = etf_data_status(db)
+    return out

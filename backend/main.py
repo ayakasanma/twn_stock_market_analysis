@@ -102,6 +102,9 @@ from backend.services.etf_holdings_loader import (
     stock_etf_reverse_lookup,
     etf_top_holdings_ranking,
     select_tracked_etf_ids,
+    import_github_active_etf_history,
+    daily_etf_changes,
+    ensure_etf_history_ready,
 )
 from backend.services.job_registry import create_job, get_job, run_in_background
 from backend.services.stock_theme import rebuild_stock_theme_cache
@@ -218,11 +221,7 @@ def startup_migrations_and_scheduler():
         def _startup_etf_bootstrap():
             db = SessionLocal()
             try:
-                n = db.execute(text("SELECT COUNT(*) FROM etf_holdings")).fetchone()[0]
-                if not n:
-                    if db.execute(text("SELECT COUNT(*) FROM etf_basic")).fetchone()[0] == 0:
-                        load_etf_list(db)
-                    load_etf_holdings(db, max_workers=4)
+                ensure_etf_history_ready(db)
             except Exception:
                 pass
             finally:
@@ -809,6 +808,34 @@ def api_invalidate_screen_cache(
 def api_etf_status(db: Session = Depends(get_db)):
     """ETF 資料狀態：是否已載入持股、最新日期、能否計算進出。"""
     return etf_data_status(db)
+
+
+@app.post("/api/etf/ensure-history")
+def api_etf_ensure_history(db: Session = Depends(get_db)):
+    """回補歷史快照（GitHub CSV）並抓取最新 MoneyDJ，讓每日加減倉可計算。"""
+    return ensure_etf_history_ready(db)
+
+
+@app.post("/api/etf/import-github-history")
+def api_etf_import_github_history(
+    etf_ids: str | None = Query(None, description="逗號分隔；省略=00981A,00991A,00992A,00403A"),
+    max_files: int = Query(60, ge=1, le=120),
+    db: Session = Depends(get_db),
+):
+    """從 GitHub active-etf-crawler 回補歷史每日持股 CSV。"""
+    ids = [s.strip() for s in (etf_ids or "").split(",") if s.strip()] or None
+    return import_github_active_etf_history(db, etf_ids=ids, max_files_per_etf=max_files)
+
+
+@app.get("/api/etf/daily-changes")
+def api_etf_daily_changes(
+    as_of: str | None = Query(None, description="快照日 YYYY-MM-DD；省略=各 ETF 最新"),
+    only_active: bool = Query(True),
+    limit: int = Query(200, ge=1, le=1000),
+    db: Session = Depends(get_db),
+):
+    """每日 ETF 加減倉明細（所有 ETF 相對前一快照日的持股異動）。"""
+    return daily_etf_changes(db, as_of=as_of, only_active=only_active, limit=limit)
 
 
 @app.post("/api/etf/load-list")

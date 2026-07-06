@@ -18,9 +18,54 @@
         資料庫尚無 ETF 持股快照，正在自動初始化…若久未出現請點「抓取最新持股快照」。
       </p>
       <p v-else-if="status.latest_date && !status.can_compare" class="muted">
-        目前為首日快照（{{ status.latest_date }}），持股 {{ status.etf_with_holdings }} 檔。
-        卡片顯示<strong>重倉股</strong>；隔日再抓取即可看進出估值。
+        目前僅有 {{ status.snapshot_days }} 個快照日，正在回補歷史以計算每日加減倉…
       </p>
+      <p v-else-if="status.can_compare" class="muted">
+        已可計算每日加減倉（{{ status.snapshot_days }} 個快照日，最新 {{ status.latest_date }}）。
+      </p>
+    </div>
+
+    <!-- 每日加減倉明細 -->
+    <div class="card">
+      <h2>每日 ETF 加減倉明細</h2>
+      <p class="muted">各 ETF 相對前一快照日的持股增減（股數 × 收盤價估值）。</p>
+      <div class="toolbar">
+        <button :disabled="loadingHistory" class="secondary" @click="ensureHistory">
+          {{ loadingHistory ? "回補中…" : "回補歷史快照" }}
+        </button>
+        <button :disabled="loading" class="secondary" @click="fetchDailyChanges(true)">重新整理</button>
+        <span v-if="dailyChanges.as_of" class="muted">
+          {{ dailyChanges.prev_date }} → {{ dailyChanges.as_of }}，共 {{ dailyChanges.count }} 筆異動
+        </span>
+      </div>
+      <p v-if="dailyChanges.message" class="muted">{{ dailyChanges.message }}</p>
+      <table v-else-if="dailyChanges.items && dailyChanges.items.length">
+        <thead>
+          <tr>
+            <th>ETF</th><th>代碼</th><th>名稱</th><th>狀態</th>
+            <th>增減股數</th><th>估值(元)</th><th>權重%</th>
+          </tr>
+        </thead>
+        <tbody>
+          <tr v-for="r in dailyChanges.items" :key="r.etf_id + '-' + r.stock_id">
+            <td>
+              <a href="#" class="stock-link" @click.prevent="showDiff(r.etf_id)">{{ r.etf_id }}</a>
+            </td>
+            <td>{{ r.stock_id }}</td>
+            <td>
+              <a href="#" class="stock-link" @click.prevent="lookupStock(r.stock_id)">{{ r.stock_name }}</a>
+            </td>
+            <td><span :class="statusClass(r.status)">{{ statusLabel(r.status) }}</span></td>
+            <td :class="r.change_shares > 0 ? 'positive' : (r.change_shares < 0 ? 'negative' : '')">
+              {{ fmtShares(r.change_shares) }}
+            </td>
+            <td :class="r.change_value > 0 ? 'positive' : (r.change_value < 0 ? 'negative' : '')">
+              {{ fmtValue(r.change_value) }}
+            </td>
+            <td>{{ r.cur_weight_pct ?? "-" }}</td>
+          </tr>
+        </tbody>
+      </table>
     </div>
 
     <!-- 個股買賣超排行 -->
@@ -248,6 +293,8 @@ const lookupInput = ref("");
 const diff = ref(null);
 const showUnchanged = ref(false);
 const status = ref({ needs_load: false, can_compare: false });
+const dailyChanges = ref({});
+const loadingHistory = ref(false);
 
 const diffItemsShown = computed(() => {
   if (!diff.value?.items) return [];
@@ -306,12 +353,41 @@ async function fetchTopHoldings(force = false) {
   topHoldings.value = await cachedFetch("etf/top-holdings", () => fetchJson("/api/etf/top-holdings"), { force });
 }
 
+async function fetchDailyChanges(force = false) {
+  const q = `?only_active=${onlyActive.value}`;
+  dailyChanges.value = await cachedFetch(
+    `etf/daily-changes${q}`,
+    () => fetchJson(`/api/etf/daily-changes${q}`),
+    { force }
+  );
+}
+
+async function ensureHistory() {
+  loadingHistory.value = true;
+  try {
+    await fetchJson("/api/etf/ensure-history", { method: "POST" });
+    await fetchStatus();
+    invalidatePrefix("etf/");
+    await fetchAll(true);
+    await fetchDailyChanges(true);
+  } catch (e) {
+    error.value = e.message || "回補失敗";
+  } finally {
+    loadingHistory.value = false;
+  }
+}
+
 async function fetchAll(force = false) {
   loading.value = true;
   error.value = "";
   try {
     if (force) invalidatePrefix("etf/");
-    await Promise.all([fetchOverview(force), fetchRanking(force), fetchTopHoldings(force)]);
+    await Promise.all([
+      fetchOverview(force),
+      fetchRanking(force),
+      fetchTopHoldings(force),
+      fetchDailyChanges(force),
+    ]);
   } catch (e) {
     error.value = e.message || "載入失敗";
   } finally {
@@ -383,9 +459,13 @@ async function loadHoldings() {
 
 onMounted(async () => {
   await fetchStatus();
-  await fetchAll(false);
-  if (status.value.needs_load && !overview.value.length) {
-    await quickLoad();
+  if (!status.value.can_compare) {
+    await ensureHistory();
+  } else {
+    await fetchAll(false);
+    if (status.value.needs_load && !overview.value.length) {
+      await quickLoad();
+    }
   }
 });
 </script>
