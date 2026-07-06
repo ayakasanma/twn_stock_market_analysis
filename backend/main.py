@@ -202,7 +202,7 @@ def startup_migrations_and_scheduler():
     try:
         from apscheduler.schedulers.background import BackgroundScheduler
         from backend.database import SessionLocal
-        from backend.services.public_data_loader import load_yahoo_kline, select_active_stock_ids
+        from backend.services.public_data_loader import load_twse_public_data, select_active_stock_ids
         from backend.services.valuation_engine import rebuild_valuation_snapshot
         from backend.services.screen_cache import invalidate_as_of
 
@@ -211,9 +211,9 @@ def startup_migrations_and_scheduler():
         def _daily_post_close():
             db = SessionLocal()
             try:
-                ids = select_active_stock_ids(db, min_volume=500, limit=300)
-                if ids:
-                    load_yahoo_kline(db, ids, date.today() - timedelta(days=5), date.today())
+                end = date.today()
+                start = end - timedelta(days=5)
+                load_twse_public_data(db, start, end, max_workers=6)
                 invalidate_as_of(db)
                 rebuild_valuation_snapshot(db)
             finally:
@@ -327,8 +327,8 @@ def api_load_yahoo_kline(
     max_workers: int = Query(10, ge=1, le=16),
     db: Session = Depends(get_db),
 ):
-    """Yahoo Finance 日線載入（不含法人）。一次可抓多年資料，不受 TWSE rate-limit 影響。
-    例：`?start=2024-01-01&end=2026-04-22&stock_ids=2330,0050` 或抓全部就不要傳 stock_ids。
+    """Yahoo Finance 日線載入（不含法人、不含分點籌碼）。
+    注意：Yahoo 常回 HTTP 429 封鎖，建議改用 load-public-twse 或永豐 DJ K 線。
     """
     end = end or start
     if end < start:
@@ -696,11 +696,12 @@ def api_clean_kline_spikes(
 @app.post("/api/data/catch-up-latest")
 def api_catch_up_latest(
     until: date | None = Query(None, description="補到哪一天（含）；預設=今天"),
-    max_workers: int = Query(10, ge=1, le=16),
+    max_workers: int = Query(6, ge=1, le=8),
     db: Session = Depends(get_db),
 ):
     """
     自動從 kline_technical 當前最新日期 +1 補到指定日期（預設今天）。
+    使用 TWSE/TPEX 公開 API（K 線 + 三大法人），不依賴 Yahoo（常被 429 封鎖）。
     適合每日盤後呼叫；若已經是最新則回 skipped。
     """
     end = until or date.today()
@@ -718,8 +719,18 @@ def api_catch_up_latest(
             "target": str(end),
             "message": "資料庫已是最新，無需補抓",
         }
-    result = load_yahoo_kline(db, [], start, end, max_workers=max_workers)
-    result.update({"status": "catched_up", "latest_before": str(last_d), "latest_target": str(end)})
+    result = load_twse_public_data(db, start, end, max_workers=max_workers)
+    result.update({
+        "status": "catched_up",
+        "latest_before": str(last_d),
+        "latest_target": str(end),
+        "source": "twse_tpex_public",
+        "note": "含 K 線與三大法人；分點請用永豐/SinoTrade 或櫃買 CSV",
+    })
+    try:
+        invalidate_as_of(db, as_of=end)
+    except Exception:
+        pass
     return result
 
 
