@@ -95,11 +95,13 @@ from backend.services.screen_cache import cached_screen, invalidate_as_of
 from backend.services.etf_holdings_loader import (
     load_etf_list,
     load_etf_holdings,
+    etf_data_status,
     etf_overview,
     etf_holdings_diff,
     stock_flow_ranking,
     stock_etf_reverse_lookup,
     etf_top_holdings_ranking,
+    select_tracked_etf_ids,
 )
 from backend.services.job_registry import create_job, get_job, run_in_background
 from backend.services.stock_theme import rebuild_stock_theme_cache
@@ -208,6 +210,27 @@ def startup_migrations_and_scheduler():
     from backend.services.db_migrations import run_migrations
 
     run_migrations(engine)
+    # 首次啟動若尚無 ETF 持股，背景自動抓取（避免前端卡片全空）
+    try:
+        import threading
+        from backend.database import SessionLocal
+
+        def _startup_etf_bootstrap():
+            db = SessionLocal()
+            try:
+                n = db.execute(text("SELECT COUNT(*) FROM etf_holdings")).fetchone()[0]
+                if not n:
+                    if db.execute(text("SELECT COUNT(*) FROM etf_basic")).fetchone()[0] == 0:
+                        load_etf_list(db)
+                    load_etf_holdings(db, max_workers=4)
+            except Exception:
+                pass
+            finally:
+                db.close()
+
+        threading.Thread(target=_startup_etf_bootstrap, daemon=True).start()
+    except Exception:
+        pass
     try:
         from apscheduler.schedulers.background import BackgroundScheduler
         from backend.database import SessionLocal
@@ -782,10 +805,29 @@ def api_invalidate_screen_cache(
 # ETF 每日持股進出（免費來源：TWSE OpenAPI 清單 + MoneyDJ 持股明細）
 # ---------------------------------------------------------------------------
 
+@app.get("/api/etf/status")
+def api_etf_status(db: Session = Depends(get_db)):
+    """ETF 資料狀態：是否已載入持股、最新日期、能否計算進出。"""
+    return etf_data_status(db)
+
+
 @app.post("/api/etf/load-list")
 def api_etf_load_list(db: Session = Depends(get_db)):
     """從 TWSE OpenAPI 載入上市 ETF 清單（含主動式標記）。"""
     return load_etf_list(db)
+
+
+@app.post("/api/etf/load-holdings-sync")
+def api_etf_load_holdings_sync(
+    limit: int = Query(10, ge=1, le=50, description="同步抓取前 N 檔（測試/快速預覽用）"),
+    include_passive: bool = Query(False),
+    db: Session = Depends(get_db),
+):
+    """同步抓取少量 ETF 持股（不需輪詢 job，適合首次測試）。"""
+    if db.execute(text("SELECT COUNT(*) FROM etf_basic")).fetchone()[0] == 0:
+        load_etf_list(db)
+    ids = select_tracked_etf_ids(db, include_passive=include_passive, passive_limit=limit)[:limit]
+    return load_etf_holdings(db, etf_ids=ids, include_passive=False, passive_limit=0, max_workers=4)
 
 
 @app.post("/api/etf/load-holdings")

@@ -348,8 +348,28 @@ def etf_holdings_diff(db: Session, etf_id: str, as_of: str | None = None) -> dic
     }
 
 
+def etf_data_status(db: Session) -> dict[str, Any]:
+    """ETF 資料庫狀態摘要，供前端判斷是否需要初始化。"""
+    basic_n = int(db.execute(text("SELECT COUNT(*) FROM etf_basic")).fetchone()[0] or 0)
+    holdings_n = int(db.execute(text("SELECT COUNT(*) FROM etf_holdings")).fetchone()[0] or 0)
+    etf_n = int(db.execute(text("SELECT COUNT(DISTINCT etf_id) FROM etf_holdings")).fetchone()[0] or 0)
+    latest = latest_holding_date(db)
+    snap_n = int(
+        db.execute(text("SELECT COUNT(DISTINCT date) FROM etf_holdings")).fetchone()[0] or 0
+    )
+    return {
+        "etf_basic_count": basic_n,
+        "holdings_rows": holdings_n,
+        "etf_with_holdings": etf_n,
+        "latest_date": latest,
+        "snapshot_days": snap_n,
+        "needs_load": holdings_n == 0,
+        "can_compare": snap_n >= 2,
+    }
+
+
 def etf_overview(db: Session, only_active: bool | None = None) -> list[dict[str, Any]]:
-    """所有追蹤中 ETF 的卡片列表：最新持股日、持股數、當日淨買賣估值。"""
+    """所有追蹤中 ETF 的卡片列表：最新持股日、持股數、當日淨買賣估值或重倉股。"""
     cond = ""
     if only_active is True:
         cond = "AND b.is_active=1"
@@ -369,17 +389,29 @@ def etf_overview(db: Session, only_active: bool | None = None) -> list[dict[str,
     out: list[dict[str, Any]] = []
     for eid, name, issuer, is_active in etfs:
         diff = etf_holdings_diff(db, str(eid))
+        baseline = bool(diff.get("is_baseline"))
         top_in = [x for x in diff["items"] if (x["change_value"] or 0) > 0][:3]
         top_out = [x for x in diff["items"] if (x["change_value"] or 0) < 0][:3]
+        top_holdings = [
+            {
+                "stock_id": x["stock_id"],
+                "stock_name": x["stock_name"],
+                "weight_pct": x["cur_weight_pct"],
+            }
+            for x in diff["items"][:3]
+            if x.get("cur_weight_pct") is not None
+        ]
         out.append({
             "etf_id": str(eid),
             "name": name,
             "issuer": issuer,
             "is_active": bool(is_active),
             "as_of": diff["as_of"],
+            "is_baseline": baseline,
             "net_buy_value": diff.get("net_buy_value"),
             "changed_count": diff.get("changed_count"),
             "holdings_count": len(diff["items"]),
+            "top_holdings": top_holdings,
             "top_buys": [
                 {"stock_id": x["stock_id"], "stock_name": x["stock_name"], "value": x["change_value"]}
                 for x in top_in

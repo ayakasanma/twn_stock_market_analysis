@@ -14,6 +14,13 @@
         <span v-if="jobError" class="error">{{ jobError }}</span>
       </div>
       <p v-if="error" class="error">{{ error }}</p>
+      <p v-if="status.needs_load && !loadingJob" class="muted">
+        資料庫尚無 ETF 持股快照，正在自動初始化…若久未出現請點「抓取最新持股快照」。
+      </p>
+      <p v-else-if="status.latest_date && !status.can_compare" class="muted">
+        目前為首日快照（{{ status.latest_date }}），持股 {{ status.etf_with_holdings }} 檔。
+        卡片顯示<strong>重倉股</strong>；隔日再抓取即可看進出估值。
+      </p>
     </div>
 
     <!-- 個股買賣超排行 -->
@@ -116,8 +123,11 @@
           </select>
         </label>
       </div>
-      <p v-if="!overview.length && !loading" class="muted">
-        尚無 ETF 持股資料，請先點「抓取最新持股快照」。
+      <p v-if="loading && !overview.length" class="muted">載入 ETF 卡片中…</p>
+      <p v-else-if="!overview.length && !loading" class="muted">
+        尚無 ETF 持股資料。
+        <button class="inline-btn" :disabled="loadingJob" @click="quickLoad">立即抓取（同步 10 檔）</button>
+        或點上方「抓取最新持股快照」載入全部。
       </p>
       <div class="cards">
         <div v-for="e in overview" :key="e.etf_id" class="etf-card" @click="showDiff(e.etf_id)">
@@ -128,17 +138,27 @@
             </span>
           </div>
           <p class="muted small">持股日：{{ e.as_of }}｜持股 {{ e.holdings_count }} 檔｜異動 {{ e.changed_count }} 筆</p>
-          <p :class="e.net_buy_value > 0 ? 'positive' : (e.net_buy_value < 0 ? 'negative' : 'muted')">
-            持股淨買賣：{{ fmtValue(e.net_buy_value) }}
-          </p>
-          <div class="small">
-            <span v-for="t in e.top_buys" :key="'tb' + t.stock_id" class="chip chip-buy">
-              {{ t.stock_name }} +{{ fmtValue(t.value) }}
-            </span>
-            <span v-for="t in e.top_sells" :key="'ts' + t.stock_id" class="chip chip-sell">
-              {{ t.stock_name }} {{ fmtValue(t.value) }}
-            </span>
-          </div>
+          <template v-if="e.is_baseline">
+            <p class="muted small">首日快照 — 重倉股（隔日可算進出）</p>
+            <div class="small">
+              <span v-for="t in e.top_holdings" :key="'th' + t.stock_id" class="chip chip-hold">
+                {{ t.stock_name }} {{ t.weight_pct }}%
+              </span>
+            </div>
+          </template>
+          <template v-else>
+            <p :class="e.net_buy_value > 0 ? 'positive' : (e.net_buy_value < 0 ? 'negative' : 'muted')">
+              持股淨買賣：{{ fmtValue(e.net_buy_value) }}
+            </p>
+            <div class="small">
+              <span v-for="t in e.top_buys" :key="'tb' + t.stock_id" class="chip chip-buy">
+                {{ t.stock_name }} +{{ fmtValue(t.value) }}
+              </span>
+              <span v-for="t in e.top_sells" :key="'ts' + t.stock_id" class="chip chip-sell">
+                {{ t.stock_name }} {{ fmtValue(t.value) }}
+              </span>
+            </div>
+          </template>
         </div>
       </div>
     </div>
@@ -148,7 +168,10 @@
       <h2>{{ diff.etf_id }} 持股增減明細</h2>
       <p class="muted">
         快照日：{{ diff.as_of }}（vs {{ diff.prev_date || "無前一快照" }}）｜
-        淨買賣估值：<span :class="diff.net_buy_value > 0 ? 'positive' : 'negative'">{{ fmtValue(diff.net_buy_value) }}</span>
+        <template v-if="diff.is_baseline">首日快照，以下為重倉股清單</template>
+        <template v-else>
+          淨買賣估值：<span :class="diff.net_buy_value > 0 ? 'positive' : 'negative'">{{ fmtValue(diff.net_buy_value) }}</span>
+        </template>
       </p>
       <table>
         <thead>
@@ -224,6 +247,7 @@ const lookup = ref(null);
 const lookupInput = ref("");
 const diff = ref(null);
 const showUnchanged = ref(false);
+const status = ref({ needs_load: false, can_compare: false });
 
 const diffItemsShown = computed(() => {
   if (!diff.value?.items) return [];
@@ -257,6 +281,14 @@ function statusClass(s) {
   if (s === "added" || s === "increased") return "positive";
   if (s === "removed" || s === "decreased") return "negative";
   return "muted";
+}
+
+async function fetchStatus() {
+  try {
+    status.value = await fetchJson("/api/etf/status");
+  } catch {
+    status.value = { needs_load: true, can_compare: false };
+  }
 }
 
 async function fetchOverview(force = false) {
@@ -306,6 +338,20 @@ async function showDiff(etfId) {
   }
 }
 
+async function quickLoad() {
+  loadingJob.value = true;
+  jobError.value = "";
+  try {
+    await fetchJson("/api/etf/load-holdings-sync?limit=10", { method: "POST" });
+    await fetchStatus();
+    await fetchAll(true);
+  } catch (e) {
+    jobError.value = e.message || "快速載入失敗";
+  } finally {
+    loadingJob.value = false;
+  }
+}
+
 async function loadHoldings() {
   loadingJob.value = true;
   jobError.value = "";
@@ -319,6 +365,7 @@ async function loadHoldings() {
       jobMessage.value = job.message || "";
       if (job.status === "completed") {
         jobMessage.value = "";
+        await fetchStatus();
         await fetchAll(true);
         break;
       }
@@ -334,7 +381,13 @@ async function loadHoldings() {
   }
 }
 
-onMounted(() => fetchAll(false));
+onMounted(async () => {
+  await fetchStatus();
+  await fetchAll(false);
+  if (status.value.needs_load && !overview.value.length) {
+    await quickLoad();
+  }
+});
 </script>
 
 <style scoped>
@@ -357,6 +410,9 @@ button.secondary:hover { background: #30363d; }
 .chip { display: inline-block; font-size: 0.75rem; padding: 0.05rem 0.4rem; margin: 0.15rem 0.2rem 0 0; border-radius: 4px; }
 .chip-buy { background: #23863633; color: #3fb950; }
 .chip-sell { background: #f8514933; color: #f85149; }
+.chip-hold { background: #1f6feb33; color: #58a6ff; }
+.inline-btn { background: #21262d; border: 1px solid #30363d; color: #58a6ff; padding: 0.2rem 0.5rem; border-radius: 4px; cursor: pointer; font-size: 0.85rem; margin-left: 0.25rem; }
+.inline-btn:hover { background: #30363d; }
 .small { font-size: 0.82rem; }
 .stock-link { color: #4ea1ff; text-decoration: none; }
 .stock-link:hover { text-decoration: underline; }
