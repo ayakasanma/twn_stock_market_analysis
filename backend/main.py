@@ -92,6 +92,15 @@ from backend.services.valuation_engine import (
     list_valuations,
 )
 from backend.services.screen_cache import cached_screen, invalidate_as_of
+from backend.services.etf_holdings_loader import (
+    load_etf_list,
+    load_etf_holdings,
+    etf_overview,
+    etf_holdings_diff,
+    stock_flow_ranking,
+    stock_etf_reverse_lookup,
+    etf_top_holdings_ranking,
+)
 from backend.services.job_registry import create_job, get_job, run_in_background
 from backend.services.stock_theme import rebuild_stock_theme_cache
 from backend.services.stock_theme import list_stock_themes, upsert_stock_theme
@@ -219,7 +228,21 @@ def startup_migrations_and_scheduler():
             finally:
                 db.close()
 
+        def _daily_etf_holdings():
+            db = SessionLocal()
+            try:
+                if db.execute(text("SELECT COUNT(*) FROM etf_basic")).fetchone()[0] == 0:
+                    load_etf_list(db)
+                load_etf_holdings(db, max_workers=4)
+            except Exception:
+                pass
+            finally:
+                db.close()
+
         scheduler.add_job(_daily_post_close, "cron", hour=15, minute=35, id="daily_post_close")
+        # 各投信揭露時間不一，晚間再抓一次確保齊全
+        scheduler.add_job(_daily_etf_holdings, "cron", hour=18, minute=40, id="daily_etf_holdings")
+        scheduler.add_job(_daily_etf_holdings, "cron", hour=21, minute=40, id="daily_etf_holdings_retry")
         scheduler.start()
     except Exception:
         pass
@@ -753,6 +776,102 @@ def api_invalidate_screen_cache(
     """清除篩選結果快取（法人/K 線補抓後若頁面仍顯示空，可手動呼叫）。"""
     deleted = invalidate_as_of(db, as_of=as_of)
     return {"deleted": deleted, "as_of": str(as_of) if as_of else None}
+
+
+# ---------------------------------------------------------------------------
+# ETF 每日持股進出（免費來源：TWSE OpenAPI 清單 + MoneyDJ 持股明細）
+# ---------------------------------------------------------------------------
+
+@app.post("/api/etf/load-list")
+def api_etf_load_list(db: Session = Depends(get_db)):
+    """從 TWSE OpenAPI 載入上市 ETF 清單（含主動式標記）。"""
+    return load_etf_list(db)
+
+
+@app.post("/api/etf/load-holdings")
+def api_etf_load_holdings(
+    etf_ids: str | None = Query(None, description="逗號分隔；省略=全部追蹤清單"),
+    include_passive: bool = Query(True, description="是否含規模前 N 大被動 ETF"),
+    passive_limit: int = Query(30, ge=0, le=100),
+    max_workers: int = Query(4, ge=1, le=6),
+    db: Session = Depends(get_db),
+):
+    """
+    抓取 ETF 最新持股快照（MoneyDJ，每日更新）。
+    以背景 job 執行，回傳 job_id 供輪詢 /api/jobs/{id}。
+    首次執行只建立快照；隔日再執行即可比較進出。
+    """
+    ids = [s.strip() for s in (etf_ids or "").split(",") if s.strip()] or None
+    if db.execute(text("SELECT COUNT(*) FROM etf_basic")).fetchone()[0] == 0:
+        load_etf_list(db)
+    job_id = create_job("etf_holdings")
+
+    def _work():
+        from backend.database import SessionLocal
+        from backend.services.job_registry import update_job
+        session = SessionLocal()
+        try:
+            return load_etf_holdings(
+                session,
+                etf_ids=ids,
+                include_passive=include_passive,
+                passive_limit=passive_limit,
+                max_workers=max_workers,
+                progress_cb=lambda i, n: update_job(
+                    job_id, message=f"ETF 持股 {i}/{n}", progress=int(i / max(n, 1) * 100)
+                ),
+            )
+        finally:
+            session.close()
+
+    run_in_background(job_id, _work)
+    return {"job_id": job_id, "status": "pending"}
+
+
+@app.get("/api/etf/overview")
+def api_etf_overview(
+    only_active: bool | None = Query(None, description="true=只看主動式；false=只看被動；省略=全部"),
+    db: Session = Depends(get_db),
+):
+    """ETF 卡片列表：最新持股日、當日持股淨買賣估值、前三大買賣。"""
+    return {"items": etf_overview(db, only_active=only_active)}
+
+
+@app.get("/api/etf/{etf_id}/diff")
+def api_etf_diff(
+    etf_id: str,
+    as_of: str | None = Query(None, description="快照日 YYYY-MM-DD；省略=最新"),
+    db: Session = Depends(get_db),
+):
+    """單一 ETF 最新持股 vs 前一快照的增減明細（含估值）。"""
+    return etf_holdings_diff(db, etf_id, as_of=as_of)
+
+
+@app.get("/api/etf/flow-ranking")
+def api_etf_flow_ranking(
+    days: int = Query(1, ge=1, le=60, description="回看幾個快照日"),
+    only_active: bool = Query(True),
+    limit: int = Query(50, ge=1, le=200),
+    db: Session = Depends(get_db),
+):
+    """跨 ETF 個股買賣超排行（增減股數 × 收盤價估值合計）。"""
+    return stock_flow_ranking(db, days=days, only_active=only_active, limit=limit)
+
+
+@app.get("/api/etf/stock/{stock_id}")
+def api_etf_stock_lookup(stock_id: str, db: Session = Depends(get_db)):
+    """用個股反查持有它的 ETF（權重、股數、最近增減）。"""
+    return stock_etf_reverse_lookup(db, stock_id)
+
+
+@app.get("/api/etf/top-holdings")
+def api_etf_top_holdings(
+    only_active: bool = Query(True),
+    limit: int = Query(50, ge=1, le=200),
+    db: Session = Depends(get_db),
+):
+    """ETF 重倉股排行：被最多 ETF 持有的個股。"""
+    return etf_top_holdings_ranking(db, only_active=only_active, limit=limit)
 
 
 @app.post("/api/data/reconcile-stock-kline")

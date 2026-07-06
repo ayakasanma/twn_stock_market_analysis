@@ -34,6 +34,8 @@ INDEXES = [
     "CREATE INDEX IF NOT EXISTS idx_valuation_tier ON valuation_snapshot(tier)",
     "CREATE INDEX IF NOT EXISTS idx_valuation_grade ON valuation_snapshot(eps_grade)",
     "CREATE INDEX IF NOT EXISTS idx_screen_cache_lookup ON screen_result_cache(screen_type, as_of, params_hash)",
+    "CREATE INDEX IF NOT EXISTS idx_etf_holdings_etf_date ON etf_holdings(etf_id, date)",
+    "CREATE INDEX IF NOT EXISTS idx_etf_holdings_stock_date ON etf_holdings(stock_id, date)",
 ]
 
 
@@ -143,6 +145,43 @@ def ensure_valuation_tables(conn) -> None:
     )
 
 
+def ensure_etf_tables(conn) -> None:
+    conn.execute(
+        text(
+            """
+            CREATE TABLE IF NOT EXISTS etf_basic (
+              etf_id TEXT PRIMARY KEY,
+              name TEXT,
+              full_name TEXT,
+              issuer TEXT,
+              fund_type TEXT,
+              is_active INTEGER DEFAULT 0,
+              is_domestic INTEGER DEFAULT 1,
+              listed_date TEXT,
+              units_outstanding REAL,
+              updated_at TEXT
+            )
+            """
+        )
+    )
+    conn.execute(
+        text(
+            """
+            CREATE TABLE IF NOT EXISTS etf_holdings (
+              date TEXT NOT NULL,
+              etf_id TEXT NOT NULL,
+              stock_id TEXT NOT NULL,
+              stock_name TEXT,
+              weight_pct REAL,
+              shares REAL,
+              updated_at TEXT,
+              PRIMARY KEY (date, etf_id, stock_id)
+            )
+            """
+        )
+    )
+
+
 def ensure_financial_tables_inline(conn) -> None:
     conn.execute(
         text(
@@ -167,4 +206,5 @@ def run_migrations(engine: Engine) -> None:
     with engine.begin() as conn:
         ensure_financial_tables_inline(conn)
         ensure_valuation_tables(conn)
+        ensure_etf_tables(conn)
         ensure_indexes(conn)

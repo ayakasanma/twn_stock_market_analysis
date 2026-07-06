@@ -13,6 +13,7 @@
         <router-link to="/theme-manager">主題標籤維護</router-link>
         <router-link to="/seven-factors">七因子</router-link>
         <router-link to="/valuation">估值表</router-link>
+        <router-link to="/etf-flow">ETF 進出</router-link>
         <router-link to="/dashboard">儀表板</router-link>
         <router-link to="/chart">K 線 AI</router-link>
       </nav>

@@ -11,6 +11,7 @@ const routes = [
   { path: "/theme-manager", name: "ThemeManager", component: () => import("../views/ThemeManager.vue") },
   { path: "/seven-factors", name: "SevenFactors", component: () => import("../views/SevenFactors.vue") },
   { path: "/valuation", name: "Valuation", component: () => import("../views/Valuation.vue") },
+  { path: "/etf-flow", name: "EtfFlow", component: () => import("../views/EtfFlow.vue") },
   { path: "/dashboard", name: "Dashboard", component: () => import("../views/Dashboard.vue") },
   { path: "/chart", name: "ChartAnalysis", component: () => import("../views/ChartAnalysis.vue") },
 ];
