@@ -82,8 +82,5 @@ onMounted(() => fetchData(false));
 </script>
 
 <style scoped>
-.stock-link { color: #4ea1ff; text-decoration: none; }
-.stock-link:hover { text-decoration: underline; }
-.score { color: #e3b341; font-weight: 700; }
-.reason { color: #8b949e; font-size: 0.82rem; max-width: 360px; white-space: normal; line-height: 1.4; }
+.reason { max-width: 360px; }
 </style>

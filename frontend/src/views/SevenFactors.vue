@@ -66,6 +66,4 @@ onMounted(() => fetchData(false));
 </script>
 
 <style scoped>
-.stock-link { color: #4ea1ff; text-decoration: none; }
-.stock-link:hover { text-decoration: underline; }
 </style>

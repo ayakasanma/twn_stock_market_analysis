@@ -167,10 +167,6 @@ onMounted(() => fetchData(false));
 
 <style scoped>
   h3 { margin: 0 0 0.5rem 0; font-size: 1rem; }
-  .stock-link { color: #4ea1ff; text-decoration: none; }
-  .stock-link:hover { text-decoration: underline; }
   .small { font-size: 0.85rem; margin-top: -0.25rem; margin-bottom: 0.5rem; }
   .tools-row { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; margin-bottom: .5rem; }
-  .tools-row button.secondary { background: #30363d; color: #c9d1d9; }
-  .tools-row button.secondary:hover:not(:disabled) { background: #454c56; }
 </style>

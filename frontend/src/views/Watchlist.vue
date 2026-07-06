@@ -307,11 +307,6 @@ onMounted(initPage);
 }
 .add-row input {
   flex: 1;
-  background: #0d1117;
-  border: 1px solid #30363d;
-  color: #e6edf3;
-  border-radius: 6px;
-  padding: 0.5rem 0.6rem;
 }
 .tools-row {
   display: flex;
@@ -320,21 +315,12 @@ onMounted(initPage);
 }
 .reason {
   max-width: 280px;
-  white-space: normal;
-  color: #8b949e;
-  font-size: 0.83rem;
 }
 .risk {
   max-width: 220px;
   white-space: normal;
-  color: #f85149;
+  color: var(--negative);
   font-size: 0.82rem;
-}
-button.secondary {
-  background: #30363d;
-}
-button.secondary:hover {
-  background: #3b434c;
 }
 .ops {
   display: flex;
@@ -343,15 +329,15 @@ button.secondary:hover {
   flex-wrap: wrap;
 }
 .ops a {
-  color: #58a6ff;
+  color: var(--accent);
   text-decoration: none;
 }
 button.danger {
-  background: #b62324;
+  background: var(--negative);
   padding: 0.3rem 0.65rem;
   font-size: 0.82rem;
 }
 button.danger:hover {
-  background: #d73636;
+  opacity: 0.85;
 }
 </style>
