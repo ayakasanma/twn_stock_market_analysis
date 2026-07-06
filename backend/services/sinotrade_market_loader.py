@@ -354,6 +354,19 @@ def bootstrap_free_data(
         progress_cb=lambda i, n: _report(f"K 線 {i}/{n}", 15 + int(i / max(n, 1) * 40)),
     )
 
+    _report("補抓三大法人（TWSE 公開）", 56)
+    inst_res: dict[str, Any] = {"skipped": True}
+    latest_row = db.execute(text("SELECT MAX(date) FROM kline_technical")).fetchone()
+    if latest_row and latest_row[0]:
+        from datetime import date as _date, timedelta as _td
+        from backend.services.public_data_loader import load_twse_public_data
+
+        latest_d = latest_row[0]
+        if isinstance(latest_d, str):
+            latest_d = _date.fromisoformat(latest_d)
+        inst_start = latest_d - _td(days=35)
+        inst_res = load_twse_public_data(db, inst_start, latest_d, max_workers=max_workers)
+
     _report("載入季 EPS（永豐）", 58)
     eps_res = load_real_eps_sinotrade(
         db, sids, max_workers=max_workers,
@@ -377,6 +390,7 @@ def bootstrap_free_data(
     return {
         "stock_list": stock_list_res,
         "kline": kline_res,
+        "institutional": inst_res,
         "eps": eps_res,
         "monthly_pe": pe_res,
         "valuation": snap_res,

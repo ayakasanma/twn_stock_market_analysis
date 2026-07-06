@@ -442,6 +442,13 @@ def load_twse_public_data(db: Session, start: date, end: date, max_workers: int 
         tpex_upsert += 1
     db.commit()
     ind_updated = _recompute_kline_indicators(db, sorted(touched))
+    if inst_upsert > 0 or kline_upsert > 0:
+        try:
+            from backend.services.screen_cache import invalidate_from_date
+
+            invalidate_from_date(db, start)
+        except Exception:
+            pass
     return {
         "kline_upserted": kline_upsert,
         "kline_tpex_upserted": tpex_upsert,

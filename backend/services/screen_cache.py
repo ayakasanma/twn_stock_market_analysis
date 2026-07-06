@@ -82,6 +82,24 @@ def invalidate_as_of(db: Session, as_of: date | None = None) -> int:
     return int(r or 0)
 
 
+def invalidate_from_date(db: Session, start: date) -> int:
+    """刪除 as_of >= start 的快取（資料補抓後避免舊空結果殘留）。"""
+    r = db.execute(
+        text("DELETE FROM screen_result_cache WHERE as_of >= :d"),
+        {"d": str(start)},
+    ).rowcount
+    db.commit()
+    return int(r or 0)
+
+
+def has_institutional_on_date(db: Session, as_of: date) -> bool:
+    row = db.execute(
+        text("SELECT 1 FROM institutional_daily WHERE date = :d LIMIT 1"),
+        {"d": as_of},
+    ).fetchone()
+    return row is not None
+
+
 def cached_screen(
     db: Session,
     screen_type: str,
@@ -93,5 +111,8 @@ def cached_screen(
     if hit is not None:
         return hit
     result = compute_fn()
+    # 法人資料尚未載入時的空結果不寫入快取，避免 bootstrap 後永遠顯示「尚無標的」
+    if not result and not has_institutional_on_date(db, as_of):
+        return result
     set_cached(db, screen_type, as_of, params, result)
     return result

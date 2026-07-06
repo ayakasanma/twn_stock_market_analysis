@@ -702,6 +702,7 @@ def api_catch_up_latest(
     """
     自動從 kline_technical 當前最新日期 +1 補到指定日期（預設今天）。
     使用 TWSE/TPEX 公開 API（K 線 + 三大法人），不依賴 Yahoo（常被 429 封鎖）。
+    若 K 線已最新但法人資料缺失，會自動回補近 35 日法人。
     適合每日盤後呼叫；若已經是最新則回 skipped。
     """
     end = until or date.today()
@@ -711,6 +712,20 @@ def api_catch_up_latest(
     last_d = latest[0]
     if isinstance(last_d, str):
         last_d = date.fromisoformat(last_d)
+    inst_max_row = db.execute(text("SELECT MAX(date) FROM institutional_daily")).fetchone()
+    inst_max = inst_max_row[0] if inst_max_row else None
+    if isinstance(inst_max, str):
+        inst_max = date.fromisoformat(inst_max)
+    if inst_max is None:
+        inst_start = last_d - timedelta(days=35)
+        result = load_twse_public_data(db, inst_start, last_d, max_workers=max_workers)
+        result.update({
+            "status": "institutional_backfilled",
+            "latest_in_db": str(last_d),
+            "message": "K 線已最新，已回補三大法人資料",
+            "source": "twse_tpex_public",
+        })
+        return result
     start = last_d + timedelta(days=1)
     if start > end:
         return {
@@ -727,11 +742,17 @@ def api_catch_up_latest(
         "source": "twse_tpex_public",
         "note": "含 K 線與三大法人；分點請用永豐/SinoTrade 或櫃買 CSV",
     })
-    try:
-        invalidate_as_of(db, as_of=end)
-    except Exception:
-        pass
     return result
+
+
+@app.post("/api/data/invalidate-screen-cache")
+def api_invalidate_screen_cache(
+    as_of: date | None = Query(None, description="只清除指定基準日；省略則全清"),
+    db: Session = Depends(get_db),
+):
+    """清除篩選結果快取（法人/K 線補抓後若頁面仍顯示空，可手動呼叫）。"""
+    deleted = invalidate_as_of(db, as_of=as_of)
+    return {"deleted": deleted, "as_of": str(as_of) if as_of else None}
 
 
 @app.post("/api/data/reconcile-stock-kline")
