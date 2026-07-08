@@ -8,14 +8,15 @@ from sqlalchemy import text
 from sqlalchemy.orm import Session
 
 from backend.services.pattern_ranker import ensure_pattern_rank_tables
+from backend.services.sql_compat import integer_primary_key_ddl, last_insert_id
 
 
 def ensure_pattern_backtest_tables(db: Session) -> None:
     db.execute(
         text(
-            """
+            f"""
             CREATE TABLE IF NOT EXISTS pattern_backtest_runs (
-              id INTEGER PRIMARY KEY AUTOINCREMENT,
+              id {integer_primary_key_ddl(db)},
               created_at TEXT NOT NULL,
               start_date TEXT,
               end_date TEXT,
@@ -281,7 +282,7 @@ def run_pattern_rank_backtest(
             "summary_json": json.dumps({"groups": group_summaries, "pending": pending, "skipped": skipped}, ensure_ascii=False),
         },
     )
-    run_id = int(db.execute(text("SELECT last_insert_rowid()")).scalar() or 0)
+    run_id = last_insert_id(db)
 
     for t in trades:
         db.execute(

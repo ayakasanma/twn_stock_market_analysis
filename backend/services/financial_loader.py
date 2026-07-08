@@ -10,6 +10,8 @@ import requests
 from sqlalchemy import text
 from sqlalchemy.orm import Session
 
+from backend.services.sql_compat import FOUR_DIGIT_STOCK_SQL
+
 
 def _chunks(arr: list[str], n: int) -> list[list[str]]:
     return [arr[i : i + n] for i in range(0, len(arr), n)]
@@ -87,10 +89,10 @@ def ensure_financial_tables(db: Session) -> None:
 def _stock_ids_4digit(db: Session) -> list[str]:
     rows = db.execute(
         text(
-            """
+            f"""
             SELECT stock_id
             FROM stock_basic
-            WHERE stock_id GLOB '[0-9][0-9][0-9][0-9]'
+            WHERE {FOUR_DIGIT_STOCK_SQL}
             ORDER BY stock_id
             """
         )

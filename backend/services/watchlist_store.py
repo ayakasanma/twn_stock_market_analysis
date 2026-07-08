@@ -93,8 +93,9 @@ def import_watchlist(db: Session, stock_ids: list[str]) -> dict[str, Any]:
         db.execute(
             text(
                 """
-                INSERT OR IGNORE INTO watchlist(stock_id, added_at)
+                INSERT INTO watchlist(stock_id, added_at)
                 VALUES(:sid, :ts)
+                ON CONFLICT(stock_id) DO NOTHING
                 """
             ),
             {"sid": sid, "ts": now},

@@ -5,6 +5,7 @@ from sqlalchemy import text
 
 from backend.database import SessionLocal
 from backend.services.data_loader import get_finmind_api, load_kline, _safe_int
+from backend.services.sql_compat import FOUR_DIGIT_STOCK_SQL
 from backend.models import InstitutionalDaily
 
 
@@ -18,10 +19,10 @@ def main() -> None:
             sid
             for (sid,) in db.execute(
                 text(
-                    """
+                    f"""
                     SELECT stock_id
                     FROM stock_basic
-                    WHERE stock_id GLOB '[0-9][0-9][0-9][0-9]'
+                    WHERE {FOUR_DIGIT_STOCK_SQL}
                     ORDER BY stock_id
                     LIMIT 250
                     """

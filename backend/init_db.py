@@ -7,7 +7,7 @@ ROOT = Path(__file__).resolve().parent.parent
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
-from backend.database import engine, Base
+from backend.database import init_database_schema
 from backend.models import (
     StockBasic,
     InstitutionalDaily,
@@ -17,13 +17,11 @@ from backend.models import (
     BranchPointNature,
     AlertLog,
 )
-from backend.services.db_migrations import run_migrations
 from backend.services.financial_loader import ensure_financial_tables
 from backend.database import SessionLocal
 
 def init_db():
-    Base.metadata.create_all(bind=engine)
-    run_migrations(engine)
+    init_database_schema()
     db = SessionLocal()
     try:
         ensure_financial_tables(db)
