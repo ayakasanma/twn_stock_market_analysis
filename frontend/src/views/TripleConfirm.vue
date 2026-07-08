@@ -121,15 +121,9 @@ fetchData(false);
 
 <style scoped>
 .tools-row { display: flex; gap: .6rem; align-items: center; flex-wrap: wrap; margin-bottom: .75rem; }
-.tools-row label { font-size: .85rem; color: #8b949e; display: inline-flex; align-items: center; gap: .3rem; }
-.tools-row input {
-  width: 110px; background: #0d1117; color: #c9d1d9;
-  border: 1px solid #30363d; border-radius: 6px; padding: .3rem .4rem;
-}
-.stock-link { color: #4ea1ff; text-decoration: none; }
-.stock-link:hover { text-decoration: underline; }
-.score { color: #e3b341; font-weight: 700; }
-.reason { color: #8b949e; font-size: .82rem; max-width: 420px; white-space: normal; line-height: 1.35; }
+.tools-row label { font-size: .85rem; color: var(--muted); display: inline-flex; align-items: center; gap: .3rem; }
+.tools-row input { width: 110px; }
+.reason { max-width: 420px; }
 .table-wrap { overflow-x: auto; }
 table { min-width: 1500px; }
 .col-group { min-width: 180px; white-space: normal; line-height: 1.45; }

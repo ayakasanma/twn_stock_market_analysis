@@ -128,13 +128,13 @@ const catchUpMsg = ref("");
 
 async function catchUpLatest() {
   catchingUp.value = true;
-  catchUpMsg.value = "正在從 Yahoo 抓取當日 K 線…（約 3~10 分鐘，視 Yahoo 速度）";
+  catchUpMsg.value = "正在從證交所公開 API 補抓 K 線與三大法人…";
   try {
     const r = await fetchJson("/api/data/catch-up-latest", { method: "POST" });
     if (r.status === "already_latest") {
       catchUpMsg.value = `資料庫已是最新（${r.latest_in_db}）`;
     } else if (r.status === "catched_up") {
-      catchUpMsg.value = `補抓完成：${r.latest_before} → ${r.latest_target}，觸及 ${r.stocks_touched} 檔，失敗 ${r.stocks_failed}`;
+      catchUpMsg.value = `補抓完成（TWSE/TPEX）：${r.latest_before} → ${r.latest_target}，K線 ${r.kline_upserted || 0} 筆、法人 ${r.institutional_upserted || 0} 筆，觸及 ${r.stocks_touched} 檔`;
       invalidatePrefix("/api/");
       await fetchData(true);
     } else {
@@ -167,10 +167,6 @@ onMounted(() => fetchData(false));
 
 <style scoped>
   h3 { margin: 0 0 0.5rem 0; font-size: 1rem; }
-  .stock-link { color: #4ea1ff; text-decoration: none; }
-  .stock-link:hover { text-decoration: underline; }
   .small { font-size: 0.85rem; margin-top: -0.25rem; margin-bottom: 0.5rem; }
   .tools-row { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; margin-bottom: .5rem; }
-  .tools-row button.secondary { background: #30363d; color: #c9d1d9; }
-  .tools-row button.secondary:hover:not(:disabled) { background: #454c56; }
 </style>

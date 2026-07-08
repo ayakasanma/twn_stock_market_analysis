@@ -136,11 +136,6 @@ load(false);
 .theme-manager { display: flex; flex-direction: column; gap: 1rem; }
 .tools-row { display: flex; gap: 0.5rem; flex-wrap: wrap; }
 input {
-  background: #0d1117;
-  border: 1px solid #30363d;
-  color: #e6edf3;
-  border-radius: 6px;
-  padding: 0.4rem 0.5rem;
   min-width: 180px;
 }
 </style>

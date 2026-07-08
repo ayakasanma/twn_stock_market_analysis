@@ -209,7 +209,7 @@
 
 <script setup>
 import { computed, ref, watch } from "vue";
-import { fetchJson } from "../stores/apiCache";
+import { cachedFetch, fetchJson } from "../stores/apiCache";
 
 const FILTER_KEY = "patternRankings:filters";
 const loading = ref(false);
@@ -332,7 +332,8 @@ async function load(force = false) {
       force: force ? "true" : "false",
       min_volume: String(minVolume.value || 0),
     });
-    const json = await fetchJson(`/api/screen/pattern-rankings?${q.toString()}`);
+    const url = `/api/screen/pattern-rankings?${q.toString()}`;
+    const json = await cachedFetch(url, () => fetchJson(url), { force });
     meta.value = {
       as_of: json.as_of,
       today: json.today,
@@ -383,34 +384,17 @@ load(false);
 
 <style scoped>
 .tools-row { display: flex; gap: .6rem; align-items: center; flex-wrap: wrap; margin-bottom: .75rem; }
-.tools-row label { color: #8b949e; display: inline-flex; align-items: center; gap: .35rem; }
-.tools-row select {
-  background: #0d1117; color: #c9d1d9; border: 1px solid #30363d;
-  border-radius: 6px; padding: .35rem .5rem;
-}
-.secondary { background: #30363d; }
-.secondary:hover { background: #484f58; }
-.status-grid { display: flex; flex-wrap: wrap; gap: .75rem 1.25rem; color: #8b949e; }
-.status-grid b { color: #c9d1d9; }
-.tools-row input {
-  width: 90px;
-  background: #0d1117;
-  color: #c9d1d9;
-  border: 1px solid #30363d;
-  border-radius: 6px;
-  padding: .35rem .5rem;
-}
-.bt-summary { display: flex; flex-wrap: wrap; gap: .75rem 1.25rem; color: #8b949e; margin: .75rem 0; }
-.bt-summary b { color: #c9d1d9; }
-.warn { color: #e3b341; }
+.tools-row label { color: var(--muted); display: inline-flex; align-items: center; gap: .35rem; }
+.status-grid { display: flex; flex-wrap: wrap; gap: .75rem 1.25rem; color: var(--muted); }
+.status-grid b { color: var(--text); }
+.tools-row input { width: 90px; }
+.bt-summary { display: flex; flex-wrap: wrap; gap: .75rem 1.25rem; color: var(--muted); margin: .75rem 0; }
+.bt-summary b { color: var(--text); }
 .section-card { overflow: hidden; }
 .section-head { display: flex; align-items: baseline; justify-content: space-between; gap: 1rem; flex-wrap: wrap; }
 .section-head h3 { margin: 0 0 .75rem; font-size: 1rem; }
 .table-wrap { overflow-x: auto; }
 table { min-width: 1120px; }
 .bt-table { min-width: 860px; }
-.stock-link { color: #58a6ff; text-decoration: none; }
-.stock-link:hover { text-decoration: underline; }
-.score { color: #e3b341; font-weight: 700; }
-.reason { color: #8b949e; max-width: 520px; white-space: normal; line-height: 1.35; }
+.reason { max-width: 520px; }
 </style>

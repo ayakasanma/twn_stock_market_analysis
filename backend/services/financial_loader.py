@@ -72,6 +72,9 @@ def ensure_financial_tables(db: Session) -> None:
               stock_id TEXT NOT NULL,
               eps_basic REAL,
               eps_diluted REAL,
+              source TEXT,
+              year INTEGER,
+              quarter INTEGER,
               updated_at TEXT,
               PRIMARY KEY (date, stock_id)
             )

@@ -1,7 +1,8 @@
 # backend/main.py
 from datetime import date, datetime, timedelta
-from fastapi import FastAPI, Depends, Query, UploadFile, File, HTTPException
+from fastapi import FastAPI, Depends, Query, UploadFile, File, HTTPException, BackgroundTasks
 from fastapi.middleware.cors import CORSMiddleware
+from starlette.middleware.gzip import GZipMiddleware
 from fastapi.staticfiles import StaticFiles
 from fastapi.responses import FileResponse
 from pathlib import Path
@@ -77,6 +78,35 @@ from backend.services.financial_loader import (
     load_financial_two_years,
     ensure_financial_tables,
 )
+from backend.services.eps_loader import load_real_eps
+from backend.services.sinotrade_market_loader import (
+    load_stock_list_free,
+    load_sinotrade_kline,
+    load_real_eps_sinotrade,
+    bootstrap_free_data,
+)
+from backend.services.valuation_engine import (
+    build_monthly_pe,
+    rebuild_valuation_snapshot,
+    get_valuation,
+    list_valuations,
+)
+from backend.services.screen_cache import cached_screen, invalidate_as_of
+from backend.services.etf_holdings_loader import (
+    load_etf_list,
+    load_etf_holdings,
+    etf_data_status,
+    etf_overview,
+    etf_holdings_diff,
+    stock_flow_ranking,
+    stock_etf_reverse_lookup,
+    etf_top_holdings_ranking,
+    select_tracked_etf_ids,
+    import_github_active_etf_history,
+    daily_etf_changes,
+    ensure_etf_history_ready,
+)
+from backend.services.job_registry import create_job, get_job, run_in_background
 from backend.services.stock_theme import rebuild_stock_theme_cache
 from backend.services.stock_theme import list_stock_themes, upsert_stock_theme
 from backend.services.stock_theme import get_stock_theme
@@ -88,7 +118,8 @@ from backend.services.stock_external_class_loader import enrich_from_twstock_cod
 from backend.services.stock_theme_ai_labeler import ai_label_remaining_others
 from backend.models import AlertLog
 
-app = FastAPI(title="籌碼策略選股軟體", version="0.1.0")
+app = FastAPI(title="籌碼策略選股軟體", version="0.2.0")
+app.add_middleware(GZipMiddleware, minimum_size=500)
 app.add_middleware(
     CORSMiddleware,
     allow_origins=["*"],
@@ -173,6 +204,70 @@ def _collect_page_stock_ids(
     # 去重且保留順序
     uniq = list(dict.fromkeys(ids))
     return uniq[:limit]
+
+
+@app.on_event("startup")
+def startup_migrations_and_scheduler():
+    """啟動遷移與可選排程。"""
+    from backend.database import engine
+    from backend.services.db_migrations import run_migrations
+
+    run_migrations(engine)
+    # 首次啟動若尚無 ETF 持股，背景自動抓取（避免前端卡片全空）
+    try:
+        import threading
+        from backend.database import SessionLocal
+
+        def _startup_etf_bootstrap():
+            db = SessionLocal()
+            try:
+                ensure_etf_history_ready(db)
+            except Exception:
+                pass
+            finally:
+                db.close()
+
+        threading.Thread(target=_startup_etf_bootstrap, daemon=True).start()
+    except Exception:
+        pass
+    try:
+        from apscheduler.schedulers.background import BackgroundScheduler
+        from backend.database import SessionLocal
+        from backend.services.public_data_loader import load_twse_public_data, select_active_stock_ids
+        from backend.services.valuation_engine import rebuild_valuation_snapshot
+        from backend.services.screen_cache import invalidate_as_of
+
+        scheduler = BackgroundScheduler()
+
+        def _daily_post_close():
+            db = SessionLocal()
+            try:
+                end = date.today()
+                start = end - timedelta(days=5)
+                load_twse_public_data(db, start, end, max_workers=6)
+                invalidate_as_of(db)
+                rebuild_valuation_snapshot(db)
+            finally:
+                db.close()
+
+        def _daily_etf_holdings():
+            db = SessionLocal()
+            try:
+                if db.execute(text("SELECT COUNT(*) FROM etf_basic")).fetchone()[0] == 0:
+                    load_etf_list(db)
+                load_etf_holdings(db, max_workers=4)
+            except Exception:
+                pass
+            finally:
+                db.close()
+
+        scheduler.add_job(_daily_post_close, "cron", hour=15, minute=35, id="daily_post_close")
+        # 各投信揭露時間不一，晚間再抓一次確保齊全
+        scheduler.add_job(_daily_etf_holdings, "cron", hour=18, minute=40, id="daily_etf_holdings")
+        scheduler.add_job(_daily_etf_holdings, "cron", hour=21, minute=40, id="daily_etf_holdings_retry")
+        scheduler.start()
+    except Exception:
+        pass
 
 
 @app.on_event("startup")
@@ -277,8 +372,8 @@ def api_load_yahoo_kline(
     max_workers: int = Query(10, ge=1, le=16),
     db: Session = Depends(get_db),
 ):
-    """Yahoo Finance 日線載入（不含法人）。一次可抓多年資料，不受 TWSE rate-limit 影響。
-    例：`?start=2024-01-01&end=2026-04-22&stock_ids=2330,0050` 或抓全部就不要傳 stock_ids。
+    """Yahoo Finance 日線載入（不含法人、不含分點籌碼）。
+    注意：Yahoo 常回 HTTP 429 封鎖，建議改用 load-public-twse 或永豐 DJ K 線。
     """
     end = end or start
     if end < start:
@@ -290,16 +385,200 @@ def api_load_yahoo_kline(
 @app.post("/api/data/load-financials")
 def api_load_financials(
     years: int = Query(2, ge=1, le=5, description="回補近幾年（月營收與EPS）"),
-    batch_size: int = Query(120, ge=20, le=300, description="每批股票數"),
+    batch_size: int = Query(120, ge=20, le=300, description="保留參數（相容舊版）"),
     db: Session = Depends(get_db),
 ):
     """
     建立並載入財務資料表：
     - monthly_revenue（含 yoy_pct）
-    - quarterly_eps
+    - quarterly_eps（PE 反推近似值；真實 EPS 請用 /api/data/load-real-eps）
     """
     ensure_financial_tables(db)
     return load_financial_two_years(db, years=years, batch_size=batch_size)
+
+
+@app.post("/api/data/bootstrap-free")
+def api_bootstrap_free(
+    limit: int = Query(0, ge=0, description="只處理前 N 檔（0=全市場）"),
+    bars: int = Query(1280, ge=240, le=1280, description="每檔抓幾根日K（1280≈5年）"),
+    max_workers: int = Query(6, ge=1, le=10),
+    db: Session = Depends(get_db),
+):
+    """
+    全免費資料一鍵初始化（不需任何付費 token）：
+    1. TWSE/TPEx OpenAPI 股票清單
+    2. 永豐證券(DJ) 日 K 約 5 年 + 技術指標
+    3. 永豐證券(DJ) 季 EPS 20 季
+    4. 月均 PE + 六階估值快照
+    以背景 job 執行，回傳 job_id 供輪詢 /api/jobs/{id}。
+    """
+    job_id = create_job("bootstrap_free")
+
+    def _work():
+        from backend.database import SessionLocal
+        from backend.services.job_registry import update_job
+        session = SessionLocal()
+        try:
+            return bootstrap_free_data(
+                session,
+                limit=limit,
+                bars=bars,
+                max_workers=max_workers,
+                progress_cb=lambda stage, pct: update_job(job_id, message=stage, progress=pct),
+            )
+        finally:
+            session.close()
+
+    run_in_background(job_id, _work)
+    return {"job_id": job_id, "status": "pending"}
+
+
+@app.post("/api/data/load-stock-list-free")
+def api_load_stock_list_free(db: Session = Depends(get_db)):
+    """TWSE/TPEx OpenAPI 股票清單（免 FinMind）。"""
+    return load_stock_list_free(db)
+
+
+@app.post("/api/data/load-sinotrade-kline")
+def api_load_sinotrade_kline(
+    stock_ids: str | None = Query(None, description="逗號分隔；空=全部 stock_basic"),
+    bars: int = Query(1280, ge=60, le=1280),
+    max_workers: int = Query(6, ge=1, le=10),
+    db: Session = Depends(get_db),
+):
+    """永豐(DJ) 日 K 載入，一次最多約 5 年。"""
+    if stock_ids:
+        ids = [s.strip() for s in stock_ids.split(",") if s.strip()]
+    else:
+        rows = db.execute(
+            text("SELECT stock_id FROM stock_basic WHERE stock_id GLOB '[0-9][0-9][0-9][0-9]'")
+        ).fetchall()
+        ids = [str(r[0]) for r in rows]
+    return load_sinotrade_kline(db, ids, bars=bars, max_workers=max_workers)
+
+
+@app.post("/api/data/load-eps-sinotrade")
+def api_load_eps_sinotrade(
+    stock_ids: str | None = Query(None, description="逗號分隔；空=全部 stock_basic"),
+    max_workers: int = Query(6, ge=1, le=10),
+    db: Session = Depends(get_db),
+):
+    """永豐(DJ) 季損益頁抓真實單季 EPS（20 季）。"""
+    if stock_ids:
+        ids = [s.strip() for s in stock_ids.split(",") if s.strip()]
+    else:
+        rows = db.execute(
+            text("SELECT stock_id FROM stock_basic WHERE stock_id GLOB '[0-9][0-9][0-9][0-9]'")
+        ).fetchall()
+        ids = [str(r[0]) for r in rows]
+    return load_real_eps_sinotrade(db, ids, max_workers=max_workers)
+
+
+@app.post("/api/data/load-real-eps")
+def api_load_real_eps(
+    years: int = Query(5, ge=1, le=10),
+    source: str = Query("auto", description="auto | mops | finmind | openapi"),
+    background: bool = Query(False),
+    db: Session = Depends(get_db),
+):
+    """載入真實季 EPS（MOPS 優先，FinMind 備援）。"""
+    if background:
+        job_id = create_job("load_real_eps")
+
+        def _work():
+            from backend.database import SessionLocal
+            session = SessionLocal()
+            try:
+                return load_real_eps(session, years=years, source=source)
+            finally:
+                session.close()
+
+        run_in_background(job_id, _work)
+        return {"job_id": job_id, "status": "pending"}
+    return load_real_eps(db, years=years, source=source)
+
+
+@app.post("/api/data/build-monthly-pe")
+def api_build_monthly_pe(
+    years: int = Query(5, ge=1, le=10),
+    background: bool = Query(False),
+    db: Session = Depends(get_db),
+):
+    if background:
+        job_id = create_job("build_monthly_pe")
+
+        def _work():
+            from backend.database import SessionLocal
+            session = SessionLocal()
+            try:
+                return build_monthly_pe(session, years=years)
+            finally:
+                session.close()
+
+        run_in_background(job_id, _work)
+        return {"job_id": job_id, "status": "pending"}
+    return build_monthly_pe(db, years=years)
+
+
+@app.post("/api/valuation/rebuild")
+def api_valuation_rebuild(
+    as_of: date | None = Query(None),
+    background: bool = Query(True),
+    db: Session = Depends(get_db),
+):
+    if background:
+        job_id = create_job("valuation_rebuild")
+
+        def _work():
+            from backend.database import SessionLocal
+            session = SessionLocal()
+            try:
+                return rebuild_valuation_snapshot(session, as_of=as_of)
+            finally:
+                session.close()
+
+        run_in_background(job_id, _work)
+        return {"job_id": job_id, "status": "pending"}
+    return rebuild_valuation_snapshot(db, as_of=as_of)
+
+
+@app.get("/api/valuation")
+def api_valuation_list(
+    tier: str | None = Query(None),
+    min_eps: float | None = Query(None),
+    grade: str | None = Query(None),
+    stock_ids: str | None = Query(None),
+    sort: str = Query("annual_eps_est"),
+    limit: int = Query(200, ge=1, le=500),
+    db: Session = Depends(get_db),
+):
+    items = list_valuations(
+        db,
+        tier=tier,
+        min_eps=min_eps,
+        grade=grade,
+        stock_ids=stock_ids,
+        sort=sort,
+        limit=limit,
+    )
+    return {"count": len(items), "items": items}
+
+
+@app.get("/api/valuation/{stock_id}")
+def api_valuation_stock(
+    stock_id: str,
+    as_of: date | None = Query(None),
+    db: Session = Depends(get_db),
+):
+    return get_valuation(db, stock_id, as_of=as_of)
+
+
+@app.get("/api/jobs/{job_id}")
+def api_job_status(job_id: str):
+    job = get_job(job_id)
+    if not job:
+        raise HTTPException(status_code=404, detail="job not found")
+    return job
 
 
 @app.post("/api/data/rebuild-stock-themes")
@@ -462,11 +741,13 @@ def api_clean_kline_spikes(
 @app.post("/api/data/catch-up-latest")
 def api_catch_up_latest(
     until: date | None = Query(None, description="補到哪一天（含）；預設=今天"),
-    max_workers: int = Query(10, ge=1, le=16),
+    max_workers: int = Query(6, ge=1, le=8),
     db: Session = Depends(get_db),
 ):
     """
     自動從 kline_technical 當前最新日期 +1 補到指定日期（預設今天）。
+    使用 TWSE/TPEX 公開 API（K 線 + 三大法人），不依賴 Yahoo（常被 429 封鎖）。
+    若 K 線已最新但法人資料缺失，會自動回補近 35 日法人。
     適合每日盤後呼叫；若已經是最新則回 skipped。
     """
     end = until or date.today()
@@ -476,6 +757,20 @@ def api_catch_up_latest(
     last_d = latest[0]
     if isinstance(last_d, str):
         last_d = date.fromisoformat(last_d)
+    inst_max_row = db.execute(text("SELECT MAX(date) FROM institutional_daily")).fetchone()
+    inst_max = inst_max_row[0] if inst_max_row else None
+    if isinstance(inst_max, str):
+        inst_max = date.fromisoformat(inst_max)
+    if inst_max is None:
+        inst_start = last_d - timedelta(days=35)
+        result = load_twse_public_data(db, inst_start, last_d, max_workers=max_workers)
+        result.update({
+            "status": "institutional_backfilled",
+            "latest_in_db": str(last_d),
+            "message": "K 線已最新，已回補三大法人資料",
+            "source": "twse_tpex_public",
+        })
+        return result
     start = last_d + timedelta(days=1)
     if start > end:
         return {
@@ -484,9 +779,168 @@ def api_catch_up_latest(
             "target": str(end),
             "message": "資料庫已是最新，無需補抓",
         }
-    result = load_yahoo_kline(db, [], start, end, max_workers=max_workers)
-    result.update({"status": "catched_up", "latest_before": str(last_d), "latest_target": str(end)})
+    result = load_twse_public_data(db, start, end, max_workers=max_workers)
+    result.update({
+        "status": "catched_up",
+        "latest_before": str(last_d),
+        "latest_target": str(end),
+        "source": "twse_tpex_public",
+        "note": "含 K 線與三大法人；分點請用永豐/SinoTrade 或櫃買 CSV",
+    })
     return result
+
+
+@app.post("/api/data/invalidate-screen-cache")
+def api_invalidate_screen_cache(
+    as_of: date | None = Query(None, description="只清除指定基準日；省略則全清"),
+    db: Session = Depends(get_db),
+):
+    """清除篩選結果快取（法人/K 線補抓後若頁面仍顯示空，可手動呼叫）。"""
+    deleted = invalidate_as_of(db, as_of=as_of)
+    return {"deleted": deleted, "as_of": str(as_of) if as_of else None}
+
+
+# ---------------------------------------------------------------------------
+# ETF 每日持股進出（免費來源：TWSE OpenAPI 清單 + MoneyDJ 持股明細）
+# ---------------------------------------------------------------------------
+
+@app.get("/api/etf/status")
+def api_etf_status(db: Session = Depends(get_db)):
+    """ETF 資料狀態：是否已載入持股、最新日期、能否計算進出。"""
+    return etf_data_status(db)
+
+
+@app.post("/api/etf/ensure-history")
+def api_etf_ensure_history(db: Session = Depends(get_db)):
+    """回補歷史快照（GitHub CSV）並抓取最新 MoneyDJ，讓每日加減倉可計算。"""
+    return ensure_etf_history_ready(db)
+
+
+@app.post("/api/etf/import-github-history")
+def api_etf_import_github_history(
+    etf_ids: str | None = Query(None, description="逗號分隔；省略=00981A,00991A,00992A,00403A"),
+    max_files: int = Query(60, ge=1, le=120),
+    db: Session = Depends(get_db),
+):
+    """從 GitHub active-etf-crawler 回補歷史每日持股 CSV。"""
+    ids = [s.strip() for s in (etf_ids or "").split(",") if s.strip()] or None
+    return import_github_active_etf_history(db, etf_ids=ids, max_files_per_etf=max_files)
+
+
+@app.get("/api/etf/daily-changes")
+def api_etf_daily_changes(
+    as_of: str | None = Query(None, description="快照日 YYYY-MM-DD；省略=各 ETF 最新"),
+    only_active: bool = Query(True),
+    limit: int = Query(200, ge=1, le=1000),
+    db: Session = Depends(get_db),
+):
+    """每日 ETF 加減倉明細（所有 ETF 相對前一快照日的持股異動）。"""
+    return daily_etf_changes(db, as_of=as_of, only_active=only_active, limit=limit)
+
+
+@app.post("/api/etf/load-list")
+def api_etf_load_list(db: Session = Depends(get_db)):
+    """從 TWSE OpenAPI 載入上市 ETF 清單（含主動式標記）。"""
+    return load_etf_list(db)
+
+
+@app.post("/api/etf/load-holdings-sync")
+def api_etf_load_holdings_sync(
+    limit: int = Query(10, ge=1, le=50, description="同步抓取前 N 檔（測試/快速預覽用）"),
+    include_passive: bool = Query(False),
+    db: Session = Depends(get_db),
+):
+    """同步抓取少量 ETF 持股（不需輪詢 job，適合首次測試）。"""
+    if db.execute(text("SELECT COUNT(*) FROM etf_basic")).fetchone()[0] == 0:
+        load_etf_list(db)
+    ids = select_tracked_etf_ids(db, include_passive=include_passive, passive_limit=limit)[:limit]
+    return load_etf_holdings(db, etf_ids=ids, include_passive=False, passive_limit=0, max_workers=4)
+
+
+@app.post("/api/etf/load-holdings")
+def api_etf_load_holdings(
+    etf_ids: str | None = Query(None, description="逗號分隔；省略=全部追蹤清單"),
+    include_passive: bool = Query(True, description="是否含規模前 N 大被動 ETF"),
+    passive_limit: int = Query(30, ge=0, le=100),
+    max_workers: int = Query(4, ge=1, le=6),
+    db: Session = Depends(get_db),
+):
+    """
+    抓取 ETF 最新持股快照（MoneyDJ，每日更新）。
+    以背景 job 執行，回傳 job_id 供輪詢 /api/jobs/{id}。
+    首次執行只建立快照；隔日再執行即可比較進出。
+    """
+    ids = [s.strip() for s in (etf_ids or "").split(",") if s.strip()] or None
+    if db.execute(text("SELECT COUNT(*) FROM etf_basic")).fetchone()[0] == 0:
+        load_etf_list(db)
+    job_id = create_job("etf_holdings")
+
+    def _work():
+        from backend.database import SessionLocal
+        from backend.services.job_registry import update_job
+        session = SessionLocal()
+        try:
+            return load_etf_holdings(
+                session,
+                etf_ids=ids,
+                include_passive=include_passive,
+                passive_limit=passive_limit,
+                max_workers=max_workers,
+                progress_cb=lambda i, n: update_job(
+                    job_id, message=f"ETF 持股 {i}/{n}", progress=int(i / max(n, 1) * 100)
+                ),
+            )
+        finally:
+            session.close()
+
+    run_in_background(job_id, _work)
+    return {"job_id": job_id, "status": "pending"}
+
+
+@app.get("/api/etf/overview")
+def api_etf_overview(
+    only_active: bool | None = Query(None, description="true=只看主動式；false=只看被動；省略=全部"),
+    db: Session = Depends(get_db),
+):
+    """ETF 卡片列表：最新持股日、當日持股淨買賣估值、前三大買賣。"""
+    return {"items": etf_overview(db, only_active=only_active)}
+
+
+@app.get("/api/etf/{etf_id}/diff")
+def api_etf_diff(
+    etf_id: str,
+    as_of: str | None = Query(None, description="快照日 YYYY-MM-DD；省略=最新"),
+    db: Session = Depends(get_db),
+):
+    """單一 ETF 最新持股 vs 前一快照的增減明細（含估值）。"""
+    return etf_holdings_diff(db, etf_id, as_of=as_of)
+
+
+@app.get("/api/etf/flow-ranking")
+def api_etf_flow_ranking(
+    days: int = Query(1, ge=1, le=60, description="回看幾個快照日"),
+    only_active: bool = Query(True),
+    limit: int = Query(50, ge=1, le=200),
+    db: Session = Depends(get_db),
+):
+    """跨 ETF 個股買賣超排行（增減股數 × 收盤價估值合計）。"""
+    return stock_flow_ranking(db, days=days, only_active=only_active, limit=limit)
+
+
+@app.get("/api/etf/stock/{stock_id}")
+def api_etf_stock_lookup(stock_id: str, db: Session = Depends(get_db)):
+    """用個股反查持有它的 ETF（權重、股數、最近增減）。"""
+    return stock_etf_reverse_lookup(db, stock_id)
+
+
+@app.get("/api/etf/top-holdings")
+def api_etf_top_holdings(
+    only_active: bool = Query(True),
+    limit: int = Query(50, ge=1, le=200),
+    db: Session = Depends(get_db),
+):
+    """ETF 重倉股排行：被最多 ETF 持有的個股。"""
+    return etf_top_holdings_ranking(db, only_active=only_active, limit=limit)
 
 
 @app.post("/api/data/reconcile-stock-kline")
@@ -666,7 +1120,16 @@ def api_screen_rising(
 ):
     if as_of is None:
         as_of = _latest_common_kline_institutional_date(db)
-    items = screening_rising_storm(db, as_of, min_volume=min_volume, use_branch_for_main=use_branch)
+    params = {"min_volume": min_volume, "use_branch": use_branch}
+    items = cached_screen(
+        db,
+        "rising",
+        as_of,
+        params,
+        lambda: screening_rising_storm(
+            db, as_of, min_volume=min_volume, use_branch_for_main=use_branch
+        ),
+    )
     return {"as_of": str(as_of), "count": len(items), "items": items}
 
 
@@ -681,12 +1144,25 @@ def api_screen_high_risk(
 ):
     if as_of is None:
         as_of = _latest_common_kline_institutional_date(db)
-    items = screening_high_risk(
-        db, as_of,
-        lookback_short=lookback,
-        rise_threshold_pct=rise_threshold,
-        min_volume=min_volume,
-        use_branch_for_main=use_branch,
+    params = {
+        "lookback": lookback,
+        "rise_threshold": rise_threshold,
+        "min_volume": min_volume,
+        "use_branch": use_branch,
+    }
+    items = cached_screen(
+        db,
+        "high_risk",
+        as_of,
+        params,
+        lambda: screening_high_risk(
+            db,
+            as_of,
+            lookback_short=lookback,
+            rise_threshold_pct=rise_threshold,
+            min_volume=min_volume,
+            use_branch_for_main=use_branch,
+        ),
     )
     return {"as_of": str(as_of), "count": len(items), "items": items}
 
@@ -778,11 +1254,24 @@ def api_screen_seven_factors(
 ):
     if as_of is None:
         as_of = _latest_common_kline_institutional_date(db)
-    items = screening_seven_factors(
-        db, as_of,
-        min_volume=min_volume,
-        consecutive_days=consecutive_days,
-        use_branch=use_branch,
+    params = {
+        "min_volume": min_volume,
+        "consecutive_days": consecutive_days,
+        "use_branch": use_branch,
+        "min_bull": min_bull,
+    }
+    items = cached_screen(
+        db,
+        "seven_factors",
+        as_of,
+        params,
+        lambda: screening_seven_factors(
+            db,
+            as_of,
+            min_volume=min_volume,
+            consecutive_days=consecutive_days,
+            use_branch=use_branch,
+        ),
     )
     if min_bull > 0:
         items = [x for x in items if x.get("count_bull", 0) >= min_bull]
@@ -798,9 +1287,21 @@ def api_signal(
 ):
     if as_of is None:
         as_of = _latest_common_kline_institutional_date(db)
-    seven_items = screening_seven_factors(db, as_of, min_volume=0)
+    seven_items = cached_screen(
+        db,
+        "seven_factors",
+        as_of,
+        {"min_volume": 0, "consecutive_days": 3, "use_branch": False, "min_bull": 0},
+        lambda: screening_seven_factors(db, as_of, min_volume=0),
+    )
     seven_result = next((x for x in seven_items if x["stock_id"] == stock_id), None)
-    high_items = screening_high_risk(db, as_of, min_volume=0)
+    high_items = cached_screen(
+        db,
+        "high_risk",
+        as_of,
+        {"lookback": 5, "rise_threshold": 20.0, "min_volume": 0, "use_branch": False},
+        lambda: screening_high_risk(db, as_of, min_volume=0),
+    )
     high_risk_result = next((x for x in high_items if x["stock_id"] == stock_id), None)
     sig = generate_signal(
         db, stock_id, as_of,
@@ -829,12 +1330,18 @@ def api_stock_kline(
         theme = get_stock_theme(db, stock_id)
     except ValueError:
         theme = None
+    val_row = db.execute(
+        text("SELECT tier FROM valuation_snapshot WHERE stock_id=:sid"),
+        {"sid": stock_id},
+    ).fetchone()
+    valuation_tier = str(val_row[0]) if val_row and val_row[0] else None
     return {
         "stock_id": stock_id,
         "name": name,
         "tf": tf.upper(),
         "count": len(bars),
         "theme": theme,
+        "valuation_tier": valuation_tier,
         "bars": bars,
     }
 
@@ -1146,9 +1653,20 @@ def api_dashboard(
     """全方位監控：彙總飆風、高危險、七因子多頭前幾名、隔日賣壓、波段主力。"""
     if as_of is None:
         as_of = _latest_common_kline_institutional_date(db)
-    rising = screening_rising_storm(db, as_of, min_volume=1000)[:20]
-    high_risk = screening_high_risk(db, as_of, min_volume=1000)[:20]
-    seven = screening_seven_factors(db, as_of, min_volume=1000)
+    rising = cached_screen(
+        db, "rising", as_of, {"min_volume": 1000, "use_branch": False},
+        lambda: screening_rising_storm(db, as_of, min_volume=1000),
+    )[:20]
+    high_risk = cached_screen(
+        db, "high_risk", as_of,
+        {"lookback": 5, "rise_threshold": 20.0, "min_volume": 1000, "use_branch": False},
+        lambda: screening_high_risk(db, as_of, min_volume=1000),
+    )[:20]
+    seven = cached_screen(
+        db, "seven_factors", as_of,
+        {"min_volume": 1000, "consecutive_days": 3, "use_branch": False, "min_bull": 0},
+        lambda: screening_seven_factors(db, as_of, min_volume=1000),
+    )
     seven_top = sorted(seven, key=lambda x: x.get("count_bull", 0), reverse=True)[:15]
     pressure = next_day_pressure_stocks(db, as_of, min_net_buy=300)[:15]
     swing = swing_main_stocks(db, as_of, lookback=20, min_net=1500)[:15]

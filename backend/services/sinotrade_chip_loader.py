@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import re
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import date, timedelta
 from urllib.parse import urlparse, parse_qs
 
@@ -179,6 +180,7 @@ def load_sinotrade_daily_chip_history(
     loaded_total = 0
     day_count = 0
     details: list[dict] = []
+    tasks: list[tuple[date, str]] = []
 
     d = start_date
     while d <= end_date:
@@ -188,34 +190,49 @@ def load_sinotrade_daily_chip_history(
         day_count += 1
         for sid in stock_ids:
             sid = str(sid).strip()
-            if not sid:
-                continue
-            try:
-                trade_date, items = _fetch_sinotrade_mainforce_by_date(sid, d)
-                # 非交易日或查無資料時通常抓不到「最後更新日」，直接略過
-                if trade_date is None or trade_date != d:
-                    details.append({"stock_id": sid, "date": str(d), "loaded": 0, "skipped": "no_trade_or_no_data"})
-                    continue
-                n = 0
-                for it in items:
-                    rec = DailyChip(
-                        date=d,
-                        stock_id=sid,
-                        securities_trader_id=it["securities_trader_id"],
-                        securities_trader=it["securities_trader"],
-                        price=None,
-                        buy=int(it["buy"]),
-                        sell=int(it["sell"]),
-                    )
-                    db.merge(rec)
-                    n += 1
-                db.commit()
-                loaded_total += n
-                details.append({"stock_id": sid, "date": str(d), "loaded": n})
-            except Exception as e:
-                db.rollback()
-                details.append({"stock_id": sid, "date": str(d), "loaded": 0, "error": str(e)})
+            if sid:
+                tasks.append((d, sid))
         d += timedelta(days=1)
+
+    def _fetch_one(task: tuple[date, str]) -> dict:
+        d, sid = task
+        try:
+            trade_date, items = _fetch_sinotrade_mainforce_by_date(sid, d)
+            if trade_date is None or trade_date != d:
+                return {"stock_id": sid, "date": str(d), "loaded": 0, "skipped": "no_trade_or_no_data", "items": []}
+            return {"stock_id": sid, "date": str(d), "loaded": len(items), "items": items}
+        except Exception as e:
+            return {"stock_id": sid, "date": str(d), "loaded": 0, "error": str(e), "items": []}
+
+    with ThreadPoolExecutor(max_workers=6) as pool:
+        futures = [pool.submit(_fetch_one, t) for t in tasks]
+        for fut in as_completed(futures):
+            res = fut.result()
+            if res.get("error"):
+                details.append(res)
+                continue
+            if res.get("skipped"):
+                details.append(res)
+                continue
+            n = 0
+            d = date.fromisoformat(res["date"])
+            sid = res["stock_id"]
+            for it in res.get("items") or []:
+                rec = DailyChip(
+                    date=d,
+                    stock_id=sid,
+                    securities_trader_id=it["securities_trader_id"],
+                    securities_trader=it["securities_trader"],
+                    price=None,
+                    buy=int(it["buy"]),
+                    sell=int(it["sell"]),
+                )
+                db.merge(rec)
+                n += 1
+            if n:
+                db.commit()
+            loaded_total += n
+            details.append({"stock_id": sid, "date": res["date"], "loaded": n})
 
     return {"loaded_total": loaded_total, "days": day_count, "items": details}
 
