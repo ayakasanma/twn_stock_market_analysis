@@ -30,10 +30,10 @@ jobs:
       DATABASE_URL: sqlite:///./chip_strategy.db
       SCHEDULER_ENABLED: "false"
       AUTO_BOOTSTRAP_ETF_ON_START: "false"
-      DATA_REFRESH_BOOTSTRAP_LIMIT: "120"
+      DATA_REFRESH_BOOTSTRAP_LIMIT: "60"
       DATA_REFRESH_BOOTSTRAP_BARS: "180"
       DATA_REFRESH_MAX_WORKERS: "3"
-      DATA_REFRESH_MAINFORCE_LIMIT: "120"
+      DATA_REFRESH_MAINFORCE_LIMIT: "60"
       PYTHONUNBUFFERED: "1"
     steps:
       - uses: actions/checkout@v4
