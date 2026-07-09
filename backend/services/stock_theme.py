@@ -70,6 +70,46 @@ _HOT_TOPIC_OVERRIDES: dict[str, dict[str, Any]] = {
     },
 }
 
+_INDUSTRY_CODE_MAP = {
+    "01": "水泥工業",
+    "02": "食品工業",
+    "03": "塑膠工業",
+    "04": "紡織纖維",
+    "05": "電機機械",
+    "06": "電器電纜",
+    "08": "玻璃陶瓷",
+    "09": "造紙工業",
+    "10": "鋼鐵工業",
+    "11": "橡膠工業",
+    "12": "汽車工業",
+    "14": "建材營造",
+    "15": "航運業",
+    "16": "觀光餐旅",
+    "17": "金融保險",
+    "18": "貿易百貨",
+    "20": "其他",
+    "21": "化學工業",
+    "22": "生技醫療",
+    "23": "油電燃氣",
+    "24": "半導體業",
+    "25": "電腦及週邊設備業",
+    "26": "光電業",
+    "27": "通信網路業",
+    "28": "電子零組件業",
+    "29": "電子通路業",
+    "30": "資訊服務業",
+    "31": "其他電子業",
+    "32": "文化創意業",
+    "33": "農業科技",
+    "34": "電子商務",
+    "35": "綠能環保",
+    "36": "數位雲端",
+    "37": "運動休閒",
+    "38": "居家生活",
+    "80": "管理股票",
+    "91": "存託憑證",
+}
+
 _COARSE_INDUSTRY_SET = {
     "電子工業",
     "電子零組件業",
@@ -116,6 +156,11 @@ def _keyword_tags_from_text(text: str) -> list[str]:
     return out
 
 
+def normalize_industry(industry: str | None) -> str:
+    raw = str(industry or "").strip()
+    return _INDUSTRY_CODE_MAP.get(raw.zfill(2) if raw.isdigit() and len(raw) <= 2 else raw, raw)
+
+
 def infer_precise_group(stock_id: str, industry: str, stock_name: str = "") -> str:
     override = _HOT_TOPIC_OVERRIDES.get(str(stock_id), {})
     override_group = str(override.get("precise_group") or "").strip()
@@ -128,7 +173,7 @@ def infer_precise_group(stock_id: str, industry: str, stock_name: str = "") -> s
     by_name = _keyword_group_from_text(str(stock_name or ""))
     if by_name:
         return by_name
-    ind = str(industry or "").strip()
+    ind = normalize_industry(industry)
     by_ind = _keyword_group_from_text(ind)
     if by_ind:
         return by_ind
@@ -225,7 +270,7 @@ def rebuild_stock_theme_cache(db: Session) -> dict[str, Any]:
         if not sid_s:
             continue
         nm = str(name or "")
-        ind = str(industry or "未知")
+        ind = normalize_industry(str(industry or "未知"))
         grp = infer_precise_group(sid_s, ind, nm)
         tags = compose_hot_tags(stock_id=sid_s, stock_name=nm, industry=ind, precise_group=grp)
         db.execute(
@@ -353,7 +398,7 @@ def upsert_stock_theme(
     if not row:
         raise ValueError(f"找不到股票代號：{sid}")
     name = str(row[0] or "")
-    industry = str(row[1] or "未知")
+    industry = normalize_industry(str(row[1] or "未知"))
     grp = str(precise_group or "").strip() or infer_precise_group(sid, industry, name)
     tags = [str(x).strip() for x in (hot_tags or []) if str(x).strip()]
     if not tags:
@@ -432,7 +477,7 @@ def get_stock_theme(db: Session, stock_id: str) -> dict[str, Any]:
     if not row:
         raise ValueError(f"找不到股票代號：{sid}")
     name = str(row[1] or "")
-    industry = str(row[2] or "未知")
+    industry = normalize_industry(str(row[2] or "未知"))
     grp = str(row[3] or "").strip() or infer_precise_group(sid, industry, name)
     try:
         tags = json.loads(str(row[4] or "[]"))

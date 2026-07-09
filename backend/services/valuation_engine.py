@@ -471,7 +471,7 @@ def get_valuation(db: Session, stock_id: str, as_of: date | None = None) -> dict
     theme_row = db.execute(
         text(
             """
-            SELECT precise_group, hot_tags, updated_at
+            SELECT precise_group, hot_tags, updated_at, industry
             FROM stock_theme_cache
             WHERE stock_id=:sid
             """
@@ -492,7 +492,7 @@ def get_valuation(db: Session, stock_id: str, as_of: date | None = None) -> dict
     return {
         "stock_id": stock_id,
         "name": str(name_row[0]) if name_row else "",
-        "industry": str(name_row[1]) if name_row and name_row[1] else "",
+        "industry": str(theme_row[3] or "") if theme_row and theme_row[3] else (str(name_row[1]) if name_row and name_row[1] else ""),
         "precise_group": str(theme_row[0] or "") if theme_row else "",
         "hot_tags": hot_tags,
         "theme_updated_at": str(theme_row[2] or "") if theme_row else "",
@@ -584,7 +584,7 @@ def list_valuations(
     SELECT
       v.*,
       s.name,
-      s.industry,
+      COALESCE(stc.industry, s.industry) AS industry,
       stc.precise_group,
       COALESCE(stc.hot_tags, '[]') AS hot_tags,
       stc.updated_at AS theme_updated_at,

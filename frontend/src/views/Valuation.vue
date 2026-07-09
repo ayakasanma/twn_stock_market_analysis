@@ -183,7 +183,7 @@
             </tr>
           </thead>
           <tbody>
-            <tr v-for="r in visibleItems" :key="r.stock_id" @click="selectRow(r)">
+            <tr v-for="r in pagedItems" :key="r.stock_id" @click="selectRow(r)">
               <td class="stock-id">{{ r.stock_id }}</td>
               <td class="stock-cell">
                 <strong>{{ r.name || "-" }}</strong>
@@ -202,6 +202,10 @@
             </tr>
           </tbody>
         </table>
+        <div v-if="visibleItems.length > pagedItems.length" class="load-more">
+          <span class="muted">已顯示 {{ pagedItems.length }} / {{ visibleItems.length }} 檔</span>
+          <button type="button" class="secondary" @click="displayLimit += 200">載入更多</button>
+        </div>
         <p v-if="!listLoading && !visibleItems.length" class="muted empty">沒有符合條件的股票。</p>
         <p v-if="listLoading" class="muted empty">載入估值資料中...</p>
       </div>
@@ -210,7 +214,7 @@
 </template>
 
 <script setup>
-import { ref, computed, onMounted } from "vue";
+import { ref, computed, onMounted, watch } from "vue";
 import { useRoute, useRouter } from "vue-router";
 import { cachedFetch, fetchJson, isStaticApiMode, invalidate } from "../stores/apiCache";
 
@@ -238,6 +242,7 @@ const activeGrade = ref("ALL");
 const activeStatus = ref("ALL");
 const sortKey = ref("tier_rank");
 const sortDir = ref("asc");
+const displayLimit = ref(240);
 
 const summary = computed(() => {
   const rows = allItems.value;
@@ -272,6 +277,8 @@ const visibleItems = computed(() => {
 
   return rows.slice().sort((a, b) => compareRows(a, b, sortKey.value, sortDir.value));
 });
+
+const pagedItems = computed(() => visibleItems.value.slice(0, displayLimit.value));
 
 const bounds = computed(() => {
   const s = detail.value?.snapshot || {};
@@ -333,6 +340,10 @@ function setSort(key) {
     sortKey.value = key;
     sortDir.value = key === "current_pe" || key === "tier_rank" || key === "pe_percentile" ? "asc" : "desc";
   }
+}
+
+function resetDisplayLimit() {
+  displayLimit.value = 240;
 }
 
 function toggleSortDir() {
@@ -403,6 +414,7 @@ async function loadValuations(force = false) {
       current_pe: x.current_pe ?? rowPe(x),
       tier_rank: x.tier_rank ?? tierRank[x.tier] ?? 99,
     }));
+    resetDisplayLimit();
   } catch (e) {
     error.value = e.message || "載入估值列表失敗";
   } finally {
@@ -511,6 +523,8 @@ onMounted(async () => {
   await loadValuations();
   if (searchId.value) await loadStock();
 });
+
+watch([tableSearch, activeTier, activeGrade, activeStatus, sortKey, sortDir], resetDisplayLimit);
 </script>
 
 <style scoped>
@@ -663,6 +677,14 @@ h2 { margin: 0 0 0.25rem; font-size: 1.18rem; }
 .tier-filter.active { outline: 2px solid var(--accent); }
 .table-wrap { overflow-x: auto; border: 1px solid var(--border); border-radius: 8px; }
 .table-wrap table { min-width: 1050px; }
+.load-more {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 0.75rem;
+  padding: 0.8rem;
+  background: var(--card);
+}
 th { cursor: pointer; user-select: none; }
 tbody tr { cursor: pointer; }
 .stock-id { font-weight: 800; color: var(--text); }
