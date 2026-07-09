@@ -35,12 +35,16 @@ npm run dev
 
 完全免費且最快的部署路徑是 Cloudflare Pages 靜態前端，加上 GitHub Actions 盤後產生靜態 JSON cache。使用者開頁時只讀 CDN 靜態檔，不等待後端抓資料。詳見 `docs/deployment.md`。
 
+雲端排程會在背景更新 K 線、三大法人與 TDCC 最新集保戶數，再把結果匯出成 static API；網頁不會在使用者開頁時即時抓資料。
+
 ## 資料載入
 
 1. 載入股票清單：`POST /api/data/load-stock-list`
 2. 載入法人進出：`POST /api/data/load-institutional?start=2024-01-01&end=2024-03-01`
 3. 載入 K 線（逐檔）：`POST /api/data/load-kline?stock_id=2330&start=2024-01-01`
 4. 載入集保：`POST /api/data/load-custodian?d=2024-03-01`
+
+雲端靜態部署不使用上述手動載入流程；它由 GitHub Actions workflow `Deploy static site to Cloudflare Pages` 自動排程抓資料。
 
 篩選結果：`GET /api/screen/rising`、`GET /api/screen/high-risk`、`GET /api/screen/seven-factors`、`GET /api/screen/signal/{stock_id}`。  
 儀表板：`GET /api/dashboard`。  

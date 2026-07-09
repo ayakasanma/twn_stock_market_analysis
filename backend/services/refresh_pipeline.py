@@ -10,7 +10,11 @@ from backend.config import get_settings
 from backend.services.branch_classifier import next_day_pressure_stocks, swing_main_stocks
 from backend.services.etf_holdings_loader import load_etf_holdings, load_etf_list
 from backend.services.pattern_ranker import get_pattern_rankings
-from backend.services.public_data_loader import load_twse_public_data, select_active_stock_ids
+from backend.services.public_data_loader import (
+    load_custodian_tdcc,
+    load_twse_public_data,
+    select_active_stock_ids,
+)
 from backend.services.screen_cache import cached_screen, invalidate_as_of
 from backend.services.screening_engine import (
     screening_high_risk,
@@ -136,6 +140,16 @@ def refresh_etf_holdings(db: Session, progress_cb: Progress | None = None) -> di
         return {"status": "failed", "error": str(exc)[:300]}
 
 
+def refresh_custodian_data(db: Session, progress_cb: Progress | None = None) -> dict[str, Any]:
+    _report(progress_cb, "更新集保戶數", 84)
+    try:
+        result = load_custodian_tdcc(db)
+        result["status"] = "tdcc_latest"
+        return result
+    except Exception as exc:
+        return {"status": "failed", "error": str(exc)[:300]}
+
+
 def warm_screen_cache(db: Session, progress_cb: Progress | None = None) -> dict[str, Any]:
     as_of = latest_kline_date(db)
     if as_of is None:
@@ -213,6 +227,9 @@ def run_refresh_pipeline(
     if mode in {"daily", "full"}:
         result["mainforce"] = refresh_mainforce(db, progress_cb=progress_cb)
         result["etf"] = refresh_etf_holdings(db, progress_cb=progress_cb)
+
+    if mode in {"daily", "full", "bootstrap"}:
+        result["custodian"] = refresh_custodian_data(db, progress_cb=progress_cb)
 
     if mode in {"daily", "full", "bootstrap", "warm"}:
         _report(progress_cb, "重建估值快照", 86)

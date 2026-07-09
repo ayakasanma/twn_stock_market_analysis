@@ -47,12 +47,20 @@ CLOUDFLARE_ACCOUNT_ID=<Cloudflare account id>
 workflow 會自動：
 
 1. 還原上一輪 SQLite cache。
-2. 補抓/更新資料。
+2. 補抓/更新 K 線、三大法人與 TDCC 最新集保戶數。
 3. 匯出靜態 API JSON。
 4. 用 `VITE_STATIC_API=true` build 前端。
 5. 用 Wrangler Direct Upload 部署到 Cloudflare Pages。
 
 排程為台北時間平日 17:10，盤後更新一次。這比每天跑多次更省 GitHub Actions 免費分鐘，也足夠支援台股日資料。
+
+### 背景抓取資料來源
+
+- K 線：首次建檔用免費公開來源建立熱門股 K 線；後續排程用 TWSE/TPEx 公開資料補齊到最新交易日。
+- 三大法人：排程從 TWSE/TPEx 公開資料補齊。
+- 集保戶數：排程從 TDCC/政府開放資料的「集保戶股權分散表」抓最新全市場 CSV，寫入 SQLite cache 後再匯出 static API。
+
+使用者開頁時不會觸發資料抓取；資料抓取只在 GitHub Actions 背景執行。集保「最新總戶數」在每次成功排程後可顯示；「週變化」需要 SQLite cache 至少累積兩期 TDCC 資料。
 
 ## 靜態版功能邊界
 
@@ -66,7 +74,7 @@ workflow 會自動：
 - 技術型態排行
 - 估值排行與常用個股估值
 - ETF overview/flow/top holdings
-- 熱門股票 K 線與籌碼強弱
+- 熱門股票 K 線、集保戶數與籌碼強弱
 
 靜態版不支援即時寫入或長任務：
 
@@ -93,3 +101,4 @@ npm run preview
 - Cloudflare Pages pricing: https://pages.cloudflare.com/
 - Cloudflare Pages Direct Upload CI: https://developers.cloudflare.com/pages/how-to/use-direct-upload-with-continuous-integration/
 - GitHub Actions billing: https://docs.github.com/billing/managing-billing-for-github-actions/about-billing-for-github-actions
+- TDCC 集保戶股權分散表: https://data.gov.tw/dataset/11452
