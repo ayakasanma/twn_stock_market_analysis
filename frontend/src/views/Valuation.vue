@@ -14,10 +14,10 @@
           maxlength="8"
         />
         <button type="submit" :disabled="loading">查詢估值</button>
-        <button type="button" class="secondary" :disabled="rebuildLoading" @click="rebuildAll">
+        <button v-if="!isStaticApiMode" type="button" class="secondary" :disabled="rebuildLoading" @click="rebuildAll">
           {{ rebuildLoading ? "重建中..." : "重建全市場估值" }}
         </button>
-        <button type="button" class="secondary" :disabled="bootstrapLoading" @click="bootstrapFree">
+        <button v-if="!isStaticApiMode" type="button" class="secondary" :disabled="bootstrapLoading" @click="bootstrapFree">
           {{ bootstrapLoading ? bootstrapStage : "一鍵載入免費資料（K線+EPS）" }}
         </button>
       </form>
@@ -128,6 +128,7 @@
           </tr>
         </tbody>
       </table>
+      <p v-else-if="isStaticApiMode" class="muted">尚無估值資料，等待下一次靜態資料排程更新。</p>
       <p v-else class="muted">尚無估值資料，請先按「重建全市場估值」。</p>
     </div>
   </div>
@@ -136,7 +137,7 @@
 <script setup>
 import { ref, computed, onMounted } from "vue";
 import { useRoute, useRouter } from "vue-router";
-import { cachedFetch, fetchJson } from "../stores/apiCache";
+import { cachedFetch, fetchJson, isStaticApiMode } from "../stores/apiCache";
 
 const route = useRoute();
 const router = useRouter();

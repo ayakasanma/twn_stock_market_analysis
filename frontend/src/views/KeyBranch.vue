@@ -2,7 +2,7 @@
   <div class="key-branch">
     <div class="tabs card">
       <button :class="{ active: tab === 'screen' }" @click="tab = 'screen'">關鍵分點（每日掃描）</button>
-      <button :class="{ active: tab === 'deep' }" @click="tab = 'deep'">個股深度分析（回測驗證）</button>
+      <button v-if="!isStaticApiMode" :class="{ active: tab === 'deep' }" @click="tab = 'deep'">個股深度分析（回測驗證）</button>
     </div>
 
     <!-- ============== TAB 1 : 每日掃描 ============== -->
@@ -54,19 +54,22 @@
             <td>{{ r.buy_days }}/{{ r.active_days }}</td>
             <td>{{ pct(r.top3_concentration) }}</td>
             <td>
-              <button
-                v-if="r.top_branch_id"
-                class="link-btn"
-                @click="openOverlay(r.stock_id, r.top_branch_id, r.top_branch_name)"
-              >
-                {{ r.top_branch_name || "-" }}
-              </button>
+              <template v-if="r.top_branch_id">
+                <button
+                  v-if="!isStaticApiMode"
+                  class="link-btn"
+                  @click="openOverlay(r.stock_id, r.top_branch_id, r.top_branch_name)"
+                >
+                  {{ r.top_branch_name || "-" }}
+                </button>
+                <span v-else>{{ r.top_branch_name || "-" }}</span>
+              </template>
               <span v-else>-</span>
               <span class="muted">({{ r.top_branch_id }})</span>
             </td>
             <td>{{ labelNature(r.top_branch_nature) }}</td>
             <td :class="r.next_day_risk ? 'negative' : 'positive'">{{ r.next_day_risk ? "高" : "低" }}</td>
-            <td><button class="mini" @click="openDeep(r.stock_id)">回測</button></td>
+            <td><button v-if="!isStaticApiMode" class="mini" @click="openDeep(r.stock_id)">回測</button></td>
           </tr>
         </tbody>
       </table>
@@ -102,7 +105,7 @@
         <button :disabled="deep.loading || !deep.stockId" @click="runDeep(true)">
           {{ deep.loading ? "分析中…" : "開始分析" }}
         </button>
-        <button :disabled="deep.loading || !deep.stockId"
+        <button v-if="!isStaticApiMode" :disabled="deep.loading || !deep.stockId"
                 class="secondary" @click="backfillOne()" title="從永豐主力進出回補該股最近 6 個月歷史">
           補抓歷史
         </button>
@@ -274,7 +277,7 @@
 <script setup>
 import { ref, onMounted, onUnmounted, computed, reactive, nextTick } from "vue";
 import { createChart, ColorType } from "lightweight-charts";
-import { cachedFetch, fetchJson, invalidatePrefix } from "../stores/apiCache";
+import { cachedFetch, fetchJson, invalidatePrefix, isStaticApiMode } from "../stores/apiCache";
 
 // ---------- Tab 1: 掃描 ----------
 const tab = ref("screen");

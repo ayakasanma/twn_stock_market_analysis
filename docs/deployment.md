@@ -1,107 +1,95 @@
-# 雲端部署與資料更新方案
+# 完全免費靜態部署方案
 
 ## 結論
 
-此 repo 是 FastAPI + Vue/Vite + SQLAlchemy，並有背景資料更新、篩選快取與較多關聯資料表。最省改動且符合「免費優先」的部署路徑是：
+若硬條件是「完全免費」且要讓網頁最快，首選是：
 
-- 平台：Koyeb Web Service（Dockerfile）
-- 資料庫：Koyeb Database Service 或其他 Postgres（`DATABASE_URL`）
-- 排程：GitHub Actions 盤後呼叫 `/api/admin/refresh-data`
-- 前端：由同一個 FastAPI 容器提供 `frontend/dist`
+- 平台：Cloudflare Pages Free
+- 資料更新：GitHub Actions 排程
+- 資料儲存：GitHub Actions cache 內的 SQLite
+- 前端資料：排程預先匯出 `frontend/public/static-api/*.json`
+- 網頁：Vue/Vite 靜態檔，由 Cloudflare 全球 CDN 提供
 
-純 Vercel / Cloudflare Workers 不適合目前程式形狀，原因是 backend 不是 edge/serverless handler，而是長駐 FastAPI + SQLAlchemy + 背景任務。要搬到 Workers/D1 會接近重寫 backend。
+這個方案沒有常駐 backend、沒有 Postgres、沒有 Koyeb instance，因此不會因為 DB compute、container uptime 或冷啟動產生費用。使用者開頁時只讀 Cloudflare 靜態檔與 JSON cache，不等待資料抓取。
 
-## 比較
+## 為什麼不是 Koyeb
 
-| 方案 | 免費程度 | 速度/冷啟動 | 適配度 | 判斷 |
+Koyeb 有 free tier，但不是完全免費 production 架構：免費 web service 會 sleep，免費 database 也有 storage 與 monthly active compute 限制。只要需要穩定不睡、更多 DB compute 或更大的儲存，就會進入付費路徑。
+
+## 免費平台比較
+
+| 方案 | 免費條件 | 速度 | 適配本 repo | 判斷 |
 | --- | --- | --- | --- | --- |
-| Koyeb Web + Postgres | 免費 web service；免費 Postgres 有 1GB data / 5h compute limit | Free web service 1 小時無流量會 scale to zero | 可直接跑 Docker/FastAPI | 本 repo 最省改動的免費方案 |
-| Supabase Postgres + 任一 backend | DB 免費 500MB | DB 可用，但 backend 仍需另外找平台 | DB size 對全市場 K 線偏緊 | 可作替代 DB，不作首選 |
-| Neon Postgres + 任一 backend | DB 免費 0.5GB / 100 CU-hr | scale to zero；喚醒快 | DB size 對此專案偏緊 | demo 可用，全市場資料偏小 |
-| Vercel | frontend 與 serverless 很快 | Hobby cron 每日一次；serverless 不適合長任務 | FastAPI 可改成 function，但排程/持久化不適合 | 不選 |
-| Cloudflare Pages/Workers/D1 | edge 很快；D1 免費 500MB | worker 快，但 CPU/架構限制 | 需要重寫成 Workers/D1 | 不選 |
-| Render/Railway/Fly.io | 免費條件或永久免費性較弱 | free/low-cost 有冷啟動或需付費 | 容器適配佳 | 若願付小額，可再評估 |
+| Cloudflare Pages | Free tier 含 unlimited static requests/bandwidth、500 builds/月 | 全球 CDN，靜態檔最快 | 需改成靜態 JSON cache | 首選 |
+| GitHub Pages | 靜態免費，但私有 repo/組織條件與 CDN 彈性較弱 | 快，但全球邊緣能力不如 Cloudflare | 可用，但部署彈性較少 | 備選 |
+| Vercel Hobby | 免費可跑靜態前端 | 快 | cron/serverless 對本 repo 後端不合適 | 不選 |
+| Netlify Free | 靜態免費額度可用 | 快 | 可用，但 bandwidth/build minute 額度較明確 | 備選 |
+| Koyeb Free | 有免費 web/db，但 DB compute 與 sleep 限制 | cold start 影響體感 | 最少改 backend，但非完全免費正式方案 | 不選 |
 
-## 必要環境變數
+## 部署方式
 
-在平台設定：
+本 repo 已提供 GitHub Actions workflow：`Deploy static site to Cloudflare Pages`。
 
-```env
-DATABASE_URL=postgres://USER:PASSWORD@HOST/DBNAME
-ADMIN_REFRESH_TOKEN=<long-random-token>
-SCHEDULER_ENABLED=true
-SCHEDULER_TIMEZONE=Asia/Taipei
-AUTO_BOOTSTRAP_ETF_ON_START=false
-DATA_REFRESH_BOOTSTRAP_LIMIT=250
-DATA_REFRESH_BOOTSTRAP_BARS=180
-DATA_REFRESH_MAX_WORKERS=3
-DATA_REFRESH_MAINFORCE_LIMIT=1200
-```
-
-在 GitHub repo secrets 設定：
+需要的 GitHub repo secrets：
 
 ```env
-KOYEB_API_TOKEN=<koyeb-personal-access-token>
-DATABASE_URL=<same-postgres-url-as-app>
-APP_BASE_URL=https://<your-app>.koyeb.app
-ADMIN_REFRESH_TOKEN=<same-token-as-app>
+CLOUDFLARE_API_TOKEN=<Cloudflare API token with Pages edit permission>
+CLOUDFLARE_ACCOUNT_ID=<Cloudflare account id>
 ```
 
-## 正式部署
+首次部署：
 
-本 repo 已提供手動觸發的 GitHub Actions workflow：`Deploy to Koyeb`。
+1. 在 GitHub repo secrets 設定 `CLOUDFLARE_API_TOKEN` 與 `CLOUDFLARE_ACCOUNT_ID`。
+2. 到 GitHub Actions 手動執行 `Deploy static site to Cloudflare Pages`。
+3. `project_name` 可保留預設 `twn-stock-market-analysis`。
+4. 首次 `refresh_mode` 建議用 `daily`，若只想測部署可用 `warm`。
 
-部署前需要完成：
+workflow 會自動：
 
-1. 在 Koyeb 建立 Database Service，建議免費層先選 `was` region、PostgreSQL 17、`free` instance。複製完整 connection string 作為 `DATABASE_URL`。
-2. 在 Koyeb 產生 Personal Access Token，存到 GitHub repo secret `KOYEB_API_TOKEN`。
-3. 在 GitHub repo secrets 設定 `DATABASE_URL` 與 `ADMIN_REFRESH_TOKEN`。
-4. 若 repo 仍是 private，Koyeb 帳號需要已授權 GitHub App 存取 `ayakasanma/twn_stock_market_analysis`。
-5. 到 GitHub Actions 手動執行 `Deploy to Koyeb`，輸入 `region=was`、`instance_type=free`。
+1. 還原上一輪 SQLite cache。
+2. 補抓/更新資料。
+3. 匯出靜態 API JSON。
+4. 用 `VITE_STATIC_API=true` build 前端。
+5. 用 Wrangler Direct Upload 部署到 Cloudflare Pages。
 
-部署成功後，把 Koyeb public URL 存到 GitHub repo secret `APP_BASE_URL`，再手動執行一次 `Refresh market data` workflow，mode 建議先用 `warm` 驗證，再用 `daily` 建立/更新資料。
+排程為台北時間平日 17:10，盤後更新一次。這比每天跑多次更省 GitHub Actions 免費分鐘，也足夠支援台股日資料。
 
-## 排程策略
+## 靜態版功能邊界
 
-1. 盤後 16:45 Asia/Taipei：補齊 TWSE/TPEx K 線與法人、更新主力分點、更新 ETF、重建估值、預熱篩選快取。
-2. 晚間 21:40 Asia/Taipei：再跑一次，補較晚揭露的 ETF 持股。
-3. 使用者進站時主要讀 DB/cache，不再由頁面請求觸發長時間初始化。
+靜態版支援預先計算的讀取頁面：
 
-## 首次資料量
+- Dashboard
+- 飆風向上股
+- 高危險出貨股
+- 七因子
+- 三重確認
+- 技術型態排行
+- 估值排行與常用個股估值
+- ETF overview/flow/top holdings
+- 熱門股票 K 線與籌碼強弱
 
-`DATA_REFRESH_BOOTSTRAP_LIMIT=250` 與 `DATA_REFRESH_BOOTSTRAP_BARS=180` 是雲端免費層建議值，先抓較活躍的股票與近半年日 K，讓 DB size、首次 bootstrap 時間與免費 DB compute 都可控。若改成全市場 1280 根 5 年日 K，免費 DB 很容易接近容量與 compute 上限。
+靜態版不支援即時寫入或長任務：
 
-## 免費層限制
+- 手動補抓資料
+- watchlist 寫入
+- theme 編輯
+- AI/即時技術型態 POST 分析
+- 任意股票即時查詢未被預先匯出的資料
 
-這是「免費優先」方案，不是無限制 production 架構。Koyeb Free Web Service 會在 1 小時無流量後 scale to zero，下一次請求會有冷啟動；免費 web region 也不是台灣/新加坡。若要台灣使用者長時間維持低延遲，下一階段建議升級到 Singapore 區域的小型 web instance，或改成 Cloudflare Pages + 重寫 backend/API 快取層。
+若要這些互動功能，需要另開 backend 模式；但那就不再是完全免費且最快的靜態部署。
 
-## 驗證
-
-本地驗證：
+## 本地驗證
 
 ```bash
 python -m backend.init_db
-python scripts/refresh_pipeline.py --mode warm
-cd frontend && npm run build
-uvicorn backend.main:app --host 0.0.0.0 --port 8000 --loop asyncio
-```
-
-雲端部署後驗證：
-
-```bash
-curl https://<your-app>.koyeb.app/api/health
-curl -X POST "https://<your-app>.koyeb.app/api/admin/refresh-data?mode=daily&background=true" \
-  -H "x-admin-token: <token>"
-curl https://<your-app>.koyeb.app/api/jobs/<job_id>
+python scripts/export_static_api.py --refresh-mode warm --out frontend/public/static-api
+cd frontend
+VITE_STATIC_API=true npm run build
+npm run preview
 ```
 
 ## 官方參考
 
-- Koyeb instance limits: https://www.koyeb.com/docs/reference/instances
-- Koyeb database limits: https://www.koyeb.com/docs/databases
-- Koyeb FastAPI deploy guide: https://www.koyeb.com/docs/deploy/fastapi
-- Vercel Cron limits: https://vercel.com/docs/cron-jobs/usage-and-pricing
-- Cloudflare Workers limits: https://developers.cloudflare.com/workers/platform/limits/
-- Cloudflare D1 limits: https://developers.cloudflare.com/d1/platform/limits/
-- Neon pricing: https://neon.com/pricing
-- Supabase pricing: https://supabase.com/pricing
+- Cloudflare Pages pricing: https://pages.cloudflare.com/
+- Cloudflare Pages Direct Upload CI: https://developers.cloudflare.com/pages/how-to/use-direct-upload-with-continuous-integration/
+- GitHub Actions billing: https://docs.github.com/billing/managing-billing-for-github-actions/about-billing-for-github-actions

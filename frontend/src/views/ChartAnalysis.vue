@@ -19,8 +19,8 @@
         </div>
         <button type="button" :disabled="loading" @click="loadKline(false)">載入 K 線</button>
         <button type="button" class="secondary" :disabled="loading" @click="loadKline(true)">強制重抓</button>
-        <button type="button" class="secondary" :disabled="loading || !bars.length" @click="runAi(false)">AI / 規則分析</button>
-        <button type="button" class="secondary" :disabled="loading || !bars.length" @click="detectPatterns(true)">偵測型態</button>
+        <button v-if="!isStaticApiMode" type="button" class="secondary" :disabled="loading || !bars.length" @click="runAi(false)">AI / 規則分析</button>
+        <button v-if="!isStaticApiMode" type="button" class="secondary" :disabled="loading || !bars.length" @click="detectPatterns(true)">偵測型態</button>
       </div>
       <div class="row overlays">
         <span class="muted small">疊加型態線：</span>
@@ -106,7 +106,7 @@
       </template>
     </div>
 
-    <div v-if="bars.length" class="card kb-block">
+    <div v-if="bars.length && !isStaticApiMode" class="card kb-block">
       <div class="kb-head">
         <h3>關鍵分點（回測驗證）</h3>
         <div class="kb-actions">
@@ -272,7 +272,7 @@
 import { ref, onMounted, onUnmounted, nextTick, watch, computed } from "vue";
 import { useRoute } from "vue-router";
 import { createChart, ColorType, LineStyle } from "lightweight-charts";
-import { cachedFetch, fetchJson } from "../stores/apiCache";
+import { cachedFetch, fetchJson, isStaticApiMode } from "../stores/apiCache";
 
 const route = useRoute();
 const stockId = ref("2330");
@@ -1270,7 +1270,7 @@ async function applyQuery() {
       if (["D", "W", "M"].includes(qtf)) tf.value = qtf;
     }
     await loadKline(false);
-    if (auto && bars.value.length) {
+    if (auto && bars.value.length && !isStaticApiMode) {
       await runAi(false);
       // 自動跑型態偵測
       await detectPatterns(false);

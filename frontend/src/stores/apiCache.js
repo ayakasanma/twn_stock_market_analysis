@@ -4,6 +4,20 @@
 // - 使用者按「重新載入」時傳 force: true 重新抓
 const cache = new Map(); // key -> { data, ts, promise }
 const DEFAULT_TTL = 10 * 60 * 1000; // 10 分鐘
+export const isStaticApiMode = import.meta.env.VITE_STATIC_API === "true";
+const STATIC_API_BASE = import.meta.env.VITE_STATIC_API_BASE || "/static-api";
+
+export function staticApiSlug(url) {
+  const raw = String(url || "").replace(/^https?:\/\/[^/]+/i, "");
+  return raw
+    .replace(/^\/+/, "")
+    .replace(/[^0-9A-Za-z._-]+/g, "_")
+    .replace(/^_+|_+$/g, "") || "root";
+}
+
+function staticApiUrl(url) {
+  return `${STATIC_API_BASE.replace(/\/$/, "")}/${staticApiSlug(url)}.json`;
+}
 
 export async function cachedFetch(key, fetcherOrOptions, options = {}) {
   let fetcher = fetcherOrOptions;
@@ -60,12 +74,28 @@ export function peek(key) {
 }
 
 export async function fetchJson(url, init) {
-  const res = await fetch(url, init);
+  const method = String(init?.method || "GET").toUpperCase();
+  let target = url;
+  let effectiveInit = init;
+
+  if (isStaticApiMode && String(url).startsWith("/api/")) {
+    if (method !== "GET" && method !== "HEAD") {
+      throw new Error("靜態免費版不支援寫入或即時重算；請等待每日資料排程更新。");
+    }
+    target = staticApiUrl(url);
+    effectiveInit = { method: "GET", cache: init?.force ? "reload" : "default" };
+  }
+
+  const res = await fetch(target, effectiveInit);
+  const contentType = res.headers.get("content-type") || "";
   const json = await res.json().catch(() => ({}));
   if (!res.ok) {
     const err = new Error(json.detail || `HTTP ${res.status}`);
     err.status = res.status;
     throw err;
+  }
+  if (isStaticApiMode && String(url).startsWith("/api/") && !contentType.includes("application/json")) {
+    throw new Error(`靜態快取尚未包含 ${url}`);
   }
   return json;
 }

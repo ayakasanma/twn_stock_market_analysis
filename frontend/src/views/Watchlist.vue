@@ -6,7 +6,7 @@
         可指定你要長期觀察的股票，並快速進入 K 線分析或執行分點歷史回補。
       </p>
 
-      <form class="add-row" @submit.prevent="addStock">
+      <form v-if="!isStaticApiMode" class="add-row" @submit.prevent="addStock">
         <input
           v-model.trim="newStockId"
           type="text"
@@ -17,7 +17,7 @@
         <button type="submit">加入自選</button>
       </form>
 
-      <div class="tools-row">
+      <div v-if="!isStaticApiMode" class="tools-row">
         <button :disabled="historyLoading || !watchlist.length" @click="backfillWatchlist">
           {{ historyLoading ? "回補中..." : "回補自選股近 3 個月分點" }}
         </button>
@@ -86,7 +86,7 @@
             <th>股票名稱</th>
             <th>估值帶</th>
             <th>加入時間</th>
-            <th>操作</th>
+            <th>連結</th>
           </tr>
         </thead>
         <tbody>
@@ -97,12 +97,13 @@
             <td>{{ formatTime(item.added_at) }}</td>
             <td class="ops">
               <router-link :to="`/chart?stock_id=${item.stock_id}`">K 線</router-link>
-              <router-link :to="`/key-branch?tab=deep&stock_id=${item.stock_id}`">關鍵分點</router-link>
-              <button class="danger" @click="removeStock(item.stock_id)">移除</button>
+              <router-link v-if="!isStaticApiMode" :to="`/key-branch?tab=deep&stock_id=${item.stock_id}`">關鍵分點</router-link>
+              <button v-if="!isStaticApiMode" class="danger" @click="removeStock(item.stock_id)">移除</button>
             </td>
           </tr>
         </tbody>
       </table>
+      <p v-else-if="isStaticApiMode" class="muted">靜態版尚無預先匯出的自選股。</p>
       <p v-else class="muted">目前沒有自選股，先加入你想追蹤的股票代號。</p>
     </div>
   </div>
@@ -110,7 +111,7 @@
 
 <script setup>
 import { ref, onMounted } from "vue";
-import { cachedFetch, fetchJson } from "../stores/apiCache";
+import { cachedFetch, fetchJson, isStaticApiMode } from "../stores/apiCache";
 
 const WATCHLIST_KEY = "chip_strategy_watchlist_v1";
 const WATCHLIST_LEGACY_BACKUP_KEY = "chip_strategy_watchlist_v1_migrated_backup";

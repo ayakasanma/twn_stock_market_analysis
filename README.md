@@ -33,7 +33,7 @@ npm run dev
 
 ## 雲端部署
 
-建議用 Docker 部署到 Koyeb Web Service，資料庫使用 Postgres，並由 GitHub Actions 盤後呼叫受 token 保護的 `/api/admin/refresh-data` 預先補資料與暖快取。詳見 `docs/deployment.md`。
+完全免費且最快的部署路徑是 Cloudflare Pages 靜態前端，加上 GitHub Actions 盤後產生靜態 JSON cache。使用者開頁時只讀 CDN 靜態檔，不等待後端抓資料。詳見 `docs/deployment.md`。
 
 ## 資料載入
 

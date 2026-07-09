@@ -7,7 +7,7 @@
         主動式 ETF 每日揭露全部持股；被動 ETF 追蹤規模前 30 大。
       </p>
       <div class="toolbar">
-        <button :disabled="loadingJob" @click="loadHoldings">
+        <button v-if="!isStaticApiMode" :disabled="loadingJob" @click="loadHoldings">
           {{ loadingJob ? jobMessage || "抓取中…" : "抓取最新持股快照" }}
         </button>
         <button :disabled="loading" class="secondary" @click="fetchAll(true)">重新整理</button>
@@ -30,7 +30,7 @@
       <h2>每日 ETF 加減倉明細</h2>
       <p class="muted">各 ETF 相對前一快照日的持股增減（股數 × 收盤價估值）。</p>
       <div class="toolbar">
-        <button :disabled="loadingHistory" class="secondary" @click="ensureHistory">
+        <button v-if="!isStaticApiMode" :disabled="loadingHistory" class="secondary" @click="ensureHistory">
           {{ loadingHistory ? "回補中…" : "回補歷史快照" }}
         </button>
         <button :disabled="loading" class="secondary" @click="fetchDailyChanges(true)">重新整理</button>
@@ -274,7 +274,7 @@
 
 <script setup>
 import { ref, computed, onMounted } from "vue";
-import { cachedFetch, fetchJson, invalidatePrefix } from "../stores/apiCache";
+import { cachedFetch, fetchJson, invalidatePrefix, isStaticApiMode } from "../stores/apiCache";
 
 const loading = ref(false);
 const error = ref("");
@@ -459,6 +459,10 @@ async function loadHoldings() {
 
 onMounted(async () => {
   await fetchStatus();
+  if (isStaticApiMode) {
+    await fetchAll(false);
+    return;
+  }
   if (!status.value.can_compare) {
     await ensureHistory();
   } else {

@@ -31,7 +31,7 @@
         <label>最低成交量(張)
           <input type="number" min="0" step="100" v-model.number="minVolume" />
         </label>
-        <button :disabled="loading" @click="load(true)">{{ loading ? "重算中…" : "強制重算排行" }}</button>
+        <button v-if="!isStaticApiMode" :disabled="loading" @click="load(true)">{{ loading ? "重算中…" : "強制重算排行" }}</button>
         <button class="secondary" :disabled="loading" @click="load(false)">重新載入</button>
       </div>
 
@@ -49,7 +49,7 @@
     </div>
 
     <div v-if="loading" class="card"><p class="muted">掃描全市場型態中，第一次建立快取會比較久…</p></div>
-    <div class="card">
+    <div v-if="!isStaticApiMode" class="card">
       <h3>一鍵型態回測</h3>
       <p class="muted">
         使用已保存的每日型態排行：隔日開盤進場，持有指定交易日後以收盤出場；空方型態以反向報酬計算。
@@ -209,7 +209,7 @@
 
 <script setup>
 import { computed, ref, watch } from "vue";
-import { cachedFetch, fetchJson } from "../stores/apiCache";
+import { cachedFetch, fetchJson, isStaticApiMode } from "../stores/apiCache";
 
 const FILTER_KEY = "patternRankings:filters";
 const loading = ref(false);

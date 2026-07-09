@@ -4,7 +4,7 @@
       <h2>全方位監控儀表板</h2>
       <div class="tools-row">
         <button :disabled="loading" @click="fetchData(true)">{{ loading ? "載入中…" : "重新載入" }}</button>
-        <button :disabled="catchingUp" class="secondary" @click="catchUpLatest"
+        <button v-if="!isStaticApiMode" :disabled="catchingUp" class="secondary" @click="catchUpLatest"
                 title="抓取從資料庫最新日期 +1 到今天的 K 線（盤後 14:00 後使用）">
           {{ catchingUp ? "補抓中…" : "更新 K 線至今日" }}
         </button>
@@ -115,7 +115,7 @@
 
 <script setup>
 import { ref, onMounted } from "vue";
-import { cachedFetch, fetchJson, invalidatePrefix } from "../stores/apiCache";
+import { cachedFetch, fetchJson, invalidatePrefix, isStaticApiMode } from "../stores/apiCache";
 
 const loading = ref(false);
 const error = ref("");

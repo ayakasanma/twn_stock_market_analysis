@@ -6,8 +6,8 @@
       <div class="tools-row">
         <input v-model.trim="q" placeholder="搜尋代號/名稱/族群/標籤" @keyup.enter="load(true)" />
         <button :disabled="loading" @click="load(true)">{{ loading ? "載入中…" : "搜尋" }}</button>
-        <button :disabled="rebuilding" @click="bootstrapAll">{{ rebuilding ? "建立中…" : "自動抓資料建庫" }}</button>
-        <button :disabled="rebuilding" @click="rebuildAll">{{ rebuilding ? "重建中…" : "全量重建標籤" }}</button>
+        <button v-if="!isStaticApiMode" :disabled="rebuilding" @click="bootstrapAll">{{ rebuilding ? "建立中…" : "自動抓資料建庫" }}</button>
+        <button v-if="!isStaticApiMode" :disabled="rebuilding" @click="rebuildAll">{{ rebuilding ? "重建中…" : "全量重建標籤" }}</button>
       </div>
       <p v-if="msg" class="positive">{{ msg }}</p>
       <p v-if="error" class="error">{{ error }}</p>
@@ -23,7 +23,7 @@
             <th>原產業</th>
             <th>精細族群</th>
             <th>熱門標籤（逗號）</th>
-            <th>操作</th>
+            <th v-if="!isStaticApiMode">操作</th>
           </tr>
         </thead>
         <tbody>
@@ -31,9 +31,9 @@
             <td>{{ r.stock_id }}</td>
             <td>{{ r.name || "-" }}</td>
             <td>{{ r.industry || "-" }}</td>
-            <td><input v-model.trim="r._edit_group" /></td>
-            <td><input v-model.trim="r._edit_tags" /></td>
-            <td><button :disabled="r._saving" @click="saveRow(r)">{{ r._saving ? "儲存中…" : "儲存" }}</button></td>
+            <td><input v-model.trim="r._edit_group" :readonly="isStaticApiMode" /></td>
+            <td><input v-model.trim="r._edit_tags" :readonly="isStaticApiMode" /></td>
+            <td v-if="!isStaticApiMode"><button :disabled="r._saving" @click="saveRow(r)">{{ r._saving ? "儲存中…" : "儲存" }}</button></td>
           </tr>
         </tbody>
       </table>
@@ -44,7 +44,7 @@
 
 <script setup>
 import { ref } from "vue";
-import { fetchJson } from "../stores/apiCache";
+import { fetchJson, isStaticApiMode } from "../stores/apiCache";
 
 const q = ref("");
 const loading = ref(false);
