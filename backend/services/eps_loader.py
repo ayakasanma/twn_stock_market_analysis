@@ -15,6 +15,7 @@ from sqlalchemy.orm import Session
 from backend.config import get_settings
 from backend.services.bulk_write import upsert_many
 from backend.services.financial_loader import _pick_eps_from_fs, ensure_financial_tables
+from backend.services.sql_compat import FOUR_DIGIT_STOCK_SQL
 
 _MOPS_EPS_URL = "https://mops.twse.com.tw/mops/web/ajax_t163sb04"
 _QUARTER_END = {1: (3, 31), 2: (6, 30), 3: (9, 30), 4: (12, 31)}
@@ -221,9 +222,9 @@ def load_real_eps_finmind(db: Session, years: int = 5, sleep_sec: float = 6.5) -
         str(r[0])
         for r in db.execute(
             text(
-                """
+                f"""
                 SELECT stock_id FROM stock_basic
-                WHERE stock_id GLOB '[0-9][0-9][0-9][0-9]'
+                WHERE {FOUR_DIGIT_STOCK_SQL}
                 ORDER BY stock_id
                 """
             )

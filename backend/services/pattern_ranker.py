@@ -10,6 +10,7 @@ from sqlalchemy.orm import Session
 
 from backend.services.kline_read import get_kline_series
 from backend.services.pattern_detector import detect_all_rule
+from backend.services.sql_compat import FOUR_DIGIT_STOCK_SQL, table_columns
 
 
 def _today() -> date:
@@ -105,7 +106,7 @@ def ensure_pattern_rank_tables(db: Session) -> None:
         )
     )
     for table_name in ("pattern_rank_cache", "pattern_rank_history"):
-        cols = {str(r[1]) for r in db.execute(text(f"PRAGMA table_info({table_name})")).fetchall()}
+        cols = table_columns(db, table_name)
         if "volume" not in cols:
             db.execute(text(f"ALTER TABLE {table_name} ADD COLUMN volume REAL"))
     db.execute(
@@ -133,10 +134,10 @@ def _latest_kline_date(db: Session) -> date | None:
 def _stock_universe(db: Session) -> list[tuple[str, str]]:
     rows = db.execute(
         text(
-            """
+            f"""
             SELECT stock_id, COALESCE(name, '') AS name
             FROM stock_basic
-            WHERE stock_id GLOB '[0-9][0-9][0-9][0-9]'
+            WHERE {FOUR_DIGIT_STOCK_SQL}
             ORDER BY stock_id
             """
         )

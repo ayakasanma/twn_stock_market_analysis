@@ -7,6 +7,7 @@ pydantic-settings==2.1.0
 
 # Data & DB
 SQLAlchemy>=2.0.25
+psycopg[binary]>=3.1
 pandas>=2.0
 numpy>=1.24
 

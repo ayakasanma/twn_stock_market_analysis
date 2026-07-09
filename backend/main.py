@@ -1,6 +1,9 @@
 # backend/main.py
+from __future__ import annotations
+
 from datetime import date, datetime, timedelta
-from fastapi import FastAPI, Depends, Query, UploadFile, File, HTTPException, BackgroundTasks
+from hmac import compare_digest
+from fastapi import FastAPI, Depends, Query, UploadFile, File, HTTPException, BackgroundTasks, Header
 from fastapi.middleware.cors import CORSMiddleware
 from starlette.middleware.gzip import GZipMiddleware
 from fastapi.staticfiles import StaticFiles
@@ -9,7 +12,7 @@ from pathlib import Path
 from sqlalchemy import text, select
 from sqlalchemy.orm import Session
 
-from backend.database import get_db
+from backend.database import get_db, init_database_schema
 from backend.config import get_settings
 from backend.services.data_loader import (
     load_stock_list,
@@ -74,6 +77,7 @@ from backend.services.watchlist_store import (
     clear_watchlist,
     import_watchlist,
 )
+from backend.services.sql_compat import FOUR_DIGIT_STOCK_SQL
 from backend.services.financial_loader import (
     load_financial_two_years,
     ensure_financial_tables,
@@ -106,7 +110,8 @@ from backend.services.etf_holdings_loader import (
     daily_etf_changes,
     ensure_etf_history_ready,
 )
-from backend.services.job_registry import create_job, get_job, run_in_background
+from backend.services.job_registry import create_job, get_job, run_in_background, update_job
+from backend.services.refresh_pipeline import run_refresh_pipeline
 from backend.services.stock_theme import rebuild_stock_theme_cache
 from backend.services.stock_theme import list_stock_themes, upsert_stock_theme
 from backend.services.stock_theme import get_stock_theme
@@ -127,6 +132,11 @@ app.add_middleware(
     allow_methods=["*"],
     allow_headers=["*"],
 )
+
+
+@app.on_event("startup")
+def startup_schema():
+    init_database_schema()
 
 
 def _to_date_or_today(value: date | str | None) -> date:
@@ -227,44 +237,31 @@ def startup_migrations_and_scheduler():
             finally:
                 db.close()
 
-        threading.Thread(target=_startup_etf_bootstrap, daemon=True).start()
+        if get_settings().auto_bootstrap_etf_on_start:
+            threading.Thread(target=_startup_etf_bootstrap, daemon=True).start()
     except Exception:
         pass
     try:
         from apscheduler.schedulers.background import BackgroundScheduler
         from backend.database import SessionLocal
-        from backend.services.public_data_loader import load_twse_public_data, select_active_stock_ids
-        from backend.services.valuation_engine import rebuild_valuation_snapshot
-        from backend.services.screen_cache import invalidate_as_of
+        settings = get_settings()
+        if not settings.scheduler_enabled:
+            return
 
-        scheduler = BackgroundScheduler()
+        scheduler = BackgroundScheduler(timezone=settings.scheduler_timezone)
 
         def _daily_post_close():
             db = SessionLocal()
             try:
-                end = date.today()
-                start = end - timedelta(days=5)
-                load_twse_public_data(db, start, end, max_workers=6)
-                invalidate_as_of(db)
-                rebuild_valuation_snapshot(db)
-            finally:
-                db.close()
-
-        def _daily_etf_holdings():
-            db = SessionLocal()
-            try:
-                if db.execute(text("SELECT COUNT(*) FROM etf_basic")).fetchone()[0] == 0:
-                    load_etf_list(db)
-                load_etf_holdings(db, max_workers=4)
+                run_refresh_pipeline(db, mode="daily")
             except Exception:
                 pass
             finally:
                 db.close()
 
-        scheduler.add_job(_daily_post_close, "cron", hour=15, minute=35, id="daily_post_close")
-        # 各投信揭露時間不一，晚間再抓一次確保齊全
-        scheduler.add_job(_daily_etf_holdings, "cron", hour=18, minute=40, id="daily_etf_holdings")
-        scheduler.add_job(_daily_etf_holdings, "cron", hour=21, minute=40, id="daily_etf_holdings_retry")
+        scheduler.add_job(_daily_post_close, "cron", day_of_week="mon-fri", hour=15, minute=45, id="daily_post_close")
+        # ETF 揭露較晚，晚間再補一次；外部 GitHub Actions 可作為冷啟動平台的主要觸發器。
+        scheduler.add_job(_daily_post_close, "cron", day_of_week="mon-fri", hour=21, minute=40, id="daily_post_close_retry")
         scheduler.start()
     except Exception:
         pass
@@ -451,7 +448,7 @@ def api_load_sinotrade_kline(
         ids = [s.strip() for s in stock_ids.split(",") if s.strip()]
     else:
         rows = db.execute(
-            text("SELECT stock_id FROM stock_basic WHERE stock_id GLOB '[0-9][0-9][0-9][0-9]'")
+            text(f"SELECT stock_id FROM stock_basic WHERE {FOUR_DIGIT_STOCK_SQL}")
         ).fetchall()
         ids = [str(r[0]) for r in rows]
     return load_sinotrade_kline(db, ids, bars=bars, max_workers=max_workers)
@@ -468,7 +465,7 @@ def api_load_eps_sinotrade(
         ids = [s.strip() for s in stock_ids.split(",") if s.strip()]
     else:
         rows = db.execute(
-            text("SELECT stock_id FROM stock_basic WHERE stock_id GLOB '[0-9][0-9][0-9][0-9]'")
+            text(f"SELECT stock_id FROM stock_basic WHERE {FOUR_DIGIT_STOCK_SQL}")
         ).fetchall()
         ids = [str(r[0]) for r in rows]
     return load_real_eps_sinotrade(db, ids, max_workers=max_workers)
@@ -579,6 +576,48 @@ def api_job_status(job_id: str):
     if not job:
         raise HTTPException(status_code=404, detail="job not found")
     return job
+
+
+def _require_admin_refresh_token(x_admin_token: str | None) -> None:
+    expected = (get_settings().admin_refresh_token or "").strip()
+    if not expected:
+        raise HTTPException(status_code=503, detail="ADMIN_REFRESH_TOKEN 未設定，拒絕執行雲端刷新")
+    if not x_admin_token or not compare_digest(str(x_admin_token), expected):
+        raise HTTPException(status_code=403, detail="invalid admin token")
+
+
+@app.post("/api/admin/refresh-data")
+def api_admin_refresh_data(
+    mode: str = Query("daily", description="daily | full | bootstrap | warm"),
+    background: bool = Query(True),
+    x_admin_token: str | None = Header(None),
+    db: Session = Depends(get_db),
+):
+    _require_admin_refresh_token(x_admin_token)
+    mode = (mode or "daily").strip().lower()
+    if mode not in {"daily", "full", "bootstrap", "warm"}:
+        raise HTTPException(status_code=400, detail="mode must be daily, full, bootstrap, or warm")
+
+    if not background:
+        return run_refresh_pipeline(db, mode=mode)
+
+    job_id = create_job(f"refresh_{mode}")
+
+    def _work():
+        from backend.database import SessionLocal
+
+        session = SessionLocal()
+        try:
+            return run_refresh_pipeline(
+                session,
+                mode=mode,
+                progress_cb=lambda message, progress: update_job(job_id, message=message, progress=progress),
+            )
+        finally:
+            session.close()
+
+    run_in_background(job_id, _work)
+    return {"job_id": job_id, "status": "pending", "mode": mode}
 
 
 @app.post("/api/data/rebuild-stock-themes")
@@ -1784,4 +1823,3 @@ if _FRONT_DIST.exists() and (_FRONT_DIST / "index.html").is_file():
         if spa_path.startswith("api") or spa_path.startswith("assets"):
             raise HTTPException(status_code=404, detail="Not Found")
         return FileResponse(_index)
-

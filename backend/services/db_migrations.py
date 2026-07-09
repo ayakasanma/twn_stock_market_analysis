@@ -1,5 +1,5 @@
-# backend/services/db_migrations.py - SQLite PRAGMA + indexes + schema migrations
-from sqlalchemy import text
+# backend/services/db_migrations.py - DB pragmas, indexes, and schema migrations
+from sqlalchemy import inspect, text
 from sqlalchemy.engine import Engine
 
 
@@ -48,16 +48,14 @@ def ensure_indexes(conn) -> None:
 
 
 def _column_exists(conn, table: str, column: str) -> bool:
-    rows = conn.execute(text(f"PRAGMA table_info({table})")).fetchall()
-    return any(str(r[1]) == column for r in rows)
+    inspector = inspect(conn)
+    if not inspector.has_table(table):
+        return False
+    return any(str(c["name"]) == column for c in inspector.get_columns(table))
 
 
 def _table_exists(conn, table: str) -> bool:
-    row = conn.execute(
-        text("SELECT name FROM sqlite_master WHERE type='table' AND name=:t"),
-        {"t": table},
-    ).fetchone()
-    return row is not None
+    return inspect(conn).has_table(table)
 
 
 def migrate_quarterly_eps_columns(conn) -> None:

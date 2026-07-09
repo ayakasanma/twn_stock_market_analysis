@@ -13,6 +13,7 @@ from sqlalchemy import text
 from sqlalchemy.orm import Session
 
 from backend.services.bulk_write import upsert_many
+from backend.services.sql_compat import FOUR_DIGIT_STOCK_SQL
 
 _HEADERS = {
     "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36",
@@ -337,9 +338,9 @@ def bootstrap_free_data(
 
     rows = db.execute(
         text(
-            """
+            f"""
             SELECT stock_id FROM stock_basic
-            WHERE stock_id GLOB '[0-9][0-9][0-9][0-9]'
+            WHERE {FOUR_DIGIT_STOCK_SQL}
             ORDER BY stock_id
             """
         )

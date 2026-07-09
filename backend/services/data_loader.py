@@ -16,6 +16,7 @@ from backend.models import (
     KLineTechnical,
     DailyChip,
 )
+from backend.services.sql_compat import FOUR_DIGIT_STOCK_SQL
 
 def _safe_int(v: object, default: int = 0) -> int:
     if v is None or pd.isna(v):
@@ -111,9 +112,9 @@ def load_institutional(db: Session, start_date: date, end_date: Optional[date] =
         stock_ids = [
             sid for (sid,) in db.execute(
                 text(
-                    """
+                    f"""
                     SELECT stock_id FROM stock_basic
-                    WHERE stock_id GLOB '[0-9][0-9][0-9][0-9]'
+                    WHERE {FOUR_DIGIT_STOCK_SQL}
                     ORDER BY stock_id
                     """
                 )
