@@ -1,0 +1,58 @@
+name: Deploy to Koyeb
+
+on:
+  workflow_dispatch:
+    inputs:
+      region:
+        description: Koyeb region for the web service
+        required: true
+        default: was
+      instance_type:
+        description: Koyeb instance type for the web service
+        required: true
+        default: free
+
+permissions:
+  contents: read
+
+concurrency:
+  group: koyeb-production
+  cancel-in-progress: false
+
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Install and configure Koyeb CLI
+        uses: koyeb-community/koyeb-actions@v2
+        with:
+          api_token: ${{ secrets.KOYEB_API_TOKEN }}
+
+      - name: Store database URL secret
+        uses: koyeb/action-git-deploy/secret@v1
+        with:
+          secret-name: TWN_STOCK_DATABASE_URL
+          secret-value: ${{ secrets.DATABASE_URL }}
+
+      - name: Store refresh token secret
+        uses: koyeb/action-git-deploy/secret@v1
+        with:
+          secret-name: TWN_STOCK_ADMIN_REFRESH_TOKEN
+          secret-value: ${{ secrets.ADMIN_REFRESH_TOKEN }}
+
+      - name: Build and deploy application
+        uses: koyeb/action-git-deploy@v1
+        with:
+          app-name: twn-stock-market-analysis
+          service-name: web
+          git-url: github.com/${{ github.repository }}
+          git-branch: main
+          git-sha: ${{ github.sha }}
+          git-builder: docker
+          git-docker-dockerfile: Dockerfile
+          service-instance-type: ${{ inputs.instance_type }}
+          service-regions: ${{ inputs.region }}
+          service-env: PORT=8000,DATABASE_URL=@TWN_STOCK_DATABASE_URL,ADMIN_REFRESH_TOKEN=@TWN_STOCK_ADMIN_REFRESH_TOKEN,SCHEDULER_ENABLED=true,SCHEDULER_TIMEZONE=Asia/Taipei,AUTO_BOOTSTRAP_ETF_ON_START=false,DATA_REFRESH_BOOTSTRAP_LIMIT=250,DATA_REFRESH_BOOTSTRAP_BARS=180,DATA_REFRESH_MAX_WORKERS=3,DATA_REFRESH_MAINFORCE_LIMIT=1200
+          service-ports: "8000:http"
+          service-routes: "/:8000"
+          service-checks: "8000:http:/api/health"

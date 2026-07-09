@@ -31,17 +31,35 @@ DATABASE_URL=postgres://USER:PASSWORD@HOST/DBNAME
 ADMIN_REFRESH_TOKEN=<long-random-token>
 SCHEDULER_ENABLED=true
 SCHEDULER_TIMEZONE=Asia/Taipei
-DATA_REFRESH_BOOTSTRAP_BARS=420
-DATA_REFRESH_MAX_WORKERS=4
-DATA_REFRESH_MAINFORCE_LIMIT=120
+AUTO_BOOTSTRAP_ETF_ON_START=false
+DATA_REFRESH_BOOTSTRAP_LIMIT=250
+DATA_REFRESH_BOOTSTRAP_BARS=180
+DATA_REFRESH_MAX_WORKERS=3
+DATA_REFRESH_MAINFORCE_LIMIT=1200
 ```
 
 在 GitHub repo secrets 設定：
 
 ```env
+KOYEB_API_TOKEN=<koyeb-personal-access-token>
+DATABASE_URL=<same-postgres-url-as-app>
 APP_BASE_URL=https://<your-app>.koyeb.app
 ADMIN_REFRESH_TOKEN=<same-token-as-app>
 ```
+
+## 正式部署
+
+本 repo 已提供手動觸發的 GitHub Actions workflow：`Deploy to Koyeb`。
+
+部署前需要完成：
+
+1. 在 Koyeb 建立 Database Service，建議免費層先選 `was` region、PostgreSQL 17、`free` instance。複製完整 connection string 作為 `DATABASE_URL`。
+2. 在 Koyeb 產生 Personal Access Token，存到 GitHub repo secret `KOYEB_API_TOKEN`。
+3. 在 GitHub repo secrets 設定 `DATABASE_URL` 與 `ADMIN_REFRESH_TOKEN`。
+4. 若 repo 仍是 private，Koyeb 帳號需要已授權 GitHub App 存取 `ayakasanma/twn_stock_market_analysis`。
+5. 到 GitHub Actions 手動執行 `Deploy to Koyeb`，輸入 `region=was`、`instance_type=free`。
+
+部署成功後，把 Koyeb public URL 存到 GitHub repo secret `APP_BASE_URL`，再手動執行一次 `Refresh market data` workflow，mode 建議先用 `warm` 驗證，再用 `daily` 建立/更新資料。
 
 ## 排程策略
 
@@ -51,7 +69,7 @@ ADMIN_REFRESH_TOKEN=<same-token-as-app>
 
 ## 首次資料量
 
-`DATA_REFRESH_BOOTSTRAP_BARS=420` 是雲端免費層建議值，約保留近 1.5 年日 K，足以支援目前主要技術篩選並降低 DB size。若改成預設 1280 根全市場 5 年日 K，免費 DB 很容易接近容量上限。
+`DATA_REFRESH_BOOTSTRAP_LIMIT=250` 與 `DATA_REFRESH_BOOTSTRAP_BARS=180` 是雲端免費層建議值，先抓較活躍的股票與近半年日 K，讓 DB size、首次 bootstrap 時間與免費 DB compute 都可控。若改成全市場 1280 根 5 年日 K，免費 DB 很容易接近容量與 compute 上限。
 
 ## 免費層限制
 
