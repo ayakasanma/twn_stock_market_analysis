@@ -3,6 +3,7 @@ from __future__ import annotations
 
 from datetime import date, datetime, timedelta
 from hmac import compare_digest
+from typing import Any
 from fastapi import FastAPI, Depends, Query, UploadFile, File, HTTPException, BackgroundTasks, Header
 from fastapi.middleware.cors import CORSMiddleware
 from starlette.middleware.gzip import GZipMiddleware
@@ -110,6 +111,7 @@ from backend.services.etf_holdings_loader import (
     daily_etf_changes,
     ensure_etf_history_ready,
 )
+from backend.services.data_status import database_status, stock_data_coverage
 from backend.services.job_registry import create_job, get_job, run_in_background, update_job
 from backend.services.refresh_pipeline import run_refresh_pipeline
 from backend.services.stock_theme import rebuild_stock_theme_cache
@@ -454,6 +456,71 @@ def api_load_sinotrade_kline(
     return load_sinotrade_kline(db, ids, bars=bars, max_workers=max_workers)
 
 
+@app.post("/api/data/load-sinotrade-kline-job")
+def api_load_sinotrade_kline_job(
+    stock_ids: str | None = Query(None, description="逗號分隔；空=全部 stock_basic"),
+    bars: int = Query(240, ge=60, le=1280),
+    limit: int = Query(0, ge=0, le=5000, description="最多處理前 N 檔；0=全市場"),
+    only_missing_or_partial: bool = Query(True, description="只補 K 線少於 bars 的股票"),
+    max_workers: int = Query(6, ge=1, le=10),
+):
+    """
+    背景補抓永豐(DJ) 日 K，回傳 job_id 供 /api/jobs/{id} 輪詢。
+    預設用 240 根，適合免費靜態版維持全市場近一年 K 線。
+    """
+    job_id = create_job("load_sinotrade_kline")
+
+    def _work():
+        from backend.database import SessionLocal
+
+        session = SessionLocal()
+        try:
+            update_job(job_id, message="準備股票清單", progress=3)
+            if session.execute(text("SELECT COUNT(*) FROM stock_basic")).fetchone()[0] == 0:
+                load_stock_list_free(session)
+
+            if stock_ids:
+                ids = [s.strip() for s in stock_ids.split(",") if s.strip()]
+            else:
+                rows = session.execute(
+                    text(f"SELECT stock_id FROM stock_basic WHERE {FOUR_DIGIT_STOCK_SQL} ORDER BY stock_id")
+                ).fetchall()
+                ids = [str(r[0]) for r in rows]
+
+            if only_missing_or_partial:
+                counts = {
+                    str(r[0]): int(r[1] or 0)
+                    for r in session.execute(
+                        text("SELECT stock_id, COUNT(*) FROM kline_technical GROUP BY stock_id")
+                    ).fetchall()
+                }
+                ids = [sid for sid in ids if counts.get(sid, 0) < bars]
+
+            if limit > 0:
+                ids = ids[:limit]
+
+            if not ids:
+                return {"status": "already_ready", "bars": bars, "stocks_requested": 0}
+
+            update_job(job_id, message=f"補抓 K 線 0/{len(ids)}", progress=8)
+            return load_sinotrade_kline(
+                session,
+                ids,
+                bars=bars,
+                max_workers=max_workers,
+                progress_cb=lambda i, n: update_job(
+                    job_id,
+                    message=f"補抓 K 線 {i}/{n}",
+                    progress=8 + int(i / max(n, 1) * 88),
+                ),
+            )
+        finally:
+            session.close()
+
+    run_in_background(job_id, _work)
+    return {"job_id": job_id, "status": "pending"}
+
+
 @app.post("/api/data/load-eps-sinotrade")
 def api_load_eps_sinotrade(
     stock_ids: str | None = Query(None, description="逗號分隔；空=全部 stock_basic"),
@@ -576,6 +643,32 @@ def api_job_status(job_id: str):
     if not job:
         raise HTTPException(status_code=404, detail="job not found")
     return job
+
+
+@app.get("/api/data/status")
+def api_data_status(db: Session = Depends(get_db)):
+    """資料庫整體狀態摘要：各資料分類、日期範圍、覆蓋率與儲存量。"""
+    return database_status(db)
+
+
+@app.get("/api/data/coverage/stocks")
+def api_stock_data_coverage(
+    q: str = Query("", description="搜尋代號/名稱/產業"),
+    market: str = Query("", description="all | twse | tpex"),
+    kline_status: str = Query("", description="all | ready | partial | missing | stale"),
+    limit: int = Query(500, ge=1, le=5000),
+    offset: int = Query(0, ge=0),
+    db: Session = Depends(get_db),
+):
+    """逐股資料覆蓋率，供資料管理頁篩選缺 K 線或資料不足的股票。"""
+    return stock_data_coverage(
+        db,
+        q=q,
+        market=market,
+        kline_status=kline_status,
+        limit=limit,
+        offset=offset,
+    )
 
 
 def _require_admin_refresh_token(x_admin_token: str | None) -> None:
@@ -777,19 +870,13 @@ def api_clean_kline_spikes(
     return clean_kline_spikes(db, spike_ratio=spike_ratio, dry_run=dry_run)
 
 
-@app.post("/api/data/catch-up-latest")
-def api_catch_up_latest(
-    until: date | None = Query(None, description="補到哪一天（含）；預設=今天"),
-    max_workers: int = Query(6, ge=1, le=8),
-    db: Session = Depends(get_db),
-):
+def _catch_up_latest_impl(db: Session, end: date, max_workers: int) -> dict:
     """
     自動從 kline_technical 當前最新日期 +1 補到指定日期（預設今天）。
     使用 TWSE/TPEX 公開 API（K 線 + 三大法人），不依賴 Yahoo（常被 429 封鎖）。
     若 K 線已最新但法人資料缺失，會自動回補近 35 日法人。
     適合每日盤後呼叫；若已經是最新則回 skipped。
     """
-    end = until or date.today()
     latest = db.execute(text("SELECT MAX(date) FROM kline_technical")).fetchone()
     if not latest or not latest[0]:
         return {"status": "empty_db", "message": "資料庫尚未有任何 K 線，請先執行初始載入"}
@@ -829,6 +916,40 @@ def api_catch_up_latest(
     return result
 
 
+@app.post("/api/data/catch-up-latest")
+def api_catch_up_latest(
+    until: date | None = Query(None, description="補到哪一天（含）；預設=今天"),
+    max_workers: int = Query(6, ge=1, le=8),
+    db: Session = Depends(get_db),
+):
+    return _catch_up_latest_impl(db, until or date.today(), max_workers=max_workers)
+
+
+@app.post("/api/data/catch-up-latest-job")
+def api_catch_up_latest_job(
+    until: date | None = Query(None, description="補到哪一天（含）；預設=今天"),
+    max_workers: int = Query(6, ge=1, le=8),
+):
+    """背景補到最新交易資料，回傳 job_id 供 /api/jobs/{id} 輪詢。"""
+    job_id = create_job("catch_up_latest")
+    end = until or date.today()
+
+    def _work():
+        from backend.database import SessionLocal
+
+        session = SessionLocal()
+        try:
+            update_job(job_id, message="檢查最新 K 線日期", progress=8)
+            result = _catch_up_latest_impl(session, end, max_workers=max_workers)
+            update_job(job_id, message=result.get("message") or "補抓完成", progress=96)
+            return result
+        finally:
+            session.close()
+
+    run_in_background(job_id, _work)
+    return {"job_id": job_id, "status": "pending"}
+
+
 @app.post("/api/data/invalidate-screen-cache")
 def api_invalidate_screen_cache(
     as_of: date | None = Query(None, description="只清除指定基準日；省略則全清"),
@@ -853,6 +974,49 @@ def api_etf_status(db: Session = Depends(get_db)):
 def api_etf_ensure_history(db: Session = Depends(get_db)):
     """回補歷史快照（GitHub CSV）並抓取最新 MoneyDJ，讓每日加減倉可計算。"""
     return ensure_etf_history_ready(db)
+
+
+@app.post("/api/etf/ensure-history-job")
+def api_etf_ensure_history_job(
+    passive_limit: int = Query(30, ge=0, le=100),
+    max_workers: int = Query(4, ge=1, le=6),
+):
+    """背景回補 ETF 歷史快照並抓最新持股，回傳 job_id 供 /api/jobs/{id} 輪詢。"""
+    job_id = create_job("etf_ensure_history")
+
+    def _work():
+        from backend.database import SessionLocal
+
+        session = SessionLocal()
+        try:
+            out: dict[str, Any] = {"status_before": etf_data_status(session)}
+            update_job(job_id, message="載入 ETF 清單", progress=8)
+            if session.execute(text("SELECT COUNT(*) FROM etf_basic")).fetchone()[0] == 0:
+                out["list"] = load_etf_list(session)
+
+            if int(out["status_before"].get("snapshot_days") or 0) < 2:
+                update_job(job_id, message="回補主動式 ETF 歷史快照", progress=24)
+                out["github_import"] = import_github_active_etf_history(session)
+
+            update_job(job_id, message="抓取 ETF 最新持股 0/0", progress=55)
+            out["moneydj_load"] = load_etf_holdings(
+                session,
+                include_passive=True,
+                passive_limit=passive_limit,
+                max_workers=max_workers,
+                progress_cb=lambda i, n: update_job(
+                    job_id,
+                    message=f"抓取 ETF 最新持股 {i}/{n}",
+                    progress=55 + int(i / max(n, 1) * 40),
+                ),
+            )
+            out["status_after"] = etf_data_status(session)
+            return out
+        finally:
+            session.close()
+
+    run_in_background(job_id, _work)
+    return {"job_id": job_id, "status": "pending"}
 
 
 @app.post("/api/etf/import-github-history")
@@ -1000,6 +1164,27 @@ def api_reconcile_stock_kline(
 def api_load_custodian_tdcc(db: Session = Depends(get_db)):
     """抓取集保中心公開資料，匯入集保戶股權分散（每週五更新）。"""
     return load_custodian_tdcc(db)
+
+
+@app.post("/api/data/load-custodian-tdcc-job")
+def api_load_custodian_tdcc_job():
+    """背景抓取 TDCC 最新集保戶股權分散表，回傳 job_id 供 /api/jobs/{id} 輪詢。"""
+    job_id = create_job("custodian_tdcc")
+
+    def _work():
+        from backend.database import SessionLocal
+
+        session = SessionLocal()
+        try:
+            update_job(job_id, message="下載 TDCC 最新全市場 CSV", progress=15)
+            result = load_custodian_tdcc(session)
+            update_job(job_id, message="TDCC 匯入完成", progress=96)
+            return result
+        finally:
+            session.close()
+
+    run_in_background(job_id, _work)
+    return {"job_id": job_id, "status": "pending"}
 
 
 @app.post("/api/data/load-custodian-history")

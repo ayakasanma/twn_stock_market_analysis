@@ -22,7 +22,8 @@ from backend.services.screening_engine import (
     screening_seven_factors,
 )
 from backend.services.sinotrade_chip_loader import load_sinotrade_daily_chip
-from backend.services.sinotrade_market_loader import bootstrap_free_data, load_stock_list_free
+from backend.services.sinotrade_market_loader import bootstrap_free_data, load_sinotrade_kline, load_stock_list_free
+from backend.services.sql_compat import FOUR_DIGIT_STOCK_SQL
 from backend.services.valuation_engine import rebuild_valuation_snapshot
 
 
@@ -62,6 +63,7 @@ def ensure_base_dataset(
     progress_cb: Progress | None = None,
     *,
     allow_bootstrap: bool = True,
+    force_bootstrap: bool = False,
 ) -> dict[str, Any]:
     settings = get_settings()
     stock_count = _table_count(db, "stock_basic")
@@ -87,6 +89,53 @@ def ensure_base_dataset(
             max_workers=settings.data_refresh_max_workers,
             progress_cb=lambda stage, pct: _report(progress_cb, f"首次資料集：{stage}", 10 + int(pct * 0.55)),
         )
+    elif force_bootstrap and allow_bootstrap:
+        bars = max(60, int(settings.data_refresh_bootstrap_bars or 240))
+        rows = db.execute(
+            text(
+                f"""
+                SELECT s.stock_id, COALESCE(k.rows_n, 0) AS rows_n
+                FROM stock_basic s
+                LEFT JOIN (
+                  SELECT stock_id, COUNT(*) AS rows_n
+                  FROM kline_technical
+                  GROUP BY stock_id
+                ) k ON k.stock_id = s.stock_id
+                WHERE {FOUR_DIGIT_STOCK_SQL.replace("stock_id", "s.stock_id")}
+                  AND COALESCE(k.rows_n, 0) < :bars
+                ORDER BY s.stock_id
+                """
+            ),
+            {"bars": bars},
+        ).fetchall()
+        ids = [str(r[0]) for r in rows if r and r[0]]
+        if settings.data_refresh_bootstrap_limit > 0:
+            ids = ids[: settings.data_refresh_bootstrap_limit]
+        if ids:
+            _report(progress_cb, f"補齊 {len(ids)} 檔 K 線至 {bars} 根", 12)
+            result["bootstrap"] = {
+                "mode": "kline_gap_fill",
+                "bars": bars,
+                "stocks_missing_or_partial": len(ids),
+                "kline": load_sinotrade_kline(
+                    db,
+                    ids,
+                    bars=bars,
+                    max_workers=settings.data_refresh_max_workers,
+                    progress_cb=lambda i, n: _report(
+                        progress_cb,
+                        f"補齊 K 線 {i}/{n}",
+                        12 + int(i / max(n, 1) * 48),
+                    ),
+                ),
+            }
+        else:
+            result["bootstrap"] = {
+                "mode": "kline_gap_fill",
+                "bars": bars,
+                "status": "already_ready",
+                "stocks_missing_or_partial": 0,
+            }
 
     result["stock_count_after"] = _table_count(db, "stock_basic")
     result["kline_count_after"] = _table_count(db, "kline_technical")
@@ -219,6 +268,7 @@ def run_refresh_pipeline(
         db,
         progress_cb=progress_cb,
         allow_bootstrap=mode != "warm",
+        force_bootstrap=mode == "bootstrap",
     )
 
     if mode in {"daily", "full", "bootstrap"}:

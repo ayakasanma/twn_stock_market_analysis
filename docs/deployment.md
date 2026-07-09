@@ -47,7 +47,7 @@ CLOUDFLARE_ACCOUNT_ID=<Cloudflare account id>
 workflow 會自動：
 
 1. 還原上一輪 SQLite cache。
-2. 補抓/更新 K 線、三大法人與 TDCC 最新集保戶數。
+2. 補抓/更新 K 線、三大法人、TDCC 最新集保戶數與 ETF 持股。
 3. 匯出靜態 API JSON。
 4. 用 `VITE_STATIC_API=true` build 前端。
 5. 用 Wrangler Direct Upload 部署到 Cloudflare Pages。
@@ -56,11 +56,24 @@ workflow 會自動：
 
 ### 背景抓取資料來源
 
-- K 線：首次建檔用免費公開來源建立熱門股 K 線；後續排程用 TWSE/TPEx 公開資料補齊到最新交易日。
+- K 線：bootstrap 會用免費公開來源補齊低於 240 根日 K 的全市場股票；後續 daily 排程用 TWSE/TPEx 公開資料補齊到最新交易日。
 - 三大法人：排程從 TWSE/TPEx 公開資料補齊。
 - 集保戶數：排程從 TDCC/政府開放資料的「集保戶股權分散表」抓最新全市場 CSV，寫入 SQLite cache 後再匯出 static API。
+- ETF 進出：排程抓 TWSE ETF 清單、MoneyDJ ETF 最新持股；主動式 ETF 可搭配公開 GitHub CSV 歷史快照計算進出。
 
 使用者開頁時不會觸發資料抓取；資料抓取只在 GitHub Actions 背景執行。集保「最新總戶數」在每次成功排程後可顯示；「週變化」需要 SQLite cache 至少累積兩期 TDCC 資料。
+
+資料庫管理頁 `/data-manager` 會顯示目前 static API 匯出的資料分類、逐股覆蓋率與缺口。線上靜態版不會從瀏覽器直接觸發 GitHub Actions，避免把 GitHub/Cloudflare token 暴露到前端；本機或動態後端模式可在此頁啟動背景 job 並看進度條。
+
+## 儲存容量
+
+目前雲端資料儲存在 GitHub Actions cache 內的 SQLite，再匯出成 Cloudflare Pages 靜態 JSON。這不是 Cloudflare D1。
+
+- GitHub Actions cache：repo cache 預設可到 10GB，適合保存 SQLite 快取。
+- Cloudflare D1 Free：帳號 5GB，但單一 D1 database 免費層上限 500MB。
+- 240 根全市場日 K 約數十萬筆，通常遠低於 5GB；真正會快速膨脹的是長期分點逐筆、ETF 長期全持股快照與多年全市場財報。
+
+因此現階段用 SQLite cache + static JSON 比 D1 更適合「完全免費且最快」。D1 可留作未來需要任意股票/任意日期動態查詢時的第二階段方案。
 
 ## 靜態版功能邊界
 
@@ -74,6 +87,7 @@ workflow 會自動：
 - 技術型態排行
 - 估值排行與常用個股估值
 - ETF overview/flow/top holdings
+- 資料庫狀態與逐股覆蓋率
 - 熱門股票 K 線、集保戶數與籌碼強弱
 
 靜態版不支援即時寫入或長任務：

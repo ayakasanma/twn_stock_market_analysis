@@ -54,6 +54,7 @@ const groups = [
     items: [
       { to: "/", name: "首頁", icon: "🏠" },
       { to: "/dashboard", name: "儀表板", icon: "📊" },
+      { to: "/data-manager", name: "資料庫", icon: "🗄️" },
     ],
   },
   {

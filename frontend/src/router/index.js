@@ -2,6 +2,7 @@ import { createRouter, createWebHistory } from "vue-router";
 
 const routes = [
   { path: "/", name: "Home", component: () => import("../views/Home.vue") },
+  { path: "/data-manager", name: "DataManager", component: () => import("../views/DataManager.vue") },
   { path: "/rising", name: "Rising", component: () => import("../views/Rising.vue") },
   { path: "/high-risk", name: "HighRisk", component: () => import("../views/HighRisk.vue") },
   { path: "/triple-confirm", name: "TripleConfirm", component: () => import("../views/TripleConfirm.vue") },

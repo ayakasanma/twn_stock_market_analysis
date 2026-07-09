@@ -23,6 +23,7 @@ from backend.services.branch_classifier import (
     swing_main_stocks,
 )
 from backend.services.chip_strength import chip_strength_series, chip_strength_summary
+from backend.services.data_status import database_status, stock_data_coverage
 from backend.services.etf_holdings_loader import (
     daily_etf_changes,
     etf_data_status,
@@ -213,6 +214,12 @@ def export_static_api(out_dir: Path, refresh_mode: str, skip_refresh: bool) -> d
         ai = exporter.record(
             "/api/ai/availability",
             {"enabled": False, "ok": False, "reason": "static_api_mode"},
+        )
+        exporter.safe("/api/data/status", lambda: database_status(db), fallback={"categories": [], "coverage": {}})
+        exporter.safe(
+            "/api/data/coverage/stocks?limit=5000&offset=0",
+            lambda: stock_data_coverage(db, limit=5000, offset=0),
+            fallback={"total": 0, "items": [], "status_counts": {}},
         )
 
         rising = exporter.safe(

@@ -35,7 +35,9 @@ npm run dev
 
 完全免費且最快的部署路徑是 Cloudflare Pages 靜態前端，加上 GitHub Actions 盤後產生靜態 JSON cache。使用者開頁時只讀 CDN 靜態檔，不等待後端抓資料。詳見 `docs/deployment.md`。
 
-雲端排程會在背景更新 K 線、三大法人與 TDCC 最新集保戶數，再把結果匯出成 static API；網頁不會在使用者開頁時即時抓資料。
+雲端排程會在背景更新 K 線、三大法人、TDCC 最新集保戶數與 ETF 持股，再把結果匯出成 static API；網頁不會在使用者開頁時即時抓資料。
+
+資料庫管理頁：`/data-manager`。線上免費靜態版會顯示排程匯出的資料覆蓋率；本機或動態後端模式可從此頁觸發 K 線、TDCC 集保、ETF 持股更新並查看 job 進度。
 
 ## 資料載入
 
@@ -45,6 +47,8 @@ npm run dev
 4. 載入集保：`POST /api/data/load-custodian?d=2024-03-01`
 
 雲端靜態部署不使用上述手動載入流程；它由 GitHub Actions workflow `Deploy static site to Cloudflare Pages` 自動排程抓資料。
+
+目前雲端資料儲存在 GitHub Actions cache 內的 SQLite，再輸出成 Cloudflare Pages 靜態 JSON；不是 Cloudflare D1。D1 免費層仍可作為未來動態查詢方案，但目前最快的讀取路徑是 CDN 靜態 JSON。
 
 篩選結果：`GET /api/screen/rising`、`GET /api/screen/high-risk`、`GET /api/screen/seven-factors`、`GET /api/screen/signal/{stock_id}`。  
 儀表板：`GET /api/dashboard`。  
