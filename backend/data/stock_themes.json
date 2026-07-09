@@ -1,4 +1,40 @@
 {
+  "2327": {
+    "precise_group": "被動元件-MLCC",
+    "theme_tags": ["MLCC", "晶片電阻", "高階被動元件"]
+  },
+  "2492": {
+    "precise_group": "被動元件-MLCC",
+    "theme_tags": ["MLCC", "晶片電阻", "車用被動元件"]
+  },
+  "3026": {
+    "precise_group": "被動元件-MLCC",
+    "theme_tags": ["MLCC", "高壓 MLCC", "車用被動元件"]
+  },
+  "6173": {
+    "precise_group": "被動元件-MLCC",
+    "theme_tags": ["MLCC", "被動元件"]
+  },
+  "2478": {
+    "precise_group": "被動元件-晶片電阻",
+    "theme_tags": ["晶片電阻", "被動元件"]
+  },
+  "6155": {
+    "precise_group": "被動元件-電感/磁性元件",
+    "theme_tags": ["電感", "磁性元件", "被動元件"]
+  },
+  "6284": {
+    "precise_group": "被動元件-電容/保護元件",
+    "theme_tags": ["電容", "被動元件", "車用電子"]
+  },
+  "6449": {
+    "precise_group": "被動元件-鋁質/固態電容",
+    "theme_tags": ["鋁質電容", "固態電容", "被動元件"]
+  },
+  "8042": {
+    "precise_group": "被動元件-鋁質電容",
+    "theme_tags": ["鋁質電容", "被動元件"]
+  },
   "2408": {
     "precise_group": "記憶體-DRAM",
     "theme_tags": ["DDR4", "記憶體報價", "AI記憶體受惠"]

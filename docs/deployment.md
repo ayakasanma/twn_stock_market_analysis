@@ -42,7 +42,7 @@ CLOUDFLARE_ACCOUNT_ID=<Cloudflare account id>
 1. 在 GitHub repo secrets 設定 `CLOUDFLARE_API_TOKEN` 與 `CLOUDFLARE_ACCOUNT_ID`。
 2. 到 GitHub Actions 手動執行 `Deploy static site to Cloudflare Pages`。
 3. `project_name` 可保留預設 `twn-stock-market-analysis`。
-4. 首次 `refresh_mode` 建議用 `daily`，若只想測部署可用 `warm`。
+4. 首次完整資料建置選 `full`；若只想測部署可用 `warm`，日常盤後則用 `daily`。
 
 workflow 會自動：
 
@@ -56,12 +56,13 @@ workflow 會自動：
 
 ### 背景抓取資料來源
 
-- K 線：bootstrap 會用免費公開來源補齊低於 1280 根日 K 的全市場股票，讓估值帶有約五年歷史 PE 可用；後續 daily 排程用 TWSE/TPEx 公開資料補齊到最新交易日。
-- EPS/估值：排程會補齊缺少 EPS 的股票、重建五年月均 PE 與 `valuation_snapshot`，再匯出全市場估值列表。
+- K 線：`full` / `bootstrap` 會用免費公開來源補齊低於 1280 根日 K 的全市場股票，讓估值帶有約五年歷史 PE 可用；後續 `daily` 排程用 TWSE/TPEx 公開資料補齊到最新交易日。
+- EPS/估值：排程會同步最新公告月營收 YoY、補齊或更新已到公告期限的 EPS，以 TTM、已公告 run-rate 與景氣循環營收動能建立保守／基準／上緣情境，重建五年月均 PE 與 `valuation_snapshot`。
 - 主題標籤：排程會重建 `stock_theme_cache` 並做二次 refine；熱門題材可由關鍵字規則、個股 override 或 `stock_themes.json` 維護。
 - 三大法人：排程從 TWSE/TPEx 公開資料補齊。
 - 集保戶數：排程從 TDCC/政府開放資料的「集保戶股權分散表」抓最新全市場 CSV，寫入 SQLite cache 後再匯出 static API。
 - ETF 進出：排程抓 TWSE ETF 清單、MoneyDJ ETF 最新持股；主動式 ETF 可搭配公開 GitHub CSV 歷史快照計算進出。
+- 關鍵分點：排程用永豐主力免費頁更新成交活躍股票，再分批回補歷史；不讓前端開頁時對外抓取。
 
 使用者開頁時不會觸發資料抓取；資料抓取只在 GitHub Actions 背景執行。集保「最新總戶數」在每次成功排程後可顯示；「週變化」需要 SQLite cache 至少累積兩期 TDCC 資料。
 
@@ -90,12 +91,13 @@ workflow 會自動：
 - 全市場估值表、PE/估值帶排序與常用個股估值
 - ETF overview/flow/top holdings
 - 資料庫狀態與逐股覆蓋率
-- 熱門股票 K 線、集保戶數與籌碼強弱
+- 全市場日／週／月 K 線、集保戶數、籌碼強弱與 ETF 個股反查
+- 自選股（本機瀏覽器保存）與預先計算的快速建倉評估
 
 靜態版不支援即時寫入或長任務：
 
 - 手動補抓資料
-- watchlist 寫入
+- 雲端資料庫式的跨裝置 watchlist 寫入（靜態版改為瀏覽器本機保存）
 - theme 編輯
 - AI/即時技術型態 POST 分析
 - 任意股票即時查詢未被預先匯出的資料

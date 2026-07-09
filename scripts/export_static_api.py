@@ -45,7 +45,9 @@ from backend.services.screening_engine import (
     screening_triple_confirmation,
 )
 from backend.services.stock_theme import get_stock_theme, list_stock_themes
-from backend.services.valuation_engine import get_valuation, list_valuations
+from backend.services.entry_signal import build_entry_signals
+from backend.services.sql_compat import FOUR_DIGIT_STOCK_SQL
+from backend.services.valuation_engine import list_valuations, valuation_detail_index
 from backend.services.watchlist_store import list_watchlist
 
 
@@ -195,6 +197,22 @@ def collect_stock_ids(*payloads: Any, limit: int = 80) -> list[str]:
     return list(dict.fromkeys(ids))[:limit]
 
 
+def all_market_stock_ids(db) -> list[str]:
+    """Stocks with K-line data, suitable for a static chart route."""
+    rows = db.execute(
+        text(
+            f"""
+            SELECT DISTINCT s.stock_id
+            FROM stock_basic s
+            JOIN kline_technical k ON k.stock_id = s.stock_id
+            WHERE {FOUR_DIGIT_STOCK_SQL.replace('stock_id', 's.stock_id')}
+            ORDER BY CAST(s.stock_id AS INTEGER)
+            """
+        )
+    ).fetchall()
+    return [str(r[0]) for r in rows if r and r[0]]
+
+
 def export_static_api(out_dir: Path, refresh_mode: str, skip_refresh: bool) -> dict[str, Any]:
     if out_dir.exists():
         shutil.rmtree(out_dir)
@@ -313,10 +331,10 @@ def export_static_api(out_dir: Path, refresh_mode: str, skip_refresh: bool) -> d
             fallback={"as_of": str(as_of), "count": 0, "items": []},
         )
         key_branch = exporter.safe(
-            "/api/screen/key-branch?lookback=10&min_total_net=300&min_concentration=0.25",
+            "/api/screen/key-branch?lookback=10&min_total_net=50&min_concentration=0.25",
             lambda: {
                 "as_of": str(as_of),
-                "count": len(items := key_branch_stocks(db, as_of, lookback=10, min_total_net=300, min_concentration=0.25, limit=80)),
+                "count": len(items := key_branch_stocks(db, as_of, lookback=10, min_total_net=50, min_concentration=0.25, limit=80)),
                 "items": items,
             },
             fallback={"as_of": str(as_of), "count": 0, "items": []},
@@ -360,6 +378,16 @@ def export_static_api(out_dir: Path, refresh_mode: str, skip_refresh: bool) -> d
             },
             fallback={"count": 0, "items": []},
         )
+        exporter.safe(
+            "/api/valuation/detail-index?quarters=8",
+            lambda: valuation_detail_index(db, quarters=8),
+            fallback={"count": 0, "quarters": 8, "items": []},
+        )
+        exporter.safe(
+            "/api/market/entry-signals?limit=5000",
+            lambda: build_entry_signals(db, as_of=as_of, limit=5000),
+            fallback={"count": 0, "items": []},
+        )
         for url, kwargs in [
             ("/api/valuation?sort=annual_eps_est&limit=200&min_eps=10", {"min_eps": 10.0}),
             ("/api/valuation?sort=annual_eps_est&limit=200&grade=S", {"grade": "S"}),
@@ -396,7 +424,20 @@ def export_static_api(out_dir: Path, refresh_mode: str, skip_refresh: bool) -> d
         exporter.safe("/api/themes/stocks?q=&limit=300&offset=0", lambda: list_stock_themes(db, q="", limit=300, offset=0), fallback={"count": 0, "items": []})
         exporter.safe("/api/watchlist", lambda: {"items": list_watchlist(db)}, fallback={"items": []})
 
-        stock_ids = collect_stock_ids(dashboard, rising, high_risk, seven, triple, pressure, swing, key_branch, pattern_rankings, pattern_rankings_1000, *valuation_payloads)
+        priority_stock_ids = collect_stock_ids(
+            dashboard,
+            rising,
+            high_risk,
+            seven,
+            triple,
+            pressure,
+            swing,
+            key_branch,
+            pattern_rankings,
+            pattern_rankings_1000,
+            *valuation_payloads,
+        )
+        stock_ids = list(dict.fromkeys([*all_market_stock_ids(db), *priority_stock_ids]))
         exported_stocks = 0
         for sid in stock_ids:
             last_daily_date: str | None = None
@@ -408,8 +449,11 @@ def export_static_api(out_dir: Path, refresh_mode: str, skip_refresh: bool) -> d
                 )
                 if tf == "D" and payload.get("bars"):
                     last_daily_date = str(payload["bars"][-1].get("date") or "")
-            exporter.safe(f"/api/valuation/{sid}", lambda sid=sid: get_valuation(db, sid), fallback={"stock_id": sid, "status": "missing"})
-            exporter.safe(f"/api/etf/stock/{sid}", lambda sid=sid: stock_etf_reverse_lookup(db, sid), fallback={"items": []})
+            exporter.safe(
+                f"/api/etf/stock/{sid}",
+                lambda sid=sid: stock_etf_reverse_lookup(db, sid),
+                fallback={"stock_id": sid, "holder_count": 0, "items": []},
+            )
             if last_daily_date:
                 exporter.safe(
                     f"/api/chip-strength/{sid}?as_of={last_daily_date}",
@@ -432,6 +476,7 @@ def export_static_api(out_dir: Path, refresh_mode: str, skip_refresh: bool) -> d
                 "refresh_mode": refresh_mode,
                 "refresh_result": refresh_result,
                 "exported_stock_count": exported_stocks,
+                "static_chart_files_per_stock": 6,
             }
         )
         return {"out_dir": str(out_dir), "urls": len(exporter.urls), "stocks": exported_stocks, "as_of": str(as_of)}

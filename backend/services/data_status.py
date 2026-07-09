@@ -130,6 +130,20 @@ def database_status(db: Session) -> dict[str, Any]:
     tdcc_dates = int(
         _scalar(db, "SELECT COUNT(DISTINCT date) FROM custodian_shareholders", default=0) or 0
     )
+    mainforce_history_ready = int(
+        _scalar(
+            db,
+            """
+            SELECT COUNT(*) FROM (
+              SELECT stock_id FROM daily_chip
+              GROUP BY stock_id
+              HAVING COUNT(DISTINCT date) >= 24
+            ) t
+            """,
+            default=0,
+        )
+        or 0
+    )
 
     categories = [
         {"key": "stock_basic", "label": "股票主檔", "group": "master", **_table_summary(db, "stock_basic")},
@@ -151,7 +165,14 @@ def database_status(db: Session) -> dict[str, Any]:
             "snapshot_days": tdcc_dates,
             "can_compare": tdcc_dates >= 2,
         },
-        {"key": "daily_chip", "label": "分點/主力", "group": "chips", **mainforce},
+        {
+            "key": "daily_chip",
+            "label": "分點/主力",
+            "group": "chips",
+            **mainforce,
+            "history_ready_stocks": mainforce_history_ready,
+            "history_ready_days": 24,
+        },
         {"key": "etf_basic", "label": "ETF 清單", "group": "etf", **etf_basic},
         {
             "key": "etf_holdings",
