@@ -53,7 +53,7 @@
             </td>
             <td>{{ r.stock_id }}</td>
             <td>
-              <a href="#" class="stock-link" @click.prevent="lookupStock(r.stock_id)">{{ r.stock_name }}</a>
+              <router-link :to="chartLink(r.stock_id)" class="stock-link">{{ r.stock_name }}</router-link>
             </td>
             <td><span :class="statusClass(r.status)">{{ statusLabel(r.status) }}</span></td>
             <td :class="r.change_shares > 0 ? 'positive' : (r.change_shares < 0 ? 'negative' : '')">
@@ -98,7 +98,7 @@
             <tbody>
               <tr v-for="r in ranking.buys" :key="'b' + r.stock_id">
                 <td>{{ r.stock_id }}</td>
-                <td><a href="#" class="stock-link" @click.prevent="lookupStock(r.stock_id)">{{ r.stock_name }}</a></td>
+                <td><router-link :to="chartLink(r.stock_id)" class="stock-link">{{ r.stock_name }}</router-link></td>
                 <td class="positive">{{ fmtValue(r.total_value) }}</td>
                 <td>{{ fmtShares(r.total_change_shares) }}</td>
                 <td>{{ r.etf_count }}</td>
@@ -115,7 +115,7 @@
             <tbody>
               <tr v-for="r in ranking.sells" :key="'s' + r.stock_id">
                 <td>{{ r.stock_id }}</td>
-                <td><a href="#" class="stock-link" @click.prevent="lookupStock(r.stock_id)">{{ r.stock_name }}</a></td>
+                <td><router-link :to="chartLink(r.stock_id)" class="stock-link">{{ r.stock_name }}</router-link></td>
                 <td class="negative">{{ fmtValue(r.total_value) }}</td>
                 <td>{{ fmtShares(r.total_change_shares) }}</td>
                 <td>{{ r.etf_count }}</td>
@@ -228,7 +228,7 @@
         <tbody>
           <tr v-for="r in diffItemsShown" :key="r.stock_id">
             <td>{{ r.stock_id }}</td>
-            <td>{{ r.stock_name }}</td>
+            <td><router-link :to="chartLink(r.stock_id)" class="stock-link">{{ r.stock_name }}</router-link></td>
             <td>
               <span :class="statusClass(r.status)">{{ statusLabel(r.status) }}</span>
             </td>
@@ -260,7 +260,7 @@
           <tr v-for="(r, i) in topHoldings.items" :key="r.stock_id">
             <td>{{ i + 1 }}</td>
             <td>{{ r.stock_id }}</td>
-            <td><a href="#" class="stock-link" @click.prevent="lookupStock(r.stock_id)">{{ r.stock_name }}</a></td>
+            <td><router-link :to="chartLink(r.stock_id)" class="stock-link">{{ r.stock_name }}</router-link></td>
             <td>{{ r.etf_count }}</td>
             <td>{{ r.total_weight_pct }}</td>
             <td>{{ r.avg_weight_pct }}</td>
@@ -328,6 +328,10 @@ function statusClass(s) {
   if (s === "added" || s === "increased") return "positive";
   if (s === "removed" || s === "decreased") return "negative";
   return "muted";
+}
+
+function chartLink(stockId) {
+  return `/chart?stock_id=${encodeURIComponent(stockId)}`;
 }
 
 async function fetchStatus() {

@@ -64,7 +64,11 @@
       <div class="detail-head">
         <div>
           <p class="eyebrow">{{ detail.industry || "未分類" }}</p>
-          <h2>{{ detail.name || "-" }}（{{ detail.stock_id }}）</h2>
+          <h2>
+            <router-link :to="chartLink(detail.stock_id)" class="detail-stock-link">
+              {{ detail.name || "-" }}（{{ detail.stock_id }}）
+            </router-link>
+          </h2>
           <div class="tag-row">
             <span v-if="detail.precise_group" class="group-chip">{{ detail.precise_group }}</span>
             <span v-for="tag in detail.hot_tags || []" :key="tag" class="topic-chip">{{ tag }}</span>
@@ -93,13 +97,21 @@
       </div>
 
       <div class="metrics-grid">
-        <div><span>預估 EPS</span><strong>{{ fmt(detail.snapshot?.forecast_eps, 2) }}</strong></div>
+        <div><span>前瞻 EPS（基準）</span><strong>{{ fmt(detail.snapshot?.forecast_eps, 2) }}</strong></div>
+        <div><span>景氣上緣 EPS</span><strong>{{ fmt(detail.snapshot?.forecast_high_eps, 2) }}</strong></div>
         <div><span>TTM EPS</span><strong>{{ fmt(detail.snapshot?.ttm_eps ?? detail.estimates?.ttm, 2) }}</strong></div>
         <div><span>目前 PE</span><strong>{{ fmt(detail.snapshot?.current_pe, 1) }}</strong></div>
         <div><span>PE 百分位</span><strong>{{ fmt(detail.snapshot?.pe_percentile, 1) }}%</strong></div>
-        <div><span>EPS 分級</span><strong>{{ detail.snapshot?.eps_grade || "-" }}</strong></div>
-        <div><span>歷史月數</span><strong>{{ detail.snapshot?.months_covered || 0 }}</strong></div>
+        <div><span>估值情境</span><strong>{{ detail.snapshot?.tier || "-" }}<small v-if="detail.snapshot?.cycle_tier"> / 上緣 {{ detail.snapshot.cycle_tier }}</small></strong></div>
+        <div><span>模型信心</span><strong>{{ forecastConfidenceLabel(detail.snapshot?.forecast_confidence) }}</strong></div>
       </div>
+
+      <p v-if="detail.snapshot?.forecast_method" class="forecast-note">
+        {{ forecastMethodLabel(detail.snapshot.forecast_method) }}
+        <span v-if="detail.snapshot?.forecast_low_eps != null && detail.snapshot?.forecast_high_eps != null">
+          ｜情境區間 {{ fmt(detail.snapshot.forecast_low_eps, 2) }} - {{ fmt(detail.snapshot.forecast_high_eps, 2) }} EPS
+        </span>
+      </p>
 
       <div class="eps-chart" v-if="detail.estimates?.recent_quarters?.length">
         <h3>近季 EPS</h3>
@@ -124,6 +136,10 @@
             <option value="ALL">全部估值帶</option>
             <option v-for="t in tierNames" :key="t" :value="t">{{ t }}</option>
             <option value="未知">未知</option>
+          </select>
+          <select v-model="activeGroup">
+            <option value="ALL">全部可比族群</option>
+            <option v-for="group in groupOptions" :key="group" :value="group">{{ group }}</option>
           </select>
           <select v-model="activeGrade">
             <option value="ALL">全部 EPS</option>
@@ -186,7 +202,7 @@
             <tr v-for="r in pagedItems" :key="r.stock_id" @click="selectRow(r)">
               <td class="stock-id">{{ r.stock_id }}</td>
               <td class="stock-cell">
-                <strong>{{ r.name || "-" }}</strong>
+                <router-link :to="chartLink(r.stock_id)" class="stock-name-link" @click.stop>{{ r.name || "-" }}</router-link>
                 <span>{{ r.precise_group || r.industry || "-" }}</span>
                 <div v-if="r.hot_tags?.length" class="mini-tags">
                   <em v-for="tag in r.hot_tags.slice(0, 4)" :key="tag">{{ tag }}</em>
@@ -229,6 +245,7 @@ const searchId = ref("2330");
 const tableSearch = ref("");
 const detail = ref(null);
 const allItems = ref([]);
+const detailIndex = ref({});
 const loading = ref(false);
 const listLoading = ref(false);
 const rebuildLoading = ref(false);
@@ -238,6 +255,7 @@ const bootstrapPct = ref(0);
 const error = ref("");
 const message = ref("");
 const activeTier = ref("ALL");
+const activeGroup = ref("ALL");
 const activeGrade = ref("ALL");
 const activeStatus = ref("ALL");
 const sortKey = ref("tier_rank");
@@ -258,10 +276,15 @@ const summary = computed(() => {
   };
 });
 
+const groupOptions = computed(() =>
+  Array.from(new Set(allItems.value.map((r) => String(r.precise_group || "").trim()).filter(Boolean))).sort()
+);
+
 const visibleItems = computed(() => {
   const q = tableSearch.value.trim().toLowerCase();
   const rows = allItems.value.filter((r) => {
     if (activeTier.value !== "ALL" && String(r.tier || "未知") !== activeTier.value) return false;
+    if (activeGroup.value !== "ALL" && String(r.precise_group || "") !== activeGroup.value) return false;
     if (activeGrade.value !== "ALL" && String(r.eps_grade || "無") !== activeGrade.value) return false;
     if (activeStatus.value !== "ALL" && String(r.status || "") !== activeStatus.value) return false;
     if (!q) return true;
@@ -382,8 +405,28 @@ function barHeight(eps) {
   return Math.max(4, (Math.abs(eps) / max) * 80);
 }
 
+function chartLink(stockId) {
+  return `/chart?stock_id=${encodeURIComponent(stockId)}`;
+}
+
+function forecastMethodLabel(method) {
+  return {
+    ttm: "以近四季 TTM 為基準",
+    ytd_annualized: "以已公告年度累計年化",
+    reported_run_rate: "以已公告單季 run-rate 校正",
+    revenue_adjusted: "以最新營收動能校正",
+    revenue_run_rate: "以營收年增與已公告 EPS 校正",
+    cyclical_revenue_run_rate: "以景氣循環營收動能與已公告 EPS 校正",
+  }[method] || method;
+}
+
+function forecastConfidenceLabel(value) {
+  return { medium: "中", low_medium: "低至中", low: "低" }[value] || "-";
+}
+
 function detailFromRow(row) {
   if (!row) return null;
+  const index = detailIndex.value[String(row.stock_id)] || {};
   return {
     stock_id: row.stock_id,
     name: row.name || "",
@@ -396,9 +439,26 @@ function detailFromRow(row) {
     estimates: {
       forecast_method: row.forecast_method || "",
       ttm: row.ttm_eps,
-      recent_quarters: [],
+      forecast_low_eps: row.forecast_low_eps,
+      forecast_high_eps: row.forecast_high_eps,
+      forecast_confidence: row.forecast_confidence,
+      recent_quarters: index.recent_quarters || [],
     },
   };
+}
+
+async function loadDetailIndex(force = false) {
+  const url = "/api/valuation/detail-index?quarters=8";
+  try {
+    if (force) invalidate(url);
+    const payload = await cachedFetch(url, () => fetchJson(url), { force });
+    detailIndex.value = Object.fromEntries(
+      (payload.items || []).map((item) => [String(item.stock_id), item])
+    );
+  } catch (e) {
+    // The summary table remains usable if a partial static export lacks this index.
+    detailIndex.value = {};
+  }
 }
 
 async function loadValuations(force = false) {
@@ -429,6 +489,12 @@ async function loadStock() {
   error.value = "";
   const row = allItems.value.find((x) => String(x.stock_id) === sid);
   if (row) detail.value = detailFromRow(row);
+  if (isStaticApiMode) {
+    if (!row) error.value = "靜態快取尚未包含這檔股票的估值資料";
+    router.replace({ query: { stock_id: sid } });
+    loading.value = false;
+    return;
+  }
   try {
     const payload = await cachedFetch(`/api/valuation/${encodeURIComponent(sid)}`, () =>
       fetchJson(`/api/valuation/${encodeURIComponent(sid)}`)
@@ -455,7 +521,7 @@ function selectRow(row) {
   searchId.value = row.stock_id;
   detail.value = detailFromRow(row);
   router.replace({ query: { stock_id: row.stock_id } });
-  if (!isStaticApiMode) loadStock();
+  loadStock();
 }
 
 async function bootstrapFree() {
@@ -476,7 +542,7 @@ async function bootstrapFree() {
       bootstrapPct.value = st.progress || 0;
       if (st.status === "completed") {
         message.value = "資料補齊完成";
-        await loadValuations(true);
+        await Promise.all([loadValuations(true), loadDetailIndex(true)]);
         if (searchId.value) await loadStock();
         break;
       }
@@ -504,7 +570,7 @@ async function rebuildAll() {
       const st = await fetchJson(`/api/jobs/${jobId}`);
       if (st.status === "completed") {
         message.value = "估值快照重建完成";
-        await loadValuations(true);
+        await Promise.all([loadValuations(true), loadDetailIndex(true)]);
         if (searchId.value) await loadStock();
         break;
       }
@@ -520,11 +586,14 @@ async function rebuildAll() {
 onMounted(async () => {
   const qid = route.query.stock_id;
   if (qid) searchId.value = String(qid);
-  await loadValuations();
+  await Promise.all([loadValuations(), loadDetailIndex()]);
+  if (!allItems.value.some((row) => String(row.stock_id) === searchId.value) && allItems.value.length) {
+    searchId.value = String(allItems.value[0].stock_id);
+  }
   if (searchId.value) await loadStock();
 });
 
-watch([tableSearch, activeTier, activeGrade, activeStatus, sortKey, sortDir], resetDisplayLimit);
+watch([tableSearch, activeTier, activeGroup, activeGrade, activeStatus, sortKey, sortDir], resetDisplayLimit);
 </script>
 
 <style scoped>
@@ -552,6 +621,13 @@ watch([tableSearch, activeTier, activeGrade, activeStatus, sortKey, sortDir], re
   letter-spacing: 0.08em;
 }
 h2 { margin: 0 0 0.25rem; font-size: 1.18rem; }
+.detail-stock-link,
+.stock-name-link {
+  color: inherit;
+  text-decoration: none;
+}
+.detail-stock-link:hover,
+.stock-name-link:hover { color: var(--accent); text-decoration: underline; }
 .quick-search, .filters, .sort-row, .tag-row { display: flex; gap: 0.5rem; flex-wrap: wrap; }
 .quick-search { justify-content: flex-end; }
 .quick-search input { width: 150px; }
@@ -587,6 +663,13 @@ h2 { margin: 0 0 0.25rem; font-size: 1.18rem; }
   display: block;
   margin-top: 0.2rem;
   font-size: 1.2rem;
+}
+.metrics-grid small { color: var(--muted); font-weight: 600; }
+.forecast-note {
+  margin: 0.75rem 0 0;
+  color: var(--muted);
+  font-size: 0.82rem;
+  line-height: 1.5;
 }
 
 .detail-head {
@@ -688,7 +771,8 @@ h2 { margin: 0 0 0.25rem; font-size: 1.18rem; }
 th { cursor: pointer; user-select: none; }
 tbody tr { cursor: pointer; }
 .stock-id { font-weight: 800; color: var(--text); }
-.stock-cell strong { display: block; }
+.stock-cell strong,
+.stock-cell .stock-name-link { display: block; font-weight: 700; }
 .stock-cell span { display: block; color: var(--muted); font-size: 0.78rem; margin-top: 0.12rem; }
 .mini-tags { display: flex; gap: 0.25rem; flex-wrap: wrap; margin-top: 0.28rem; }
 .mini-tags em { padding: 0.08rem 0.32rem; background: var(--panel); color: var(--text-2); font-size: 0.68rem; }

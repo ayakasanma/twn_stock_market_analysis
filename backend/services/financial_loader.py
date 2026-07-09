@@ -285,11 +285,12 @@ def _upsert_monthly_revenue_rows(db: Session, rows: list[dict[str, Any]]) -> int
             text(
                 """
                 INSERT INTO monthly_revenue(date, stock_id, revenue, revenue_year, revenue_month, yoy_pct, updated_at)
-                VALUES(:d, :sid, :rev, :y, :m, NULL, :u)
+                VALUES(:d, :sid, :rev, :y, :m, :yoy, :u)
                 ON CONFLICT(date, stock_id) DO UPDATE SET
                   revenue=excluded.revenue,
                   revenue_year=excluded.revenue_year,
                   revenue_month=excluded.revenue_month,
+                  yoy_pct=COALESCE(excluded.yoy_pct, monthly_revenue.yoy_pct),
                   updated_at=excluded.updated_at
                 """
             ),
@@ -299,6 +300,7 @@ def _upsert_monthly_revenue_rows(db: Session, rows: list[dict[str, Any]]) -> int
                 "rev": r["revenue"],
                 "y": r["revenue_year"],
                 "m": r["revenue_month"],
+                "yoy": _safe_float(r.get("yoy_pct")),
                 "u": now_s,
             },
         )
@@ -333,7 +335,7 @@ def _recalc_monthly_revenue_yoy(db: Session) -> int:
             text(
                 """
                 UPDATE monthly_revenue
-                SET yoy_pct=:yoy, updated_at=:u
+                SET yoy_pct=COALESCE(:yoy, yoy_pct), updated_at=:u
                 WHERE date=:d AND stock_id=:sid
                 """
             ),
@@ -351,13 +353,13 @@ def _recalc_monthly_revenue_yoy(db: Session) -> int:
 
 def _load_monthly_revenue_from_twse_openapi_latest(db: Session, sid_set: set[str]) -> int:
     """
-    TWSE OpenAPI 月營收（最新月份快照）：
-    - t187ap05_L：上市
-    - t187ap05_P：公開發行公司
+    免費 OpenAPI 月營收最新快照。資料源本身已有 YoY，優先保存，
+    讓沒有完整 12 個月歷史的新資料庫也能立刻用於前瞻估值。
     """
     urls = [
         "https://openapi.twse.com.tw/v1/opendata/t187ap05_L",
         "https://openapi.twse.com.tw/v1/opendata/t187ap05_P",
+        "https://www.tpex.org.tw/openapi/v1/mopsfin_t187ap05_O",
     ]
     rows: list[dict[str, Any]] = []
     for u in urls:
@@ -368,9 +370,13 @@ def _load_monthly_revenue_from_twse_openapi_latest(db: Session, sid_set: set[str
         if not isinstance(arr, list) or not arr:
             continue
         sample = arr[0]
-        k_sid = "公司代號" if "公司代號" in sample else None
-        k_ym = "資料年月" if "資料年月" in sample else None
-        k_rev = "營業收入-當月營收" if "營業收入-當月營收" in sample else None
+        k_sid = next((k for k in ("公司代號", "SecuritiesCompanyCode", "Code") if k in sample), None)
+        k_ym = next((k for k in ("資料年月", "YearMonth") if k in sample), None)
+        k_rev = next((k for k in ("營業收入-當月營收", "MonthlyRevenue", "Revenue") if k in sample), None)
+        k_yoy = next(
+            (k for k in ("營業收入-去年同月增減(%)", "MonthlyRevenueYoY", "YoY") if k in sample),
+            None,
+        )
         if not (k_sid and k_ym and k_rev):
             continue
         for r in arr:
@@ -395,6 +401,7 @@ def _load_monthly_revenue_from_twse_openapi_latest(db: Session, sid_set: set[str
                     "revenue": float(rev),
                     "revenue_year": ad_y,
                     "revenue_month": mm,
+                    "yoy_pct": _to_float(r.get(k_yoy)) if k_yoy else None,
                 }
             )
     if not rows:
@@ -403,6 +410,21 @@ def _load_monthly_revenue_from_twse_openapi_latest(db: Session, sid_set: set[str
     for r in rows:
         dedup[(r["date"], r["stock_id"])] = r
     return _upsert_monthly_revenue_rows(db, list(dedup.values()))
+
+
+def load_latest_monthly_revenue(db: Session) -> dict[str, Any]:
+    """快速同步最新公告月營收，供每日估值刷新使用。"""
+    ensure_financial_tables(db)
+    sid_set = set(_stock_ids_4digit(db))
+    if not sid_set:
+        return {"rows_upserted": 0, "stocks": 0, "status": "no_stock_basic"}
+    rows = _load_monthly_revenue_from_twse_openapi_latest(db, sid_set)
+    latest = db.execute(text("SELECT MAX(date) FROM monthly_revenue")).fetchone()
+    return {
+        "rows_upserted": rows,
+        "stocks": len(sid_set),
+        "latest_date": str(latest[0]) if latest and latest[0] else None,
+    }
 
 
 def _load_monthly_revenue_mops_history_browser(

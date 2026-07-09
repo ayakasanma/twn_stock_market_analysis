@@ -33,7 +33,7 @@ from backend.services.branch_classifier import (
     NATURE_NEXT_DAY,
     classify_branch_from_history,
 )
-from backend.services.stock_theme import infer_precise_group, compose_hot_tags
+from backend.services.entry_signal import build_entry_signals
 
 # --- 文件建議的預設閾值 --------------------------------------------------------
 OVERNIGHT_FLIP_STRONG = 0.70       # >= 視為隔日沖分點（docs）
@@ -575,170 +575,13 @@ def scan_watchlist_build_candidates(
     lookback_days: int = DEFAULT_LOOKBACK_DAYS,
     limit: int = 30,
 ) -> dict[str, Any]:
-    """
-    自選股快速建倉掃描（權證小哥風格）：
-    1) 先取每檔 top 分點 key_score（歷史勝率/隔日沖率/近成本）
-    2) 再加當日 K 線位置（是否貼近 MA20、是否過度追高）
-    3) 給出盤後補倉掛價區間與風險標籤
+    """自選股快速建倉掃描。
+
+    v2 用估值、價格位置、法人/ETF 與關鍵分點共同評分；分點歷史不足
+    時會明確標記，而不是把整檔股票排除，讓靜態版自選股也可使用。
     """
     cleaned = [str(x).strip() for x in stock_ids if str(x).strip()]
     cleaned = list(dict.fromkeys(cleaned))
     if not cleaned:
         return {"as_of": str(as_of or date.today()), "count": 0, "items": []}
-
-    out: list[dict[str, Any]] = []
-    for sid in cleaned:
-        snap = _latest_kline_snapshot(db, sid, as_of=as_of)
-        if not snap:
-            continue
-        sid_as_of = snap["date"]
-        deep = analyze_stock_key_branches(
-            db,
-            sid,
-            as_of=sid_as_of,
-            lookback_days=lookback_days,
-            fwd_days=(5, 10),
-            limit=10,
-        )
-        branches = deep.get("branches") or []
-        if not branches:
-            continue
-        top = branches[0]
-
-        close = float(snap["close"])
-        ma20 = snap.get("ma20")
-        day_chg = snap.get("day_chg_pct")
-        volume = int(snap.get("volume") or 0)
-        key_score = float(top.get("key_score") or 0.0)
-        flip = float(top.get("overnight_flip_rate") or 0.0)
-        near_cost = top.get("near_cost_score")
-        near_cost = float(near_cost) if near_cost is not None else None
-
-        # K 線位置分數：貼近 MA20 且非暴衝日，適合分批建倉
-        k_score = 0.0
-        reasons: list[str] = []
-        risk_flags: list[str] = []
-        ma_gap_pct = None
-        if ma20 and ma20 > 0:
-            ma_gap_pct = (close - ma20) / ma20 * 100.0
-            if -2.5 <= ma_gap_pct <= 4.0:
-                k_score += 10.0
-                reasons.append(f"股價接近 MA20（{ma_gap_pct:+.1f}%）")
-            elif ma_gap_pct > 8.0:
-                k_score -= 6.0
-                risk_flags.append("乖離過大，避免追高")
-        if day_chg is not None:
-            if -3.5 <= day_chg <= 2.5:
-                k_score += 6.0
-                reasons.append(f"當日漲跌 {day_chg:+.1f}%（非追價日）")
-            elif day_chg >= 4.5:
-                k_score -= 8.0
-                risk_flags.append("當日長紅，盤後追價風險")
-            elif day_chg <= -6.0:
-                k_score -= 5.0
-                risk_flags.append("當日重挫，先觀察止跌")
-        if volume < 1200:
-            k_score -= 4.0
-            risk_flags.append("量能偏低")
-
-        # 分點品質加減分
-        branch_adj = 0.0
-        if flip >= OVERNIGHT_FLIP_STRONG:
-            branch_adj -= 18.0
-            risk_flags.append(f"隔日沖率偏高（{flip*100:.0f}%）")
-        elif flip >= OVERNIGHT_FLIP_MODERATE:
-            branch_adj -= 8.0
-            risk_flags.append(f"隔日沖率中高（{flip*100:.0f}%）")
-        else:
-            branch_adj += 4.0
-            reasons.append("分點隔日沖率低")
-        if near_cost is not None and near_cost >= 0.93:
-            branch_adj += 5.0
-            reasons.append("接近主力成本區")
-        if (top.get("events") or 0) < MIN_BRANCH_EVENTS:
-            branch_adj -= 6.0
-            risk_flags.append("歷史事件樣本偏少")
-
-        setup_score = round(max(0.0, min(100.0, key_score * 0.72 + k_score + branch_adj)), 2)
-
-        if setup_score >= 78:
-            action = "優先補倉"
-        elif setup_score >= 66:
-            action = "可分批建倉"
-        elif setup_score >= 58:
-            action = "觀察，少量試單"
-        else:
-            action = "暫緩建倉"
-
-        # 盤後掛價區間：以收盤附近回檔 0.5%~1.5% 為主，不追高
-        buy_low = round(close * 0.985, 2)
-        buy_high = round(close * 0.995, 2)
-        if day_chg is not None and day_chg <= -2.5:
-            buy_low = round(close * 0.99, 2)
-            buy_high = round(close * 0.998, 2)
-        stop_loss = round(close * 0.94, 2)
-        if ma20 and ma20 > 0:
-            stop_loss = round(min(stop_loss, ma20 * 0.97), 2)
-
-        meta_row = db.execute(
-            text("SELECT name, industry FROM stock_basic WHERE stock_id=:sid LIMIT 1"),
-            {"sid": sid},
-        ).fetchone()
-        stock_name = str(meta_row[0]) if meta_row and meta_row[0] else ""
-        industry = str(meta_row[1]) if meta_row and len(meta_row) > 1 and meta_row[1] else "未知"
-        precise_group = infer_precise_group(sid, industry, stock_name)
-        hot_tags = compose_hot_tags(
-            stock_id=sid,
-            stock_name=stock_name,
-            industry=industry,
-            precise_group=precise_group,
-            trust_recent3_net=top.get("net_recent"),
-            tech_breakout_ok=(setup_score >= 66),
-        )
-
-        out.append(
-            {
-                "stock_id": sid,
-                "name": stock_name,
-                "industry": industry,
-                "precise_group": precise_group,
-                "hot_tags": hot_tags,
-                "as_of": str(sid_as_of),
-                "action": action,
-                "setup_score": setup_score,
-                "suggest_buy_range": [buy_low, buy_high],
-                "suggest_stop_loss": stop_loss,
-                "close": close,
-                "ma20": round(ma20, 2) if ma20 else None,
-                "ma20_gap_pct": round(ma_gap_pct, 2) if ma_gap_pct is not None else None,
-                "day_chg_pct": round(day_chg, 2) if day_chg is not None else None,
-                "volume": volume,
-                "key_branch": {
-                    "securities_trader_id": top.get("securities_trader_id"),
-                    "securities_trader": top.get("securities_trader"),
-                    "key_score": top.get("key_score"),
-                    "events": top.get("events"),
-                    "edge_t5": top.get("edge_t5"),
-                    "edge_t10": top.get("edge_t10"),
-                    "win_rate_t5": top.get("win_rate_t5"),
-                    "win_rate_t10": top.get("win_rate_t10"),
-                    "overnight_flip_rate": top.get("overnight_flip_rate"),
-                    "near_cost_score": top.get("near_cost_score"),
-                },
-                "reasons": (top.get("reasons") or [])[:3] + reasons[:3],
-                "risk_flags": risk_flags,
-            }
-        )
-
-    out.sort(
-        key=lambda x: (
-            x.get("setup_score", 0.0),
-            (x.get("key_branch") or {}).get("key_score") or 0.0,
-        ),
-        reverse=True,
-    )
-    return {
-        "as_of": str(as_of) if as_of else str(max((x["as_of"] for x in out), default=date.today())),
-        "count": len(out[:limit]),
-        "items": out[:limit],
-    }
+    return build_entry_signals(db, stock_ids=cleaned, as_of=as_of, limit=limit)

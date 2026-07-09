@@ -30,7 +30,7 @@ External data source notes: TWSE public API and FinMind free tier are reachable.
 
 ### Production static pipeline
 
-Production uses `.github/workflows/deploy-cloudflare-pages.yml` and `scripts/export_static_api.py`. The static site reads JSON from `frontend/public/static-api`; browser-side writes and long-running refresh buttons are disabled in `VITE_STATIC_API=true` mode. The valuation page depends on the exported URL `/api/valuation?sort=stock_id&direction=asc&limit=5000`; if you change that frontend URL, update the exporter too.
+Production uses `.github/workflows/deploy-cloudflare-pages.yml` and `scripts/export_static_api.py`. The static site reads JSON from `frontend/public/static-api`; browser-side writes and long-running refresh buttons are disabled in `VITE_STATIC_API=true` mode, except the watchlist which is intentionally browser-local. The valuation page depends on `/api/valuation?sort=stock_id&direction=asc&limit=5000`, `/api/valuation/detail-index?quarters=8`, and `/api/market/entry-signals?limit=5000`; if a frontend URL changes, update the exporter too. The exporter deliberately includes all market K-line / chip / ETF reverse-lookup files (six files per stock) so any valuation or ETF name can open the K-line page; stay below the Cloudflare Pages Free 20,000 asset limit.
 
 ### Gotchas
 

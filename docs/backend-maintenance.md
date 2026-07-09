@@ -11,7 +11,7 @@
 5. 前端 build：`VITE_STATIC_API=true npm run build`
 6. 部署：Wrangler Direct Upload 到 Cloudflare Pages
 
-排程預設台北時間平日 17:10。手動重新部署時，在 GitHub Actions 執行 `Deploy static site to Cloudflare Pages`，`refresh_mode` 可用：
+排程預設台北時間平日 17:10。使用者開網頁不直接抓市場資料；資料更新由這個排程在背景完成，部署後前端會讀取最新 CDN 靜態 JSON。手動重新部署時，在 GitHub Actions 執行 `Deploy static site to Cloudflare Pages`，`refresh_mode` 可用：
 
 | mode | 用途 |
 | --- | --- |
@@ -19,13 +19,14 @@
 | `warm` | 重建快取與靜態 JSON，不抓外部資料 |
 | `daily` | 平日盤後更新，正式站預設 |
 | `bootstrap` | 補齊基礎資料缺口，包含 K 線不足檔 |
-| `full` | 全量維護模式，適合大改資料管線後手動跑 |
+| `full` | 全量維護模式：補滿全市場不足的 K 線、更新資料源並重建靜態 JSON；資料管線大改後手動跑 |
 
 ## 估值資料
 
 估值頁 `/valuation` 使用：
 
 - `quarterly_eps`：單季 EPS，來源為永豐 DJ 季損益頁。
+- `monthly_revenue`：最新公告月營收與來源提供的 YoY，來源為 TWSE/TPEx OpenAPI。
 - `kline_technical`：日 K，正式 pipeline 目標為每檔 1280 根，約五年。
 - `monthly_pe`：月均價除以當時 TTM EPS。
 - `valuation_snapshot`：每檔最新估值快照。
@@ -33,18 +34,29 @@
 
 維護順序在 `refresh_pipeline.ensure_valuation_inputs()`：
 
-1. 找出 EPS 少於 4 季的股票。
-2. 用 `load_real_eps_sinotrade()` 補 EPS。
-3. 用 `build_monthly_pe(years=5)` 重建月均 PE。
-4. 用 `rebuild_valuation_snapshot()` 重建估值帶。
+1. `load_latest_monthly_revenue()` 同步最新公告月營收與 YoY。
+2. 找出 EPS 少於 4 季，或未更新到應已公告季度的股票。
+3. 用 `load_real_eps_sinotrade()` 補或更新 EPS。
+4. 用 `build_monthly_pe(years=5)` 重建月均 PE。
+5. 用 `rebuild_valuation_snapshot()` 重建估值帶。
+
+`estimate_eps()` 不是直接把 TTM 當作唯一預估值。它保留 TTM，並在有足夠佐證時加入：已公告年度累計年化、最新月營收 YoY、最新單季 QoQ/YoY，以及精細族群是否為景氣循環類。每檔快照會保存：
+
+- `forecast_eps`：估值帶使用的基準前瞻 EPS。
+- `forecast_low_eps` / `forecast_high_eps`：保守與上緣情境，不應當作已實現盈餘。
+- `forecast_method`、`forecast_confidence`、`forecast_signal_count`：模型可追溯性。
+- `cycle_tier`：使用上緣 EPS 時的情境估值帶，須與基準 `tier` 分開解讀。
+
+例如記憶體上行週期中，Q1 已公告 EPS 與月營收 YoY 會比落後四季 TTM 更快反映獲利；模型仍會在 UI 顯示情境區間與信心，不會把上緣值偽裝成公司指引或法人共識。
 
 靜態匯出會產生全市場列表：
 
 ```text
 /api/valuation?sort=stock_id&direction=asc&limit=5000
+/api/valuation/detail-index?quarters=8
 ```
 
-前端在靜態模式用這包 JSON 做搜尋、估值帶排序、本益比排序與標籤篩選。不要為了估值表把全市場股票加入 `collect_stock_ids()`，否則會同步匯出全市場逐股 K 線 JSON，檔案數會大增。
+前端在靜態模式用這兩包 JSON 做搜尋、估值帶排序、本益比排序、標籤篩選與每檔近季 EPS 圖。正式匯出會刻意包含全市場逐檔 K 線、籌碼與 ETF 個股反查，讓估值表、ETF 頁、自選股都可以點入任一股票的 K 線。這約為每檔 6 個 JSON，在目前全市場規模下低於 Cloudflare Pages Free 20,000 static assets 限制；調整匯出時務必保留此檔案預算。
 
 ## 主題標籤
 
@@ -58,7 +70,20 @@
 
 - `_TAG_KEYWORDS`：通用關鍵字，例如 HBM、CoWoS、矽光、矽電容。
 - `_HOT_TOPIC_OVERRIDES`：高確定個股題材，例如 `6531` 愛普的記憶體設計與矽電容。
-- `backend/data/stock_themes.json`：可維護的大量靜態映射。
+- `backend/data/stock_themes.json`：可維護的大量靜態映射。可比族群應優先寫入此檔，例如 `2327` 國巨、`2492` 華新科、`3026` 禾伸堂都歸為 `被動元件-MLCC`，避免只停留在「電子零組件業」。
+
+## 關鍵分點與建倉訊號
+
+`refresh_mainforce()` 會先更新成交活躍股票的永豐主力分點，再分批補足歷史。相關環境變數：
+
+- `DATA_REFRESH_MAINFORCE_LIMIT`：每日分點股票池。
+- `DATA_REFRESH_MAINFORCE_HISTORY_DAYS`：回補區間的交易資料目標。
+- `DATA_REFRESH_MAINFORCE_MIN_HISTORY_DAYS`：個股達到這個覆蓋日數前會繼續排入回補。
+- `DATA_REFRESH_MAINFORCE_BACKFILL_LIMIT`：每輪可回補幾檔；`full` / `bootstrap` 會加速處理。
+
+免費來源是永豐主力頁的最新與指定日歷史頁。前端關鍵分點頁只把有覆蓋的結果當成訊號，並標示隔日沖與歷史不足；不能把沒有分點歷史誤讀成分點為中性。
+
+`backend/services/entry_signal.py` 是自選股快速建倉的統一模型，輸入包含：前瞻估值、MA20/乖離、成交量、近 8 日法人、ETF 持有數、關鍵分點與分點覆蓋。輸出包含可解釋分數、分批掛價、風險停損、理由與風險旗標。靜態站匯出 `/api/market/entry-signals?limit=5000`，自選股清單則只儲存在使用者瀏覽器 localStorage；這是完全免費靜態架構下的預期行為。
 
 ## 常用本機指令
 

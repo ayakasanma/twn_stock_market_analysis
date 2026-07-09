@@ -95,7 +95,9 @@ from backend.services.valuation_engine import (
     rebuild_valuation_snapshot,
     get_valuation,
     list_valuations,
+    valuation_detail_index,
 )
+from backend.services.entry_signal import build_entry_signals
 from backend.services.screen_cache import cached_screen, invalidate_as_of
 from backend.services.etf_holdings_loader import (
     load_etf_list,
@@ -638,6 +640,15 @@ def api_valuation_list(
         offset=offset,
     )
     return {"count": len(items), "items": items}
+
+
+@app.get("/api/valuation/detail-index")
+def api_valuation_detail_index(
+    quarters: int = Query(8, ge=4, le=12),
+    db: Session = Depends(get_db),
+):
+    """All-market recent quarterly EPS for static valuation cards."""
+    return valuation_detail_index(db, quarters=quarters)
 
 
 @app.get("/api/valuation/{stock_id}")
@@ -1765,6 +1776,17 @@ def api_stock_key_branches_coverage(
 ):
     """查該股 daily_chip 的歷史覆蓋程度，用於提示回補歷史。"""
     return history_coverage(db, stock_id, lookback_days=lookback_days)
+
+
+@app.get("/api/market/entry-signals")
+def api_market_entry_signals(
+    stock_ids: str | None = Query(None, description="逗號分隔股票代號；省略=全市場"),
+    as_of: date | None = Query(None),
+    limit: int = Query(5000, ge=1, le=5000),
+    db: Session = Depends(get_db),
+):
+    ids = [s.strip() for s in (stock_ids or "").split(",") if s.strip()] or None
+    return build_entry_signals(db, stock_ids=ids, as_of=as_of, limit=limit)
 
 
 @app.get("/api/watchlist/build-candidates")

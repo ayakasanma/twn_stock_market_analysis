@@ -26,7 +26,8 @@ from backend.services.screening_engine import (
     screening_rising_storm,
     screening_seven_factors,
 )
-from backend.services.sinotrade_chip_loader import load_sinotrade_daily_chip
+from backend.services.financial_loader import load_latest_monthly_revenue
+from backend.services.sinotrade_chip_loader import load_sinotrade_daily_chip, load_sinotrade_daily_chip_history
 from backend.services.sinotrade_market_loader import bootstrap_free_data, load_sinotrade_kline, load_stock_list_free
 from backend.services.sinotrade_market_loader import load_real_eps_sinotrade
 from backend.services.sql_compat import FOUR_DIGIT_STOCK_SQL
@@ -63,6 +64,19 @@ def _to_date(value: Any) -> date | None:
 def latest_kline_date(db: Session) -> date | None:
     row = db.execute(text("SELECT MAX(date) FROM kline_technical")).fetchone()
     return _to_date(row[0] if row else None)
+
+
+def _latest_reported_quarter_cutoff(reference: date) -> date:
+    """Latest quarter that should already be public on the given date."""
+    candidates = [
+        (date(reference.year - 1, 12, 31), date(reference.year, 3, 31)),
+        (date(reference.year, 3, 31), date(reference.year, 5, 15)),
+        (date(reference.year, 6, 30), date(reference.year, 8, 14)),
+        (date(reference.year, 9, 30), date(reference.year, 11, 14)),
+        (date(reference.year, 12, 31), date(reference.year + 1, 3, 31)),
+    ]
+    available = [quarter_end for quarter_end, published_on in candidates if published_on <= reference]
+    return max(available) if available else date(reference.year - 1, 9, 30)
 
 
 def ensure_base_dataset(
@@ -172,13 +186,61 @@ def catch_up_market_data(db: Session, progress_cb: Progress | None = None) -> di
     return result
 
 
-def refresh_mainforce(db: Session, progress_cb: Progress | None = None) -> dict[str, Any]:
+def refresh_mainforce(
+    db: Session,
+    progress_cb: Progress | None = None,
+    *,
+    aggressive_history: bool = False,
+) -> dict[str, Any]:
     settings = get_settings()
-    _report(progress_cb, "更新主力分點資料", 75)
+    _report(progress_cb, "更新關鍵分點最新資料", 73)
     ids = select_active_stock_ids(db, min_volume=1000, limit=settings.data_refresh_mainforce_limit)
     if not ids:
         return {"status": "skipped", "reason": "no_active_stock_ids"}
-    return load_sinotrade_daily_chip(db, ids)
+    latest = load_sinotrade_daily_chip(db, ids)
+
+    as_of = latest_kline_date(db) or date.today()
+    min_days = max(5, int(settings.data_refresh_mainforce_min_history_days or 24))
+    history_days = max(min_days, int(settings.data_refresh_mainforce_history_days or 45))
+    placeholders = ",".join(f":sid{i}" for i in range(len(ids)))
+    params: dict[str, Any] = {
+        **{f"sid{i}": sid for i, sid in enumerate(ids)},
+        "start": str(as_of - timedelta(days=history_days * 2)),
+    }
+    coverage_rows = db.execute(
+        text(
+            f"""
+            SELECT stock_id, COUNT(DISTINCT date) AS days_n
+            FROM daily_chip
+            WHERE stock_id IN ({placeholders}) AND date >= :start
+            GROUP BY stock_id
+            """
+        ),
+        params,
+    ).fetchall()
+    coverage = {str(r[0]): int(r[1] or 0) for r in coverage_rows}
+    incomplete = [sid for sid in ids if coverage.get(sid, 0) < min_days]
+    base_limit = max(0, int(settings.data_refresh_mainforce_backfill_limit or 0))
+    history_limit = min(len(incomplete), base_limit * (3 if aggressive_history else 1))
+    backfill: dict[str, Any] | None = None
+    if history_limit:
+        history_ids = incomplete[:history_limit]
+        _report(progress_cb, f"累積關鍵分點歷史 {len(history_ids)} 檔", 77)
+        backfill = load_sinotrade_daily_chip_history(
+            db,
+            history_ids,
+            start_date=as_of - timedelta(days=history_days * 2),
+            end_date=as_of,
+            weekdays_only=True,
+        )
+    return {
+        "latest": latest,
+        "history": backfill,
+        "universe_stocks": len(ids),
+        "history_target_days": min_days,
+        "history_incomplete_before": len(incomplete),
+        "history_backfill_stocks": history_limit,
+    }
 
 
 def refresh_etf_holdings(db: Session, progress_cb: Progress | None = None) -> dict[str, Any]:
@@ -225,6 +287,11 @@ def refresh_stock_themes(db: Session, progress_cb: Progress | None = None) -> di
 
 def ensure_valuation_inputs(db: Session, progress_cb: Progress | None = None) -> dict[str, Any]:
     settings = get_settings()
+    _report(progress_cb, "同步最新月營收", 85)
+    try:
+        revenue_result: dict[str, Any] = load_latest_monthly_revenue(db)
+    except Exception as exc:
+        revenue_result = {"status": "failed", "error": str(exc)[:300]}
     rows = db.execute(
         text(
             f"""
@@ -242,16 +309,23 @@ def ensure_valuation_inputs(db: Session, progress_cb: Progress | None = None) ->
             """
         )
     ).fetchall()
-    missing_eps = [str(r[0]) for r in rows if int(r[1] or 0) < 4]
+    expected_eps_date = _latest_reported_quarter_cutoff(date.today())
+    missing_eps = [
+        str(r[0])
+        for r in rows
+        if int(r[1] or 0) < 4 or (_to_date(r[2]) is None or _to_date(r[2]) < expected_eps_date)
+    ]
     result: dict[str, Any] = {
         "stocks_checked": len(rows),
         "eps_missing_or_partial": len(missing_eps),
+        "expected_eps_date": str(expected_eps_date),
+        "revenue": revenue_result,
         "eps": None,
         "monthly_pe": None,
     }
 
     if missing_eps:
-        _report(progress_cb, f"補齊 EPS {len(missing_eps)} 檔", 85)
+        _report(progress_cb, f"補齊或更新 EPS {len(missing_eps)} 檔", 86)
         result["eps"] = load_real_eps_sinotrade(
             db,
             missing_eps,
@@ -259,7 +333,7 @@ def ensure_valuation_inputs(db: Session, progress_cb: Progress | None = None) ->
             progress_cb=lambda i, n: _report(
                 progress_cb,
                 f"補齊 EPS {i}/{n}",
-                85 + int(i / max(n, 1) * 6),
+                86 + int(i / max(n, 1) * 5),
             ),
         )
     else:
@@ -339,14 +413,20 @@ def run_refresh_pipeline(
         db,
         progress_cb=progress_cb,
         allow_bootstrap=mode != "warm",
-        force_bootstrap=mode == "bootstrap",
+        force_bootstrap=mode in {"bootstrap", "full"},
     )
 
     if mode in {"daily", "full", "bootstrap"}:
         result["market"] = catch_up_market_data(db, progress_cb=progress_cb)
 
-    if mode in {"daily", "full"}:
-        result["mainforce"] = refresh_mainforce(db, progress_cb=progress_cb)
+    if mode in {"daily", "full", "bootstrap"}:
+        result["mainforce"] = refresh_mainforce(
+            db,
+            progress_cb=progress_cb,
+            aggressive_history=mode in {"full", "bootstrap"},
+        )
+
+    if mode in {"daily", "full", "bootstrap"}:
         result["etf"] = refresh_etf_holdings(db, progress_cb=progress_cb)
 
     if mode in {"daily", "full", "bootstrap"}:

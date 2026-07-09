@@ -48,14 +48,14 @@ def ensure_indexes(conn) -> None:
 
 
 def _column_exists(conn, table: str, column: str) -> bool:
-    inspector = inspect(conn)
+    inspector = inspect(getattr(conn, "bind", conn))
     if not inspector.has_table(table):
         return False
     return any(str(c["name"]) == column for c in inspector.get_columns(table))
 
 
 def _table_exists(conn, table: str) -> bool:
-    return inspect(conn).has_table(table)
+    return inspect(getattr(conn, "bind", conn)).has_table(table)
 
 
 def migrate_quarterly_eps_columns(conn) -> None:
@@ -112,12 +112,17 @@ def ensure_valuation_tables(conn) -> None:
               as_of TEXT,
               forecast_eps REAL,
               forecast_method TEXT,
+              forecast_low_eps REAL,
+              forecast_high_eps REAL,
+              forecast_confidence TEXT,
+              forecast_signal_count INTEGER,
               ttm_eps REAL,
               annual_eps_est REAL,
               pe_q1 REAL, pe_q2 REAL, pe_q3 REAL, pe_q4 REAL, pe_q5 REAL,
               price_b1 REAL, price_b2 REAL, price_b3 REAL, price_b4 REAL, price_b5 REAL,
               current_close REAL,
               tier TEXT,
+              cycle_tier TEXT,
               eps_grade TEXT,
               pe_percentile REAL,
               months_covered INTEGER,
@@ -127,6 +132,15 @@ def ensure_valuation_tables(conn) -> None:
             """
         )
     )
+    for name, typ in [
+        ("forecast_low_eps", "REAL"),
+        ("forecast_high_eps", "REAL"),
+        ("forecast_confidence", "TEXT"),
+        ("forecast_signal_count", "INTEGER"),
+        ("cycle_tier", "TEXT"),
+    ]:
+        if not _column_exists(conn, "valuation_snapshot", name):
+            conn.execute(text(f"ALTER TABLE valuation_snapshot ADD COLUMN {name} {typ}"))
     conn.execute(
         text(
             """

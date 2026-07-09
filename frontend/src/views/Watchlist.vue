@@ -6,7 +6,7 @@
         可指定你要長期觀察的股票，並快速進入 K 線分析或執行分點歷史回補。
       </p>
 
-      <form v-if="!isStaticApiMode" class="add-row" @submit.prevent="addStock">
+      <form class="add-row" @submit.prevent="addStock">
         <input
           v-model.trim="newStockId"
           type="text"
@@ -17,12 +17,12 @@
         <button type="submit">加入自選</button>
       </form>
 
-      <div v-if="!isStaticApiMode" class="tools-row">
-        <button :disabled="historyLoading || !watchlist.length" @click="backfillWatchlist">
+      <div class="tools-row">
+        <button v-if="!isStaticApiMode" :disabled="historyLoading || !watchlist.length" @click="backfillWatchlist">
           {{ historyLoading ? "回補中..." : "回補自選股近 3 個月分點" }}
         </button>
         <button :disabled="scanLoading || !watchlist.length" @click="scanBuildCandidates">
-          {{ scanLoading ? "掃描中..." : "快速建倉掃描（權證小哥）" }}
+          {{ scanLoading ? "掃描中..." : "快速建倉評估" }}
         </button>
         <button class="secondary" :disabled="!watchlist.length" @click="clearAll">
           清空自選
@@ -35,52 +35,71 @@
 
     <div class="card">
       <h2>快速建倉建議</h2>
-      <p class="muted">依分點歷史（關鍵度、隔日沖率、勝率）+ 當日 K 線位置，輸出盤後補倉候選。</p>
-      <table v-if="scanResult.length">
-        <thead>
+      <p class="muted">以估值、價格位置、法人／ETF 與關鍵分點共同評分；分點資料不足會標示，不會直接排除。</p>
+      <div v-if="scanResult.length" class="table-wrap">
+        <table>
+          <thead>
           <tr>
-            <th>代碼</th>
-            <th>名稱</th>
-            <th>建倉分數</th>
-            <th>建議</th>
-            <th>盤後掛價</th>
-            <th>停損</th>
-            <th>當日漲跌%</th>
-            <th>MA20乖離%</th>
-            <th>精細族群</th>
-            <th>熱門標籤</th>
-            <th>分點關鍵度</th>
-            <th>重點理由</th>
-            <th>風險</th>
+            <th>標的</th>
+            <th>建倉</th>
+            <th>估值</th>
+            <th>分批計畫</th>
+            <th>盤勢</th>
+            <th>族群 / 題材</th>
+            <th>分點</th>
+            <th>判斷</th>
           </tr>
-        </thead>
-        <tbody>
+          </thead>
+          <tbody>
           <tr v-for="r in scanResult" :key="r.stock_id">
-            <td>{{ r.stock_id }}</td>
-            <td>{{ r.name || "-" }}</td>
-            <td :class="r.setup_score >= 78 ? 'positive' : (r.setup_score >= 66 ? 'warn' : 'muted')">
-              {{ r.setup_score?.toFixed(1) }}
+            <td class="stock-cell">
+              <strong>{{ r.stock_id }}</strong>
+              <router-link :to="`/chart?stock_id=${r.stock_id}`" class="stock-link">{{ r.name || "-" }}</router-link>
             </td>
-            <td>{{ r.action }}</td>
-            <td>{{ r.suggest_buy_range?.[0] }} ~ {{ r.suggest_buy_range?.[1] }}</td>
-            <td>{{ r.suggest_stop_loss }}</td>
-            <td>{{ r.day_chg_pct == null ? "-" : (r.day_chg_pct > 0 ? "+" : "") + r.day_chg_pct.toFixed(2) }}</td>
-            <td>{{ r.ma20_gap_pct == null ? "-" : (r.ma20_gap_pct > 0 ? "+" : "") + r.ma20_gap_pct.toFixed(2) }}</td>
-            <td>{{ r.precise_group || r.industry || "-" }}</td>
-            <td class="reason">{{ (r.hot_tags && r.hot_tags.length) ? r.hot_tags.join(" / ") : "-" }}</td>
-            <td>{{ r.key_branch?.key_score ?? "-" }}</td>
-            <td class="reason">{{ (r.reasons || []).slice(0, 3).join("；") || "-" }}</td>
-            <td class="risk">{{ (r.risk_flags || []).slice(0, 2).join("；") || "-" }}</td>
+            <td class="setup-cell">
+              <strong :class="r.setup_score >= 78 ? 'positive' : (r.setup_score >= 66 ? 'warn' : 'muted')">
+                {{ r.setup_score?.toFixed(1) }}
+              </strong>
+              <span>{{ r.action }}</span>
+            </td>
+            <td class="valuation-cell">
+              <span :class="tierClass(r.valuation_tier)">{{ r.valuation_tier || "-" }}</span>
+              <small v-if="r.cycle_tier && r.cycle_tier !== r.valuation_tier">上緣 {{ r.cycle_tier }}</small>
+              <small v-if="r.forecast_eps != null">前瞻 EPS {{ fmtNumber(r.forecast_eps) }}</small>
+            </td>
+            <td class="plan-cell">
+              <strong>{{ r.suggest_buy_range?.[0] }} - {{ r.suggest_buy_range?.[1] }}</strong>
+              <span>{{ trancheLabel(r.entry_plan) }}</span>
+              <small>風險停損 {{ r.suggest_stop_loss }}</small>
+            </td>
+            <td class="market-cell">
+              <span>當日 {{ signedPct(r.day_chg_pct) }}</span>
+              <span>MA20 {{ signedPct(r.ma20_gap_pct) }}</span>
+            </td>
+            <td class="theme-cell">
+              <strong>{{ r.precise_group || r.industry || "-" }}</strong>
+              <span>{{ (r.hot_tags || []).slice(0, 3).join(" / ") || "-" }}</span>
+            </td>
+            <td class="branch-cell">
+              <span>關鍵度 {{ r.key_branch?.key_score ?? "-" }}</span>
+              <span>{{ r.branch_coverage_days ?? 0 }} 日覆蓋</span>
+            </td>
+            <td class="judgement-cell">
+              <span>{{ (r.reasons || []).slice(0, 2).join("；") || "-" }}</span>
+              <small v-if="r.risk_flags?.length" class="risk">{{ r.risk_flags.slice(0, 2).join("；") }}</small>
+            </td>
           </tr>
-        </tbody>
-      </table>
-      <p v-else class="muted">尚未掃描，請先按「快速建倉掃描（權證小哥）」。</p>
+          </tbody>
+        </table>
+      </div>
+      <p v-else class="muted">尚未掃描，請先按「快速建倉評估」。</p>
     </div>
 
     <div class="card">
       <h2>追蹤清單（{{ watchlist.length }} 檔）</h2>
-      <table v-if="watchlist.length">
-        <thead>
+      <div v-if="watchlist.length" class="table-wrap">
+        <table>
+          <thead>
           <tr>
             <th>股票代號</th>
             <th>股票名稱</th>
@@ -88,8 +107,8 @@
             <th>加入時間</th>
             <th>連結</th>
           </tr>
-        </thead>
-        <tbody>
+          </thead>
+          <tbody>
           <tr v-for="item in watchlist" :key="item.stock_id">
             <td>{{ item.stock_id }}</td>
             <td>{{ item.name || "-" }}</td>
@@ -97,13 +116,14 @@
             <td>{{ formatTime(item.added_at) }}</td>
             <td class="ops">
               <router-link :to="`/chart?stock_id=${item.stock_id}`">K 線</router-link>
-              <router-link v-if="!isStaticApiMode" :to="`/key-branch?tab=deep&stock_id=${item.stock_id}`">關鍵分點</router-link>
-              <button v-if="!isStaticApiMode" class="danger" @click="removeStock(item.stock_id)">移除</button>
+              <router-link :to="keyBranchLink(item.stock_id)">關鍵分點</router-link>
+              <button class="danger" @click="removeStock(item.stock_id)">移除</button>
             </td>
           </tr>
-        </tbody>
-      </table>
-      <p v-else-if="isStaticApiMode" class="muted">靜態版尚無預先匯出的自選股。</p>
+          </tbody>
+        </table>
+      </div>
+      <p v-else-if="isStaticApiMode" class="muted">這台裝置尚未加入自選股。</p>
       <p v-else class="muted">目前沒有自選股，先加入你想追蹤的股票代號。</p>
     </div>
   </div>
@@ -123,6 +143,7 @@ const message = ref("");
 const historyLoading = ref(false);
 const scanLoading = ref(false);
 const scanResult = ref([]);
+const entrySignals = ref({});
 
 function normalizeStockId(v) {
   return String(v || "")
@@ -145,7 +166,33 @@ function readLegacyWatchlist() {
   }
 }
 
+function saveStaticWatchlist(ids) {
+  localStorage.setItem(WATCHLIST_KEY, JSON.stringify(ids.map((stock_id) => ({ stock_id }))));
+}
+
+async function loadEntrySignals(force = false) {
+  const url = "/api/market/entry-signals?limit=5000";
+  const payload = await cachedFetch(url, () => fetchJson(url), { force });
+  entrySignals.value = Object.fromEntries(
+    (payload.items || []).map((item) => [String(item.stock_id), item])
+  );
+  return entrySignals.value;
+}
+
 async function loadWatchlistFromApi() {
+  if (isStaticApiMode) {
+    const ids = readLegacyWatchlist();
+    watchlist.value = ids.map((stockId) => {
+      const signal = entrySignals.value[stockId] || {};
+      return {
+        stock_id: stockId,
+        name: signal.name || "",
+        valuation_tier: signal.valuation_tier || null,
+        added_at: "本機自選",
+      };
+    });
+    return;
+  }
   const data = await cachedFetch("/api/watchlist", () => fetchJson("/api/watchlist"));
   const items = data.items || [];
   if (!items.length) {
@@ -175,7 +222,14 @@ function tierClass(tier) {
   return "";
 }
 
+function keyBranchLink(stockId) {
+  return isStaticApiMode
+    ? "/key-branch"
+    : `/key-branch?tab=deep&stock_id=${encodeURIComponent(stockId)}`;
+}
+
 async function migrateLegacyWatchlistIfNeeded() {
+  if (isStaticApiMode) return;
   const legacyIds = readLegacyWatchlist();
   if (!legacyIds.length) return;
   try {
@@ -191,6 +245,13 @@ async function migrateLegacyWatchlistIfNeeded() {
 
 async function initPage() {
   error.value = "";
+  if (isStaticApiMode) {
+    try {
+      await loadEntrySignals();
+    } catch (e) {
+      error.value = e?.message || "載入全市場建倉資料失敗";
+    }
+  }
   await migrateLegacyWatchlistIfNeeded();
   await loadWatchlistFromApi();
 }
@@ -207,6 +268,17 @@ async function addStock() {
     error.value = `股票 ${stockId} 已在自選清單。`;
     return;
   }
+  if (isStaticApiMode) {
+    if (!entrySignals.value[stockId]) {
+      error.value = `找不到 ${stockId} 的市場資料。`;
+      return;
+    }
+    saveStaticWatchlist([...readLegacyWatchlist(), stockId]);
+    await loadWatchlistFromApi();
+    newStockId.value = "";
+    message.value = `已加入 ${stockId}（儲存在這台裝置）。`;
+    return;
+  }
   try {
     await fetchJson(`/api/watchlist/add?stock_id=${encodeURIComponent(stockId)}`, { method: "POST" });
     await loadWatchlistFromApi();
@@ -220,6 +292,12 @@ async function addStock() {
 async function removeStock(stockId) {
   error.value = "";
   message.value = "";
+  if (isStaticApiMode) {
+    saveStaticWatchlist(readLegacyWatchlist().filter((id) => id !== stockId));
+    await loadWatchlistFromApi();
+    message.value = `已移除 ${stockId}。`;
+    return;
+  }
   try {
     await fetchJson(`/api/watchlist/remove?stock_id=${encodeURIComponent(stockId)}`, { method: "POST" });
     await loadWatchlistFromApi();
@@ -232,6 +310,13 @@ async function removeStock(stockId) {
 async function clearAll() {
   error.value = "";
   message.value = "";
+  if (isStaticApiMode) {
+    saveStaticWatchlist([]);
+    watchlist.value = [];
+    scanResult.value = [];
+    message.value = "已清空本機自選股。";
+    return;
+  }
   try {
     await fetchJson("/api/watchlist/clear", { method: "POST" });
     watchlist.value = [];
@@ -269,6 +354,16 @@ async function scanBuildCandidates() {
   message.value = "";
   try {
     const ids = watchlist.value.map((x) => x.stock_id).join(",");
+    if (isStaticApiMode) {
+      if (!Object.keys(entrySignals.value).length) await loadEntrySignals();
+      scanResult.value = ids
+        .split(",")
+        .map((id) => entrySignals.value[id])
+        .filter(Boolean)
+        .sort((a, b) => Number(b.setup_score || 0) - Number(a.setup_score || 0));
+      message.value = `評估完成：${scanResult.value.length} 檔候選（每日靜態快取更新）。`;
+      return;
+    }
     const r = await fetch(
       `/api/watchlist/build-candidates?stock_ids=${encodeURIComponent(ids)}&lookback_days=180&limit=50`
     );
@@ -284,9 +379,26 @@ async function scanBuildCandidates() {
   }
 }
 
+function trancheLabel(plan) {
+  const items = plan?.tranches || [];
+  return items.map((x) => `${x.label} ${x.weight_pct}% @ ${x.limit_price}`).join("；") || "-";
+}
+
+function signedPct(value) {
+  if (value == null) return "-";
+  const n = Number(value);
+  return `${n > 0 ? "+" : ""}${n.toFixed(2)}%`;
+}
+
+function fmtNumber(value) {
+  const n = Number(value);
+  return Number.isFinite(n) ? n.toFixed(2) : "-";
+}
+
 function formatTime(ts) {
   try {
-    return new Date(ts).toLocaleString("zh-TW", { hour12: false });
+    const parsed = new Date(ts);
+    return Number.isNaN(parsed.getTime()) ? (ts || "-") : parsed.toLocaleString("zh-TW", { hour12: false });
   } catch {
     return ts || "-";
   }
@@ -301,6 +413,12 @@ onMounted(initPage);
   flex-direction: column;
   gap: 1rem;
 }
+.watchlist table { min-width: 1100px; }
+.table-wrap {
+  overflow-x: auto;
+  max-width: 100%;
+  -webkit-overflow-scrolling: touch;
+}
 .add-row {
   display: flex;
   gap: 0.5rem;
@@ -314,11 +432,32 @@ onMounted(initPage);
   gap: 0.5rem;
   flex-wrap: wrap;
 }
-.reason {
-  max-width: 280px;
-}
+.stock-cell strong,
+.stock-cell .stock-link,
+.setup-cell strong,
+.setup-cell span,
+.valuation-cell > *,
+.plan-cell > *,
+.market-cell span,
+.theme-cell > *,
+.branch-cell span,
+.judgement-cell > * { display: block; }
+.setup-cell strong { font-size: 1rem; }
+.setup-cell span,
+.valuation-cell small,
+.plan-cell small,
+.market-cell span,
+.theme-cell span,
+.branch-cell span,
+.judgement-cell small { color: var(--muted); font-size: 0.78rem; line-height: 1.45; }
+.plan-cell { min-width: 220px; }
+.plan-cell span,
+.theme-cell span,
+.judgement-cell span { font-size: 0.8rem; line-height: 1.45; white-space: normal; }
+.market-cell { min-width: 92px; }
+.branch-cell { min-width: 96px; }
+.judgement-cell { min-width: 180px; max-width: 260px; }
 .risk {
-  max-width: 220px;
   white-space: normal;
   color: var(--negative);
   font-size: 0.82rem;
@@ -333,6 +472,8 @@ onMounted(initPage);
   color: var(--accent);
   text-decoration: none;
 }
+.stock-link { color: var(--accent); text-decoration: none; font-weight: 700; }
+.stock-link:hover { text-decoration: underline; }
 button.danger {
   background: var(--negative);
   padding: 0.3rem 0.65rem;

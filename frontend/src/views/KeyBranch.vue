@@ -13,13 +13,13 @@
       </p>
       <div class="filters">
         <label>觀察天數
-          <input type="number" min="5" max="30" v-model.number="lookback" />
+          <input type="number" min="5" max="30" v-model.number="lookback" :disabled="isStaticApiMode" />
         </label>
         <label>累積淨買門檻(張)
-          <input type="number" min="50" step="50" v-model.number="minTotalNet" />
+          <input type="number" min="50" step="50" v-model.number="minTotalNet" :disabled="isStaticApiMode" />
         </label>
         <label>集中度下限
-          <input type="number" min="0.05" max="0.95" step="0.05" v-model.number="minConcentration" />
+          <input type="number" min="0.05" max="0.95" step="0.05" v-model.number="minConcentration" :disabled="isStaticApiMode" />
         </label>
         <button :disabled="loading" @click="fetchData(true)">{{ loading ? "載入中…" : "重新載入" }}</button>
       </div>
@@ -681,7 +681,7 @@ onMounted(() => {
   fetchData(false);
   const params = new URLSearchParams(window.location.search);
   const sid = params.get("stock_id");
-  if (sid) {
+  if (sid && !isStaticApiMode) {
     deep.stockId = sid;
     tab.value = "deep";
     runDeep(false);
