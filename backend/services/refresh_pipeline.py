@@ -8,7 +8,12 @@ from sqlalchemy.orm import Session
 
 from backend.config import get_settings
 from backend.services.branch_classifier import next_day_pressure_stocks, swing_main_stocks
-from backend.services.etf_holdings_loader import load_etf_holdings, load_etf_list
+from backend.services.etf_holdings_loader import (
+    etf_data_status,
+    import_github_active_etf_history,
+    load_etf_holdings,
+    load_etf_list,
+)
 from backend.services.pattern_ranker import get_pattern_rankings
 from backend.services.public_data_loader import (
     load_custodian_tdcc,
@@ -179,12 +184,19 @@ def refresh_etf_holdings(db: Session, progress_cb: Progress | None = None) -> di
     try:
         if _table_count(db, "etf_basic") == 0:
             load_etf_list(db)
-        return load_etf_holdings(
+        out: dict[str, Any] = {"status_before": etf_data_status(db)}
+        if int(out["status_before"].get("snapshot_days") or 0) < 2:
+            _report(progress_cb, "回補 ETF 歷史快照", 81)
+            out["github_import"] = import_github_active_etf_history(db)
+        _report(progress_cb, "更新 ETF 最新持股", 82)
+        out["moneydj_load"] = load_etf_holdings(
             db,
             include_passive=False,
             passive_limit=0,
             max_workers=min(get_settings().data_refresh_max_workers, 4),
         )
+        out["status_after"] = etf_data_status(db)
+        return out
     except Exception as exc:
         return {"status": "failed", "error": str(exc)[:300]}
 
