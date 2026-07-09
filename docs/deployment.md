@@ -56,7 +56,9 @@ workflow 會自動：
 
 ### 背景抓取資料來源
 
-- K 線：bootstrap 會用免費公開來源補齊低於 240 根日 K 的全市場股票；後續 daily 排程用 TWSE/TPEx 公開資料補齊到最新交易日。
+- K 線：bootstrap 會用免費公開來源補齊低於 1280 根日 K 的全市場股票，讓估值帶有約五年歷史 PE 可用；後續 daily 排程用 TWSE/TPEx 公開資料補齊到最新交易日。
+- EPS/估值：排程會補齊缺少 EPS 的股票、重建五年月均 PE 與 `valuation_snapshot`，再匯出全市場估值列表。
+- 主題標籤：排程會重建 `stock_theme_cache` 並做二次 refine；熱門題材可由關鍵字規則、個股 override 或 `stock_themes.json` 維護。
 - 三大法人：排程從 TWSE/TPEx 公開資料補齊。
 - 集保戶數：排程從 TDCC/政府開放資料的「集保戶股權分散表」抓最新全市場 CSV，寫入 SQLite cache 後再匯出 static API。
 - ETF 進出：排程抓 TWSE ETF 清單、MoneyDJ ETF 最新持股；主動式 ETF 可搭配公開 GitHub CSV 歷史快照計算進出。
@@ -85,7 +87,7 @@ workflow 會自動：
 - 七因子
 - 三重確認
 - 技術型態排行
-- 估值排行與常用個股估值
+- 全市場估值表、PE/估值帶排序與常用個股估值
 - ETF overview/flow/top holdings
 - 資料庫狀態與逐股覆蓋率
 - 熱門股票 K 線、集保戶數與籌碼強弱

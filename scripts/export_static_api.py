@@ -352,6 +352,14 @@ def export_static_api(out_dir: Path, refresh_mode: str, skip_refresh: bool) -> d
         exporter.record("/api/patterns/catalog", {"items": get_catalog()})
 
         valuation_payloads: list[Any] = []
+        exporter.safe(
+            "/api/valuation?sort=stock_id&direction=asc&limit=5000",
+            lambda: {
+                "count": len(items := list_valuations(db, sort="stock_id", direction="asc", limit=5000)),
+                "items": items,
+            },
+            fallback={"count": 0, "items": []},
+        )
         for url, kwargs in [
             ("/api/valuation?sort=annual_eps_est&limit=200&min_eps=10", {"min_eps": 10.0}),
             ("/api/valuation?sort=annual_eps_est&limit=200&grade=S", {"grade": "S"}),

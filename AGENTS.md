@@ -4,6 +4,8 @@
 
 This repo is a Taiwan stock "chip strategy" screener: a **FastAPI backend** (`backend/`, Python) plus a **Vue 3 + Vite frontend** (`frontend/`). Data lives in an embedded SQLite file (`chip_strategy.db`). Standard setup/run commands are in `README.md`; only the non-obvious caveats are captured here.
 
+Before changing production data refresh, valuation, static export, or theme-label behavior, read `docs/backend-maintenance.md`. It documents the GitHub Actions -> SQLite cache -> static API -> Cloudflare Pages flow and the handoff rules for later agents.
+
 ### Services
 
 | Service | Dev command (from repo root) | Port | Notes |
@@ -25,6 +27,10 @@ Screeners return empty results until data is loaded. Order that works without an
 3. Verify: `GET /api/dashboard`, `GET /api/screen/rising`, `GET /api/screen/high-risk`.
 
 External data source notes: TWSE public API and FinMind free tier are reachable. The Yahoo K-line endpoint (`/api/data/load-yahoo-kline`) is frequently rate-limited (HTTP 429); prefer `load-public-twse`. All API keys in `.env` (FinMind sponsor token, Gemini, OpenAI) are optional enhancements only.
+
+### Production static pipeline
+
+Production uses `.github/workflows/deploy-cloudflare-pages.yml` and `scripts/export_static_api.py`. The static site reads JSON from `frontend/public/static-api`; browser-side writes and long-running refresh buttons are disabled in `VITE_STATIC_API=true` mode. The valuation page depends on the exported URL `/api/valuation?sort=stock_id&direction=asc&limit=5000`; if you change that frontend URL, update the exporter too.
 
 ### Gotchas
 

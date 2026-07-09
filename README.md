@@ -39,6 +39,8 @@ npm run dev
 
 資料庫管理頁：`/data-manager`。線上免費靜態版會顯示排程匯出的資料覆蓋率；本機或動態後端模式可從此頁觸發 K 線、TDCC 集保、ETF 持股更新並查看 job 進度。
 
+後台資料管線、估值表、主題標籤與正式部署維護請看 `docs/backend-maintenance.md`，後續 agent 接手時應先讀該文件與 `AGENTS.md`。
+
 ## 資料載入
 
 1. 載入股票清單：`POST /api/data/load-stock-list`

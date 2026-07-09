@@ -28,8 +28,10 @@ from backend.services.screening_engine import (
 )
 from backend.services.sinotrade_chip_loader import load_sinotrade_daily_chip
 from backend.services.sinotrade_market_loader import bootstrap_free_data, load_sinotrade_kline, load_stock_list_free
+from backend.services.sinotrade_market_loader import load_real_eps_sinotrade
 from backend.services.sql_compat import FOUR_DIGIT_STOCK_SQL
-from backend.services.valuation_engine import rebuild_valuation_snapshot
+from backend.services.stock_theme import rebuild_stock_theme_cache, secondary_refine_theme_cache
+from backend.services.valuation_engine import build_monthly_pe, rebuild_valuation_snapshot
 
 
 Progress = Callable[[str, int], None]
@@ -211,6 +213,63 @@ def refresh_custodian_data(db: Session, progress_cb: Progress | None = None) -> 
         return {"status": "failed", "error": str(exc)[:300]}
 
 
+def refresh_stock_themes(db: Session, progress_cb: Progress | None = None) -> dict[str, Any]:
+    _report(progress_cb, "重建主題標籤", 84)
+    try:
+        rebuilt = rebuild_stock_theme_cache(db)
+        refined = secondary_refine_theme_cache(db)
+        return {"rebuilt": rebuilt, "refined": refined}
+    except Exception as exc:
+        return {"status": "failed", "error": str(exc)[:300]}
+
+
+def ensure_valuation_inputs(db: Session, progress_cb: Progress | None = None) -> dict[str, Any]:
+    settings = get_settings()
+    rows = db.execute(
+        text(
+            f"""
+            SELECT s.stock_id,
+                   COALESCE(e.rows_n, 0) AS eps_rows,
+                   e.latest_eps_date
+            FROM stock_basic s
+            LEFT JOIN (
+              SELECT stock_id, COUNT(*) AS rows_n, MAX(date) AS latest_eps_date
+              FROM quarterly_eps
+              GROUP BY stock_id
+            ) e ON e.stock_id = s.stock_id
+            WHERE {FOUR_DIGIT_STOCK_SQL.replace("stock_id", "s.stock_id")}
+            ORDER BY s.stock_id
+            """
+        )
+    ).fetchall()
+    missing_eps = [str(r[0]) for r in rows if int(r[1] or 0) < 4]
+    result: dict[str, Any] = {
+        "stocks_checked": len(rows),
+        "eps_missing_or_partial": len(missing_eps),
+        "eps": None,
+        "monthly_pe": None,
+    }
+
+    if missing_eps:
+        _report(progress_cb, f"補齊 EPS {len(missing_eps)} 檔", 85)
+        result["eps"] = load_real_eps_sinotrade(
+            db,
+            missing_eps,
+            max_workers=min(settings.data_refresh_max_workers, 6),
+            progress_cb=lambda i, n: _report(
+                progress_cb,
+                f"補齊 EPS {i}/{n}",
+                85 + int(i / max(n, 1) * 6),
+            ),
+        )
+    else:
+        result["eps"] = {"status": "already_ready"}
+
+    _report(progress_cb, "重建月均 PE", 91)
+    result["monthly_pe"] = build_monthly_pe(db, years=5)
+    return result
+
+
 def warm_screen_cache(db: Session, progress_cb: Progress | None = None) -> dict[str, Any]:
     as_of = latest_kline_date(db)
     if as_of is None:
@@ -294,7 +353,10 @@ def run_refresh_pipeline(
         result["custodian"] = refresh_custodian_data(db, progress_cb=progress_cb)
 
     if mode in {"daily", "full", "bootstrap", "warm"}:
-        _report(progress_cb, "重建估值快照", 86)
+        result["themes"] = refresh_stock_themes(db, progress_cb=progress_cb)
+        if mode in {"daily", "full", "bootstrap"}:
+            result["valuation_inputs"] = ensure_valuation_inputs(db, progress_cb=progress_cb)
+        _report(progress_cb, "重建估值快照", 96)
         try:
             result["valuation"] = rebuild_valuation_snapshot(db)
         except Exception as exc:

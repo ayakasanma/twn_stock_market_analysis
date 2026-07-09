@@ -13,6 +13,7 @@ from backend.services.bulk_write import upsert_many
 from backend.services.db_migrations import ensure_valuation_tables
 
 TIERS = ["特價", "便宜", "合理", "偏高", "昂貴", "瘋狂"]
+TIER_RANK = {tier: i for i, tier in enumerate(TIERS)}
 EPS_GRADES = [
     (25.0, "S"),
     (17.0, "AA"),
@@ -21,6 +22,23 @@ EPS_GRADES = [
 ]
 MIN_PE_MONTHS = 24
 DEFAULT_FORECAST_METHOD = "ttm"
+
+
+def _ensure_theme_cache_table(db: Session) -> None:
+    db.execute(
+        text(
+            """
+            CREATE TABLE IF NOT EXISTS stock_theme_cache (
+                stock_id TEXT PRIMARY KEY,
+                name TEXT,
+                industry TEXT,
+                precise_group TEXT,
+                hot_tags TEXT,
+                updated_at TEXT
+            )
+            """
+        )
+    )
 
 
 def _quarter_available_after(year: int, quarter: int) -> date:
@@ -405,6 +423,7 @@ def rebuild_valuation_snapshot(db: Session, as_of: date | None = None) -> dict[s
 
 def get_valuation(db: Session, stock_id: str, as_of: date | None = None) -> dict[str, Any]:
     as_of = as_of or date.today()
+    _ensure_theme_cache_table(db)
     row = db.execute(
         text("SELECT * FROM valuation_snapshot WHERE stock_id=:sid"),
         {"sid": stock_id},
@@ -441,11 +460,42 @@ def get_valuation(db: Session, stock_id: str, as_of: date | None = None) -> dict
     if row:
         cols = row._mapping.keys()
         snap = {k: row._mapping[k] for k in cols}
+        eps = snap.get("annual_eps_est") or snap.get("forecast_eps")
+        close = snap.get("current_close")
+        try:
+            snap["current_pe"] = float(close) / float(eps) if close is not None and eps and float(eps) > 0 else None
+        except Exception:
+            snap["current_pe"] = None
+        snap["tier_rank"] = TIER_RANK.get(str(snap.get("tier") or ""), None)
+
+    theme_row = db.execute(
+        text(
+            """
+            SELECT precise_group, hot_tags, updated_at
+            FROM stock_theme_cache
+            WHERE stock_id=:sid
+            """
+        ),
+        {"sid": stock_id},
+    ).fetchone()
+    hot_tags: list[str] = []
+    if theme_row:
+        import json
+
+        try:
+            tags = json.loads(str(theme_row[1] or "[]"))
+            if isinstance(tags, list):
+                hot_tags = [str(x).strip() for x in tags if str(x).strip()]
+        except Exception:
+            hot_tags = []
 
     return {
         "stock_id": stock_id,
         "name": str(name_row[0]) if name_row else "",
         "industry": str(name_row[1]) if name_row and name_row[1] else "",
+        "precise_group": str(theme_row[0] or "") if theme_row else "",
+        "hot_tags": hot_tags,
+        "theme_updated_at": str(theme_row[2] or "") if theme_row else "",
         "as_of": str(as_of),
         "snapshot": snap,
         "estimates": est,
@@ -471,21 +521,41 @@ def list_valuations(
     tier: str | None = None,
     min_eps: float | None = None,
     grade: str | None = None,
+    status: str | None = None,
+    q: str | None = None,
     stock_ids: str | None = None,
     sort: str = "annual_eps_est",
+    direction: str = "desc",
     limit: int = 200,
+    offset: int = 0,
 ) -> list[dict[str, Any]]:
+    _ensure_theme_cache_table(db)
     clauses = ["1=1"]
-    params: dict[str, Any] = {"lim": limit}
+    params: dict[str, Any] = {"lim": limit, "off": offset}
     if tier:
         clauses.append("v.tier = :tier")
         params["tier"] = tier
     if grade:
         clauses.append("v.eps_grade = :grade")
         params["grade"] = grade
+    if status:
+        clauses.append("v.status = :status")
+        params["status"] = status
     if min_eps is not None:
         clauses.append("v.annual_eps_est >= :min_eps")
         params["min_eps"] = min_eps
+    if q:
+        clauses.append(
+            """
+            (
+              v.stock_id LIKE :kw OR COALESCE(s.name,'') LIKE :kw
+              OR COALESCE(s.industry,'') LIKE :kw
+              OR COALESCE(stc.precise_group,'') LIKE :kw
+              OR COALESCE(stc.hot_tags,'') LIKE :kw
+            )
+            """
+        )
+        params["kw"] = f"%{q.strip()}%"
     if stock_ids:
         ids = [s.strip() for s in stock_ids.split(",") if s.strip()]
         if ids:
@@ -494,25 +564,65 @@ def list_valuations(
             for i, sid in enumerate(ids):
                 params[f"sid{i}"] = sid
 
-    allowed_sort = {
-        "annual_eps_est",
-        "forecast_eps",
-        "pe_percentile",
-        "current_close",
-        "tier",
+    order_exprs = {
+        "stock_id": "CAST(v.stock_id AS INTEGER)",
+        "name": "s.name",
+        "annual_eps_est": "v.annual_eps_est",
+        "forecast_eps": "v.forecast_eps",
+        "current_pe": "current_pe",
+        "pe": "current_pe",
+        "pe_percentile": "v.pe_percentile",
+        "current_close": "v.current_close",
+        "tier": "tier_rank",
+        "tier_rank": "tier_rank",
+        "months_covered": "v.months_covered",
+        "updated_at": "v.updated_at",
     }
-    order_col = sort if sort in allowed_sort else "annual_eps_est"
+    order_expr = order_exprs.get(sort, "v.annual_eps_est")
+    direction_sql = "ASC" if str(direction).lower() == "asc" else "DESC"
     sql = f"""
-    SELECT v.*, s.name, s.industry
+    SELECT
+      v.*,
+      s.name,
+      s.industry,
+      stc.precise_group,
+      COALESCE(stc.hot_tags, '[]') AS hot_tags,
+      stc.updated_at AS theme_updated_at,
+      CASE
+        WHEN v.current_close IS NOT NULL AND v.annual_eps_est IS NOT NULL AND v.annual_eps_est > 0
+        THEN v.current_close / v.annual_eps_est
+        ELSE NULL
+      END AS current_pe,
+      CASE v.tier
+        WHEN '特價' THEN 0
+        WHEN '便宜' THEN 1
+        WHEN '合理' THEN 2
+        WHEN '偏高' THEN 3
+        WHEN '昂貴' THEN 4
+        WHEN '瘋狂' THEN 5
+        ELSE 99
+      END AS tier_rank
     FROM valuation_snapshot v
     LEFT JOIN stock_basic s ON s.stock_id = v.stock_id
+    LEFT JOIN stock_theme_cache stc ON stc.stock_id = v.stock_id
     WHERE {' AND '.join(clauses)}
-    ORDER BY v.{order_col} DESC NULLS LAST
-    LIMIT :lim
+    ORDER BY {order_expr} {direction_sql} NULLS LAST, CAST(v.stock_id AS INTEGER) ASC
+    LIMIT :lim OFFSET :off
     """
     rows = db.execute(text(sql), params).fetchall()
     out = []
     for r in rows:
+        import json
+
         m = dict(r._mapping)
+        try:
+            tags = json.loads(str(m.get("hot_tags") or "[]"))
+            if not isinstance(tags, list):
+                tags = []
+        except Exception:
+            tags = []
+        m["hot_tags"] = [str(x).strip() for x in tags if str(x).strip()]
+        if m.get("precise_group") is None:
+            m["precise_group"] = ""
         out.append(m)
     return out

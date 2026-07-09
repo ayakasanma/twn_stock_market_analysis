@@ -1,40 +1,85 @@
 <template>
-  <div class="valuation">
-    <div class="card">
-      <h2>量化估值表</h2>
-      <p class="muted">
-        以歷史月均本益比六等分位 × 預估 EPS，計算六階合理價區間（仿 freemanstock 方法論）。
-      </p>
-      <form class="search-row" @submit.prevent="loadStock">
+  <div class="valuation-page">
+    <section class="valuation-toolbar">
+      <div>
+        <p class="eyebrow">VALUATION BOARD</p>
+        <h2>台股價值估值總表</h2>
+        <p class="muted">以五年月均本益比分位與預估 EPS 建立六階估值帶。</p>
+      </div>
+      <form class="quick-search" @submit.prevent="loadStock">
         <input
           v-model.trim="searchId"
           type="text"
           inputmode="numeric"
-          placeholder="股票代號，例如 2330"
+          placeholder="輸入股票代號"
           maxlength="8"
         />
-        <button type="submit" :disabled="loading">查詢估值</button>
+        <button type="submit" :disabled="loading">查估值</button>
+        <button type="button" class="secondary" :disabled="listLoading" @click="loadValuations(true)">
+          重新整理
+        </button>
         <button v-if="!isStaticApiMode" type="button" class="secondary" :disabled="rebuildLoading" @click="rebuildAll">
-          {{ rebuildLoading ? "重建中..." : "重建全市場估值" }}
+          {{ rebuildLoading ? "重建中" : "重建估值" }}
         </button>
         <button v-if="!isStaticApiMode" type="button" class="secondary" :disabled="bootstrapLoading" @click="bootstrapFree">
-          {{ bootstrapLoading ? bootstrapStage : "一鍵載入免費資料（K線+EPS）" }}
+          {{ bootstrapLoading ? bootstrapStage : "補齊資料" }}
         </button>
       </form>
-      <div v-if="bootstrapLoading" class="progress-outer">
-        <div class="progress-inner" :style="{ width: bootstrapPct + '%' }"></div>
-      </div>
-      <p v-if="error" class="error">{{ error }}</p>
-      <p v-if="message" class="positive">{{ message }}</p>
-    </div>
+    </section>
 
-    <div v-if="detail" class="card valuation-card">
-      <h2>{{ detail.name }}（{{ detail.stock_id }}）</h2>
-      <p class="muted">基準日 {{ detail.as_of }} · 預估法 {{ detail.estimates?.forecast_method }}</p>
+    <div v-if="bootstrapLoading" class="progress-outer">
+      <div class="progress-inner" :style="{ width: bootstrapPct + '%' }"></div>
+    </div>
+    <p v-if="error" class="error status-line">{{ error }}</p>
+    <p v-if="message" class="positive status-line">{{ message }}</p>
+
+    <section class="market-strip">
+      <div>
+        <span>全市場</span>
+        <strong>{{ summary.total }}</strong>
+      </div>
+      <div>
+        <span>有 EPS</span>
+        <strong>{{ summary.withEps }}</strong>
+      </div>
+      <div>
+        <span>估值帶可用</span>
+        <strong>{{ summary.withBand }}</strong>
+      </div>
+      <div>
+        <span>特價/便宜</span>
+        <strong class="positive">{{ summary.cheap }}</strong>
+      </div>
+      <div>
+        <span>昂貴/瘋狂</span>
+        <strong class="negative">{{ summary.expensive }}</strong>
+      </div>
+      <div>
+        <span>中位 PE</span>
+        <strong>{{ fmt(summary.medianPe, 1) }}</strong>
+      </div>
+    </section>
+
+    <section v-if="detail" class="detail-panel">
+      <div class="detail-head">
+        <div>
+          <p class="eyebrow">{{ detail.industry || "未分類" }}</p>
+          <h2>{{ detail.name || "-" }}（{{ detail.stock_id }}）</h2>
+          <div class="tag-row">
+            <span v-if="detail.precise_group" class="group-chip">{{ detail.precise_group }}</span>
+            <span v-for="tag in detail.hot_tags || []" :key="tag" class="topic-chip">{{ tag }}</span>
+          </div>
+        </div>
+        <div class="quote-box">
+          <span>目前價</span>
+          <strong>{{ fmt(detail.snapshot?.current_close, 2) }}</strong>
+          <em :class="tierClass(detail.snapshot?.tier)">{{ detail.snapshot?.tier || "-" }}</em>
+        </div>
+      </div>
 
       <div class="tier-bar" v-if="detail.snapshot?.tier">
         <div
-          v-for="(t, i) in detail.tiers"
+          v-for="(t, i) in tierNames"
           :key="t"
           class="tier-seg"
           :class="['tier-' + i, { active: detail.snapshot.tier === t }]"
@@ -42,125 +87,191 @@
           <span class="tier-label">{{ t }}</span>
           <span class="tier-price" v-if="priceLabels[i]">{{ priceLabels[i] }}</span>
         </div>
-        <div
-          v-if="detail.snapshot.current_close"
-          class="price-marker"
-          :style="{ left: markerLeft + '%' }"
-        >
-          ▲ {{ detail.snapshot.current_close }}
+        <div v-if="detail.snapshot.current_close" class="price-marker" :style="{ left: markerLeft + '%' }">
+          ▲ {{ fmt(detail.snapshot.current_close, 1) }}
         </div>
       </div>
 
-      <div class="metrics">
-        <div><span class="muted">目前價</span><strong>{{ detail.snapshot?.current_close ?? "-" }}</strong></div>
-        <div><span class="muted">估值帶</span><strong :class="tierClass(detail.snapshot?.tier)">{{ detail.snapshot?.tier ?? "-" }}</strong></div>
-        <div><span class="muted">預估 EPS</span><strong>{{ fmt(detail.snapshot?.forecast_eps) }}</strong></div>
-        <div><span class="muted">TTM EPS</span><strong>{{ fmt(detail.estimates?.ttm) }}</strong></div>
-        <div><span class="muted">EPS 分級</span><strong>{{ detail.snapshot?.eps_grade ?? "-" }}</strong></div>
-        <div><span class="muted">PE 百分位</span><strong>{{ fmt(detail.snapshot?.pe_percentile, 1) }}%</strong></div>
-      </div>
-
-      <div class="eps-methods">
-        <button
-          v-for="m in methods"
-          :key="m.key"
-          :class="{ active: forecastMethod === m.key }"
-          @click="forecastMethod = m.key"
-        >
-          {{ m.label }}: {{ fmt(methodValue(m.key)) }}
-        </button>
+      <div class="metrics-grid">
+        <div><span>預估 EPS</span><strong>{{ fmt(detail.snapshot?.forecast_eps, 2) }}</strong></div>
+        <div><span>TTM EPS</span><strong>{{ fmt(detail.snapshot?.ttm_eps ?? detail.estimates?.ttm, 2) }}</strong></div>
+        <div><span>目前 PE</span><strong>{{ fmt(detail.snapshot?.current_pe, 1) }}</strong></div>
+        <div><span>PE 百分位</span><strong>{{ fmt(detail.snapshot?.pe_percentile, 1) }}%</strong></div>
+        <div><span>EPS 分級</span><strong>{{ detail.snapshot?.eps_grade || "-" }}</strong></div>
+        <div><span>歷史月數</span><strong>{{ detail.snapshot?.months_covered || 0 }}</strong></div>
       </div>
 
       <div class="eps-chart" v-if="detail.estimates?.recent_quarters?.length">
         <h3>近季 EPS</h3>
         <div class="bars">
-          <div
-            v-for="q in detail.estimates.recent_quarters"
-            :key="q.date"
-            class="bar-wrap"
-          >
-            <div
-              class="bar"
-              :style="{ height: barHeight(q.eps) + 'px' }"
-              :title="`${q.date}: ${q.eps}`"
-            />
-            <span class="bar-label">{{ q.quarter ? 'Q'+q.quarter : q.date.slice(5) }}</span>
+          <div v-for="q in detail.estimates.recent_quarters" :key="q.date" class="bar-wrap">
+            <div class="bar" :style="{ height: barHeight(q.eps) + 'px' }" :title="`${q.date}: ${q.eps}`" />
+            <span class="bar-label">{{ q.quarter ? "Q" + q.quarter : q.date.slice(5) }}</span>
           </div>
         </div>
       </div>
-    </div>
+    </section>
 
-    <div class="card">
-      <h2>EPS 精選排行榜</h2>
-      <div class="tabs">
+    <section class="valuation-board">
+      <div class="board-head">
+        <div>
+          <h2>全市場估值列表</h2>
+          <p class="muted">{{ visibleItems.length }} / {{ allItems.length }} 檔符合條件</p>
+        </div>
+        <div class="filters">
+          <input v-model.trim="tableSearch" placeholder="搜尋代號、名稱、族群、題材" />
+          <select v-model="activeTier">
+            <option value="ALL">全部估值帶</option>
+            <option v-for="t in tierNames" :key="t" :value="t">{{ t }}</option>
+            <option value="未知">未知</option>
+          </select>
+          <select v-model="activeGrade">
+            <option value="ALL">全部 EPS</option>
+            <option v-for="g in grades" :key="g" :value="g">{{ g }}級</option>
+            <option value="無">無 EPS 分級</option>
+          </select>
+          <select v-model="activeStatus">
+            <option value="ALL">全部狀態</option>
+            <option value="ok">可估</option>
+            <option value="insufficient_history">歷史不足</option>
+            <option value="no_eps">缺 EPS</option>
+            <option value="no_price">缺價格</option>
+          </select>
+        </div>
+      </div>
+
+      <div class="sort-row">
+        <label>
+          排序
+          <select v-model="sortKey">
+            <option value="tier_rank">估值帶</option>
+            <option value="current_pe">本益比</option>
+            <option value="pe_percentile">PE 百分位</option>
+            <option value="annual_eps_est">預估 EPS</option>
+            <option value="current_close">股價</option>
+            <option value="stock_id">代碼</option>
+          </select>
+        </label>
+        <button type="button" class="secondary compact" @click="toggleSortDir">
+          {{ sortDir === "asc" ? "低到高" : "高到低" }}
+        </button>
         <button
-          v-for="g in grades"
-          :key="g"
-          :class="{ active: activeGrade === g }"
-          @click="setGrade(g)"
+          v-for="t in ['特價', '便宜', '合理', '偏高', '昂貴', '瘋狂']"
+          :key="t"
+          type="button"
+          class="tier-filter"
+          :class="[tierClass(t), { active: activeTier === t }]"
+          @click="activeTier = activeTier === t ? 'ALL' : t"
         >
-          {{ g === "ALL" ? "全部" : g + "級" }}
+          {{ t }}
         </button>
       </div>
-      <table v-if="rankItems.length">
-        <thead>
-          <tr>
-            <th>代碼</th>
-            <th>名稱</th>
-            <th>EPS 分級</th>
-            <th>預估 EPS</th>
-            <th>目前價</th>
-            <th>估值帶</th>
-            <th>PE 百分位</th>
-            <th>操作</th>
-          </tr>
-        </thead>
-        <tbody>
-          <tr v-for="r in rankItems" :key="r.stock_id" @click="selectRow(r.stock_id)">
-            <td>{{ r.stock_id }}</td>
-            <td>{{ r.name || "-" }}</td>
-            <td>{{ r.eps_grade || "-" }}</td>
-            <td>{{ fmt(r.forecast_eps) }}</td>
-            <td>{{ fmt(r.current_close) }}</td>
-            <td :class="tierClass(r.tier)">{{ r.tier || "-" }}</td>
-            <td>{{ fmt(r.pe_percentile, 1) }}%</td>
-            <td><button class="linkish" @click.stop="selectRow(r.stock_id)">估值卡</button></td>
-          </tr>
-        </tbody>
-      </table>
-      <p v-else-if="isStaticApiMode" class="muted">尚無估值資料，等待下一次靜態資料排程更新。</p>
-      <p v-else class="muted">尚無估值資料，請先按「重建全市場估值」。</p>
-    </div>
+
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr>
+              <th @click="setSort('stock_id')">代碼</th>
+              <th>名稱 / 題材</th>
+              <th @click="setSort('tier_rank')">估值帶</th>
+              <th @click="setSort('current_pe')">PE</th>
+              <th @click="setSort('annual_eps_est')">EPS</th>
+              <th>合理區間</th>
+              <th @click="setSort('pe_percentile')">PE%</th>
+              <th>狀態</th>
+              <th>操作</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr v-for="r in visibleItems" :key="r.stock_id" @click="selectRow(r)">
+              <td class="stock-id">{{ r.stock_id }}</td>
+              <td class="stock-cell">
+                <strong>{{ r.name || "-" }}</strong>
+                <span>{{ r.precise_group || r.industry || "-" }}</span>
+                <div v-if="r.hot_tags?.length" class="mini-tags">
+                  <em v-for="tag in r.hot_tags.slice(0, 4)" :key="tag">{{ tag }}</em>
+                </div>
+              </td>
+              <td><span class="tier-pill" :class="tierClass(r.tier)">{{ r.tier || "-" }}</span></td>
+              <td>{{ fmt(rowPe(r), 1) }}</td>
+              <td>{{ fmt(r.annual_eps_est ?? r.forecast_eps, 2) }}</td>
+              <td>{{ rangeLabel(r) }}</td>
+              <td>{{ fmt(r.pe_percentile, 1) }}%</td>
+              <td><span class="status-pill" :class="'status-' + (r.status || 'unknown')">{{ statusLabel(r.status) }}</span></td>
+              <td><button type="button" class="linkish" @click.stop="selectRow(r)">估值卡</button></td>
+            </tr>
+          </tbody>
+        </table>
+        <p v-if="!listLoading && !visibleItems.length" class="muted empty">沒有符合條件的股票。</p>
+        <p v-if="listLoading" class="muted empty">載入估值資料中...</p>
+      </div>
+    </section>
   </div>
 </template>
 
 <script setup>
 import { ref, computed, onMounted } from "vue";
 import { useRoute, useRouter } from "vue-router";
-import { cachedFetch, fetchJson, isStaticApiMode } from "../stores/apiCache";
+import { cachedFetch, fetchJson, isStaticApiMode, invalidate } from "../stores/apiCache";
 
 const route = useRoute();
 const router = useRouter();
 
+const tierNames = ["特價", "便宜", "合理", "偏高", "昂貴", "瘋狂"];
+const tierRank = Object.fromEntries(tierNames.map((x, i) => [x, i]));
+const grades = ["S", "AA", "A", "B"];
+
 const searchId = ref("2330");
+const tableSearch = ref("");
 const detail = ref(null);
-const rankItems = ref([]);
+const allItems = ref([]);
 const loading = ref(false);
+const listLoading = ref(false);
 const rebuildLoading = ref(false);
 const bootstrapLoading = ref(false);
 const bootstrapStage = ref("");
 const bootstrapPct = ref(0);
 const error = ref("");
 const message = ref("");
+const activeTier = ref("ALL");
 const activeGrade = ref("ALL");
-const forecastMethod = ref("ttm");
-const grades = ["ALL", "S", "AA", "A", "B"];
+const activeStatus = ref("ALL");
+const sortKey = ref("tier_rank");
+const sortDir = ref("asc");
 
-const methods = [
-  { key: "ttm", label: "TTM" },
-  { key: "ytd_annualized", label: "YTD年化" },
-  { key: "revenue_adjusted", label: "營收修正" },
-];
+const summary = computed(() => {
+  const rows = allItems.value;
+  const peVals = rows.map(rowPe).filter((v) => Number.isFinite(v)).sort((a, b) => a - b);
+  const mid = peVals.length ? peVals[Math.floor(peVals.length / 2)] : null;
+  return {
+    total: rows.length,
+    withEps: rows.filter((r) => Number(r.annual_eps_est ?? r.forecast_eps) > 0).length,
+    withBand: rows.filter((r) => r.status === "ok" && tierRank[r.tier] != null).length,
+    cheap: rows.filter((r) => r.tier === "特價" || r.tier === "便宜").length,
+    expensive: rows.filter((r) => r.tier === "昂貴" || r.tier === "瘋狂").length,
+    medianPe: mid,
+  };
+});
+
+const visibleItems = computed(() => {
+  const q = tableSearch.value.trim().toLowerCase();
+  const rows = allItems.value.filter((r) => {
+    if (activeTier.value !== "ALL" && String(r.tier || "未知") !== activeTier.value) return false;
+    if (activeGrade.value !== "ALL" && String(r.eps_grade || "無") !== activeGrade.value) return false;
+    if (activeStatus.value !== "ALL" && String(r.status || "") !== activeStatus.value) return false;
+    if (!q) return true;
+    const hay = [
+      r.stock_id,
+      r.name,
+      r.industry,
+      r.precise_group,
+      ...(r.hot_tags || []),
+    ].join(" ").toLowerCase();
+    return hay.includes(q);
+  });
+
+  return rows.slice().sort((a, b) => compareRows(a, b, sortKey.value, sortDir.value));
+});
 
 const bounds = computed(() => {
   const s = detail.value?.snapshot || {};
@@ -188,23 +299,115 @@ function fmt(v, digits = 2) {
   return Number(v).toFixed(digits);
 }
 
-function methodValue(key) {
-  const e = detail.value?.estimates || {};
-  if (key === "ttm") return e.ttm;
-  if (key === "ytd_annualized") return e.ytd_annualized;
-  return e.revenue_adjusted;
+function rowPe(r) {
+  if (r?.current_pe != null) return Number(r.current_pe);
+  const eps = Number(r?.annual_eps_est ?? r?.forecast_eps);
+  const close = Number(r?.current_close);
+  return eps > 0 && close > 0 ? close / eps : null;
+}
+
+function sortValue(r, key) {
+  if (key === "current_pe") return rowPe(r);
+  if (key === "tier_rank") return r.tier_rank ?? tierRank[r.tier] ?? 99;
+  if (key === "stock_id") return Number(r.stock_id);
+  return r[key];
+}
+
+function compareRows(a, b, key, dir) {
+  const av = sortValue(a, key);
+  const bv = sortValue(b, key);
+  const aBad = av == null || Number.isNaN(Number(av));
+  const bBad = bv == null || Number.isNaN(Number(bv));
+  if (aBad && bBad) return Number(a.stock_id) - Number(b.stock_id);
+  if (aBad) return 1;
+  if (bBad) return -1;
+  const delta = Number(av) - Number(bv);
+  if (delta !== 0) return dir === "asc" ? delta : -delta;
+  return Number(a.stock_id) - Number(b.stock_id);
+}
+
+function setSort(key) {
+  if (sortKey.value === key) {
+    toggleSortDir();
+  } else {
+    sortKey.value = key;
+    sortDir.value = key === "current_pe" || key === "tier_rank" || key === "pe_percentile" ? "asc" : "desc";
+  }
+}
+
+function toggleSortDir() {
+  sortDir.value = sortDir.value === "asc" ? "desc" : "asc";
 }
 
 function tierClass(tier) {
-  if (!tier) return "muted";
-  if (tier === "特價" || tier === "便宜") return "positive";
-  if (tier === "昂貴" || tier === "瘋狂") return "negative";
-  return "";
+  if (tier === "特價") return "tier-special";
+  if (tier === "便宜") return "tier-cheap";
+  if (tier === "合理") return "tier-fair";
+  if (tier === "偏高") return "tier-high";
+  if (tier === "昂貴") return "tier-expensive";
+  if (tier === "瘋狂") return "tier-crazy";
+  return "tier-unknown";
+}
+
+function statusLabel(status) {
+  return {
+    ok: "可估",
+    insufficient_history: "歷史不足",
+    no_eps: "缺 EPS",
+    no_price: "缺價格",
+  }[status] || "未知";
+}
+
+function rangeLabel(r) {
+  const lo = r.price_b2;
+  const hi = r.price_b3;
+  if (lo == null || hi == null) return "-";
+  return `${fmt(lo, 0)} - ${fmt(hi, 0)}`;
 }
 
 function barHeight(eps) {
-  const max = Math.max(...(detail.value?.estimates?.recent_quarters || []).map((q) => Math.abs(q.eps)), 1);
+  const vals = detail.value?.estimates?.recent_quarters || [];
+  const max = Math.max(...vals.map((q) => Math.abs(q.eps)), 1);
   return Math.max(4, (Math.abs(eps) / max) * 80);
+}
+
+function detailFromRow(row) {
+  if (!row) return null;
+  return {
+    stock_id: row.stock_id,
+    name: row.name || "",
+    industry: row.industry || "",
+    precise_group: row.precise_group || "",
+    hot_tags: row.hot_tags || [],
+    as_of: row.as_of || "",
+    tiers: tierNames,
+    snapshot: { ...row, current_pe: rowPe(row) },
+    estimates: {
+      forecast_method: row.forecast_method || "",
+      ttm: row.ttm_eps,
+      recent_quarters: [],
+    },
+  };
+}
+
+async function loadValuations(force = false) {
+  listLoading.value = true;
+  error.value = "";
+  const url = "/api/valuation?sort=stock_id&direction=asc&limit=5000";
+  try {
+    if (force) invalidate(url);
+    const payload = await cachedFetch(url, () => fetchJson(url), { force });
+    allItems.value = (payload.items || []).map((x) => ({
+      ...x,
+      hot_tags: Array.isArray(x.hot_tags) ? x.hot_tags : [],
+      current_pe: x.current_pe ?? rowPe(x),
+      tier_rank: x.tier_rank ?? tierRank[x.tier] ?? 99,
+    }));
+  } catch (e) {
+    error.value = e.message || "載入估值列表失敗";
+  } finally {
+    listLoading.value = false;
+  }
 }
 
 async function loadStock() {
@@ -212,56 +415,56 @@ async function loadStock() {
   if (!sid) return;
   loading.value = true;
   error.value = "";
+  const row = allItems.value.find((x) => String(x.stock_id) === sid);
+  if (row) detail.value = detailFromRow(row);
   try {
-    detail.value = await cachedFetch(`/api/valuation/${encodeURIComponent(sid)}`, () =>
+    const payload = await cachedFetch(`/api/valuation/${encodeURIComponent(sid)}`, () =>
       fetchJson(`/api/valuation/${encodeURIComponent(sid)}`)
     );
+    const mergedRow = row || {};
+    detail.value = {
+      ...payload,
+      precise_group: payload.precise_group || mergedRow.precise_group || "",
+      hot_tags: payload.hot_tags?.length ? payload.hot_tags : mergedRow.hot_tags || [],
+      snapshot: {
+        ...(payload.snapshot || {}),
+        current_pe: payload.snapshot?.current_pe ?? rowPe(payload.snapshot || mergedRow),
+      },
+    };
     router.replace({ query: { stock_id: sid } });
   } catch (e) {
-    error.value = e.message || "載入失敗";
+    if (!row) error.value = e.message || "載入估值卡失敗";
   } finally {
     loading.value = false;
   }
 }
 
-async function loadRank() {
-  const q = new URLSearchParams({ sort: "annual_eps_est", limit: "200" });
-  if (activeGrade.value !== "ALL") q.set("grade", activeGrade.value);
-  if (activeGrade.value === "ALL") q.set("min_eps", "10");
-  const url = `/api/valuation?${q}`;
-  rankItems.value = (await cachedFetch(url, () => fetchJson(url))).items || [];
-}
-
-function setGrade(g) {
-  activeGrade.value = g;
-  loadRank();
-}
-
-function selectRow(sid) {
-  searchId.value = sid;
-  loadStock();
+function selectRow(row) {
+  searchId.value = row.stock_id;
+  detail.value = detailFromRow(row);
+  router.replace({ query: { stock_id: row.stock_id } });
+  if (!isStaticApiMode) loadStock();
 }
 
 async function bootstrapFree() {
   bootstrapLoading.value = true;
-  bootstrapStage.value = "啟動中...";
+  bootstrapStage.value = "啟動中";
   bootstrapPct.value = 0;
   message.value = "";
   error.value = "";
   try {
-    const r = await fetch(`/api/data/bootstrap-free`, { method: "POST" });
+    const r = await fetch("/api/data/bootstrap-free", { method: "POST" });
     const data = await r.json();
     if (!r.ok) throw new Error(data?.detail || "初始化失敗");
     const jobId = data.job_id;
-    // 全市場載入約需數分鐘，輪詢最多 30 分鐘
     for (let i = 0; i < 900; i++) {
       await new Promise((res) => setTimeout(res, 2000));
       const st = await fetchJson(`/api/jobs/${jobId}`);
-      bootstrapStage.value = st.message || "執行中...";
+      bootstrapStage.value = st.message || "執行中";
       bootstrapPct.value = st.progress || 0;
       if (st.status === "completed") {
-        message.value = "免費資料初始化完成，估值表已可使用";
-        await loadRank();
+        message.value = "資料補齊完成";
+        await loadValuations(true);
         if (searchId.value) await loadStock();
         break;
       }
@@ -279,17 +482,17 @@ async function rebuildAll() {
   message.value = "";
   error.value = "";
   try {
-    const r = await fetch(`/api/valuation/rebuild?background=true`, { method: "POST" });
+    const r = await fetch("/api/valuation/rebuild?background=true", { method: "POST" });
     const data = await r.json();
     if (!r.ok) throw new Error(data?.detail || "重建失敗");
     const jobId = data.job_id;
-    message.value = `背景重建中（job: ${jobId}）...`;
-    for (let i = 0; i < 120; i++) {
+    message.value = `背景重建中：${jobId}`;
+    for (let i = 0; i < 180; i++) {
       await new Promise((res) => setTimeout(res, 2000));
       const st = await fetchJson(`/api/jobs/${jobId}`);
       if (st.status === "completed") {
         message.value = "估值快照重建完成";
-        await loadRank();
+        await loadValuations(true);
         if (searchId.value) await loadStock();
         break;
       }
@@ -305,36 +508,201 @@ async function rebuildAll() {
 onMounted(async () => {
   const qid = route.query.stock_id;
   if (qid) searchId.value = String(qid);
-  await loadRank();
+  await loadValuations();
   if (searchId.value) await loadStock();
 });
 </script>
 
 <style scoped>
-.search-row, .tabs { display: flex; gap: 0.5rem; flex-wrap: wrap; margin-bottom: 0.75rem; }
-.search-row input { flex: 1; min-width: 140px; }
-button.active { outline: 3px solid var(--accent-weak); border: 1px solid var(--accent); }
-.tier-bar { position: relative; display: grid; grid-template-columns: repeat(6, 1fr); gap: 3px; margin: 1rem 0; min-height: 56px; }
-.tier-seg { padding: 0.5rem 0.25rem; text-align: center; border-radius: 8px; font-size: 0.75rem; color: #fff; }
-.tier-0 { background: #2f9e55; }
-.tier-1 { background: #48b06e; }
-.tier-2 { background: #6cbf8b; }
-.tier-3 { background: #c99a5b; }
-.tier-4 { background: #a45fdd; }
-.tier-5 { background: #e0355a; }
-.tier-seg.active { outline: 2.5px solid var(--text); font-weight: 700; }
-.tier-label { display: block; }
-.tier-price { display: block; font-size: 0.65rem; opacity: 0.9; }
-.price-marker { position: absolute; top: -1.2rem; transform: translateX(-50%); font-size: 0.75rem; color: var(--warn); font-weight: 600; white-space: nowrap; }
-.metrics { display: grid; grid-template-columns: repeat(3, 1fr); gap: 0.75rem; margin: 1rem 0; }
-.metrics div { background: var(--panel); padding: 0.6rem; border-radius: var(--radius-sm); }
-.eps-methods { display: flex; gap: 0.5rem; flex-wrap: wrap; margin-bottom: 1rem; }
+.valuation-page { display: flex; flex-direction: column; gap: 1rem; }
+.valuation-toolbar,
+.detail-panel,
+.valuation-board {
+  background: var(--card);
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  padding: 1rem;
+  box-shadow: var(--shadow);
+}
+.valuation-toolbar {
+  display: flex;
+  justify-content: space-between;
+  align-items: flex-start;
+  gap: 1rem;
+}
+.eyebrow {
+  margin: 0 0 0.2rem;
+  font-size: 0.72rem;
+  font-weight: 700;
+  color: var(--accent);
+  letter-spacing: 0.08em;
+}
+h2 { margin: 0 0 0.25rem; font-size: 1.18rem; }
+.quick-search, .filters, .sort-row, .tag-row { display: flex; gap: 0.5rem; flex-wrap: wrap; }
+.quick-search { justify-content: flex-end; }
+.quick-search input { width: 150px; }
+.valuation-page button { border-radius: 8px; padding: 0.48rem 0.8rem; }
+.valuation-page button.compact { padding: 0.42rem 0.65rem; }
+.status-line { margin: 0; }
+.progress-outer { height: 8px; background: var(--panel-2); border-radius: 4px; overflow: hidden; }
+.progress-inner { height: 100%; background: var(--positive); transition: width 0.5s; }
+
+.market-strip {
+  display: grid;
+  grid-template-columns: repeat(6, minmax(0, 1fr));
+  gap: 0.65rem;
+}
+.market-strip div,
+.metrics-grid div,
+.quote-box {
+  background: var(--card);
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  padding: 0.75rem;
+}
+.market-strip span,
+.metrics-grid span,
+.quote-box span {
+  display: block;
+  color: var(--muted);
+  font-size: 0.78rem;
+}
+.market-strip strong,
+.metrics-grid strong,
+.quote-box strong {
+  display: block;
+  margin-top: 0.2rem;
+  font-size: 1.2rem;
+}
+
+.detail-head {
+  display: flex;
+  justify-content: space-between;
+  gap: 1rem;
+  align-items: flex-start;
+}
+.group-chip,
+.topic-chip,
+.tier-pill,
+.status-pill,
+.mini-tags em {
+  display: inline-flex;
+  align-items: center;
+  border-radius: 6px;
+  font-style: normal;
+  white-space: nowrap;
+}
+.group-chip { padding: 0.18rem 0.48rem; background: var(--accent-weak); color: var(--accent); font-weight: 700; }
+.topic-chip { padding: 0.18rem 0.46rem; background: var(--panel); color: var(--text-2); }
+.quote-box { min-width: 130px; text-align: right; }
+.quote-box em { display: block; margin-top: 0.1rem; font-style: normal; font-weight: 700; }
+.tier-bar {
+  position: relative;
+  display: grid;
+  grid-template-columns: repeat(6, 1fr);
+  gap: 3px;
+  margin: 1.5rem 0 1rem;
+  min-height: 58px;
+}
+.tier-seg {
+  padding: 0.55rem 0.25rem;
+  text-align: center;
+  border-radius: 6px;
+  font-size: 0.75rem;
+  color: #fff;
+}
+.tier-0 { background: #1f8a4c; }
+.tier-1 { background: #55a95e; }
+.tier-2 { background: #798b3d; }
+.tier-3 { background: #b7791f; }
+.tier-4 { background: #b4535a; }
+.tier-5 { background: #8f3a78; }
+.tier-seg.active { outline: 2px solid var(--text); font-weight: 800; }
+.tier-label, .tier-price { display: block; }
+.tier-price { font-size: 0.66rem; opacity: 0.92; }
+.price-marker {
+  position: absolute;
+  top: -1.25rem;
+  transform: translateX(-50%);
+  color: var(--warn);
+  font-size: 0.76rem;
+  font-weight: 700;
+  white-space: nowrap;
+}
+.metrics-grid {
+  display: grid;
+  grid-template-columns: repeat(6, minmax(0, 1fr));
+  gap: 0.65rem;
+}
+.eps-chart { margin-top: 1rem; }
+.eps-chart h3 { margin: 0 0 0.5rem; font-size: 0.95rem; }
 .bars { display: flex; align-items: flex-end; gap: 0.5rem; height: 100px; }
-.bar { width: 28px; background: var(--accent); border-radius: 6px 6px 0 0; }
+.bar { width: 26px; background: var(--accent); border-radius: 5px 5px 0 0; }
 .bar-wrap { display: flex; flex-direction: column; align-items: center; }
 .bar-label { font-size: 0.65rem; color: var(--muted); }
+
+.board-head {
+  display: flex;
+  justify-content: space-between;
+  gap: 1rem;
+  align-items: flex-start;
+  margin-bottom: 0.75rem;
+}
+.filters { justify-content: flex-end; }
+.filters input { width: min(330px, 100%); }
+.sort-row {
+  align-items: center;
+  margin-bottom: 0.65rem;
+}
+.sort-row label { color: var(--muted); display: inline-flex; align-items: center; gap: 0.35rem; }
+.tier-filter {
+  background: var(--panel);
+  color: var(--text);
+  border: 1px solid var(--border);
+}
+.tier-filter.active { outline: 2px solid var(--accent); }
+.table-wrap { overflow-x: auto; border: 1px solid var(--border); border-radius: 8px; }
+.table-wrap table { min-width: 1050px; }
+th { cursor: pointer; user-select: none; }
+tbody tr { cursor: pointer; }
+.stock-id { font-weight: 800; color: var(--text); }
+.stock-cell strong { display: block; }
+.stock-cell span { display: block; color: var(--muted); font-size: 0.78rem; margin-top: 0.12rem; }
+.mini-tags { display: flex; gap: 0.25rem; flex-wrap: wrap; margin-top: 0.28rem; }
+.mini-tags em { padding: 0.08rem 0.32rem; background: var(--panel); color: var(--text-2); font-size: 0.68rem; }
+.tier-pill, .status-pill { padding: 0.16rem 0.45rem; font-weight: 700; font-size: 0.78rem; }
+.tier-special { color: #0b6e3b; background: rgba(31, 138, 76, 0.12); }
+.tier-cheap { color: #2f7d32; background: rgba(85, 169, 94, 0.14); }
+.tier-fair { color: #6f7729; background: rgba(121, 139, 61, 0.16); }
+.tier-high { color: #9a5d00; background: rgba(183, 121, 31, 0.14); }
+.tier-expensive { color: #a13d44; background: rgba(180, 83, 90, 0.14); }
+.tier-crazy { color: #7a2f68; background: rgba(143, 58, 120, 0.14); }
+.tier-unknown { color: var(--muted); background: var(--panel); }
+.status-ok { color: var(--positive); background: var(--positive-weak); }
+.status-insufficient_history { color: var(--warn); background: var(--warn-weak); }
+.status-no_eps, .status-no_price, .status-unknown { color: var(--muted); background: var(--panel); }
 button.linkish { background: transparent; color: var(--accent); padding: 0; }
-tr { cursor: pointer; }
-.progress-outer { height: 8px; background: var(--panel-2); border-radius: 4px; overflow: hidden; margin-top: 0.5rem; }
-.progress-inner { height: 100%; background: var(--positive); transition: width 0.5s; }
+.empty { padding: 1rem; margin: 0; }
+
+@media (max-width: 1080px) {
+  .valuation-toolbar,
+  .board-head,
+  .detail-head { flex-direction: column; }
+  .quick-search,
+  .filters { justify-content: flex-start; }
+  .market-strip,
+  .metrics-grid { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+  .quote-box { text-align: left; }
+}
+
+@media (max-width: 640px) {
+  .market-strip,
+  .metrics-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .tier-bar { grid-template-columns: repeat(3, 1fr); min-height: 112px; margin-top: 1rem; }
+  .price-marker { display: none; }
+  .quick-search input,
+  .filters input,
+  .filters select,
+  .sort-row select { width: 100%; }
+}
 </style>

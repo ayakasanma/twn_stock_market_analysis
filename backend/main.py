@@ -597,13 +597,17 @@ def api_valuation_rebuild(
             from backend.database import SessionLocal
             session = SessionLocal()
             try:
-                return rebuild_valuation_snapshot(session, as_of=as_of)
+                pe = build_monthly_pe(session, years=5)
+                snapshot = rebuild_valuation_snapshot(session, as_of=as_of)
+                return {"monthly_pe": pe, "valuation": snapshot}
             finally:
                 session.close()
 
         run_in_background(job_id, _work)
         return {"job_id": job_id, "status": "pending"}
-    return rebuild_valuation_snapshot(db, as_of=as_of)
+    pe = build_monthly_pe(db, years=5)
+    snapshot = rebuild_valuation_snapshot(db, as_of=as_of)
+    return {"monthly_pe": pe, "valuation": snapshot}
 
 
 @app.get("/api/valuation")
@@ -611,9 +615,13 @@ def api_valuation_list(
     tier: str | None = Query(None),
     min_eps: float | None = Query(None),
     grade: str | None = Query(None),
+    status: str | None = Query(None),
+    q: str | None = Query(None),
     stock_ids: str | None = Query(None),
     sort: str = Query("annual_eps_est"),
-    limit: int = Query(200, ge=1, le=500),
+    direction: str = Query("desc"),
+    limit: int = Query(200, ge=1, le=5000),
+    offset: int = Query(0, ge=0),
     db: Session = Depends(get_db),
 ):
     items = list_valuations(
@@ -621,9 +629,13 @@ def api_valuation_list(
         tier=tier,
         min_eps=min_eps,
         grade=grade,
+        status=status,
+        q=q,
         stock_ids=stock_ids,
         sort=sort,
+        direction=direction,
         limit=limit,
+        offset=offset,
     )
     return {"count": len(items), "items": items}
 

@@ -36,6 +36,15 @@ _GROUP_KEYWORDS: list[tuple[str, str]] = [
 ]
 
 _TAG_KEYWORDS: list[tuple[str, str]] = [
+    ("HBM", "HBM"),
+    ("CoWoS", "CoWoS"),
+    ("CPO", "CPO"),
+    ("矽光", "矽光子"),
+    ("光通訊", "光通訊"),
+    ("800G", "800G光通訊"),
+    ("矽電容", "矽電容"),
+    ("SiCap", "矽電容"),
+    ("先進封裝", "先進封裝"),
     ("DDR4", "DDR4"),
     ("DDR5", "DDR5"),
     ("DRAM", "DRAM"),
@@ -52,6 +61,14 @@ _TAG_KEYWORDS: list[tuple[str, str]] = [
     ("ABF", "ABF載板"),
     ("網通", "網通設備"),
 ]
+
+_HOT_TOPIC_OVERRIDES: dict[str, dict[str, Any]] = {
+    # 愛普*：記憶體設計之外，市場也常用矽電容/先進封裝周邊題材觀察。
+    "6531": {
+        "precise_group": "記憶體-IC設計",
+        "theme_tags": ["記憶體設計", "矽電容", "AI/HPC記憶體"],
+    },
+}
 
 _COARSE_INDUSTRY_SET = {
     "電子工業",
@@ -100,6 +117,10 @@ def _keyword_tags_from_text(text: str) -> list[str]:
 
 
 def infer_precise_group(stock_id: str, industry: str, stock_name: str = "") -> str:
+    override = _HOT_TOPIC_OVERRIDES.get(str(stock_id), {})
+    override_group = str(override.get("precise_group") or "").strip()
+    if override_group:
+        return override_group
     m = load_theme_map().get(str(stock_id), {})
     g = str(m.get("precise_group") or "").strip()
     if g:
@@ -144,6 +165,11 @@ def compose_hot_tags(
     tech_breakout_ok: bool = False,
 ) -> list[str]:
     tags: list[str] = []
+    override = _HOT_TOPIC_OVERRIDES.get(str(stock_id), {})
+    for t in (override.get("theme_tags") or []):
+        s = str(t).strip()
+        if s and s not in tags:
+            tags.append(s)
     m = load_theme_map().get(str(stock_id), {})
     for t in (m.get("theme_tags") or []):
         s = str(t).strip()
@@ -624,16 +650,35 @@ def secondary_refine_theme_cache(db: Session) -> dict[str, Any]:
         ext_group = ext_map.get(sid_s, "").strip()
         if new_group.endswith("-其他") and ext_group and ext_group not in _COARSE_EXT_GROUP_SET:
             new_group = ext_group
-        if new_group != cur_group:
+        override_group = str(_HOT_TOPIC_OVERRIDES.get(sid_s, {}).get("precise_group") or "").strip()
+        if override_group:
+            new_group = override_group
+        recomputed_tags = compose_hot_tags(
+            stock_id=sid_s,
+            stock_name=nm,
+            industry=ind,
+            precise_group=new_group,
+        )
+        merged_tags: list[str] = []
+        for tag in [*tags, *recomputed_tags]:
+            s = str(tag or "").strip()
+            if s and s not in merged_tags:
+                merged_tags.append(s)
+        if new_group != cur_group or merged_tags != tags:
             db.execute(
                 text(
                     """
                     UPDATE stock_theme_cache
-                    SET precise_group=:g, updated_at=:ts
+                    SET precise_group=:g, hot_tags=:tags, updated_at=:ts
                     WHERE stock_id=:sid
                     """
                 ),
-                {"g": new_group, "ts": now, "sid": sid_s},
+                {
+                    "g": new_group,
+                    "tags": json.dumps(merged_tags[:8], ensure_ascii=False),
+                    "ts": now,
+                    "sid": sid_s,
+                },
             )
             changed += 1
             cur_group = new_group

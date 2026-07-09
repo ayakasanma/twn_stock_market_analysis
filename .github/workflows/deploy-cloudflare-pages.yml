@@ -25,14 +25,14 @@ concurrency:
 jobs:
   deploy:
     runs-on: ubuntu-latest
-    timeout-minutes: 60
+    timeout-minutes: 120
     env:
       DATABASE_URL: sqlite:///./chip_strategy.db
       SCHEDULER_ENABLED: "false"
       AUTO_BOOTSTRAP_ETF_ON_START: "false"
       DATA_REFRESH_BOOTSTRAP_LIMIT: "0"
-      DATA_REFRESH_BOOTSTRAP_BARS: "240"
-      DATA_REFRESH_MAX_WORKERS: "3"
+      DATA_REFRESH_BOOTSTRAP_BARS: "1280"
+      DATA_REFRESH_MAX_WORKERS: "4"
       DATA_REFRESH_MAINFORCE_LIMIT: "60"
       PYTHONUNBUFFERED: "1"
     steps:
