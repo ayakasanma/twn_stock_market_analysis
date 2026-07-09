@@ -1,6 +1,7 @@
 # backend/services/public_data_loader.py
 from __future__ import annotations
 
+import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import date, timedelta
 from io import StringIO
@@ -134,12 +135,20 @@ def _parse_tpex_roc_date(raw: str) -> date | None:
 
 
 def _fetch_tpex_daily_ohlcv_range(start: date, end: date) -> list[dict]:
-    rows = requests.get(
-        "https://www.tpex.org.tw/openapi/v1/tpex_mainboard_daily_close_quotes",
-        headers=_UA,
-        timeout=30,
-        verify=False,
-    ).json()
+    rows = []
+    for attempt in range(3):
+        try:
+            rows = requests.get(
+                "https://www.tpex.org.tw/openapi/v1/tpex_mainboard_daily_close_quotes",
+                headers=_UA,
+                timeout=45,
+                verify=False,
+            ).json()
+            break
+        except Exception:
+            if attempt == 2:
+                return []
+            time.sleep(1.5 * (attempt + 1))
     parsed: list[tuple[date, dict]] = []
     for r in rows:
         d = _parse_tpex_roc_date(str(r.get("Date", "")))
@@ -1018,4 +1027,3 @@ def select_active_stock_ids(db: Session, min_volume: int = 2000, limit: int = 50
         {"d": last_d, "v": min_volume, "n": limit},
     ).fetchall()
     return [str(r[0]) for r in rows]
-
