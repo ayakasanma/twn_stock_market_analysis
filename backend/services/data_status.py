@@ -103,6 +103,8 @@ def database_status(db: Session) -> dict[str, Any]:
     custodian = _coverage_counts(db, "custodian_shareholders", "stock_id", "date")
     mainforce = _coverage_counts(db, "daily_chip", "stock_id", "date")
     etf_holdings = _coverage_counts(db, "etf_holdings", "stock_id", "date")
+    convertible_bonds = _coverage_counts(db, "convertible_bond_snapshot", "stock_id", "date")
+    stock_futures = _coverage_counts(db, "stock_futures_snapshot", "stock_id", "date")
     etf_basic = _table_summary(db, "etf_basic")
 
     kline_ready_240 = int(
@@ -183,6 +185,8 @@ def database_status(db: Session) -> dict[str, Any]:
             "snapshot_days": etf_snapshot_days,
             "can_compare": etf_snapshot_days >= 2,
         },
+        {"key": "convertible_bonds", "label": "可轉債", "group": "derivatives", **convertible_bonds},
+        {"key": "stock_futures", "label": "股票期貨", "group": "derivatives", **stock_futures},
         {"key": "valuation_snapshot", "label": "估值快照", "group": "analysis", **_table_summary(db, "valuation_snapshot")},
         {"key": "screen_result_cache", "label": "篩選快取", "group": "analysis", **_table_summary(db, "screen_result_cache")},
     ]
@@ -214,6 +218,8 @@ def database_status(db: Session) -> dict[str, Any]:
                 "snapshot_days": etf_snapshot_days,
                 "can_compare": etf_snapshot_days >= 2,
             },
+            "convertible_bonds": convertible_bonds,
+            "stock_futures": stock_futures,
         },
         "categories": categories,
     }

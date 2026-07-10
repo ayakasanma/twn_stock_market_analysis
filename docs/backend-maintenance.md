@@ -40,7 +40,7 @@
 4. 用 `build_monthly_pe(years=5)` 重建月均 PE。
 5. 用 `rebuild_valuation_snapshot()` 重建估值帶。
 
-`estimate_eps()` 不是直接把 TTM 當作唯一預估值。它保留 TTM，並在有足夠佐證時加入：已公告年度累計年化、最新月營收 YoY、最新單季 QoQ/YoY，以及精細族群是否為景氣循環類。每檔快照會保存：
+`estimate_eps()` 不是直接把 TTM 當作唯一預估值。它保留 TTM，並在有足夠佐證時加入：已公告年度累計年化、最新月營收 YoY、最新單季 QoQ/YoY，以及精細族群是否為景氣循環類。API 會同時回傳模型基準、TTM、公告季年化、營收動能與景氣上緣情境；每個情境都有自己的未來四季虛線指引與重算後價格邊界。每檔快照會保存：
 
 - `forecast_eps`：估值帶使用的基準前瞻 EPS。
 - `forecast_low_eps` / `forecast_high_eps`：保守與上緣情境，不應當作已實現盈餘。
@@ -56,7 +56,18 @@
 /api/valuation/detail-index?quarters=8
 ```
 
-前端在靜態模式用這兩包 JSON 做搜尋、估值帶排序、本益比排序、標籤篩選與每檔近季 EPS 圖。正式匯出會刻意包含全市場逐檔 K 線、籌碼與 ETF 個股反查，讓估值表、ETF 頁、自選股都可以點入任一股票的 K 線。這約為每檔 6 個 JSON，在目前全市場規模下低於 Cloudflare Pages Free 20,000 static assets 限制；調整匯出時務必保留此檔案預算。
+前端在靜態模式用這兩包 JSON 做搜尋、估值帶排序、本益比排序與標籤篩選；打開個股時改讀 `/api/stocks/{stock_id}/analysis`，一次取得完整估值、籌碼、集保、型態、分點與衍生商品。正式匯出會刻意包含全市場逐檔 K 線、籌碼與 ETF 個股反查，讓估值表、ETF 頁、自選股都可以點入任一股票的 K 線。這約為每檔 7 個 JSON，在目前全市場規模下低於 Cloudflare Pages Free 20,000 static assets 限制；調整匯出時務必保留此檔案預算。
+
+## 集保與衍生商品
+
+`load_custodian_tdcc()` 每次同步 TDCC 官方最新完整週快照。`refresh_custodian_data()` 另外每天挑選最多 240 檔「尚不足兩期」且成交量較高的股票，用個股歷史查詢回補最近兩週；因此新資料庫會漸進取得可比較的集保戶數，不會把單一期快照誤算為 0%。
+
+`backend/services/derivatives_loader.py` 每日同步兩個官方公開來源：
+
+- TPEx `bond_ISSBD5_data`：掛牌轉（交）換債發行、未償餘額、發行轉換價與到期日。
+- TAIFEX `SSFLists` + `DailyMarketReportFut`：股票期貨標的對照、近月結算價、成交量、未平倉與期現價差。
+
+可轉債頁面顯示的是「發行轉換價」，不是即時修正轉換價或可轉債市價；沒有可靠官方欄位時不可推算轉換溢價。股票期貨價差以同日現貨收盤與一般盤結算價計算。
 
 ## 主題標籤
 

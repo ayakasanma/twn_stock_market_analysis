@@ -46,6 +46,7 @@ from backend.services.screening_engine import (
 )
 from backend.services.stock_theme import get_stock_theme, list_stock_themes
 from backend.services.entry_signal import build_entry_signals
+from backend.services.stock_analysis import stock_analysis_payload
 from backend.services.sql_compat import FOUR_DIGIT_STOCK_SQL
 from backend.services.valuation_engine import list_valuations, valuation_detail_index
 from backend.services.watchlist_store import list_watchlist
@@ -465,6 +466,20 @@ def export_static_api(out_dir: Path, refresh_mode: str, skip_refresh: bool) -> d
                     lambda sid=sid, last_daily_date=last_daily_date: chip_strength_series(db, sid, datetime.fromisoformat(last_daily_date).date(), days=20),
                     fallback={"stock_id": sid, "as_of": last_daily_date, "items": []},
                 )
+            exporter.safe(
+                f"/api/stocks/{sid}/analysis",
+                lambda sid=sid: stock_analysis_payload(db, sid),
+                fallback={
+                    "stock_id": sid,
+                    "name": get_stock_name(db, sid),
+                    "valuation": {},
+                    "chip": {},
+                    "chip_series": {"items": []},
+                    "patterns": {"patterns": []},
+                    "key_branches": {"branches": []},
+                    "derivatives": {"convertible_bonds": [], "stock_futures": []},
+                },
+            )
             exported_stocks += 1
 
         exporter.finish(
@@ -476,7 +491,7 @@ def export_static_api(out_dir: Path, refresh_mode: str, skip_refresh: bool) -> d
                 "refresh_mode": refresh_mode,
                 "refresh_result": refresh_result,
                 "exported_stock_count": exported_stocks,
-                "static_chart_files_per_stock": 6,
+                "static_chart_files_per_stock": 7,
             }
         )
         return {"out_dir": str(out_dir), "urls": len(exporter.urls), "stocks": exported_stocks, "as_of": str(as_of)}

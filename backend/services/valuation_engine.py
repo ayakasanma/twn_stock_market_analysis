@@ -86,6 +86,40 @@ def _tier_from_price(price: float, bounds: list[float]) -> str:
     return TIERS[5]
 
 
+def _next_quarters(recent: list[dict[str, Any]], annual_eps: float | None) -> list[dict[str, Any]]:
+    """Split an annual estimate into four explicit future-quarter guide bars."""
+    if annual_eps is None or annual_eps <= 0 or not recent:
+        return []
+    last = recent[-1]
+    year = int(last.get("year") or date.today().year)
+    quarter = int(last.get("quarter") or 4)
+    values = [max(0.0, float(x.get("eps") or 0.0)) for x in recent[-4:]]
+    total = sum(values)
+    if total > 0:
+        seasonal = [v / total for v in values]
+        weights = [(w + 0.25) / 2.0 for w in seasonal]
+        scale = sum(weights) or 1.0
+        weights = [w / scale for w in weights]
+    else:
+        weights = [0.25] * 4
+    out: list[dict[str, Any]] = []
+    for idx in range(4):
+        quarter += 1
+        if quarter > 4:
+            year += 1
+            quarter = 1
+        out.append(
+            {
+                "year": year,
+                "quarter": quarter,
+                "label": f"{year}Q{quarter}E",
+                "eps": round(float(annual_eps) * weights[idx], 2),
+                "estimated": True,
+            }
+        )
+    return out
+
+
 def _pe_percentile(current_pe: float, pe_series: list[float]) -> float | None:
     if not pe_series or current_pe <= 0:
         return None
@@ -403,6 +437,28 @@ def estimate_eps(db: Session, stock_id: str, as_of: date | None = None) -> dict[
                 }
             )
 
+    scenario_defs = [
+        ("base", "模型基準", forecast_eps, forecast_method, forecast_confidence),
+        ("ttm", "近四季 TTM", ttm, "ttm", "reported"),
+        ("reported", "公告季年化", ytd_annualized, "ytd_annualized", "reported"),
+        ("revenue", "營收動能", revenue_adjusted, "revenue_adjusted", "low_medium"),
+        ("high", "景氣上緣", forecast_high_eps, "cycle_high", forecast_confidence),
+    ]
+    forecast_scenarios = []
+    for scenario_id, label, eps_value, method, confidence in scenario_defs:
+        if eps_value is None or float(eps_value) <= 0:
+            continue
+        forecast_scenarios.append(
+            {
+                "id": scenario_id,
+                "label": label,
+                "eps": round(float(eps_value), 4),
+                "method": method,
+                "confidence": confidence,
+                "future_quarters": _next_quarters(recent_eps, float(eps_value)),
+            }
+        )
+
     return {
         "stock_id": stock_id,
         "as_of": str(as_of),
@@ -424,6 +480,8 @@ def estimate_eps(db: Session, stock_id: str, as_of: date | None = None) -> dict[
         "forecast_confidence": forecast_confidence,
         "forecast_signal_count": signal_count,
         "forecast_method": forecast_method,
+        "forecast_scenarios": forecast_scenarios,
+        "future_quarters": _next_quarters(recent_eps, forecast_eps),
         "recent_quarters": recent_eps,
     }
 
@@ -637,6 +695,23 @@ def get_valuation(db: Session, stock_id: str, as_of: date | None = None) -> dict
             snap["current_pe"] = None
         snap["tier_rank"] = TIER_RANK.get(str(snap.get("tier") or ""), None)
 
+    pe_quantiles = [snap.get(f"pe_q{i}") for i in range(1, 6)]
+    scenario_valuations = []
+    close = snap.get("current_close")
+    for scenario in est.get("forecast_scenarios") or []:
+        eps_value = scenario.get("eps")
+        if not eps_value or any(q is None for q in pe_quantiles):
+            continue
+        scenario_bounds = [round(float(q) * float(eps_value), 2) for q in pe_quantiles]
+        scenario_valuations.append(
+            {
+                **scenario,
+                "price_bounds": scenario_bounds,
+                "tier": _tier_from_price(float(close), scenario_bounds) if close is not None else "未知",
+                "current_pe": float(close) / float(eps_value) if close is not None else None,
+            }
+        )
+
     theme_row = db.execute(
         text(
             """
@@ -682,6 +757,8 @@ def get_valuation(db: Session, stock_id: str, as_of: date | None = None) -> dict
             "b4": snap.get("price_b4"),
             "b5": snap.get("price_b5"),
         },
+        "pe_quantiles": pe_quantiles,
+        "scenario_valuations": scenario_valuations,
     }
 
 

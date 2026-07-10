@@ -98,6 +98,7 @@ from backend.services.valuation_engine import (
     valuation_detail_index,
 )
 from backend.services.entry_signal import build_entry_signals
+from backend.services.stock_analysis import stock_analysis_payload
 from backend.services.screen_cache import cached_screen, invalidate_as_of
 from backend.services.etf_holdings_loader import (
     load_etf_list,
@@ -1597,6 +1598,12 @@ def api_stock_kline(
 def api_patterns_catalog():
     """回傳全部型態目錄：可供前端 UI 建立型態說明書。"""
     return {"items": pattern_catalog_all()}
+
+
+@app.get("/api/stocks/{stock_id}/analysis")
+def api_stock_analysis(stock_id: str, db: Session = Depends(get_db)):
+    """個股完整分析：估值、籌碼、集保、型態、分點與衍生商品。"""
+    return stock_analysis_payload(db, stock_id)
 
 
 @app.post("/api/stocks/{stock_id}/patterns")

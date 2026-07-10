@@ -1,26 +1,25 @@
 <template>
   <div class="chart-page">
-    <div class="card controls">
+    <div class="card controls analysis-header">
       <div class="title-row">
-        <h2>K 線與 AI 技術判讀</h2>
+        <div>
+          <p class="eyebrow">STOCK WORKBENCH</p>
+          <h2>{{ name || "個股完整分析" }}<span v-if="stockId">（{{ stockId }}）</span></h2>
+        </div>
         <span class="ai-lamp" :class="aiLampClass">
           <i class="dot"></i>{{ aiLampText }}
         </span>
       </div>
-      <p class="muted">
-        資料來自本機資料庫。可選設定環境變數
-        <code>OPENAI_API_KEY</code> 啟用 OpenAI 分析；未設定時使用內建規則引擎。
-      </p>
       <div class="row">
-        <label>股票代號</label>
-        <input v-model.trim="stockId" maxlength="10" placeholder="例如 2330" @keyup.enter="loadKline(false)" />
+        <label class="sr-only" for="chart-stock-id">股票代號</label>
+        <input id="chart-stock-id" v-model.trim="stockId" maxlength="10" placeholder="輸入股票代號，例如 2330" @keyup.enter="loadKline(false)" />
         <div class="tf-group" role="group" aria-label="timeframe">
           <button type="button" v-for="t in ['D','W','M']" :key="t" :class="['tf', tf===t && 'active']" @click="switchTf(t)">{{ tfLabel(t) }}</button>
         </div>
-        <button type="button" :disabled="loading" @click="loadKline(false)">載入 K 線</button>
-        <button type="button" class="secondary" :disabled="loading" @click="loadKline(true)">強制重抓</button>
+        <button type="button" :disabled="loading" @click="loadKline(false)">載入分析</button>
+        <button v-if="!isStaticApiMode" type="button" class="secondary" :disabled="loading" @click="loadKline(true)">強制重抓</button>
         <button v-if="!isStaticApiMode" type="button" class="secondary" :disabled="loading || !bars.length" @click="runAi(false)">AI / 規則分析</button>
-        <button v-if="!isStaticApiMode" type="button" class="secondary" :disabled="loading || !bars.length" @click="detectPatterns(true)">偵測型態</button>
+        <button type="button" class="secondary" :disabled="loading || !bars.length" @click="detectPatterns(true)">{{ isStaticApiMode ? "重新載入型態" : "重新偵測型態" }}</button>
       </div>
       <div class="row overlays">
         <span class="muted small">疊加型態線：</span>
@@ -28,6 +27,7 @@
         <label class="chk"><input type="checkbox" v-model="showBoll" @change="redrawOverlays" />布林上/下軌</label>
         <label class="chk"><input type="checkbox" v-model="showSR" @change="redrawOverlays" />量價壓力/支撐</label>
         <label class="chk"><input type="checkbox" v-model="showTrend" @change="redrawOverlays" />趨勢線</label>
+        <label class="chk"><input type="checkbox" v-model="showValuation" @change="redrawOverlays" />平均估值線</label>
         <span class="muted small" style="margin-left:auto">SR 區間 <input v-model.number="srLookback" type="number" min="10" max="120" class="numin" @change="redrawOverlays" /> 日</span>
       </div>
       <p v-if="error" class="error">{{ error }}</p>
@@ -44,12 +44,50 @@
       </div>
     </div>
 
-    <div class="card chart-wrap">
+    <section v-if="bars.length" class="analysis-strip">
+      <div>
+        <span>最新股價</span>
+        <strong>{{ fmtNumber(latestBar?.close, 2) }}</strong>
+        <em :class="metricTone(priceChangePct, true)">{{ fmtPct(priceChangePct) }}</em>
+      </div>
+      <div>
+        <span>技術結構</span>
+        <strong>{{ technicalSummary.label }}</strong>
+        <em>{{ technicalSummary.reason }}</em>
+      </div>
+      <div>
+        <span>籌碼判定</span>
+        <strong :class="'tone-' + chipSummary.level">{{ chipSummary.label }}</strong>
+        <em>{{ chipSummary.reason }}</em>
+      </div>
+      <div>
+        <span>目前估值</span>
+        <strong :class="valuationTierClass">{{ valuationSnapshot?.tier || "資料不足" }}</strong>
+        <em v-if="valuationSnapshot?.current_pe">PE {{ fmtNumber(valuationSnapshot.current_pe, 1) }}x</em>
+      </div>
+      <div>
+        <span>近期型態</span>
+        <strong>{{ bestPattern?.name_zh || "無明確型態" }}</strong>
+        <em v-if="bestPattern">信心 {{ Math.round((bestPattern.confidence || 0) * 100) }}%</em>
+      </div>
+    </section>
+
+    <div class="card chart-wrap analysis-chart-card">
+      <div class="chart-card-head">
+        <div>
+          <h3>價格、成交量與估值帶</h3>
+          <p class="muted small">紅漲綠跌；估值線依目前選用的前瞻 EPS 與近五年 PE 分位數計算。</p>
+        </div>
+        <div v-if="valuationBounds.length" class="valuation-legend">
+          <span v-for="(value, i) in valuationBounds" :key="i"><i :class="'vline-' + i"></i>{{ tierBoundaryNames[i] }} {{ fmtNumber(value, 0) }}</span>
+        </div>
+      </div>
       <div ref="chartEl" class="chart-el"></div>
     </div>
 
+    <div class="analysis-grid">
     <div v-if="chip || chipLoading || chipError" class="card chip-block">
-      <h3>籌碼強弱（輔助判讀）</h3>
+      <div class="section-head"><div><p class="eyebrow">CHIP</p><h3>籌碼與集保</h3></div><router-link :to="`/key-branch?stock_id=${stockId}`">查看分點角力</router-link></div>
       <p v-if="chipLoading" class="muted">籌碼資料讀取中…</p>
       <p v-else-if="chipError" class="error">{{ chipError }}</p>
       <template v-else-if="chip">
@@ -71,7 +109,11 @@
             <p class="v" :class="metricTone(chip.custodian_change_rate_pct, false)">
               {{ fmtPct(chip.custodian_change_rate_pct) }}
             </p>
-            <p class="d">戶數下降常見於籌碼集中；上升偏向分散。</p>
+            <p v-if="chip.custodian?.current_people != null" class="chip-sub">
+              {{ formatInteger(chip.custodian.current_people) }} 戶（{{ chip.custodian.current_date }}）
+              <template v-if="chip.custodian.previous_people != null">／前期 {{ formatInteger(chip.custodian.previous_people) }} 戶</template>
+            </p>
+            <p class="d">戶數下降常見於籌碼集中；若只有一期快照，會標示等待下週資料。</p>
           </div>
           <div class="chip-item">
             <p class="k">主力成本獲利比</p>
@@ -81,6 +123,7 @@
             <p class="d">股價相對近 20 日量加權成本。過高要留意獲利了結。</p>
           </div>
         </div>
+        <p v-if="chip.custodian?.snapshot_count < 2" class="data-note">TDCC 目前只有 {{ chip.custodian?.snapshot_count || 0 }} 期資料，累積第二期後才計算週變化。</p>
         <div class="chip-conclusion">
           <span class="tag-chip" :class="chipSummary.level">{{ chipSummary.label }}</span>
           <span class="chip-reason">{{ chipSummary.reason }}</span>
@@ -106,12 +149,49 @@
       </template>
     </div>
 
-    <div v-if="bars.length && !isStaticApiMode" class="card kb-block">
+    <div v-if="valuation" class="card fundamental-block">
+      <div class="section-head"><div><p class="eyebrow">FUNDAMENTAL</p><h3>基本面與估值</h3></div><router-link :to="`/valuation?stock_id=${stockId}`">完整估值卡</router-link></div>
+      <div class="fundamental-metrics">
+        <div><span>估值水位</span><strong :class="valuationTierClass">{{ valuationSnapshot?.tier || "-" }}</strong></div>
+        <div><span>前瞻 EPS</span><strong>{{ fmtNumber(valuationSnapshot?.forecast_eps, 2) }}</strong></div>
+        <div><span>TTM EPS</span><strong>{{ fmtNumber(valuation?.estimates?.ttm, 2) }}</strong></div>
+        <div><span>月營收 YoY</span><strong :class="metricTone(valuation?.estimates?.revenue_avg_yoy, true)">{{ fmtPct(valuation?.estimates?.revenue_avg_yoy) }}</strong></div>
+      </div>
+      <div class="valuation-mini-band" v-if="valuationBounds.length === 5">
+        <span v-for="(tier, i) in tierNames" :key="tier" :class="['mini-tier-' + i, { active: valuationSnapshot?.tier === tier }]">{{ tier }}</span>
+      </div>
+      <p class="data-note">{{ forecastMethodText }}；切換「平均估值線」可把五個估值邊界疊到 K 線。</p>
+    </div>
+
+    <div class="card derivatives-block">
+      <div class="section-head"><div><p class="eyebrow">DERIVATIVES</p><h3>可轉債與股票期貨</h3></div><span class="source-badge">官方日資料</span></div>
+      <template v-if="derivatives?.convertible_bonds?.length">
+        <div v-for="cb in derivatives.convertible_bonds" :key="cb.bond_code" class="derivative-row">
+          <div><strong>{{ cb.short_name || cb.bond_code }}</strong><span>{{ cb.bond_code }} · 到期 {{ cb.maturity_date }}</span></div>
+          <div><span>發行轉換價</span><strong>{{ fmtNumber(cb.conversion_price, 2) }}</strong></div>
+          <div><span>未償比例</span><strong>{{ fmtNumber(cb.outstanding_pct, 1) }}%</strong></div>
+          <em :class="'derivative-signal ' + cb.signal">{{ cbSignalLabel(cb.signal) }}</em>
+        </div>
+      </template>
+      <p v-else class="muted empty-state">目前查無掛牌可轉債。</p>
+      <template v-if="derivatives?.stock_futures?.length">
+        <div v-for="future in derivatives.stock_futures.slice(0, 2)" :key="future.contract + future.contract_month" class="derivative-row future-row">
+          <div><strong>{{ future.contract }} {{ future.contract_month }}</strong><span>股票期貨</span></div>
+          <div><span>結算價</span><strong>{{ fmtNumber(future.settlement_price, 2) }}</strong></div>
+          <div><span>期現價差</span><strong :class="metricTone(future.basis_pct, true)">{{ fmtPct(future.basis_pct) }}</strong></div>
+          <div><span>未平倉</span><strong>{{ formatInteger(future.open_interest) }}</strong></div>
+        </div>
+      </template>
+      <p v-else class="muted empty-state">此股票目前沒有股票期貨契約。</p>
+    </div>
+    </div>
+
+    <div v-if="bars.length" class="card kb-block">
       <div class="kb-head">
         <h3>關鍵分點（回測驗證）</h3>
         <div class="kb-actions">
-          <button v-if="!kbResult && !kbLoading" class="secondary" @click="loadKeyBranches(false)">分析分點</button>
-          <button v-if="kbResult && !kbLoading" class="secondary" @click="loadKeyBranches(true)">重新分析</button>
+          <button v-if="!isStaticApiMode && !kbResult && !kbLoading" class="secondary" @click="loadKeyBranches(false)">分析分點</button>
+          <button v-if="!isStaticApiMode && kbResult && !kbLoading" class="secondary" @click="loadKeyBranches(true)">重新分析</button>
           <router-link :to="`/key-branch?stock_id=${stockId}`" class="secondary kb-link" v-if="stockId">
             深度頁面 →
           </router-link>
@@ -297,6 +377,11 @@ const chipChartMainEl = ref(null);
 const chipChartCustEl = ref(null);
 const chipChartProfitEl = ref(null);
 let chipMiniCharts = [];
+const analysis = ref(null);
+const valuation = ref(null);
+const derivatives = ref(null);
+const tierNames = ["特價", "便宜", "合理", "偏高", "昂貴", "瘋狂"];
+const tierBoundaryNames = ["特價≤", "便宜≤", "合理≤", "偏高≤", "昂貴≤"];
 
 // 型態偵測狀態
 const patterns = ref([]);
@@ -310,10 +395,12 @@ const showMA20 = ref(true);
 const showBoll = ref(false);
 const showSR = ref(true);
 const showTrend = ref(false);
+const showValuation = ref(false);
 const srLookback = ref(60);
 
 let chart = null;
 let series = null;
+let volumeSeries = null;
 let ro = null;
 // overlay series list (便於切換時移除)
 let overlays = [];
@@ -389,6 +476,20 @@ function fmtPct(v) {
   return `${sign}${n.toFixed(2)}%`;
 }
 
+function fmtNumber(v, digits = 2) {
+  if (v == null || Number.isNaN(Number(v))) return "—";
+  return Number(v).toLocaleString("zh-TW", { minimumFractionDigits: digits, maximumFractionDigits: digits });
+}
+
+function formatInteger(v) {
+  if (v == null || Number.isNaN(Number(v))) return "—";
+  return Math.round(Number(v)).toLocaleString("zh-TW");
+}
+
+function cbSignalLabel(value) {
+  return { potential_dilution: "轉換壓力偏高", watch: "接近轉換區", low: "轉換壓力低" }[value] || "觀察";
+}
+
 function metricTone(v, positiveGood = true) {
   if (v == null || Number.isNaN(Number(v))) return "tone-na";
   const n = Number(v);
@@ -444,6 +545,101 @@ const chipSummary = computed(() => {
   if (score <= -2) return { level: "bad", label: "偏空籌碼", reason: reasons.join("、") || "籌碼結構偏弱勢" };
   return { level: "neutral", label: "中性籌碼", reason: reasons.join("、") || "多空訊號尚未一致" };
 });
+
+const latestBar = computed(() => bars.value?.[bars.value.length - 1] || null);
+const previousBar = computed(() => bars.value?.[bars.value.length - 2] || null);
+const priceChangePct = computed(() => {
+  const current = Number(latestBar.value?.close);
+  const previous = Number(previousBar.value?.close);
+  return current > 0 && previous > 0 ? ((current - previous) / previous) * 100 : null;
+});
+const technicalSummary = computed(() => {
+  const row = latestBar.value;
+  if (!row) return { label: "資料不足", reason: "尚未載入 K 線" };
+  const close = Number(row.close);
+  const ma20 = Number(row.ma20);
+  const kdK = Number(row.kd_k);
+  const slope = Number(row.ma20_slope_pct);
+  let score = 0;
+  const reasons = [];
+  if (Number.isFinite(ma20)) {
+    if (close >= ma20) { score += 1; reasons.push("站上月線"); }
+    else { score -= 1; reasons.push("低於月線"); }
+  }
+  if (Number.isFinite(slope)) {
+    if (slope > 0) { score += 1; reasons.push("月線上彎"); }
+    else if (slope < 0) { score -= 1; reasons.push("月線下彎"); }
+  }
+  if (Number.isFinite(kdK) && kdK >= 80) reasons.push("KD 高檔");
+  if (Number.isFinite(kdK) && kdK <= 20) reasons.push("KD 低檔");
+  return {
+    label: score >= 2 ? "偏多" : score <= -2 ? "偏空" : "震盪",
+    reason: reasons.slice(0, 2).join("、") || "訊號未一致",
+  };
+});
+const valuationSnapshot = computed(() => {
+  const snapshot = valuation.value?.snapshot;
+  if (!snapshot) return null;
+  const base = (valuation.value?.scenario_valuations || []).find((row) => row.id === "base");
+  if (!base) return snapshot;
+  const bounds = base.price_bounds || [];
+  return {
+    ...snapshot,
+    forecast_eps: base.eps,
+    forecast_method: base.method,
+    current_pe: base.current_pe,
+    tier: base.tier,
+    price_b1: bounds[0],
+    price_b2: bounds[1],
+    price_b3: bounds[2],
+    price_b4: bounds[3],
+    price_b5: bounds[4],
+  };
+});
+const valuationBounds = computed(() => {
+  const s = valuationSnapshot.value || {};
+  return [s.price_b1, s.price_b2, s.price_b3, s.price_b4, s.price_b5].map(Number).filter(Number.isFinite);
+});
+const valuationTierClass = computed(() => {
+  const tier = valuationSnapshot.value?.tier;
+  if (tier === "特價" || tier === "便宜") return "tone-good";
+  if (tier === "昂貴" || tier === "瘋狂") return "tone-bad";
+  return "tone-neutral";
+});
+const bestPattern = computed(() => patterns.value?.[0] || null);
+const forecastMethodText = computed(() => ({
+  ttm: "近四季 TTM",
+  ytd_annualized: "公告季度年化",
+  reported_run_rate: "公告單季 run-rate",
+  revenue_adjusted: "月營收動能校正",
+  revenue_run_rate: "營收與 EPS 聯合校正",
+  cyclical_revenue_run_rate: "景氣循環營收動能校正",
+}[valuationSnapshot.value?.forecast_method] || "前瞻 EPS 模型"));
+
+async function loadStockAnalysis(force = false) {
+  const id = stockId.value || "";
+  if (!id) return;
+  const url = `/api/stocks/${encodeURIComponent(id)}/analysis`;
+  try {
+    const payload = await cachedFetch(url, () => fetchJson(url), { force });
+    analysis.value = payload || null;
+    valuation.value = payload?.valuation || null;
+    derivatives.value = payload?.derivatives || null;
+    chip.value = payload?.chip || null;
+    chipSeries.value = payload?.chip_series || null;
+    patterns.value = payload?.patterns?.patterns || [];
+    patternsTried.value = true;
+    kbResult.value = payload?.key_branches || null;
+    await nextTick();
+    buildChipMiniCharts();
+  } catch (e) {
+    analysis.value = null;
+    valuation.value = null;
+    derivatives.value = null;
+    if (isStaticApiMode) throw e;
+    await Promise.all([loadChipStrength(force), loadChipSeries(force)]);
+  }
+}
 
 function destroyChipMiniCharts() {
   for (const o of chipMiniCharts) {
@@ -854,6 +1050,18 @@ function redrawOverlays() {
       ], "#34c759");
     }
   }
+  if (showValuation.value && valuationBounds.value.length === 5 && data.length >= 2) {
+    const colors = ["#1f8a4c", "#55a95e", "#798b3d", "#b7791f", "#b4535a"];
+    const start = data[0].date;
+    const end = data[data.length - 1].date;
+    valuationBounds.value.forEach((value, index) => {
+      addLine(
+        [{ time: start, value }, { time: end, value }],
+        colors[index],
+        { style: LineStyle.Dashed, width: index === 2 ? 2 : 1 }
+      );
+    });
+  }
 }
 
 function destroyChart() {
@@ -865,6 +1073,7 @@ function destroyChart() {
     chart.remove();
     chart = null;
     series = null;
+    volumeSeries = null;
     overlays = [];
   }
 }
@@ -911,6 +1120,19 @@ function buildChart() {
     if (!uniq.length || uniq[uniq.length - 1].time !== b.time) uniq.push(b);
   }
   series.setData(uniq);
+  volumeSeries = chart.addHistogramSeries({
+    priceFormat: { type: "volume" },
+    priceScaleId: "volume",
+    color: "rgba(0, 113, 227, 0.28)",
+  });
+  volumeSeries.priceScale().applyOptions({ scaleMargins: { top: 0.78, bottom: 0 } });
+  volumeSeries.setData(
+    bars.value.map((b) => ({
+      time: b.date,
+      value: Number(b.volume || 0),
+      color: Number(b.close) >= Number(b.open) ? "rgba(224, 39, 28, 0.30)" : "rgba(29, 154, 68, 0.30)",
+    }))
+  );
   chart.timeScale().fitContent();
 
   redrawOverlays();
@@ -974,6 +1196,9 @@ async function loadKline(force = false) {
     activeIdx.value = -1;
     kbResult.value = null;
     kbError.value = "";
+    analysis.value = null;
+    valuation.value = null;
+    derivatives.value = null;
     destroyChart();
   }
   try {
@@ -988,8 +1213,7 @@ async function loadKline(force = false) {
     loadedStockId = id;
     loadedTf = tf.value;
     saveLastView();
-    await loadChipStrength(force);
-    await loadChipSeries(force);
+    await loadStockAnalysis(force);
     await loadAiAvailability(force);
     await nextTick();
     buildChart();
@@ -1242,6 +1466,12 @@ async function detectPatterns(force = false) {
   patterns.value = [];
   activeIdx.value = -1;
   try {
+    if (isStaticApiMode) {
+      await loadStockAnalysis(force);
+      if (patterns.value.length > 0) selectPattern(0);
+      else clearPatternOverlays();
+      return;
+    }
     const n = Math.min(bars.value.length, tf.value === "D" ? 240 : 200);
     const url = `/api/stocks/${encodeURIComponent(id)}/patterns?tf=${tf.value}&bars=${n}&use_ai=true`;
     const key = `patterns:${id}:${tf.value}:${n}`;
@@ -1270,10 +1500,9 @@ async function applyQuery() {
       if (["D", "W", "M"].includes(qtf)) tf.value = qtf;
     }
     await loadKline(false);
+    if (bars.value.length && patterns.value.length) selectPattern(0);
     if (auto && bars.value.length && !isStaticApiMode) {
       await runAi(false);
-      // 自動跑型態偵測
-      await detectPatterns(false);
     }
     return;
   }
@@ -1561,4 +1790,104 @@ onUnmounted(() => {
 .kb-block tr.keyRow { background: var(--positive-weak); }
 .kb-block tr.flipRow { background: var(--negative-weak); }
 .chip-warn-text { color: var(--warn); }
+.sr-only {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  padding: 0;
+  margin: -1px;
+  overflow: hidden;
+  clip: rect(0, 0, 0, 0);
+  white-space: nowrap;
+  border: 0;
+}
+.eyebrow { margin: 0 0 0.15rem; color: var(--accent); font-size: 0.68rem; font-weight: 800; letter-spacing: 0.08em; }
+.analysis-header .title-row > div h2 { margin: 0; font-size: 1.25rem; }
+.analysis-header .title-row > div h2 span { color: var(--muted); font-weight: 600; }
+.analysis-header .row > input { width: min(280px, 100%); }
+.analysis-strip {
+  display: grid;
+  grid-template-columns: repeat(5, minmax(0, 1fr));
+  overflow: hidden;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: var(--card);
+  box-shadow: var(--shadow);
+}
+.analysis-strip > div { min-width: 0; padding: 0.8rem; border-right: 1px solid var(--border); }
+.analysis-strip > div:last-child { border-right: 0; }
+.analysis-strip span { display: block; color: var(--muted); font-size: 0.7rem; }
+.analysis-strip strong { display: block; margin-top: 0.2rem; font-size: 1rem; overflow-wrap: anywhere; }
+.analysis-strip em { display: block; margin-top: 0.15rem; color: var(--muted); font-size: 0.7rem; font-style: normal; line-height: 1.3; }
+.tone-neutral { color: var(--text-2); }
+.analysis-chart-card { padding: 0; overflow: hidden; }
+.chart-card-head { display: flex; justify-content: space-between; gap: 1rem; align-items: flex-start; padding: 0.9rem 1rem 0; }
+.chart-card-head h3 { margin: 0; font-size: 0.98rem; }
+.chart-card-head p { margin: 0.2rem 0 0; }
+.valuation-legend { display: flex; justify-content: flex-end; gap: 0.4rem 0.7rem; flex-wrap: wrap; max-width: 60%; }
+.valuation-legend span { display: inline-flex; align-items: center; gap: 0.25rem; color: var(--muted); font-size: 0.68rem; }
+.valuation-legend i { width: 13px; height: 2px; background: var(--accent); }
+.valuation-legend .vline-0 { background: #1f8a4c; }
+.valuation-legend .vline-1 { background: #55a95e; }
+.valuation-legend .vline-2 { background: #798b3d; }
+.valuation-legend .vline-3 { background: #b7791f; }
+.valuation-legend .vline-4 { background: #b4535a; }
+.analysis-grid { display: grid; grid-template-columns: repeat(12, minmax(0, 1fr)); gap: 1rem; }
+.analysis-grid > .card { margin: 0; min-width: 0; border-radius: 8px; box-shadow: var(--shadow); }
+.analysis-grid .chip-block { grid-column: span 12; }
+.analysis-grid .fundamental-block { grid-column: span 5; }
+.analysis-grid .derivatives-block { grid-column: span 7; }
+.section-head { display: flex; justify-content: space-between; align-items: flex-start; gap: 0.75rem; margin-bottom: 0.75rem; }
+.section-head h3 { margin: 0; font-size: 1rem; }
+.section-head a { color: var(--accent); font-size: 0.78rem; text-decoration: none; }
+.section-head a:hover { text-decoration: underline; }
+.source-badge { padding: 0.15rem 0.42rem; border-radius: 5px; background: var(--positive-weak); color: var(--positive); font-size: 0.7rem; font-weight: 700; }
+.data-note { margin: 0.65rem 0 0; padding: 0.48rem 0.6rem; border-left: 3px solid var(--warn); background: var(--warn-weak); color: var(--text-2); font-size: 0.74rem; line-height: 1.45; }
+.fundamental-metrics { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); border: 1px solid var(--border); }
+.fundamental-metrics > div { padding: 0.65rem; border-right: 1px solid var(--border); border-bottom: 1px solid var(--border); }
+.fundamental-metrics > div:nth-child(2n) { border-right: 0; }
+.fundamental-metrics > div:nth-last-child(-n+2) { border-bottom: 0; }
+.fundamental-metrics span,
+.derivative-row span { display: block; color: var(--muted); font-size: 0.68rem; }
+.fundamental-metrics strong { display: block; margin-top: 0.2rem; font-size: 1rem; }
+.valuation-mini-band { display: grid; grid-template-columns: repeat(6, 1fr); gap: 2px; margin-top: 0.65rem; }
+.valuation-mini-band span { padding: 0.35rem 0.15rem; color: #fff; text-align: center; font-size: 0.65rem; opacity: 0.6; }
+.valuation-mini-band span.active { opacity: 1; outline: 2px solid var(--text); outline-offset: 1px; }
+.mini-tier-0 { background: #1f8a4c; }
+.mini-tier-1 { background: #55a95e; }
+.mini-tier-2 { background: #798b3d; }
+.mini-tier-3 { background: #b7791f; }
+.mini-tier-4 { background: #b4535a; }
+.mini-tier-5 { background: #8f3a78; }
+.derivative-row { display: grid; grid-template-columns: minmax(120px, 1.4fr) repeat(2, minmax(90px, 0.8fr)) auto; gap: 0.7rem; align-items: center; padding: 0.65rem 0; border-top: 1px solid var(--border); }
+.derivative-row:first-of-type { border-top: 0; }
+.derivative-row > div > strong { display: block; margin-bottom: 0.1rem; font-size: 0.88rem; }
+.derivative-signal { padding: 0.18rem 0.45rem; border-radius: 5px; font-size: 0.68rem; font-style: normal; font-weight: 700; white-space: nowrap; }
+.derivative-signal.potential_dilution { background: var(--negative-weak); color: var(--negative); }
+.derivative-signal.watch { background: var(--warn-weak); color: var(--warn); }
+.derivative-signal.low { background: var(--positive-weak); color: var(--positive); }
+.empty-state { margin: 0; padding: 0.55rem 0; font-size: 0.78rem; }
+
+@media (max-width: 980px) {
+  .analysis-strip { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .analysis-strip > div { border-bottom: 1px solid var(--border); }
+  .analysis-strip > div:nth-child(2n) { border-right: 0; }
+  .analysis-grid .fundamental-block,
+  .analysis-grid .derivatives-block { grid-column: span 12; }
+  .chart-card-head { flex-direction: column; }
+  .valuation-legend { max-width: 100%; justify-content: flex-start; }
+}
+
+@media (max-width: 640px) {
+  .analysis-header .row { align-items: stretch; }
+  .analysis-header .row > input { width: 100%; }
+  .analysis-strip { grid-template-columns: 1fr; }
+  .analysis-strip > div { border-right: 0; }
+  .chart-el { min-height: 360px; }
+  .valuation-legend { display: none; }
+  .derivative-row { grid-template-columns: 1fr 1fr; }
+  .derivative-signal { justify-self: start; }
+  .kb-block { overflow-x: auto; }
+  .pattern-list { grid-template-columns: 1fr; }
+}
 </style>

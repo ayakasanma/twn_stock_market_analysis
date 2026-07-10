@@ -1,0 +1,77 @@
+from __future__ import annotations
+
+from datetime import date, datetime
+from typing import Any
+
+from sqlalchemy import text
+from sqlalchemy.orm import Session
+
+from backend.services.chip_strength import chip_strength_series, chip_strength_summary
+from backend.services.derivatives_loader import derivative_snapshot
+from backend.services.key_branch_analyzer import analyze_stock_key_branches, history_coverage
+from backend.services.kline_read import get_kline_series, get_stock_name
+from backend.services.pattern_detector import detect_patterns
+from backend.services.valuation_engine import get_valuation
+
+
+def _as_date(value: Any) -> date:
+    if isinstance(value, date):
+        return value
+    try:
+        return datetime.strptime(str(value or "")[:10], "%Y-%m-%d").date()
+    except Exception:
+        return date.today()
+
+
+def stock_analysis_payload(db: Session, stock_id: str) -> dict[str, Any]:
+    latest_row = db.execute(
+        text("SELECT MAX(date) FROM kline_technical WHERE stock_id=:sid"),
+        {"sid": stock_id},
+    ).fetchone()
+    as_of = _as_date(latest_row[0] if latest_row else None)
+    bars = get_kline_series(db, stock_id, limit=240, tf="D")
+    patterns = detect_patterns(bars, tf="D", use_ai=False) if len(bars) >= 40 else {"tf": "D", "patterns": []}
+    chip = chip_strength_summary(db, stock_id, as_of)
+    chip_series = chip_strength_series(db, stock_id, as_of, days=30)
+
+    chip_count_row = db.execute(
+        text("SELECT COUNT(*) FROM daily_chip WHERE stock_id=:sid"),
+        {"sid": stock_id},
+    ).fetchone()
+    chip_rows = int(chip_count_row[0] or 0) if chip_count_row else 0
+    if chip_rows:
+        key_branches = analyze_stock_key_branches(
+            db,
+            stock_id=stock_id,
+            as_of=as_of,
+            lookback_days=180,
+            fwd_days=(5, 10),
+            limit=12,
+            min_total_net_shares=1,
+        )
+    else:
+        key_branches = {
+            "stock_id": stock_id,
+            "name": get_stock_name(db, stock_id),
+            "as_of": str(as_of),
+            "lookback_days": 180,
+            "current_close": bars[-1].get("close") if bars else None,
+            "branches_total": 0,
+            "key_branch_count": 0,
+            "next_day_flip_count": 0,
+            "branches": [],
+            "note": "觀察區間內尚無個股分點歷史；背景排程會依成交活躍度漸進回補。",
+        }
+    key_branches["coverage"] = history_coverage(db, stock_id, lookback_days=180)
+
+    return {
+        "stock_id": stock_id,
+        "name": get_stock_name(db, stock_id),
+        "as_of": str(as_of),
+        "valuation": get_valuation(db, stock_id, as_of=as_of),
+        "chip": chip,
+        "chip_series": chip_series,
+        "patterns": patterns,
+        "key_branches": key_branches,
+        "derivatives": derivative_snapshot(db, stock_id),
+    }
