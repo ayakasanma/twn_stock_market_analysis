@@ -50,6 +50,11 @@
         <strong>{{ fmtBytes(status?.storage?.bytes) }}</strong>
         <small>Actions cache / 本機 DB</small>
       </div>
+      <div class="metric">
+        <span>K 線品質稽核</span>
+        <strong>{{ status?.coverage?.data_quality?.run_at?.slice(0, 10) || "-" }}</strong>
+        <small>修復 {{ fmt(status?.coverage?.data_quality?.fixed_count || 0) }} 筆 / 異常 {{ fmt(status?.coverage?.data_quality?.affected_count || 0) }} 筆</small>
+      </div>
     </section>
 
     <section class="panel update-panel">
@@ -85,6 +90,9 @@
         </button>
         <button :disabled="actionsDisabled" class="secondary" @click="startJob('更新 ETF 進出', `/api/etf/ensure-history-job?passive_limit=30&max_workers=${Math.min(maxWorkers, 6)}`)">
           更新 ETF
+        </button>
+        <button :disabled="actionsDisabled" class="secondary" @click="startJob('稽核 K 線品質', '/api/data/audit-kline-job?fix=true&lookback_days=45')">
+          稽核 K 線
         </button>
       </div>
 
@@ -293,6 +301,7 @@ function categoryState(row) {
   }
   if (row.key === "custodian") return row.can_compare ? "可算週變化" : "需兩期";
   if (row.key === "etf_holdings") return row.can_compare ? "可算進出" : "需兩期";
+  if (row.key === "data_quality_audit") return `修復 ${fmt(row.fixed_count || 0)} / 異常 ${fmt(row.affected_count || 0)}`;
   return row.rows ? "有資料" : "無資料";
 }
 

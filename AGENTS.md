@@ -34,12 +34,16 @@ Production uses `.github/workflows/deploy-cloudflare-pages.yml` and `scripts/exp
 
 Per-stock `/api/stocks/{stock_id}/analysis` also includes `institutional`, `chip_conclusion`, `etf`, `derivatives`, `warrants`, and `supply_chain`. Keep the fallback in `scripts/export_static_api.py` in sync whenever this contract changes.
 
+It also embeds up to 60 daily history points for each of the top 20 key branches plus `recent_battle`. Keep this inside the existing per-stock analysis asset; exporting one asset per stock/branch pair would exceed the Cloudflare Pages Free asset budget. The chart combines pattern and branch markers, so never call `setMarkers([])` for one overlay without preserving the other marker set.
+
 Pattern rankings use one canonical static master (`top_n=200`, `min_volume=0`); static-mode volume, timeframe, and direction filters run in the browser. Do not add one exported file per filter combination.
 
 Daily deploys fetch the latest broker flow for every four-digit stock. `.github/workflows/backfill-mainforce.yml` progressively adds 45-day history for 240 stocks each week. TWSE institutional data alone is incomplete: TPEx stocks rely on `_fetch_tpex_institutional()`.
 
+`kline_technical.volume` is always board lots. TWSE `MI_INDEX` and TPEx `TradingShares` are shares and must be divided by 1000 at ingestion; Sinotrade DJ and existing chart/API contracts are lots. `data_quality.audit_and_repair_kline_data()` runs in every market refresh and records `data_quality_audit`. Full/bootstrap scans 2,000 days; daily scans 60 days. Preserve the conservative x1000 detector and its tests in `tests/test_data_quality.py`.
+
 ### Gotchas
 
 - `scripts/seed_sample_data.py` has a broken import (`from backend.models import Base` — `Base` lives in `backend.database`) and fails immediately. Load data via the API endpoints above instead.
-- There is **no lint or automated-test tooling** in this repo (no pytest/eslint/pyproject config). "Build" for the frontend is `npm run build` in `frontend/`.
+- There is no pytest/eslint config. Standard-library regression tests run with `python -m unittest discover -s tests -v`; frontend verification remains `npm run build` in `frontend/`.
 - The PowerShell scripts under `scripts/` are Windows-only operational automation and are not used in this Linux dev environment.

@@ -135,9 +135,27 @@
           </div>
         </div>
 
+        <div v-if="deep.result.recent_battle" class="recent-battle-card">
+          <div class="battle-title"><strong>近 5 日主要買賣方攻防</strong><span :class="winnerClass(deep.result.recent_battle.winner)">{{ winnerLabel(deep.result.recent_battle.winner) }}</span></div>
+          <div class="battle-grid">
+            <div class="battle-meter buy">
+              <span>買方強度</span><strong>{{ Number(deep.result.recent_battle.buyers?.score || 0).toFixed(1) }}</strong>
+              <i><b :style="{ width: `${deep.result.recent_battle.buyers?.score || 0}%` }"></b></i>
+              <small>{{ formatLots(deep.result.recent_battle.buyers?.total_lots) }} 張 · 量能占比 {{ Number(deep.result.recent_battle.buyers?.market_volume_pct || 0).toFixed(2) }}%</small>
+            </div>
+            <div class="battle-meter sell">
+              <span>賣方強度</span><strong>{{ Number(deep.result.recent_battle.sellers?.score || 0).toFixed(1) }}</strong>
+              <i><b :style="{ width: `${deep.result.recent_battle.sellers?.score || 0}%` }"></b></i>
+              <small>{{ formatLots(deep.result.recent_battle.sellers?.total_lots) }} 張 · 量能占比 {{ Number(deep.result.recent_battle.sellers?.market_volume_pct || 0).toFixed(2) }}%</small>
+            </div>
+          </div>
+          <p>{{ deep.result.recent_battle.conclusion }}</p>
+          <small>{{ deep.result.recent_battle.method }}</small>
+        </div>
+
         <div v-if="deep.result.recent_buying?.length || deep.result.recent_selling?.length" class="recent-flow">
-          <div><span>近 5 日主要買方</span><p><b v-for="row in deep.result.recent_buying || []" :key="row.securities_trader_id">{{ row.securities_trader }} {{ signed(row.recent_5d_net) }}</b></p></div>
-          <div><span>近 5 日主要賣方</span><p><b v-for="row in deep.result.recent_selling || []" :key="row.securities_trader_id">{{ row.securities_trader }} {{ signed(row.recent_5d_net) }}</b></p></div>
+          <div><span>近 5 日主要買方</span><p><router-link v-for="row in deep.result.recent_buying || []" :key="row.securities_trader_id" :to="branchChartLink(row)">{{ row.securities_trader }} {{ signed(row.recent_5d_net) }} · 強 {{ Number(row.strength_score || 0).toFixed(0) }}</router-link></p></div>
+          <div><span>近 5 日主要賣方</span><p><router-link v-for="row in deep.result.recent_selling || []" :key="row.securities_trader_id" :to="branchChartLink(row)">{{ row.securities_trader }} {{ signed(row.recent_5d_net) }} · 強 {{ Number(row.strength_score || 0).toFixed(0) }}</router-link></p></div>
         </div>
 
         <table v-if="deep.result.branches?.length">
@@ -178,8 +196,9 @@
                 >
                   {{ b.securities_trader || "-" }}
                 </button>
-                <strong v-else>{{ b.securities_trader || "-" }}</strong>
+                <router-link v-else :to="branchChartLink(b)" class="branch-chart-link">{{ b.securities_trader || "-" }}</router-link>
                 <span class="muted">({{ b.securities_trader_id }})</span>
+                <router-link v-if="!isStaticApiMode" :to="branchChartLink(b)" class="branch-chart-link mini-link">K 線疊圖</router-link>
               </td>
               <td>{{ labelNature(b.nature_tag) }}</td>
               <td>{{ b.events }}</td>
@@ -333,6 +352,32 @@ function signed(v) {
   if (v == null || Number.isNaN(Number(v))) return "-";
   const n = Math.round(Number(v));
   return `${n > 0 ? "+" : ""}${n.toLocaleString("zh-TW")}`;
+}
+
+function formatLots(v) {
+  if (v == null || Number.isNaN(Number(v))) return "-";
+  return Math.round(Number(v)).toLocaleString("zh-TW");
+}
+
+function branchChartLink(row) {
+  return {
+    path: "/chart",
+    query: {
+      stock_id: deep.stockId || deep.result?.stock_id || "",
+      branch_id: row?.securities_trader_id || "",
+    },
+  };
+}
+
+function winnerLabel(winner) {
+  if (winner === "buyers") return "買方勝";
+  if (winner === "sellers") return "賣方勝";
+  if (winner === "insufficient") return "樣本不足";
+  return "多空均衡";
+}
+
+function winnerClass(winner) {
+  return winner === "buyers" ? "positive" : winner === "sellers" ? "negative" : "muted";
 }
 
 function latestAction(b) {
@@ -741,7 +786,20 @@ onUnmounted(() => {
 .recent-flow > div { padding: .55rem; background: var(--panel); }
 .recent-flow span { color: var(--muted); font-size: .72rem; }
 .recent-flow p { display: flex; flex-wrap: wrap; gap: .35rem .7rem; margin: .3rem 0 0; }
-.recent-flow b { font-size: .76rem; }
+.recent-flow a { color: var(--accent); font-size: .76rem; text-decoration: underline; }
+.recent-battle-card { margin: 0 0 0.75rem; padding: 0.75rem; border: 1px solid var(--border); background: var(--panel); }
+.battle-title { display: flex; justify-content: space-between; align-items: center; gap: 0.75rem; }
+.battle-title span { font-size: 0.82rem; font-weight: 800; }
+.battle-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 0.8rem; margin-top: 0.65rem; }
+.battle-meter { display: grid; grid-template-columns: 1fr auto; gap: 0.25rem 0.5rem; }
+.battle-meter > span, .battle-meter > small { color: var(--muted); font-size: 0.72rem; }
+.battle-meter > i { grid-column: 1 / -1; height: 7px; overflow: hidden; background: var(--panel-2); }
+.battle-meter > i > b { display: block; height: 100%; max-width: 100%; background: var(--positive); }
+.battle-meter.sell > i > b { background: var(--negative); }
+.recent-battle-card > p { margin: 0.65rem 0 0.2rem; color: var(--text-2); font-size: 0.82rem; }
+.recent-battle-card > small { color: var(--muted); font-size: 0.7rem; }
+.branch-chart-link { color: var(--accent); font-weight: 700; }
+.mini-link { margin-left: 0.4rem; font-size: 0.7rem; font-weight: 500; }
 
 button.mini {
   padding: .25rem .6rem; font-size: .8rem;
@@ -773,6 +831,10 @@ tr.flipRow { background: var(--negative-weak); }
   font-size: inherit;
 }
 .link-btn:hover { color: var(--accent-hover); }
+
+@media (max-width: 720px) {
+  .battle-grid, .recent-flow { grid-template-columns: 1fr; }
+}
 
 .ov-mask {
   position: fixed;

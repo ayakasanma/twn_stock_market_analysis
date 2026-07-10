@@ -40,6 +40,7 @@ INDEXES = [
     "CREATE INDEX IF NOT EXISTS idx_futures_stock_date ON stock_futures_snapshot(stock_id, date)",
     "CREATE INDEX IF NOT EXISTS idx_warrant_flow_stock_date ON warrant_flow_snapshot(stock_id, date)",
     "CREATE INDEX IF NOT EXISTS idx_global_indicator_symbol_date ON global_indicator_snapshot(symbol, date)",
+    "CREATE INDEX IF NOT EXISTS idx_data_quality_type_run ON data_quality_audit(check_type, run_at)",
 ]
 
 
@@ -277,6 +278,21 @@ def ensure_market_intelligence_tables(conn) -> None:
               total_warrant_count INTEGER,
               updated_at TEXT,
               PRIMARY KEY (date, stock_id)
+            )
+            """
+        )
+    )
+    conn.execute(
+        text(
+            """
+            CREATE TABLE IF NOT EXISTS data_quality_audit (
+              audit_id TEXT PRIMARY KEY,
+              run_at TEXT NOT NULL,
+              check_type TEXT NOT NULL,
+              rows_checked INTEGER DEFAULT 0,
+              affected_count INTEGER DEFAULT 0,
+              fixed_count INTEGER DEFAULT 0,
+              details_json TEXT
             )
             """
         )

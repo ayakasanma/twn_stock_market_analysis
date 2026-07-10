@@ -30,6 +30,23 @@
         <label class="chk"><input type="checkbox" v-model="showValuation" @change="redrawOverlays" />平均估值線</label>
         <span class="muted small" style="margin-left:auto">SR 區間 <input v-model.number="srLookback" type="number" min="10" max="120" class="numin" @change="redrawOverlays" /> 日</span>
       </div>
+      <div v-if="kbResult?.branches?.length" class="branch-overlay-toolbar">
+        <label>
+          關鍵分點疊圖
+          <select v-model="selectedBranchId">
+            <option value="">不顯示分點</option>
+            <option v-for="row in availableBranches" :key="row.securities_trader_id" :value="row.securities_trader_id">
+              {{ row.securities_trader || row.securities_trader_id }}｜近5日 {{ signedInteger(row.recent_5d_net) }}｜強度 {{ fmtNumber(row.strength_score, 0) }}
+            </option>
+          </select>
+        </label>
+        <label class="chk"><input v-model="showBranchTrades" type="checkbox" />顯示日別進出</label>
+        <span v-if="selectedBranch" class="branch-overlay-meta">
+          {{ branchNatureLabel(selectedBranch.nature_tag) }} · 近 5 日 {{ signedInteger(selectedBranch.recent_5d_net) }} 張
+          · 量能占比 {{ fmtNumber(selectedBranch.market_volume_pct, 2) }}% · 加權強度 {{ fmtNumber(selectedBranch.strength_score, 1) }}
+        </span>
+        <span v-if="tf !== 'D'" class="muted small">分點日別標記只顯示在日 K。</span>
+      </div>
       <p v-if="error" class="error">{{ error }}</p>
       <p v-else-if="loading" class="loading">載入中…</p>
       <p v-else-if="metaLine" class="muted">{{ metaLine }}</p>
@@ -291,9 +308,29 @@
           · 資料涵蓋 {{ kbResult.coverage?.days || 0 }} 天
           <span v-if="kbNeedBackfill" class="chip-warn">（樣本偏少，可到關鍵分點頁面按「補抓歷史」）</span>
         </p>
+        <div v-if="kbResult.recent_battle" class="branch-battle">
+          <div class="battle-head">
+            <strong>近 5 日分點攻防</strong>
+            <span :class="battleWinnerClass(kbResult.recent_battle.winner)">{{ battleWinnerLabel(kbResult.recent_battle.winner) }}</span>
+          </div>
+          <div class="battle-sides">
+            <div class="battle-side buy">
+              <span>買方強度</span><strong>{{ fmtNumber(kbResult.recent_battle.buyers?.score, 1) }}</strong>
+              <i><b :style="{ width: `${kbResult.recent_battle.buyers?.score || 0}%` }"></b></i>
+              <small>{{ formatInteger(kbResult.recent_battle.buyers?.total_lots) }} 張 · 全股量能 {{ fmtNumber(kbResult.recent_battle.buyers?.market_volume_pct, 2) }}%</small>
+            </div>
+            <div class="battle-side sell">
+              <span>賣方強度</span><strong>{{ fmtNumber(kbResult.recent_battle.sellers?.score, 1) }}</strong>
+              <i><b :style="{ width: `${kbResult.recent_battle.sellers?.score || 0}%` }"></b></i>
+              <small>{{ formatInteger(kbResult.recent_battle.sellers?.total_lots) }} 張 · 全股量能 {{ fmtNumber(kbResult.recent_battle.sellers?.market_volume_pct, 2) }}%</small>
+            </div>
+          </div>
+          <p>{{ kbResult.recent_battle.conclusion }}</p>
+          <small>{{ kbResult.recent_battle.method }}</small>
+        </div>
         <div v-if="kbResult.recent_buying?.length || kbResult.recent_selling?.length" class="recent-branch-flow">
-          <div><span>近 5 日主要買方</span><p><b v-for="row in kbResult.recent_buying || []" :key="row.securities_trader_id">{{ row.securities_trader }} {{ signedInteger(row.recent_5d_net) }}</b></p></div>
-          <div><span>近 5 日主要賣方</span><p><b v-for="row in kbResult.recent_selling || []" :key="row.securities_trader_id">{{ row.securities_trader }} {{ signedInteger(row.recent_5d_net) }}</b></p></div>
+          <div><span>近 5 日主要買方</span><p><button v-for="row in kbResult.recent_buying || []" :key="row.securities_trader_id" type="button" @click="selectBranch(row.securities_trader_id)">{{ row.securities_trader }} {{ signedInteger(row.recent_5d_net) }} · 強 {{ fmtNumber(row.strength_score, 0) }}</button></p></div>
+          <div><span>近 5 日主要賣方</span><p><button v-for="row in kbResult.recent_selling || []" :key="row.securities_trader_id" type="button" @click="selectBranch(row.securities_trader_id)">{{ row.securities_trader }} {{ signedInteger(row.recent_5d_net) }} · 強 {{ fmtNumber(row.strength_score, 0) }}</button></p></div>
         </div>
         <table v-if="kbResult.branches?.length" class="kb-table">
           <thead>
@@ -322,7 +359,7 @@
                 <span v-if="b.is_key" class="kb-badge ok">關鍵</span>
                 <span v-else-if="(b.overnight_flip_rate || 0) >= 0.7" class="kb-badge bad">隔日沖</span>
               </td>
-              <td class="kb-name">{{ b.securities_trader || "-" }}</td>
+              <td class="kb-name"><button type="button" class="kb-branch-link" @click="selectBranch(b.securities_trader_id)">{{ b.securities_trader || "-" }}</button></td>
               <td>{{ branchNatureLabel(b.nature_tag) }}</td>
               <td>{{ b.events }}</td>
               <td>{{ fmtNumber(b.confidence_score, 0) }}</td>
@@ -498,6 +535,8 @@ let ro = null;
 let overlays = [];
 // 型態專用 overlay（可單獨清除）
 let patternOverlays = [];
+let patternMarkers = [];
+let branchMarkers = [];
 
 function tfLabel(t) { return t === "D" ? "日" : t === "W" ? "週" : "月"; }
 function catLabel(c) {
@@ -771,6 +810,7 @@ async function loadStockAnalysis(force = false) {
     patterns.value = payload?.patterns?.patterns || [];
     patternsTried.value = true;
     kbResult.value = payload?.key_branches || null;
+    chooseDefaultBranch();
     await nextTick();
     buildChipMiniCharts();
   } catch (e) {
@@ -781,6 +821,9 @@ async function loadStockAnalysis(force = false) {
     etfExposure.value = null;
     warrants.value = null;
     supplyChain.value = null;
+    kbResult.value = null;
+    selectedBranchId.value = "";
+    branchMarkers = [];
     if (isStaticApiMode) throw e;
     await Promise.all([loadChipStrength(force), loadChipSeries(force)]);
   }
@@ -893,6 +936,22 @@ const kbResult = ref(null);
 const kbLoading = ref(false);
 const kbError = ref("");
 const kbLookback = ref(180);
+const selectedBranchId = ref("");
+const showBranchTrades = ref(true);
+const availableBranches = computed(() => {
+  const unique = new Map();
+  for (const row of [
+    ...(kbResult.value?.branches || []),
+    ...(kbResult.value?.recent_buying || []),
+    ...(kbResult.value?.recent_selling || []),
+  ]) {
+    if (row?.securities_trader_id) unique.set(String(row.securities_trader_id), row);
+  }
+  return [...unique.values()];
+});
+const selectedBranch = computed(() => (
+  availableBranches.value
+).find((row) => String(row.securities_trader_id) === String(selectedBranchId.value)) || null);
 
 const kbNeedBackfill = computed(() => {
   const d = kbResult.value?.coverage?.days || 0;
@@ -915,12 +974,44 @@ async function loadKeyBranches(force = false) {
     const key = `keyBranches:${id}:${kbLookback.value}`;
     const json = await cachedFetch(key, () => fetchJson(url), { force });
     kbResult.value = json;
+    chooseDefaultBranch();
   } catch (e) {
     kbResult.value = null;
     kbError.value = e.message || "分點回測失敗";
   } finally {
     kbLoading.value = false;
   }
+}
+
+function chooseDefaultBranch() {
+  const rows = availableBranches.value;
+  if (!rows.length) {
+    selectedBranchId.value = "";
+    return;
+  }
+  const requested = String(route.query.branch_id || "");
+  const current = String(selectedBranchId.value || "");
+  const wanted = rows.find((row) => String(row.securities_trader_id) === requested)
+    || rows.find((row) => String(row.securities_trader_id) === current)
+    || [...rows].sort((a, b) => Number(b.strength_score || 0) - Number(a.strength_score || 0))[0];
+  selectedBranchId.value = String(wanted?.securities_trader_id || "");
+}
+
+function selectBranch(branchId) {
+  selectedBranchId.value = String(branchId || "");
+  showBranchTrades.value = true;
+  nextTick(() => chartEl.value?.scrollIntoView({ behavior: "smooth", block: "center" }));
+}
+
+function battleWinnerLabel(winner) {
+  if (winner === "buyers") return "買方勝";
+  if (winner === "sellers") return "賣方勝";
+  if (winner === "insufficient") return "樣本不足";
+  return "多空均衡";
+}
+
+function battleWinnerClass(winner) {
+  return winner === "buyers" ? "positive" : winner === "sellers" ? "negative" : "muted";
 }
 
 function kbFmtPct(v) {
@@ -1281,6 +1372,7 @@ function buildChart() {
   chart.timeScale().fitContent();
 
   redrawOverlays();
+  refreshBranchMarkers();
 
   ro = new ResizeObserver(() => {
     if (!chart || !chartEl.value) return;
@@ -1341,6 +1433,8 @@ async function loadKline(force = false) {
     activeIdx.value = -1;
     kbResult.value = null;
     kbError.value = "";
+    selectedBranchId.value = "";
+    branchMarkers = [];
     analysis.value = null;
     valuation.value = null;
     derivatives.value = null;
@@ -1399,12 +1493,49 @@ async function runAi(force = false) {
 
 // ==== 技術型態偵測 ====
 function clearPatternOverlays() {
+  patternMarkers = [];
   if (!chart) return;
   for (const s of patternOverlays) {
     try { chart.removeSeries(s); } catch (_) {}
   }
   patternOverlays = [];
-  try { series?.setMarkers([]); } catch (_) {}
+  applyChartMarkers();
+}
+
+function applyChartMarkers() {
+  const markers = [...patternMarkers, ...branchMarkers].sort((a, b) => (
+    a.time < b.time ? -1 : a.time > b.time ? 1 : 0
+  ));
+  try { series?.setMarkers(markers); } catch (_) {}
+}
+
+function markerLots(value) {
+  const n = Math.abs(Number(value || 0));
+  if (n >= 10000) return `${(n / 1000).toFixed(0)}K`;
+  if (n >= 1000) return `${(n / 1000).toFixed(1)}K`;
+  return Math.round(n).toLocaleString("zh-TW");
+}
+
+function refreshBranchMarkers() {
+  const row = selectedBranch.value;
+  if (!showBranchTrades.value || !row || tf.value !== "D") {
+    branchMarkers = [];
+    applyChartMarkers();
+    return;
+  }
+  branchMarkers = (row.history || [])
+    .filter((item) => Number(item.net || 0) !== 0)
+    .map((item) => {
+      const isBuy = Number(item.net) > 0;
+      return {
+        time: item.date,
+        position: isBuy ? "belowBar" : "aboveBar",
+        color: isBuy ? "#e0271c" : "#1d9a44",
+        shape: isBuy ? "arrowUp" : "arrowDown",
+        text: `${isBuy ? "買" : "賣"} ${markerLots(item.net)}`,
+      };
+    });
+  applyChartMarkers();
 }
 
 function addPatternLine(points, color, opts = {}) {
@@ -1441,7 +1572,7 @@ function drawPattern(p) {
 
   // 若多個錨點落在同一天，依照 role 分配不同的 position，避免 markers 重疊
   const seenDate = new Map();
-  const markers = p.anchors.map((a) => {
+  patternMarkers = p.anchors.map((a) => {
     const cnt = (seenDate.get(a.date) || 0);
     seenDate.set(a.date, cnt + 1);
     const isDown = a.role && /^(T|Trough|Bot|Flag_Bot|Pole_Start|LS|H|RS)/i.test(a.role);
@@ -1453,7 +1584,7 @@ function drawPattern(p) {
       text: a.role || "",
     };
   });
-  try { series?.setMarkers(markers); } catch (_) {}
+  applyChartMarkers();
 
   const id = p.pattern_id;
   // 依時間遞增排序，並依 (date, role) 去重
@@ -1665,6 +1796,7 @@ async function applyQuery() {
 
 onMounted(applyQuery);
 watch(() => route.query, applyQuery);
+watch([selectedBranchId, showBranchTrades], refreshBranchMarkers);
 onMounted(() => { loadAiAvailability(false); });
 
 onUnmounted(() => {
@@ -1953,7 +2085,23 @@ onUnmounted(() => {
 .recent-branch-flow > div { padding: 0.5rem; background: var(--panel); }
 .recent-branch-flow span { color: var(--muted); font-size: 0.68rem; }
 .recent-branch-flow p { display: flex; flex-wrap: wrap; gap: 0.3rem 0.6rem; margin: 0.25rem 0 0; }
-.recent-branch-flow b { font-size: 0.72rem; }
+.recent-branch-flow button, .kb-branch-link { padding: 0; border: 0; background: transparent; color: var(--accent); font: inherit; font-size: 0.72rem; text-decoration: underline; cursor: pointer; }
+.branch-overlay-toolbar { display: flex; flex-wrap: wrap; align-items: center; gap: 0.55rem 0.85rem; padding: 0.6rem 0; border-top: 1px solid var(--border); }
+.branch-overlay-toolbar > label:first-child { display: inline-flex; align-items: center; gap: 0.45rem; color: var(--muted); font-size: 0.75rem; }
+.branch-overlay-toolbar select { width: min(430px, 62vw); }
+.branch-overlay-meta { color: var(--text-2); font-size: 0.72rem; }
+.branch-battle { margin: 0.65rem 0; padding: 0.7rem; border: 1px solid var(--border); background: var(--panel); }
+.battle-head { display: flex; align-items: center; justify-content: space-between; gap: 0.75rem; }
+.battle-head > span { font-size: 0.8rem; font-weight: 800; }
+.battle-sides { display: grid; grid-template-columns: 1fr 1fr; gap: 0.75rem; margin-top: 0.55rem; }
+.battle-side { display: grid; grid-template-columns: 1fr auto; gap: 0.25rem 0.5rem; align-items: center; }
+.battle-side > span, .battle-side > small { color: var(--muted); font-size: 0.68rem; }
+.battle-side > strong { font-size: 1rem; }
+.battle-side > i { grid-column: 1 / -1; display: block; height: 6px; overflow: hidden; background: var(--panel-2); }
+.battle-side > i > b { display: block; height: 100%; max-width: 100%; background: var(--positive); }
+.battle-side.sell > i > b { background: var(--negative); }
+.branch-battle > p { margin: 0.6rem 0 0.2rem; color: var(--text-2); font-size: 0.78rem; }
+.branch-battle > small { color: var(--muted); font-size: 0.66rem; line-height: 1.4; }
 .chip-warn-text { color: var(--warn); }
 .sr-only {
   position: absolute;
@@ -2102,6 +2250,10 @@ onUnmounted(() => {
   .derivative-signal { justify-self: start; }
   .kb-block { overflow-x: auto; }
   .recent-branch-flow { grid-template-columns: 1fr; }
+  .battle-sides { grid-template-columns: 1fr; }
+  .branch-overlay-toolbar { align-items: stretch; }
+  .branch-overlay-toolbar > label:first-child { align-items: stretch; flex-direction: column; width: 100%; }
+  .branch-overlay-toolbar select { width: 100%; }
   .pattern-list { grid-template-columns: 1fr; }
 }
 </style>

@@ -239,15 +239,24 @@ def _recent_net(branch_df: pd.DataFrame, cutoff: pd.Timestamp) -> float:
     return float(g["net"].sum())
 
 
-def _recent_activity(branch_df: pd.DataFrame, as_of: date) -> dict[str, Any]:
+def _recent_activity(
+    branch_df: pd.DataFrame,
+    as_of: date,
+    recent_5_dates: set[pd.Timestamp] | None = None,
+    recent_20_dates: set[pd.Timestamp] | None = None,
+) -> dict[str, Any]:
     if branch_df.empty:
         return {}
     ordered = branch_df.sort_values("date")
     last = ordered.iloc[-1]
-    cutoff_5 = pd.Timestamp(as_of) - pd.Timedelta(days=9)
-    cutoff_20 = pd.Timestamp(as_of) - pd.Timedelta(days=32)
-    recent_5 = ordered[ordered["date"] > cutoff_5]
-    recent_20 = ordered[ordered["date"] > cutoff_20]
+    if recent_5_dates:
+        recent_5 = ordered[ordered["date"].isin(recent_5_dates)]
+    else:
+        recent_5 = ordered[ordered["date"] > pd.Timestamp(as_of) - pd.Timedelta(days=9)]
+    if recent_20_dates:
+        recent_20 = ordered[ordered["date"].isin(recent_20_dates)]
+    else:
+        recent_20 = ordered[ordered["date"] > pd.Timestamp(as_of) - pd.Timedelta(days=32)]
     streak = 0
     streak_side = None
     for value in reversed(ordered["net"].tolist()):
@@ -270,6 +279,109 @@ def _recent_activity(branch_df: pd.DataFrame, as_of: date) -> dict[str, Any]:
         "latest_net": int(last["net"]),
         "activity_streak": streak,
         "activity_streak_side": streak_side,
+    }
+
+
+def _branch_history(branch_df: pd.DataFrame, limit: int = 60) -> list[dict[str, Any]]:
+    if branch_df.empty:
+        return []
+    daily = (
+        branch_df.groupby("date", as_index=False)
+        .agg({"buy": "sum", "sell": "sum"})
+        .sort_values("date")
+        .tail(max(5, int(limit)))
+    )
+    return [
+        {
+            "date": str(row["date"].date()),
+            "buy": int(round(float(row["buy"]))),
+            "sell": int(round(float(row["sell"]))),
+            "net": int(round(float(row["buy"] - row["sell"]))),
+        }
+        for _, row in daily.iterrows()
+    ]
+
+
+def _build_recent_battle(
+    results: list[dict[str, Any]],
+    market_volume_5d: float,
+    coverage_days: int,
+) -> dict[str, Any]:
+    coverage_factor = min(1.0, max(0.0, float(coverage_days) / 5.0))
+    def enrich(row: dict[str, Any]) -> None:
+        net = abs(float(row.get("recent_5d_net") or 0))
+        volume_pct = net / market_volume_5d * 100.0 if market_volume_5d > 0 else 0.0
+        confidence = float(row.get("confidence_score") or 0) / 100.0
+        weighted_key = float(row.get("key_score") or 0) * confidence
+        volume_component = min(volume_pct / 2.0, 1.0) * 100.0
+        row["market_volume_pct"] = round(volume_pct, 3)
+        row["weighted_key_score"] = round(weighted_key, 2)
+        row["strength_score"] = round(0.55 * volume_component + 0.45 * weighted_key, 2)
+
+    for row in results:
+        enrich(row)
+
+    def side_summary(rows: list[dict[str, Any]], side: str) -> dict[str, Any]:
+        values = [(row, abs(float(row.get("recent_5d_net") or 0))) for row in rows]
+        values = [(row, value) for row, value in values if value > 0]
+        total = sum(value for _, value in values)
+        market_pct = total / market_volume_5d * 100.0 if market_volume_5d > 0 else 0.0
+        concentration = max((value for _, value in values), default=0.0) / total * 100.0 if total else 0.0
+        weighted_key = (
+            sum(float(row.get("weighted_key_score") or 0) * value for row, value in values) / total
+            if total
+            else 0.0
+        )
+        activity_score = min(market_pct / 5.0, 1.0) * 100.0
+        raw_score = 0.50 * activity_score + 0.35 * weighted_key + 0.15 * concentration
+        score = raw_score * coverage_factor
+        top = max(values, key=lambda item: item[1], default=(None, 0.0))[0]
+        return {
+            "side": side,
+            "score": round(score, 1),
+            "total_lots": int(round(total)),
+            "market_volume_pct": round(market_pct, 3),
+            "concentration_pct": round(concentration, 1),
+            "weighted_key_score": round(weighted_key, 1),
+            "top_branch": (
+                {
+                    "securities_trader_id": top.get("securities_trader_id"),
+                    "securities_trader": top.get("securities_trader"),
+                    "net": int(top.get("recent_5d_net") or 0),
+                }
+                if top
+                else None
+            ),
+        }
+
+    buyers = [row for row in results if int(row.get("recent_5d_net") or 0) > 0]
+    sellers = [row for row in results if int(row.get("recent_5d_net") or 0) < 0]
+    buyer_summary = side_summary(buyers, "buyers")
+    seller_summary = side_summary(sellers, "sellers")
+    gap = float(buyer_summary["score"]) - float(seller_summary["score"])
+    if coverage_days < 3:
+        winner = "insufficient"
+        conclusion = f"最近 5 個交易日僅有 {coverage_days} 日分點資料，暫不判定買賣方勝負。"
+    elif gap >= 7:
+        winner = "buyers"
+        conclusion = "近 5 日買方在量能占比與可靠關鍵度加權後勝出，短線承接較強。"
+    elif gap <= -7:
+        winner = "sellers"
+        conclusion = "近 5 日賣方在量能占比與可靠關鍵度加權後勝出，短線賣壓較強。"
+    else:
+        winner = "balanced"
+        conclusion = "近 5 日買賣方加權強度接近，暫無明確主導方。"
+    return {
+        "window": "latest_5_trading_days",
+        "market_volume_lots": int(round(market_volume_5d)),
+        "coverage_days": int(coverage_days),
+        "coverage_pct": round(coverage_factor * 100.0, 1),
+        "buyers": buyer_summary,
+        "sellers": seller_summary,
+        "winner": winner,
+        "score_gap": round(abs(gap), 1),
+        "conclusion": conclusion,
+        "method": "強度 =（50% 分點淨額占全股量能 + 35% 關鍵度×樣本信心 + 15% 主導分點集中度）×五日資料覆蓋率；少於 3 日不判定勝負。",
     }
 
 
@@ -424,6 +536,9 @@ def analyze_stock_key_branches(
             "current_close": current_close,
             "branches_total": 0,
             "branches": [],
+            "recent_buying": [],
+            "recent_selling": [],
+            "recent_battle": _build_recent_battle([], 0, 0),
             "note": "此股票在觀察區間內沒有分點資料；請先匯入／爬取歷史籌碼。",
         }
 
@@ -433,6 +548,11 @@ def analyze_stock_key_branches(
     )
 
     recent_cutoff = pd.Timestamp(as_of) - pd.Timedelta(days=RECENT_WINDOW_DAYS * 1.6)
+    available_kline = kline[kline.index <= pd.Timestamp(as_of)]
+    recent_5_dates = set(available_kline.tail(5).index)
+    recent_20_dates = set(available_kline.tail(20).index)
+    market_volume_5d = float(available_kline.tail(5)["volume"].sum()) if not available_kline.empty else 0.0
+    branch_coverage_5d = int(df[df["date"].isin(recent_5_dates)]["date"].nunique()) if recent_5_dates else 0
 
     results: list[dict[str, Any]] = []
     for tid, g in df.groupby("tid"):
@@ -459,7 +579,7 @@ def analyze_stock_key_branches(
         stats = _evaluate_branch_events(g, kline, fwd_days=fwd_days)
 
         nature = classify_branch_from_history(db, str(tid), lookback_days=90)
-        activity = _recent_activity(g, as_of)
+        activity = _recent_activity(g, as_of, recent_5_dates, recent_20_dates)
         behavior = nature or "retail"
         if nature != "foreign":
             if (flip_rate or 0.0) >= OVERNIGHT_FLIP_STRONG:
@@ -491,6 +611,7 @@ def analyze_stock_key_branches(
             "branch_vwap": round(vwap, 2) if vwap else None,
             "near_cost_score": round(near_cost, 4) if near_cost is not None else None,
             "nature_tag": behavior,
+            "history": _branch_history(g, limit=60),
             **activity,
         }
 
@@ -529,14 +650,16 @@ def analyze_stock_key_branches(
         for r in results
         if (r.get("overnight_flip_rate") or 0) >= OVERNIGHT_FLIP_STRONG
     )
+    recent_battle = _build_recent_battle(results, market_volume_5d, branch_coverage_5d)
     recent_buying = sorted(
         (row for row in results if int(row.get("recent_5d_net") or 0) > 0),
-        key=lambda row: int(row.get("recent_5d_net") or 0),
+        key=lambda row: (float(row.get("strength_score") or 0), int(row.get("recent_5d_net") or 0)),
         reverse=True,
     )[:5]
     recent_selling = sorted(
         (row for row in results if int(row.get("recent_5d_net") or 0) < 0),
-        key=lambda row: int(row.get("recent_5d_net") or 0),
+        key=lambda row: (float(row.get("strength_score") or 0), abs(int(row.get("recent_5d_net") or 0))),
+        reverse=True,
     )[:5]
 
     return {
@@ -551,6 +674,7 @@ def analyze_stock_key_branches(
         "next_day_flip_count": flip_count,
         "recent_buying": recent_buying,
         "recent_selling": recent_selling,
+        "recent_battle": recent_battle,
         "branches": results[:limit],
         "note": (
             f"資料區間 {start.isoformat()} ~ {as_of.isoformat()}；"

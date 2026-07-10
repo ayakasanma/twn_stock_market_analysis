@@ -15,6 +15,7 @@ from backend.services.etf_holdings_loader import (
     load_etf_list,
 )
 from backend.services.derivatives_loader import refresh_derivatives
+from backend.services.data_quality import audit_and_repair_kline_data
 from backend.services.warrant_flow import refresh_warrant_flows
 from backend.services.supply_chain_intelligence import refresh_global_indicators
 from backend.services.pattern_ranker import get_pattern_rankings
@@ -174,19 +175,21 @@ def catch_up_market_data(db: Session, progress_cb: Progress | None = None) -> di
         return {"status": "empty_db"}
 
     today = date.today()
-    if latest >= today:
-        start = max(latest - timedelta(days=35), today - timedelta(days=35))
-        _report(progress_cb, "回補近月法人資料", 68)
-        result = load_twse_public_data(db, start, latest, max_workers=settings.data_refresh_max_workers)
-        result["status"] = "institutional_refresh"
-        return result
-
-    start = latest + timedelta(days=1)
-    _report(progress_cb, f"補齊行情 {start} 至 {today}", 65)
-    result = load_twse_public_data(db, start, today, max_workers=settings.data_refresh_max_workers)
-    result["status"] = "market_catch_up"
+    target = max(latest, today)
+    gap_days = max(0, (today - latest).days)
+    if gap_days <= 35:
+        # Re-fetch a recent overlap so stale rows imported in shares are overwritten in lots.
+        start = latest - timedelta(days=35)
+        status = "market_overlap_refresh"
+    else:
+        start = latest + timedelta(days=1)
+        status = "market_catch_up"
+    _report(progress_cb, f"補齊並校正行情 {start} 至 {target}", 65)
+    result = load_twse_public_data(db, start, target, max_workers=settings.data_refresh_max_workers)
+    result["status"] = status
     result["latest_before"] = str(latest)
-    result["target"] = str(today)
+    result["target"] = str(target)
+    result["overlap_days"] = 35 if gap_days <= 35 else 0
     return result
 
 
@@ -463,6 +466,14 @@ def run_refresh_pipeline(
 
     if mode in {"daily", "full", "bootstrap"}:
         result["market"] = catch_up_market_data(db, progress_cb=progress_cb)
+
+    if mode in {"daily", "full", "bootstrap"}:
+        _report(progress_cb, "稽核 K 線成交量與價格欄位", 70)
+        result["data_quality"] = audit_and_repair_kline_data(
+            db,
+            fix=True,
+            lookback_days=2000 if mode in {"full", "bootstrap"} else 60,
+        )
 
     if mode in {"daily", "full", "bootstrap"}:
         result["mainforce"] = refresh_mainforce(

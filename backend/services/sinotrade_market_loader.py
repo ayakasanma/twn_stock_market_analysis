@@ -13,6 +13,7 @@ from sqlalchemy import text
 from sqlalchemy.orm import Session
 
 from backend.services.bulk_write import upsert_many
+from backend.services.data_quality import normalize_mixed_volume_units
 from backend.services.sql_compat import FOUR_DIGIT_STOCK_SQL
 
 _HEADERS = {
@@ -167,7 +168,7 @@ def _fetch_dj_kline(stock_id: str, bars: int = 1280) -> list[dict[str, Any]]:
             "open": o, "high": h, "low": lo, "close": c,
             "volume": int(v) if v is not None else None,
         })
-    return out
+    return normalize_mixed_volume_units(out)
 
 
 def load_sinotrade_kline(
