@@ -46,6 +46,9 @@
       <p v-if="meta && meta.is_trading_day && !meta.data_is_today" class="warn">
         今天是交易日，但 K 線資料尚未更新到今天；排行先以資料庫最新日 {{ meta.as_of }} 為準。
       </p>
+      <p v-if="isStaticApiMode && meta" class="cache-note">
+        正式站載入資料庫前 200 名母排行；成交量、週期與方向在瀏覽器即時篩選重排，不需等待伺服器重算。
+      </p>
     </div>
 
     <div v-if="loading" class="card"><p class="muted">掃描全市場型態中，第一次建立快取會比較久…</p></div>
@@ -312,7 +315,13 @@ const filteredSections = computed(() => {
     if (tfFilter.value && s.timeframe !== tfFilter.value) return false;
     if (dirFilter.value && s.direction !== dirFilter.value) return false;
     return true;
-  });
+  }).map((s) => ({
+    ...s,
+    items: (s.items || [])
+      .filter((row) => Number(row.volume || 0) >= Number(minVolume.value || 0))
+      .slice(0, 20)
+      .map((row, index) => ({ ...row, rank_no: index + 1 })),
+  })).filter((s) => s.items.length);
 });
 
 const filteredWeightedSections = computed(() => {
@@ -320,14 +329,23 @@ const filteredWeightedSections = computed(() => {
     if (tfFilter.value && s.timeframe !== tfFilter.value) return false;
     if (dirFilter.value && s.direction !== dirFilter.value) return false;
     return true;
-  });
+  }).map((s) => ({
+    ...s,
+    items: (s.items || [])
+      .filter((row) => Number(row.volume || 0) >= Number(minVolume.value || 0))
+      .slice(0, 20),
+  })).filter((s) => s.items.length);
 });
 
 async function load(force = false) {
   loading.value = true;
   error.value = "";
   try {
-    const q = new URLSearchParams({
+    const q = new URLSearchParams(isStaticApiMode ? {
+      top_n: "200",
+      force: "false",
+      min_volume: "0",
+    } : {
       top_n: "20",
       force: force ? "true" : "false",
       min_volume: String(minVolume.value || 0),
@@ -397,4 +415,5 @@ load(false);
 table { min-width: 1120px; }
 .bt-table { min-width: 860px; }
 .reason { max-width: 520px; }
+.cache-note { margin: .75rem 0 0; color: #006f5b; font-size: .88rem; }
 </style>

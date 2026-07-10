@@ -23,13 +23,13 @@ permissions:
   contents: read
 
 concurrency:
-  group: cloudflare-pages-production
+  group: market-database-writer
   cancel-in-progress: false
 
 jobs:
   deploy:
     runs-on: ubuntu-latest
-    timeout-minutes: 120
+    timeout-minutes: 180
     env:
       DATABASE_URL: sqlite:///./chip_strategy.db
       SCHEDULER_ENABLED: "false"
@@ -38,7 +38,9 @@ jobs:
       DATA_REFRESH_BOOTSTRAP_BARS: "1280"
       DATA_REFRESH_MAX_WORKERS: "4"
       # 每日更新成交活躍分點，並分批回補歷史供關鍵分點回測。
-      DATA_REFRESH_MAINFORCE_LIMIT: "120"
+      # Fetch latest broker flow for the complete four-digit market in parallel.
+      DATA_REFRESH_MAINFORCE_LIMIT: "0"
+      DATA_REFRESH_MAINFORCE_MIN_VOLUME: "0"
       DATA_REFRESH_MAINFORCE_HISTORY_DAYS: "45"
       DATA_REFRESH_MAINFORCE_MIN_HISTORY_DAYS: "24"
       DATA_REFRESH_MAINFORCE_BACKFILL_LIMIT: "24"

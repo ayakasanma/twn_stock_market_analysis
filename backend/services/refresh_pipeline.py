@@ -15,6 +15,8 @@ from backend.services.etf_holdings_loader import (
     load_etf_list,
 )
 from backend.services.derivatives_loader import refresh_derivatives
+from backend.services.warrant_flow import refresh_warrant_flows
+from backend.services.supply_chain_intelligence import refresh_global_indicators
 from backend.services.pattern_ranker import get_pattern_rankings
 from backend.services.public_data_loader import (
     load_custodian_tdcc,
@@ -196,25 +198,36 @@ def refresh_mainforce(
 ) -> dict[str, Any]:
     settings = get_settings()
     _report(progress_cb, "更新關鍵分點最新資料", 73)
-    ids = select_active_stock_ids(db, min_volume=1000, limit=settings.data_refresh_mainforce_limit)
+    ids = select_active_stock_ids(
+        db,
+        min_volume=settings.data_refresh_mainforce_min_volume,
+        limit=settings.data_refresh_mainforce_limit,
+    )
     if not ids:
         return {"status": "skipped", "reason": "no_active_stock_ids"}
-    latest = load_sinotrade_daily_chip(db, ids)
+    latest = load_sinotrade_daily_chip(
+        db,
+        ids,
+        max_workers=max(6, settings.data_refresh_max_workers * 2),
+        include_details=False,
+    )
 
     as_of = latest_kline_date(db) or date.today()
     min_days = max(5, int(settings.data_refresh_mainforce_min_history_days or 24))
     history_days = max(min_days, int(settings.data_refresh_mainforce_history_days or 45))
-    placeholders = ",".join(f":sid{i}" for i in range(len(ids)))
-    params: dict[str, Any] = {
-        **{f"sid{i}": sid for i, sid in enumerate(ids)},
-        "start": str(as_of - timedelta(days=history_days * 2)),
-    }
+    params: dict[str, Any] = {"start": str(as_of - timedelta(days=history_days * 2))}
+    if len(ids) <= 500:
+        placeholders = ",".join(f":sid{i}" for i in range(len(ids)))
+        params.update({f"sid{i}": sid for i, sid in enumerate(ids)})
+        stock_filter = f"stock_id IN ({placeholders}) AND"
+    else:
+        stock_filter = ""
     coverage_rows = db.execute(
         text(
             f"""
             SELECT stock_id, COUNT(DISTINCT date) AS days_n
             FROM daily_chip
-            WHERE stock_id IN ({placeholders}) AND date >= :start
+            WHERE {stock_filter} date >= :start
             GROUP BY stock_id
             """
         ),
@@ -467,9 +480,20 @@ def run_refresh_pipeline(
     if mode in {"daily", "full", "bootstrap"}:
         _report(progress_cb, "更新可轉債與股票期貨", 86)
         result["derivatives"] = refresh_derivatives(db)
+        _report(progress_cb, "彙總權證異常活動", 87)
+        try:
+            result["warrants"] = refresh_warrant_flows(db)
+        except Exception as exc:
+            result["warrants"] = {"status": "failed", "error": str(exc)[:300]}
 
     if mode in {"daily", "full", "bootstrap", "warm"}:
         result["themes"] = refresh_stock_themes(db, progress_cb=progress_cb)
+        if mode in {"daily", "full", "bootstrap"}:
+            _report(progress_cb, "更新海外產業指標", 88)
+            try:
+                result["global_indicators"] = refresh_global_indicators(db)
+            except Exception as exc:
+                result["global_indicators"] = {"status": "failed", "error": str(exc)[:300]}
         if mode in {"daily", "full", "bootstrap"}:
             result["valuation_inputs"] = ensure_valuation_inputs(db, progress_cb=progress_cb)
         _report(progress_cb, "重建估值快照", 96)

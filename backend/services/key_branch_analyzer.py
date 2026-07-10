@@ -40,7 +40,7 @@ OVERNIGHT_FLIP_STRONG = 0.70       # >= 視為隔日沖分點（docs）
 OVERNIGHT_FLIP_MODERATE = 0.50     # 半隔日沖
 DEFAULT_LOOKBACK_DAYS = 180        # 單股回測的預設歷史視窗（日曆日）
 DEFAULT_FWD_DAYS = (5, 10)         # T+5, T+10 前瞻
-MIN_BRANCH_EVENTS = 3              # 至少 3 次買超事件才列入評估
+MIN_BRANCH_EVENTS = 8              # 至少 8 次有效事件才可標成關鍵
 RECENT_WINDOW_DAYS = 20            # 「近期」動能視窗
 NEAR_COST_RANGE_PCT = 0.08         # 偏離分點均價 8% 內視為仍具有效成本參考
 
@@ -239,6 +239,40 @@ def _recent_net(branch_df: pd.DataFrame, cutoff: pd.Timestamp) -> float:
     return float(g["net"].sum())
 
 
+def _recent_activity(branch_df: pd.DataFrame, as_of: date) -> dict[str, Any]:
+    if branch_df.empty:
+        return {}
+    ordered = branch_df.sort_values("date")
+    last = ordered.iloc[-1]
+    cutoff_5 = pd.Timestamp(as_of) - pd.Timedelta(days=9)
+    cutoff_20 = pd.Timestamp(as_of) - pd.Timedelta(days=32)
+    recent_5 = ordered[ordered["date"] > cutoff_5]
+    recent_20 = ordered[ordered["date"] > cutoff_20]
+    streak = 0
+    streak_side = None
+    for value in reversed(ordered["net"].tolist()):
+        side = "buy" if value > 0 else "sell" if value < 0 else None
+        if side is None:
+            if streak:
+                break
+            continue
+        if streak_side is None:
+            streak_side = side
+        if side != streak_side:
+            break
+        streak += 1
+    return {
+        "recent_5d_net": int(recent_5["net"].sum()) if not recent_5.empty else 0,
+        "recent_20d_net": int(recent_20["net"].sum()) if not recent_20.empty else 0,
+        "recent_5d_buy_days": int((recent_5["net"] > 0).sum()) if not recent_5.empty else 0,
+        "recent_5d_sell_days": int((recent_5["net"] < 0).sum()) if not recent_5.empty else 0,
+        "latest_activity_date": str(last["date"].date()),
+        "latest_net": int(last["net"]),
+        "activity_streak": streak,
+        "activity_streak_side": streak_side,
+    }
+
+
 def _compose_key_score(stats: dict[str, Any]) -> tuple[float, list[str]]:
     """
     綜合分數（0~100）— 權證小哥心法參數版本。
@@ -248,10 +282,10 @@ def _compose_key_score(stats: dict[str, Any]) -> tuple[float, list[str]]:
     - 近期淨買正向 -> 加分
     - 近成本分數 -> 加分（避免把舊爆量早就離場的分點誤列）
     - 集中度 top3_conc 高 -> 加分
-    - 事件樣本 < 3 -> 大扣（代表資料不足）
+    - 事件樣本 < 8 -> 大扣且不可列為關鍵
     """
     reasons: list[str] = []
-    score = 50.0  # baseline
+    score = 40.0
 
     e5 = stats.get("edge_t5")
     e10 = stats.get("edge_t10")
@@ -264,22 +298,27 @@ def _compose_key_score(stats: dict[str, Any]) -> tuple[float, list[str]]:
     conc = stats.get("top3_conc") or 0.0
     near_cost = stats.get("near_cost_score")
 
-    # 前瞻報酬
+    reliability = min(1.0, float(ev) / 12.0)
+    stats["reliability"] = reliability
+
+    # Bayesian-style shrinkage: small samples cannot dominate key score.
     if e5 is not None:
-        score += max(min(e5 * 1.2, 15.0), -15.0)
-        if e5 >= 2.0:
+        effective_e5 = float(e5) * reliability
+        score += max(min(effective_e5 * 1.0, 12.0), -12.0)
+        if e5 >= 2.0 and ev >= MIN_BRANCH_EVENTS:
             reasons.append(f"T+5 平均報酬 {e5:.2f}%")
     if e10 is not None:
-        score += max(min(e10 * 0.8, 12.0), -12.0)
-        if e10 >= 3.0:
+        effective_e10 = float(e10) * reliability
+        score += max(min(effective_e10 * 0.65, 10.0), -10.0)
+        if e10 >= 3.0 and ev >= MIN_BRANCH_EVENTS:
             reasons.append(f"T+10 平均報酬 {e10:.2f}%")
 
     # 勝率
-    if w5 is not None and w5 >= 55 and (stats.get("samples_t5") or 0) >= 3:
-        score += 8.0
+    if w5 is not None and w5 >= 55 and (stats.get("samples_t5") or 0) >= MIN_BRANCH_EVENTS:
+        score += 7.0
         reasons.append(f"T+5 勝率 {w5:.1f}%")
-    if w10 is not None and w10 >= 55 and (stats.get("samples_t10") or 0) >= 3:
-        score += 5.0
+    if w10 is not None and w10 >= 55 and (stats.get("samples_t10") or 0) >= MIN_BRANCH_EVENTS:
+        score += 4.0
 
     # 隔日沖率懲罰
     if of is not None:
@@ -294,8 +333,9 @@ def _compose_key_score(stats: dict[str, Any]) -> tuple[float, list[str]]:
     if recent > 0:
         score += 5.0
         reasons.append(f"近期淨買 {int(recent)}")
-    elif recent < 0 and total_net > 0:
+    elif recent < 0:
         score -= 5.0
+        reasons.append("近期由買轉賣" if total_net > 0 else f"近期淨賣 {abs(int(recent))}")
 
     # 近成本
     if near_cost is not None and near_cost >= 1 - NEAR_COST_RANGE_PCT:
@@ -308,10 +348,15 @@ def _compose_key_score(stats: dict[str, Any]) -> tuple[float, list[str]]:
     if conc >= 0.65:
         score += 3.0
 
-    # 樣本不足
+    # Sample confidence is an explicit score component, not a footnote.
     if ev < MIN_BRANCH_EVENTS:
-        score -= 15.0
-        reasons.append(f"樣本僅 {ev} 次（低信心）")
+        score -= 20.0
+        reasons.append(f"樣本僅 {ev} 次，不列關鍵")
+    elif ev >= 16:
+        score += 6.0
+        reasons.append(f"樣本 {ev} 次")
+    else:
+        score += 3.0
 
     score = max(0.0, min(100.0, score))
     return round(score, 2), reasons
@@ -382,7 +427,7 @@ def analyze_stock_key_branches(
             "note": "此股票在觀察區間內沒有分點資料；請先匯入／爬取歷史籌碼。",
         }
 
-    total_stock_net = float(df[df["net"] > 0]["net"].sum()) or 1.0
+    total_stock_activity = float(df["net"].abs().sum()) or 1.0
     top3_stock_net = float(
         df.groupby("tid")["net"].sum().sort_values(ascending=False).head(3).sum()
     )
@@ -393,14 +438,16 @@ def analyze_stock_key_branches(
     for tid, g in df.groupby("tid"):
         g = g.sort_values("date")
         total_net = float(g["net"].sum())
-        # 門檻：全樣本淨買 >= min_total_net_shares 才看多頭型分點
-        if total_net < min_total_net_shares:
+        # Both accumulation and active selling matter to the workbench.
+        if abs(total_net) < min_total_net_shares:
             continue
 
         trader = g["trader"].iloc[-1] or ""
         recent_net = _recent_net(g, recent_cutoff)
         buy_side_net = float(g[g["net"] > 0]["net"].sum())
-        share_conc = buy_side_net / total_stock_net if total_stock_net > 0 else 0.0
+        sell_side_net = abs(float(g[g["net"] < 0]["net"].sum()))
+        side_activity = buy_side_net if total_net >= 0 else sell_side_net
+        share_conc = side_activity / total_stock_activity if total_stock_activity > 0 else 0.0
 
         flip_rate, flip_samples = _overnight_flip_rate(g)
         vwap = _branch_vwap(g, kline)
@@ -412,6 +459,17 @@ def analyze_stock_key_branches(
         stats = _evaluate_branch_events(g, kline, fwd_days=fwd_days)
 
         nature = classify_branch_from_history(db, str(tid), lookback_days=90)
+        activity = _recent_activity(g, as_of)
+        behavior = nature or "retail"
+        if nature != "foreign":
+            if (flip_rate or 0.0) >= OVERNIGHT_FLIP_STRONG:
+                behavior = "next_day"
+            elif (
+                int(stats.get("events") or 0) >= MIN_BRANCH_EVENTS
+                and int(activity.get("recent_20d_net") or 0) > 0
+                and (flip_rate is None or flip_rate < OVERNIGHT_FLIP_MODERATE)
+            ):
+                behavior = "swing"
 
         entry = {
             "securities_trader_id": str(tid),
@@ -419,6 +477,7 @@ def analyze_stock_key_branches(
             "total_net": int(total_net),
             "recent_net": int(recent_net),
             "buy_side_net": int(buy_side_net),
+            "sell_side_net": int(sell_side_net),
             "top3_conc": round(share_conc, 4),
             "events": stats.get("events", 0),
             "edge_t5": stats.get("edge_t5"),
@@ -431,7 +490,8 @@ def analyze_stock_key_branches(
             "overnight_flip_samples": flip_samples,
             "branch_vwap": round(vwap, 2) if vwap else None,
             "near_cost_score": round(near_cost, 4) if near_cost is not None else None,
-            "nature_tag": nature,
+            "nature_tag": behavior,
+            **activity,
         }
 
         score_stats = dict(entry)
@@ -442,8 +502,13 @@ def analyze_stock_key_branches(
 
         key_score, reasons = _compose_key_score(score_stats)
         entry["key_score"] = key_score
+        entry["confidence_score"] = round(min(100.0, float(entry["events"]) / 12.0 * 100.0), 1)
         entry["reasons"] = reasons
-        entry["is_key"] = key_score >= 65 and entry["events"] >= MIN_BRANCH_EVENTS
+        entry["is_key"] = (
+            key_score >= 65
+            and entry["events"] >= MIN_BRANCH_EVENTS
+            and entry["confidence_score"] >= 55
+        )
 
         results.append(entry)
 
@@ -464,6 +529,15 @@ def analyze_stock_key_branches(
         for r in results
         if (r.get("overnight_flip_rate") or 0) >= OVERNIGHT_FLIP_STRONG
     )
+    recent_buying = sorted(
+        (row for row in results if int(row.get("recent_5d_net") or 0) > 0),
+        key=lambda row: int(row.get("recent_5d_net") or 0),
+        reverse=True,
+    )[:5]
+    recent_selling = sorted(
+        (row for row in results if int(row.get("recent_5d_net") or 0) < 0),
+        key=lambda row: int(row.get("recent_5d_net") or 0),
+    )[:5]
 
     return {
         "stock_id": stock_id,
@@ -475,6 +549,8 @@ def analyze_stock_key_branches(
         "branches_total": len(results),
         "key_branch_count": key_count,
         "next_day_flip_count": flip_count,
+        "recent_buying": recent_buying,
+        "recent_selling": recent_selling,
         "branches": results[:limit],
         "note": (
             f"資料區間 {start.isoformat()} ~ {as_of.isoformat()}；"

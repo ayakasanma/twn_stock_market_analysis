@@ -2,6 +2,8 @@
 
 本專案正式站採「GitHub Actions 背景更新 SQLite cache，再匯出 Cloudflare Pages 靜態 JSON」架構。線上使用者開頁只讀 CDN 靜態檔，不會即時觸發抓資料。
 
+這是免費額度下的刻意選擇，不是忘了接資料庫。全市場約 2,000 檔、每檔多年 K 線與逐分點資料，不適合在每次頁面請求時用 Cloudflare D1 Free 掃描。D1 Free 的每日 row read/write 與 5 GB 帳戶儲存額度應留給精簡事件或使用者狀態；原始歷史與全市場運算由 GitHub Actions 的 SQLite 完成，結果再由 Pages CDN 提供。若未來改為付費動態 Worker，可把每日摘要表搬到 D1，但不要把逐筆歷史無條件全鏡像。
+
 ## 正式資料流
 
 1. GitHub Actions workflow：`.github/workflows/deploy-cloudflare-pages.yml`
@@ -12,6 +14,8 @@
 6. 部署：Wrangler Direct Upload 到 Cloudflare Pages
 
 排程預設台北時間平日 17:10，並在週六 09:30 補跑一次。後者專門避免 TDCC 週五較晚發布股權分散表時必須等到下週一。使用者開網頁不直接抓市場資料；資料更新由這個排程在背景完成，部署後前端會讀取最新 CDN 靜態 JSON。手動重新部署時，在 GitHub Actions 執行 `Deploy static site to Cloudflare Pages`，`refresh_mode` 可用：
+
+另有 `.github/workflows/backfill-mainforce.yml`，每週日 02:20（台北時間）輪替回補 240 檔、45 日分點歷史並寫回共用 Actions cache。每日部署負責全市場最新一日，每週 workflow 負責逐步提高回測樣本，兩者使用同一個 concurrency group，避免同時寫 SQLite。
 
 | mode | 用途 |
 | --- | --- |
@@ -69,6 +73,10 @@
 
 可轉債頁面顯示的是「發行轉換價」，不是即時修正轉換價或可轉債市價；沒有可靠官方欄位時不可推算轉換溢價。股票期貨價差以同日現貨收盤與一般盤結算價計算。
 
+`backend/services/warrant_flow.py` 讀取 TWSE `t187ap42_L` 與 TPEx `mopsfin_t187ap42_O`，但不保存數萬筆逐權證原始列，只按「日期 × 標的股票」彙總認購／認售成交量與成交額。公開資料沒有帳戶身分，因此 UI 必須稱為「權證大額活動代理」，不可宣稱已辨識特定大戶。異常規則以近期成交額倍數和認購／認售占比判斷，第一期只建立 baseline。
+
+`backend/services/supply_chain_intelligence.py` 依精細族群提供上中下游、價格傳導規則與海外指標股。海外價格用免金鑰市場日線，新聞用 Google News RSS；外部來源失敗只保留既有快照，不中斷部署。產業鏈與議價力是規則推論，新增族群時要同步補 `_PROFILES`，不可把推論寫成公司已公告事實。
+
 ## 主題標籤
 
 主題標籤由 `backend/services/stock_theme.py` 維護：
@@ -85,14 +93,36 @@
 
 ## 關鍵分點與建倉訊號
 
-`refresh_mainforce()` 會先更新成交活躍股票的永豐主力分點，再分批補足歷史。相關環境變數：
+`refresh_mainforce()` 每日平行更新所有四碼股票的永豐主力分點，再分批補足歷史。相關環境變數：
 
 - `DATA_REFRESH_MAINFORCE_LIMIT`：每日分點股票池。
+- `DATA_REFRESH_MAINFORCE_MIN_VOLUME`：每日股票池最低成交量；正式站兩者皆為 `0`，代表全市場。
 - `DATA_REFRESH_MAINFORCE_HISTORY_DAYS`：回補區間的交易資料目標。
 - `DATA_REFRESH_MAINFORCE_MIN_HISTORY_DAYS`：個股達到這個覆蓋日數前會繼續排入回補。
 - `DATA_REFRESH_MAINFORCE_BACKFILL_LIMIT`：每輪可回補幾檔；`full` / `bootstrap` 會加速處理。
 
 免費來源是永豐主力頁的最新與指定日歷史頁。前端關鍵分點頁只把有覆蓋的結果當成訊號，並標示隔日沖與歷史不足；不能把沒有分點歷史誤讀成分點為中性。
+
+上市法人來自 TWSE，**上櫃法人必須同時由 TPEx `dailyTrade?type=Daily&sect=EW` 載入**。`public_data_loader._fetch_tpex_institutional()` 會拆成外資、投信、自營自行買賣與自營避險四列。若金居等上櫃股沒有法人，先檢查此 endpoint，不要只查 TWSE。
+
+分點分類與分數的限制：
+
+- 摩根大通、摩根士丹利、美林、瑞銀、花旗、野村、高盛等只標為「外資券商通道」，不等同外資帳戶本人。
+- `events < 8` 不可列為關鍵；分數用 `events / 12` 收縮，UI 同時顯示 confidence。
+- API 回傳 `recent_5d_net`、`recent_20d_net`、`latest_activity_date`、`latest_net`，並另列 `recent_buying` / `recent_selling`，讓賣方不會因累積淨賣而被整列排除。
+- 投信作帳與疑似認賠壓力由 `institutional_behavior.py` 判斷，條件、成本估法和季底窗口都要保留在 payload，不能只輸出一句沒有依據的 AI 文案。
+
+ETF 持倉由 `stock_etf_exposure()` 加入個股 `/analysis` payload，包含持有 ETF、權重、最近增減與合計方向。只有一期快照時必須回傳 `insufficient_history`，不得把整個持倉誤算成當日買超。
+
+## 技術型態母快取
+
+正式站沒有動態 FastAPI，所以 `/api/screen/pattern-rankings` 採一次全市場運算、資料庫保存、瀏覽器即時篩選：
+
+1. `pattern_ranker.py` 以最新 K 線建立 `min_volume=0` 的每型態前 200 名母排行。
+2. `scripts/export_static_api.py` 只匯出 canonical URL：`top_n=200&force=false&min_volume=0`。
+3. `PatternRankings.vue` 依成交量、週期、方向在本機即時過濾並重新排名前 20。
+
+不要再為 `min_volume=500/1000` 各建一個 URL；任意門檻都應讀同一包母排行。若前端要顯示超過前 20，需同步提高母排行與靜態檔大小並重新驗證 Pages 資產限制。
 
 `backend/services/entry_signal.py` 是自選股快速建倉的統一模型，輸入包含：前瞻估值、MA20/乖離、成交量、近 8 日法人、ETF 持有數、關鍵分點與分點覆蓋。輸出包含可解釋分數、分批掛價、風險停損、理由與風險旗標。靜態站匯出 `/api/market/entry-signals?limit=5000`，自選股清單則只儲存在使用者瀏覽器 localStorage；這是完全免費靜態架構下的預期行為。
 
@@ -108,6 +138,10 @@ SCHEDULER_ENABLED=false ./venv/bin/python scripts/export_static_api.py --refresh
 # 前端正式靜態 build
 cd frontend
 VITE_STATIC_API=true npm run build
+
+# 每週手動補一批分點歷史
+cd ..
+SCHEDULER_ENABLED=false ./venv/bin/python scripts/backfill_mainforce.py --limit 240 --history-days 45 --min-days 24
 ```
 
 本機動態後端：
@@ -125,6 +159,10 @@ SCHEDULER_ENABLED=false ./venv/bin/uvicorn backend.main:app --host 0.0.0.0 --por
 | 主題仍是粗分類 | `stock_theme_cache` 是否已 rebuild/refine，必要時補 `_TAG_KEYWORDS` 或 `_HOT_TOPIC_OVERRIDES` |
 | 靜態頁 GET 404 | `scripts/export_static_api.py` 是否有匯出前端實際呼叫的 URL slug |
 | GitHub Actions 超時 | 先跑 `refresh_mode=bootstrap` 補資料，再跑 `daily`；也可暫降 `DATA_REFRESH_MAX_WORKERS` |
+| 上櫃股法人空白 | 檢查 TPEx `dailyTrade` 回傳與 `_fetch_tpex_institutional()` 欄位位置 |
+| 分點被誤標散戶 | 查最新券商名稱是否符合 `_FOREIGN_CHANNEL_MARKERS`，並確認舊 cache 已被 override |
+| 型態頁 static GET 404 | 前端必須讀 canonical `top_n=200&min_volume=0`，門檻在瀏覽器套用 |
+| 海外指標空白 | 檢查 Yahoo chart 與 Google News RSS；失敗不應阻斷正式部署 |
 
 ## 注意事項
 

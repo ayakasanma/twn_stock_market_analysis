@@ -121,6 +121,61 @@ def _fetch_twse_institutional(d: date) -> list[InstitutionalDaily]:
     return out
 
 
+def _fetch_tpex_institutional(d: date) -> list[InstitutionalDaily]:
+    """Fetch TPEx listed-stock institutional detail for one trading date."""
+    payload = requests.get(
+        "https://www.tpex.org.tw/www/zh-tw/insti/dailyTrade",
+        params={"type": "Daily", "sect": "EW", "date": d.strftime("%Y/%m/%d")},
+        headers=_UA,
+        timeout=35,
+        verify=False,
+    ).json()
+    tables = payload.get("tables") or []
+    rows = tables[0].get("data") if tables else []
+    out: list[InstitutionalDaily] = []
+
+    def cell(row: list, idx: int) -> str:
+        return row[idx] if idx < len(row) else "0"
+
+    for row in rows or []:
+        sid = str(cell(row, 0)).strip()
+        if not sid.isdigit() or len(sid) != 4:
+            continue
+        out.extend(
+            [
+                InstitutionalDaily(
+                    date=d,
+                    stock_id=sid,
+                    name="Foreign_Investor",
+                    buy=_to_int(cell(row, 8)),
+                    sell=_to_int(cell(row, 9)),
+                ),
+                InstitutionalDaily(
+                    date=d,
+                    stock_id=sid,
+                    name="Investment_Trust",
+                    buy=_to_int(cell(row, 11)),
+                    sell=_to_int(cell(row, 12)),
+                ),
+                InstitutionalDaily(
+                    date=d,
+                    stock_id=sid,
+                    name="Dealer_Self",
+                    buy=_to_int(cell(row, 14)),
+                    sell=_to_int(cell(row, 15)),
+                ),
+                InstitutionalDaily(
+                    date=d,
+                    stock_id=sid,
+                    name="Dealer_Hedging",
+                    buy=_to_int(cell(row, 17)),
+                    sell=_to_int(cell(row, 18)),
+                ),
+            ]
+        )
+    return out
+
+
 def _parse_tpex_roc_date(raw: str) -> date | None:
     s = str(raw).strip()
     if len(s) != 7 or not s.isdigit():
@@ -377,7 +432,7 @@ def _recompute_kline_indicators(db: Session, stock_ids: list[str]) -> int:
 
 
 def _fetch_twse_day_bundle(d: date) -> tuple[date, list[dict], list[dict]]:
-    """單日抓取 K 線 + 法人，回傳純 dict 以便跨執行緒傳遞。"""
+    """單日抓取 TWSE K 線與上市/上櫃法人，回傳純 dict。"""
     try:
         ohlcv = _fetch_twse_daily_ohlcv(d)
     except Exception:
@@ -390,7 +445,14 @@ def _fetch_twse_day_bundle(d: date) -> tuple[date, list[dict], list[dict]]:
                 {"date": r.date, "stock_id": r.stock_id, "name": r.name, "buy": r.buy, "sell": r.sell}
             )
     except Exception:
-        inst_rows = []
+        pass
+    try:
+        for r in _fetch_tpex_institutional(d):
+            inst_rows.append(
+                {"date": r.date, "stock_id": r.stock_id, "name": r.name, "buy": r.buy, "sell": r.sell}
+            )
+    except Exception:
+        pass
     return d, ohlcv, inst_rows
 
 
@@ -1011,19 +1073,24 @@ def clean_kline_spikes(db: Session, spike_ratio: float = 1.40, dry_run: bool = F
 
 
 def select_active_stock_ids(db: Session, min_volume: int = 2000, limit: int = 500) -> list[str]:
-    """挑出最近一個交易日成交量 >= min_volume 的股票代號（最多 limit 檔）作為目標清單。"""
+    """挑出最近交易日符合量門檻的股票；limit<=0 代表完整市場。"""
     latest = db.execute(text("SELECT MAX(date) FROM kline_technical")).fetchone()
     if not latest or not latest[0]:
         return []
     last_d = latest[0]
+    limit_sql = " LIMIT :n" if int(limit or 0) > 0 else ""
+    params = {"d": last_d, "v": min_volume}
+    if limit_sql:
+        params["n"] = int(limit)
     rows = db.execute(
         text(
-            """
+            f"""
             SELECT stock_id, volume FROM kline_technical
             WHERE date = :d AND volume >= :v
-            ORDER BY volume DESC LIMIT :n
+              AND LENGTH(stock_id)=4 AND stock_id GLOB '[0-9][0-9][0-9][0-9]'
+            ORDER BY volume DESC{limit_sql}
             """
         ),
-        {"d": last_d, "v": min_volume, "n": limit},
+        params,
     ).fetchall()
     return [str(r[0]) for r in rows]

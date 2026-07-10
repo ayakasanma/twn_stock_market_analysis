@@ -128,6 +128,20 @@
           <span class="tag-chip" :class="chipSummary.level">{{ chipSummary.label }}</span>
           <span class="chip-reason">{{ chipSummary.reason }}</span>
         </div>
+        <div v-if="institutional?.institutions?.length" class="institution-panel">
+          <div v-for="row in institutional.institutions" :key="row.id" class="institution-row">
+            <div><strong>{{ row.label }}</strong><span>{{ row.streak_days ? `${row.streak_side === 'buy' ? '連買' : '連賣'} ${row.streak_days} 日` : '近期無連續方向' }}</span></div>
+            <div><span>近 5 日</span><strong :class="metricTone(row.net_5d_lots, true)">{{ signedInteger(row.net_5d_lots) }} 張</strong></div>
+            <div><span>近 20 日</span><strong :class="metricTone(row.net_20d_lots, true)">{{ signedInteger(row.net_20d_lots) }} 張</strong></div>
+            <div><span>推估成本</span><strong>{{ fmtNumber(row.estimated_buy_cost, 2) }}</strong></div>
+          </div>
+          <div v-if="institutional.signals?.length" class="behavior-signals">
+            <div v-for="signal in institutional.signals" :key="signal.title" :class="['behavior-signal', signal.tone]">
+              <strong>{{ signal.title }}</strong><span>{{ signal.detail }}</span>
+            </div>
+          </div>
+          <p class="data-note">{{ institutional.method_note }}</p>
+        </div>
         <div v-if="tf === 'D' && (chipSeries?.items?.length || chipSeriesLoading)" class="chip-series-block">
           <h4>近 20 交易日籌碼走勢</h4>
           <p v-if="chipSeriesLoading" class="muted">走勢圖載入中…</p>
@@ -163,8 +177,26 @@
       <p class="data-note">{{ forecastMethodText }}；切換「平均估值線」可把五個估值邊界疊到 K 線。</p>
     </div>
 
+    <div class="card etf-block">
+      <div class="section-head"><div><p class="eyebrow">ETF FLOW</p><h3>ETF 持倉與進出</h3></div><router-link to="/etf-flow">ETF 全市場</router-link></div>
+      <div v-if="etfExposure?.holder_count" class="etf-summary">
+        <div><span>持有 ETF</span><strong>{{ etfExposure.holder_count }} 檔</strong></div>
+        <div><span>合計權重</span><strong>{{ fmtNumber(etfExposure.total_weight_pct, 2) }}%</strong></div>
+        <div><span>最新淨增減</span><strong :class="metricTone(etfExposure.net_change_shares, true)">{{ signedInteger(etfExposure.net_change_shares) }} 股</strong></div>
+      </div>
+      <div v-if="etfExposure?.items?.length" class="etf-list">
+        <div v-for="row in etfExposure.items.slice(0, 6)" :key="row.etf_id">
+          <div><strong>{{ row.etf_id }}</strong><span>{{ row.etf_name }}</span></div>
+          <span>權重 {{ fmtNumber(row.weight_pct, 2) }}%</span>
+          <strong :class="metricTone(row.change_shares, true)">{{ signedInteger(row.change_shares) }}</strong>
+        </div>
+      </div>
+      <p v-else class="muted empty-state">目前追蹤 ETF 未持有此股，或持股快照尚未完成。</p>
+      <p v-if="etfExposure?.signal" class="data-note">{{ etfSignalLabel(etfExposure.signal) }}</p>
+    </div>
+
     <div class="card derivatives-block">
-      <div class="section-head"><div><p class="eyebrow">DERIVATIVES</p><h3>可轉債與股票期貨</h3></div><span class="source-badge">官方日資料</span></div>
+      <div class="section-head"><div><p class="eyebrow">DERIVATIVES</p><h3>可轉債、期貨與權證</h3></div><span class="source-badge">官方日資料</span></div>
       <template v-if="derivatives?.convertible_bonds?.length">
         <div v-for="cb in derivatives.convertible_bonds" :key="cb.bond_code" class="derivative-row">
           <div><strong>{{ cb.short_name || cb.bond_code }}</strong><span>{{ cb.bond_code }} · 到期 {{ cb.maturity_date }}</span></div>
@@ -183,6 +215,54 @@
         </div>
       </template>
       <p v-else class="muted empty-state">此股票目前沒有股票期貨契約。</p>
+      <p v-if="derivatives?.interpretation?.basis" class="derivative-note">
+        {{ derivatives.interpretation.basis.meaning }} {{ derivatives.interpretation.basis.thresholds }}
+      </p>
+      <div v-if="warrants?.as_of" class="warrant-box">
+        <div class="warrant-head"><strong>權證大額活動代理</strong><span>{{ warrants.as_of }}</span></div>
+        <div class="warrant-metrics">
+          <div><span>認購占比</span><strong>{{ fmtNumber(warrants.call_share_pct, 1) }}%</strong></div>
+          <div><span>認售占比</span><strong>{{ fmtNumber(warrants.put_share_pct, 1) }}%</strong></div>
+          <div><span>近期倍數</span><strong>{{ warrants.turnover_multiple == null ? '基準建立中' : `${fmtNumber(warrants.turnover_multiple, 2)}x` }}</strong></div>
+        </div>
+        <p :class="['warrant-signal', warrants.impact]">{{ warrantSignalLabel(warrants.signal) }}</p>
+        <p class="muted small">{{ warrants.proxy_note }}</p>
+      </div>
+    </div>
+
+    <div v-if="supplyChain" class="card supply-chain-block">
+      <div class="section-head"><div><p class="eyebrow">SUPPLY CHAIN</p><h3>產業定位與價格傳導</h3></div><span class="source-badge">規則 + 市場快照</span></div>
+      <div class="position-line">
+        <div><span>產業環節</span><strong>{{ supplyChain.stage }} · {{ supplyChain.position }}</strong></div>
+        <div><span>議價能力</span><strong>{{ supplyChain.pricing_power }}</strong></div>
+      </div>
+      <div class="supply-tags"><span v-for="tag in supplyChain.tags" :key="tag">{{ tag }}</span></div>
+      <div class="chain-flow">
+        <div class="chain-node">
+          <span>上游</span><strong>{{ (supplyChain.upstream?.groups || []).join(' / ') || '待補' }}</strong>
+          <div class="chain-links"><router-link v-for="row in supplyChain.upstream?.stocks || []" :key="row.stock_id" :to="`/chart?stock_id=${row.stock_id}`">{{ row.name }} {{ row.stock_id }}</router-link></div>
+        </div>
+        <div class="chain-arrow">→</div>
+        <div class="chain-node current">
+          <span>目前環節</span><strong>{{ supplyChain.precise_group || supplyChain.industry }}</strong>
+          <div class="chain-links"><router-link v-for="row in supplyChain.peers?.stocks || []" :key="row.stock_id" :to="`/chart?stock_id=${row.stock_id}`">{{ row.name }} {{ row.stock_id }}</router-link></div>
+        </div>
+        <div class="chain-arrow">→</div>
+        <div class="chain-node">
+          <span>下游</span><strong>{{ (supplyChain.downstream?.groups || []).join(' / ') || '待補' }}</strong>
+          <div class="chain-links"><router-link v-for="row in supplyChain.downstream?.stocks || []" :key="row.stock_id" :to="`/chart?stock_id=${row.stock_id}`">{{ row.name }} {{ row.stock_id }}</router-link></div>
+        </div>
+      </div>
+      <p class="pricing-logic">{{ supplyChain.pricing_logic }}</p>
+      <div v-if="supplyChain.global_leaders?.length" class="global-leaders">
+        <div v-for="leader in supplyChain.global_leaders" :key="leader.symbol" class="leader-row">
+          <div><strong>{{ leader.name }}</strong><span>{{ leader.symbol }} · {{ leader.date || '等待更新' }}</span></div>
+          <strong>{{ leader.price == null ? '—' : `${leader.currency} ${fmtNumber(leader.price, 2)}` }}</strong>
+          <em :class="metricTone(leader.change_pct, true)">{{ fmtPct(leader.change_pct) }}</em>
+          <a v-if="leader.headlines?.[0]?.url" :href="leader.headlines[0].url" target="_blank" rel="noopener">{{ leader.headlines[0].title }}</a>
+        </div>
+      </div>
+      <p class="muted small supply-note">{{ supplyChain.method_note }}</p>
     </div>
     </div>
 
@@ -198,7 +278,7 @@
         </div>
       </div>
       <p class="muted small">
-        對該股歷史 {{ kbLookback }} 日分點逐一回測：隔日沖率、T+5 / T+10 前瞻報酬、勝率、近成本分數，依權證小哥心法綜合打分。
+        依分點歷史回測、樣本可靠度與最近買賣方向綜合評分。券商分點是交易通道，不等同實際帳戶身分。
       </p>
       <p v-if="kbLoading" class="loading">分點回測中…</p>
       <p v-if="kbError" class="error">{{ kbError }}</p>
@@ -211,19 +291,26 @@
           · 資料涵蓋 {{ kbResult.coverage?.days || 0 }} 天
           <span v-if="kbNeedBackfill" class="chip-warn">（樣本偏少，可到關鍵分點頁面按「補抓歷史」）</span>
         </p>
+        <div v-if="kbResult.recent_buying?.length || kbResult.recent_selling?.length" class="recent-branch-flow">
+          <div><span>近 5 日主要買方</span><p><b v-for="row in kbResult.recent_buying || []" :key="row.securities_trader_id">{{ row.securities_trader }} {{ signedInteger(row.recent_5d_net) }}</b></p></div>
+          <div><span>近 5 日主要賣方</span><p><b v-for="row in kbResult.recent_selling || []" :key="row.securities_trader_id">{{ row.securities_trader }} {{ signedInteger(row.recent_5d_net) }}</b></p></div>
+        </div>
         <table v-if="kbResult.branches?.length" class="kb-table">
           <thead>
             <tr>
               <th>關鍵度</th>
               <th>分點</th>
+              <th>通道性質</th>
               <th>事件</th>
+              <th>信心</th>
               <th>T+5</th>
               <th>勝率</th>
               <th>T+10</th>
               <th>勝率</th>
               <th>隔日沖</th>
-              <th>淨買</th>
-              <th>近成本</th>
+              <th>近5日</th>
+              <th>近20日</th>
+              <th>最後動作</th>
               <th>評分</th>
             </tr>
           </thead>
@@ -236,16 +323,17 @@
                 <span v-else-if="(b.overnight_flip_rate || 0) >= 0.7" class="kb-badge bad">隔日沖</span>
               </td>
               <td class="kb-name">{{ b.securities_trader || "-" }}</td>
+              <td>{{ branchNatureLabel(b.nature_tag) }}</td>
               <td>{{ b.events }}</td>
+              <td>{{ fmtNumber(b.confidence_score, 0) }}</td>
               <td :class="kbClassRet(b.edge_t5)">{{ kbFmtPct(b.edge_t5) }}</td>
               <td>{{ kbFmtRate(b.win_rate_t5) }}</td>
               <td :class="kbClassRet(b.edge_t10)">{{ kbFmtPct(b.edge_t10) }}</td>
               <td>{{ kbFmtRate(b.win_rate_t10) }}</td>
               <td :class="kbClassFlip(b.overnight_flip_rate)">{{ kbFmtRate(b.overnight_flip_rate == null ? null : b.overnight_flip_rate * 100) }}</td>
-              <td :class="(b.total_net || 0) >= 0 ? 'positive' : 'negative'">
-                {{ (b.total_net || 0).toLocaleString() }}
-              </td>
-              <td>{{ b.near_cost_score == null ? "-" : (b.near_cost_score * 100).toFixed(0) + "%" }}</td>
+              <td :class="metricTone(b.recent_5d_net, true)">{{ signedInteger(b.recent_5d_net) }}</td>
+              <td :class="metricTone(b.recent_20d_net, true)">{{ signedInteger(b.recent_20d_net) }}</td>
+              <td>{{ branchActionLabel(b) }}</td>
               <td class="kb-reason">{{ (b.reasons || []).join("；") || "-" }}</td>
             </tr>
           </tbody>
@@ -380,6 +468,10 @@ let chipMiniCharts = [];
 const analysis = ref(null);
 const valuation = ref(null);
 const derivatives = ref(null);
+const institutional = ref(null);
+const etfExposure = ref(null);
+const warrants = ref(null);
+const supplyChain = ref(null);
 const tierNames = ["特價", "便宜", "合理", "偏高", "昂貴", "瘋狂"];
 const tierBoundaryNames = ["特價≤", "便宜≤", "合理≤", "偏高≤", "昂貴≤"];
 
@@ -486,6 +578,50 @@ function formatInteger(v) {
   return Math.round(Number(v)).toLocaleString("zh-TW");
 }
 
+function signedInteger(v) {
+  if (v == null || Number.isNaN(Number(v))) return "—";
+  const n = Math.round(Number(v));
+  return `${n > 0 ? "+" : ""}${n.toLocaleString("zh-TW")}`;
+}
+
+function etfSignalLabel(value) {
+  return {
+    net_inflow: "最新可比快照：持有此股的 ETF 合計加碼。",
+    net_outflow: "最新可比快照：持有此股的 ETF 合計減碼。",
+    mixed: "ETF 加減碼方向分歧。",
+    insufficient_history: "ETF 快照不足兩期，目前只顯示持倉，不判定進出。",
+  }[value] || "ETF 進出資料待更新。";
+}
+
+function warrantSignalLabel(value) {
+  return {
+    call_activity_anomaly: "認購權證活動顯著放大，偏多資金代理升溫",
+    put_activity_anomaly: "認售權證活動顯著放大，避險或偏空代理升溫",
+    two_way_activity_anomaly: "認購與認售雙向活動同時放大",
+    activity_watch: "權證成交活動高於近期一般水準",
+    normal: "權證活動在近期一般範圍",
+    baseline: "正在建立近期權證比較基準",
+  }[value] || "尚無權證活動判定";
+}
+
+function branchNatureLabel(value) {
+  return {
+    foreign: "外資券商通道",
+    swing: "波段型分點",
+    next_day: "隔日沖型",
+    retail: "零售通路型",
+    accumulate: "累積型",
+  }[value] || "一般分點";
+}
+
+function branchActionLabel(row) {
+  if (!row?.latest_activity_date) return "—";
+  const net = Number(row.latest_net || 0);
+  const amount = Math.abs(Math.round(net)).toLocaleString("zh-TW");
+  const action = net > 0 ? `買超 +${amount}` : net < 0 ? `賣超 ${amount}` : "持平";
+  return `${row.latest_activity_date} ${action}`;
+}
+
 function cbSignalLabel(value) {
   return { potential_dilution: "轉換壓力偏高", watch: "接近轉換區", low: "轉換壓力低" }[value] || "觀察";
 }
@@ -520,6 +656,7 @@ const mainForceSub = computed(() => {
 });
 
 const chipSummary = computed(() => {
+  if (analysis.value?.chip_conclusion?.label) return analysis.value.chip_conclusion;
   const c = chip.value;
   if (!c) return { level: "neutral", label: "中性", reason: "尚無資料" };
   let score = 0;
@@ -625,6 +762,10 @@ async function loadStockAnalysis(force = false) {
     analysis.value = payload || null;
     valuation.value = payload?.valuation || null;
     derivatives.value = payload?.derivatives || null;
+    institutional.value = payload?.institutional || null;
+    etfExposure.value = payload?.etf || null;
+    warrants.value = payload?.warrants || null;
+    supplyChain.value = payload?.supply_chain || null;
     chip.value = payload?.chip || null;
     chipSeries.value = payload?.chip_series || null;
     patterns.value = payload?.patterns?.patterns || [];
@@ -636,6 +777,10 @@ async function loadStockAnalysis(force = false) {
     analysis.value = null;
     valuation.value = null;
     derivatives.value = null;
+    institutional.value = null;
+    etfExposure.value = null;
+    warrants.value = null;
+    supplyChain.value = null;
     if (isStaticApiMode) throw e;
     await Promise.all([loadChipStrength(force), loadChipSeries(force)]);
   }
@@ -1199,6 +1344,10 @@ async function loadKline(force = false) {
     analysis.value = null;
     valuation.value = null;
     derivatives.value = null;
+    institutional.value = null;
+    etfExposure.value = null;
+    warrants.value = null;
+    supplyChain.value = null;
     destroyChart();
   }
   try {
@@ -1675,6 +1824,16 @@ onUnmounted(() => {
 .tag-chip.bad { background: var(--negative-weak); color: var(--negative); }
 .tag-chip.neutral { background: var(--accent-weak); color: var(--accent); }
 .chip-reason { color: var(--text-2); font-size: 0.88rem; }
+.institution-panel { margin-top: 0.8rem; border-top: 1px solid var(--border); }
+.institution-row { display: grid; grid-template-columns: minmax(130px, 1.25fr) repeat(3, minmax(90px, 0.75fr)); gap: 0.65rem; align-items: center; padding: 0.55rem 0; border-bottom: 1px solid var(--border); }
+.institution-row > div > span { display: block; color: var(--muted); font-size: 0.68rem; }
+.institution-row > div > strong { display: block; margin-top: 0.12rem; font-size: 0.84rem; }
+.behavior-signals { display: grid; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); gap: 0.5rem; margin-top: 0.65rem; }
+.behavior-signal { padding: 0.5rem 0.6rem; border-left: 3px solid var(--accent); background: var(--accent-weak); }
+.behavior-signal.positive { border-color: var(--positive); background: var(--positive-weak); }
+.behavior-signal.negative { border-color: var(--negative); background: var(--negative-weak); }
+.behavior-signal strong, .behavior-signal span { display: block; font-size: 0.76rem; }
+.behavior-signal span { margin-top: 0.15rem; color: var(--text-2); line-height: 1.4; }
 .chip-warn { color: var(--warn); }
 .chip-sub { margin: 0.2rem 0 0.35rem; font-size: 0.8rem; color: var(--muted); line-height: 1.35; }
 .chip-series-block { margin-top: 1rem; padding-top: 0.75rem; border-top: 1px dashed var(--border-strong); }
@@ -1776,10 +1935,11 @@ onUnmounted(() => {
 }
 .kb-block .kb-link:hover { background: var(--panel-3); }
 .kb-block .small { font-size: .82rem; }
-.kb-block .kb-table { font-size: .82rem; }
-.kb-block .kb-table th, .kb-block .kb-table td { padding: .35rem .5rem; }
+.kb-block { overflow-x: auto; }
+.kb-block .kb-table { min-width: 1180px; font-size: .82rem; }
+.kb-block .kb-table th, .kb-block .kb-table td { padding: .35rem .5rem; white-space: nowrap; }
 .kb-block .kb-name { max-width: 180px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-.kb-block .kb-reason { color: var(--muted); max-width: 240px; white-space: normal; line-height: 1.35; }
+.kb-block .kb-reason { color: var(--muted); width: 240px; max-width: 240px; white-space: normal; line-height: 1.35; }
 .kb-block .kb-score { font-weight: 700; color: var(--warn); }
 .kb-block .kb-badge {
   display: inline-block; padding: 1px 8px; margin-left: 4px;
@@ -1789,6 +1949,11 @@ onUnmounted(() => {
 .kb-block .kb-badge.bad { background: var(--negative); }
 .kb-block tr.keyRow { background: var(--positive-weak); }
 .kb-block tr.flipRow { background: var(--negative-weak); }
+.recent-branch-flow { display: grid; grid-template-columns: 1fr 1fr; gap: 0.6rem; margin: 0.55rem 0; }
+.recent-branch-flow > div { padding: 0.5rem; background: var(--panel); }
+.recent-branch-flow span { color: var(--muted); font-size: 0.68rem; }
+.recent-branch-flow p { display: flex; flex-wrap: wrap; gap: 0.3rem 0.6rem; margin: 0.25rem 0 0; }
+.recent-branch-flow b { font-size: 0.72rem; }
 .chip-warn-text { color: var(--warn); }
 .sr-only {
   position: absolute;
@@ -1801,7 +1966,7 @@ onUnmounted(() => {
   white-space: nowrap;
   border: 0;
 }
-.eyebrow { margin: 0 0 0.15rem; color: var(--accent); font-size: 0.68rem; font-weight: 800; letter-spacing: 0.08em; }
+.eyebrow { margin: 0 0 0.15rem; color: var(--accent); font-size: 0.68rem; font-weight: 800; letter-spacing: 0; }
 .analysis-header .title-row > div h2 { margin: 0; font-size: 1.25rem; }
 .analysis-header .title-row > div h2 span { color: var(--muted); font-weight: 600; }
 .analysis-header .row > input { width: min(280px, 100%); }
@@ -1835,8 +2000,10 @@ onUnmounted(() => {
 .analysis-grid { display: grid; grid-template-columns: repeat(12, minmax(0, 1fr)); gap: 1rem; }
 .analysis-grid > .card { margin: 0; min-width: 0; border-radius: 8px; box-shadow: var(--shadow); }
 .analysis-grid .chip-block { grid-column: span 12; }
-.analysis-grid .fundamental-block { grid-column: span 5; }
-.analysis-grid .derivatives-block { grid-column: span 7; }
+.analysis-grid .fundamental-block,
+.analysis-grid .etf-block,
+.analysis-grid .derivatives-block { grid-column: span 4; }
+.analysis-grid .supply-chain-block { grid-column: span 12; }
 .section-head { display: flex; justify-content: space-between; align-items: flex-start; gap: 0.75rem; margin-bottom: 0.75rem; }
 .section-head h3 { margin: 0; font-size: 1rem; }
 .section-head a { color: var(--accent); font-size: 0.78rem; text-decoration: none; }
@@ -1859,13 +2026,50 @@ onUnmounted(() => {
 .mini-tier-3 { background: #b7791f; }
 .mini-tier-4 { background: #b4535a; }
 .mini-tier-5 { background: #8f3a78; }
-.derivative-row { display: grid; grid-template-columns: minmax(120px, 1.4fr) repeat(2, minmax(90px, 0.8fr)) auto; gap: 0.7rem; align-items: center; padding: 0.65rem 0; border-top: 1px solid var(--border); }
+.derivative-row { display: grid; grid-template-columns: minmax(110px, 1.2fr) minmax(80px, 1fr); gap: 0.7rem; align-items: center; padding: 0.65rem 0; border-top: 1px solid var(--border); }
 .derivative-row:first-of-type { border-top: 0; }
 .derivative-row > div > strong { display: block; margin-bottom: 0.1rem; font-size: 0.88rem; }
 .derivative-signal { padding: 0.18rem 0.45rem; border-radius: 5px; font-size: 0.68rem; font-style: normal; font-weight: 700; white-space: nowrap; }
 .derivative-signal.potential_dilution { background: var(--negative-weak); color: var(--negative); }
 .derivative-signal.watch { background: var(--warn-weak); color: var(--warn); }
 .derivative-signal.low { background: var(--positive-weak); color: var(--positive); }
+.derivative-note { margin: 0.5rem 0 0; color: var(--muted); font-size: 0.72rem; line-height: 1.45; }
+.warrant-box { margin-top: 0.7rem; padding-top: 0.7rem; border-top: 1px solid var(--border); }
+.warrant-head { display: flex; justify-content: space-between; gap: 0.5rem; }
+.warrant-head span { color: var(--muted); font-size: 0.7rem; }
+.warrant-metrics, .etf-summary { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); margin-top: 0.5rem; border: 1px solid var(--border); }
+.warrant-metrics > div, .etf-summary > div { padding: 0.5rem; border-right: 1px solid var(--border); }
+.warrant-metrics > div:last-child, .etf-summary > div:last-child { border-right: 0; }
+.warrant-metrics span, .etf-summary span { display: block; color: var(--muted); font-size: 0.66rem; }
+.warrant-metrics strong, .etf-summary strong { display: block; margin-top: 0.15rem; font-size: 0.82rem; overflow-wrap: anywhere; }
+.warrant-signal { margin: 0.5rem 0 0; padding: 0.4rem 0.5rem; background: var(--panel); color: var(--text-2); font-size: 0.74rem; }
+.warrant-signal.material { border-left: 3px solid var(--warn); }
+.warrant-signal.notable { border-left: 3px solid var(--accent); }
+.etf-list { margin-top: 0.55rem; }
+.etf-list > div { display: grid; grid-template-columns: minmax(110px, 1fr) auto minmax(80px, auto); gap: 0.45rem; align-items: center; padding: 0.42rem 0; border-bottom: 1px solid var(--border); font-size: 0.73rem; }
+.etf-list > div > div span { display: block; color: var(--muted); font-size: 0.64rem; }
+.position-line { display: grid; grid-template-columns: 2fr 1fr; border: 1px solid var(--border); }
+.position-line > div { padding: 0.65rem; border-right: 1px solid var(--border); }
+.position-line > div:last-child { border-right: 0; }
+.position-line span { display: block; color: var(--muted); font-size: 0.68rem; }
+.position-line strong { display: block; margin-top: 0.18rem; font-size: 0.9rem; }
+.supply-tags { display: flex; flex-wrap: wrap; gap: 0.35rem; margin-top: 0.65rem; }
+.supply-tags span { padding: 0.2rem 0.45rem; border-radius: 4px; background: var(--accent-weak); color: var(--accent); font-size: 0.7rem; font-weight: 700; }
+.chain-flow { display: grid; grid-template-columns: minmax(0, 1fr) 28px minmax(0, 1fr) 28px minmax(0, 1fr); align-items: stretch; margin-top: 0.75rem; }
+.chain-node { min-width: 0; padding: 0.65rem; border: 1px solid var(--border); background: var(--panel); }
+.chain-node.current { border-color: var(--accent); background: var(--accent-weak); }
+.chain-node > span { color: var(--muted); font-size: 0.65rem; }
+.chain-node > strong { display: block; margin-top: 0.18rem; font-size: 0.82rem; line-height: 1.4; }
+.chain-arrow { display: grid; place-items: center; color: var(--muted); }
+.chain-links { display: flex; flex-wrap: wrap; gap: 0.25rem; margin-top: 0.45rem; }
+.chain-links a { color: var(--accent); font-size: 0.66rem; text-decoration: none; }
+.pricing-logic { margin: 0.75rem 0 0; padding: 0.6rem; border-left: 3px solid var(--warn); background: var(--warn-weak); color: var(--text-2); font-size: 0.78rem; line-height: 1.5; }
+.global-leaders { margin-top: 0.7rem; border-top: 1px solid var(--border); }
+.leader-row { display: grid; grid-template-columns: minmax(150px, 1fr) auto auto minmax(220px, 2fr); gap: 0.7rem; align-items: center; padding: 0.55rem 0; border-bottom: 1px solid var(--border); }
+.leader-row > div span { display: block; color: var(--muted); font-size: 0.65rem; }
+.leader-row > strong, .leader-row > em { font-size: 0.78rem; font-style: normal; }
+.leader-row > a { min-width: 0; color: var(--accent); font-size: 0.7rem; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.supply-note { margin: 0.6rem 0 0; }
 .empty-state { margin: 0; padding: 0.55rem 0; font-size: 0.78rem; }
 
 @media (max-width: 980px) {
@@ -1873,6 +2077,7 @@ onUnmounted(() => {
   .analysis-strip > div { border-bottom: 1px solid var(--border); }
   .analysis-strip > div:nth-child(2n) { border-right: 0; }
   .analysis-grid .fundamental-block,
+  .analysis-grid .etf-block,
   .analysis-grid .derivatives-block { grid-column: span 12; }
   .chart-card-head { flex-direction: column; }
   .valuation-legend { max-width: 100%; justify-content: flex-start; }
@@ -1886,8 +2091,17 @@ onUnmounted(() => {
   .chart-el { min-height: 360px; }
   .valuation-legend { display: none; }
   .derivative-row { grid-template-columns: 1fr 1fr; }
+  .institution-row { grid-template-columns: 1fr 1fr; }
+  .chain-flow { grid-template-columns: 1fr; gap: 0.4rem; }
+  .chain-arrow { transform: rotate(90deg); }
+  .leader-row { grid-template-columns: 1fr auto auto; }
+  .leader-row > a { grid-column: 1 / -1; }
+  .position-line { grid-template-columns: 1fr; }
+  .position-line > div { border-right: 0; border-bottom: 1px solid var(--border); }
+  .position-line > div:last-child { border-bottom: 0; }
   .derivative-signal { justify-self: start; }
   .kb-block { overflow-x: auto; }
+  .recent-branch-flow { grid-template-columns: 1fr; }
   .pattern-list { grid-template-columns: 1fr; }
 }
 </style>

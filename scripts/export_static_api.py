@@ -354,13 +354,8 @@ def export_static_api(out_dir: Path, refresh_mode: str, skip_refresh: bool) -> d
         )
 
         pattern_rankings = exporter.safe(
-            "/api/screen/pattern-rankings?top_n=20&force=false&min_volume=0",
-            lambda: get_pattern_rankings(db, force=False, top_n=20, min_volume=0),
-            fallback={"as_of": str(as_of), "sections": [], "weighted_rankings": []},
-        )
-        pattern_rankings_1000 = exporter.safe(
-            "/api/screen/pattern-rankings?top_n=20&force=false&min_volume=1000",
-            lambda: get_pattern_rankings(db, force=False, top_n=20, min_volume=1000),
+            "/api/screen/pattern-rankings?top_n=200&force=false&min_volume=0",
+            lambda: get_pattern_rankings(db, force=False, top_n=200, min_volume=0),
             fallback={"as_of": str(as_of), "sections": [], "weighted_rankings": []},
         )
         exporter.safe(
@@ -435,7 +430,6 @@ def export_static_api(out_dir: Path, refresh_mode: str, skip_refresh: bool) -> d
             swing,
             key_branch,
             pattern_rankings,
-            pattern_rankings_1000,
             *valuation_payloads,
         )
         stock_ids = list(dict.fromkeys([*all_market_stock_ids(db), *priority_stock_ids]))
@@ -477,7 +471,12 @@ def export_static_api(out_dir: Path, refresh_mode: str, skip_refresh: bool) -> d
                     "chip_series": {"items": []},
                     "patterns": {"patterns": []},
                     "key_branches": {"branches": []},
-                    "derivatives": {"convertible_bonds": [], "stock_futures": []},
+                    "institutional": {"institutions": [], "signals": []},
+                    "chip_conclusion": {},
+                    "etf": {"items": []},
+                    "derivatives": {"convertible_bonds": [], "stock_futures": [], "interpretation": {}},
+                    "warrants": {"signal": "no_data"},
+                    "supply_chain": {"tags": [], "upstream": {}, "peers": {}, "downstream": {}, "global_leaders": []},
                 },
             )
             exported_stocks += 1

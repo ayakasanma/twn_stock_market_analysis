@@ -16,6 +16,23 @@ NATURE_FOREIGN = "foreign"
 NATURE_TRUST = "trust"
 NATURE_DEALER = "dealer"
 
+_FOREIGN_CHANNEL_MARKERS = (
+    "摩根大通",
+    "摩根士丹利",
+    "美林",
+    "瑞銀",
+    "花旗",
+    "麥格理",
+    "野村",
+    "高盛",
+    "法銀巴黎",
+    "法國興業",
+    "匯豐",
+    "瑞士信貸",
+    "巴克萊",
+    "德意志",
+)
+
 
 def _persist_branch_nature(db: Session, securities_trader_id: str, nature: str) -> None:
     db.execute(
@@ -41,6 +58,21 @@ def classify_branch_from_history(
     依歷史進出紀錄推測分點性質。
     簡化規則：高周轉、當買次日賣相關性高 -> 隔日沖；持續淨買、持有久 -> 囤貨/波段；小額分散 -> 散戶。
     """
+    name_row = db.execute(
+        text(
+            """
+            SELECT securities_trader FROM daily_chip
+            WHERE securities_trader_id=:tid AND securities_trader IS NOT NULL
+            ORDER BY date DESC LIMIT 1
+            """
+        ),
+        {"tid": securities_trader_id},
+    ).fetchone()
+    latest_name = str(name_row[0] or "") if name_row else ""
+    if any(marker in latest_name for marker in _FOREIGN_CHANNEL_MARKERS):
+        _persist_branch_nature(db, securities_trader_id, NATURE_FOREIGN)
+        return NATURE_FOREIGN
+
     cached = db.execute(
         text(
             """
@@ -84,7 +116,7 @@ def classify_branch_from_history(
         for i in range(len(g) - 1):
             d0 = g.index[i]
             d1 = g.index[i + 1]
-            if (d1 - d0).days != 1:
+            if (d1 - d0).days > 7:
                 continue
             net0 = g.iloc[i]["net"]
             net1 = g.iloc[i + 1]["net"]

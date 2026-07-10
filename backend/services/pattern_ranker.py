@@ -12,6 +12,8 @@ from backend.services.kline_read import get_kline_series
 from backend.services.pattern_detector import detect_all_rule
 from backend.services.sql_compat import FOUR_DIGIT_STOCK_SQL, table_columns
 
+MASTER_CACHE_TOP_N = 200
+
 
 def _today() -> date:
     return date.today()
@@ -531,16 +533,24 @@ def get_pattern_rankings(
         text("SELECT min_volume, top_n FROM pattern_rank_cache_meta WHERE as_of=:as_of"),
         {"as_of": latest.isoformat()},
     ).fetchone()
+    pool_n = max(int(top_n), MASTER_CACHE_TOP_N)
     meta_matches = (
         meta_row is not None
-        and abs(float(meta_row[0] or 0) - float(min_volume or 0)) < 0.0001
-        and int(meta_row[1] or 0) >= int(top_n)
+        and abs(float(meta_row[0] or 0)) < 0.0001
+        and int(meta_row[1] or 0) >= pool_n
     )
     rebuilt = False
     rebuild_result: dict[str, Any] | None = None
     # 交易日或非交易日都以最新 K 線 as_of 為基準；只要最新日尚無快取就重算。
     if force or cache_count == 0 or not meta_matches:
-        rebuild_result = rebuild_pattern_rank_cache(db, as_of=latest, top_n=top_n, min_volume=min_volume)
+        # Persist one broad unfiltered master ranking. Request-specific volume
+        # thresholds are applied below without replacing the cache.
+        rebuild_result = rebuild_pattern_rank_cache(
+            db,
+            as_of=latest,
+            top_n=pool_n,
+            min_volume=0.0,
+        )
         rebuilt = bool(rebuild_result.get("ok"))
 
     rows = db.execute(
@@ -548,15 +558,19 @@ def get_pattern_rankings(
             """
             SELECT *
             FROM pattern_rank_cache
-            WHERE as_of=:as_of AND rank_no<=:top_n
+            WHERE as_of=:as_of AND rank_no<=:pool_n
             ORDER BY timeframe, direction, pattern_id, rank_no
             """
         ),
-        {"as_of": latest.isoformat(), "top_n": top_n},
+        {"as_of": latest.isoformat(), "pool_n": pool_n},
     ).mappings().all()
+    filtered_rows = [
+        row for row in rows
+        if float(row.get("volume") or 0.0) >= float(min_volume or 0.0)
+    ]
 
     section_map: dict[tuple[str, str, str], dict[str, Any]] = {}
-    for r in rows:
+    for r in filtered_rows:
         key = (str(r["timeframe"]), str(r["direction"]), str(r["pattern_id"]))
         if key not in section_map:
             pattern = {}
@@ -571,9 +585,11 @@ def get_pattern_rankings(
                 "name_zh": pattern.get("name_zh") or key[2],
                 "items": [],
             }
+        if len(section_map[key]["items"]) >= int(top_n):
+            continue
         section_map[key]["items"].append(
             {
-                "rank_no": r["rank_no"],
+                "rank_no": len(section_map[key]["items"]) + 1,
                 "stock_id": r["stock_id"],
                 "name": r["name"],
                 "confidence": r["confidence"],
@@ -592,7 +608,7 @@ def get_pattern_rankings(
 
     sections = list(section_map.values())
     sections.sort(key=lambda s: (s["timeframe"], s["direction"], s["name_zh"]))
-    weighted_rankings = _build_weighted_rankings(rows, top_n)
+    weighted_rankings = _build_weighted_rankings(filtered_rows, top_n)
     return {
         "as_of": latest.isoformat(),
         "today": today.isoformat(),
@@ -601,6 +617,7 @@ def get_pattern_rankings(
         "rebuilt": rebuilt,
         "rebuild_result": rebuild_result,
         "top_n": top_n,
+        "master_top_n": pool_n,
         "min_volume": float(min_volume or 0),
         "sections": sections,
         "weighted_rankings": weighted_rankings,
