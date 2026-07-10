@@ -47,6 +47,7 @@ from backend.services.screening_engine import (
 from backend.services.stock_theme import get_stock_theme, list_stock_themes
 from backend.services.entry_signal import build_entry_signals
 from backend.services.stock_analysis import stock_analysis_payload
+from backend.services.industry_taxonomy import supply_chain_map_payload
 from backend.services.sql_compat import FOUR_DIGIT_STOCK_SQL
 from backend.services.valuation_engine import list_valuations, valuation_detail_index
 from backend.services.watchlist_store import list_watchlist
@@ -384,6 +385,11 @@ def export_static_api(out_dir: Path, refresh_mode: str, skip_refresh: bool) -> d
             lambda: build_entry_signals(db, as_of=as_of, limit=5000),
             fallback={"count": 0, "items": []},
         )
+        exporter.safe(
+            "/api/market/supply-chain-map",
+            lambda: supply_chain_map_payload(db),
+            fallback={"version": 1, "segment_count": 0, "segments": []},
+        )
         for url, kwargs in [
             ("/api/valuation?sort=annual_eps_est&limit=200&min_eps=10", {"min_eps": 10.0}),
             ("/api/valuation?sort=annual_eps_est&limit=200&grade=S", {"grade": "S"}),
@@ -476,7 +482,17 @@ def export_static_api(out_dir: Path, refresh_mode: str, skip_refresh: bool) -> d
                     "etf": {"items": []},
                     "derivatives": {"convertible_bonds": [], "stock_futures": [], "interpretation": {}},
                     "warrants": {"signal": "no_data"},
-                    "supply_chain": {"tags": [], "upstream": {}, "peers": {}, "downstream": {}, "global_leaders": []},
+                    "supply_chain": {
+                        "tags": [],
+                        "segments": [],
+                        "primary_segment": {},
+                        "upstream": {"segments": [], "stocks": []},
+                        "peers": {"segments": [], "stocks": []},
+                        "downstream": {"segments": [], "stocks": []},
+                        "global_leaders": [],
+                        "transmission": [],
+                        "chokepoint": {"score": 0, "evidence": []},
+                    },
                 },
             )
             exported_stocks += 1

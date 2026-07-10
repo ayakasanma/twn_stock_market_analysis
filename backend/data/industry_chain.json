@@ -1,0 +1,1713 @@
+{
+  "version": 1,
+  "updated_at": "2026-07-11",
+  "segments": [
+    {
+      "id": "semiconductor_foundry",
+      "name": "晶圓代工",
+      "stage": "中游",
+      "aliases": [
+        "晶圓代工",
+        "半導體-晶圓代工",
+        "Foundry"
+      ],
+      "upstream": [
+        "silicon_wafer",
+        "semiconductor_equipment",
+        "semiconductor_materials"
+      ],
+      "downstream": [
+        "semiconductor_fabless",
+        "memory_ic_design",
+        "networking_ic",
+        "display_driver_ic"
+      ],
+      "pricing_power": "製程與產能利用率驅動",
+      "pricing_logic": "先進製程產能緊俏時代工漲價可向下游轉嫁；成熟製程供過於求時議價力偏弱。",
+      "chokepoint_notes": "先進製程集中於台積電、三星、Intel，產能調度影響全鏈交期。",
+      "leaders": [
+        {
+          "symbol": "TSM",
+          "name": "TSMC ADR",
+          "market": "US",
+          "role": "全球晶圓代工龍頭"
+        },
+        {
+          "symbol": "005930.KS",
+          "name": "Samsung Electronics",
+          "market": "KR",
+          "role": "韓國綜合半導體/代工"
+        }
+      ]
+    },
+    {
+      "id": "semiconductor_fabless",
+      "name": "IC設計",
+      "stage": "中游",
+      "aliases": [
+        "半導體-IC設計",
+        "IC設計",
+        "Fabless"
+      ],
+      "upstream": [
+        "semiconductor_foundry",
+        "advanced_packaging"
+      ],
+      "downstream": [
+        "networking_equipment",
+        "automotive_electronics",
+        "consumer_electronics",
+        "server_odm"
+      ],
+      "pricing_power": "產品差異化驅動",
+      "pricing_logic": "客製化與平台黏著度高者可轉嫁代工成本；標準品競爭激烈時毛利承壓。",
+      "chokepoint_notes": "先進製程產能與封裝產能為主要瓶頸。",
+      "leaders": [
+        {
+          "symbol": "NVDA",
+          "name": "NVIDIA",
+          "market": "US",
+          "role": "AI/GPU設計龍頭"
+        },
+        {
+          "symbol": "AVGO",
+          "name": "Broadcom",
+          "market": "US",
+          "role": "網通/ASIC設計"
+        }
+      ]
+    },
+    {
+      "id": "semiconductor_osat",
+      "name": "封測",
+      "stage": "中游",
+      "aliases": [
+        "半導體-封測",
+        "封裝",
+        "測試",
+        "OSAT"
+      ],
+      "upstream": [
+        "semiconductor_equipment",
+        "abf_substrate",
+        "bt_substrate"
+      ],
+      "downstream": [
+        "semiconductor_fabless",
+        "memory_module",
+        "automotive_electronics"
+      ],
+      "pricing_power": "產能與先進封裝驅動",
+      "pricing_logic": "CoWoS等先進封裝產能緊俏時漲價明顯；傳統封測競爭較激烈。",
+      "chokepoint_notes": "先進封裝產能高度集中，交期拉長影響AI晶片出貨。",
+      "leaders": [
+        {
+          "symbol": "ASX",
+          "name": "ASE Technology ADR",
+          "market": "US",
+          "role": "全球最大封測"
+        },
+        {
+          "symbol": "AMKR",
+          "name": "Amkor",
+          "market": "US",
+          "role": "先進封測"
+        }
+      ]
+    },
+    {
+      "id": "semiconductor_equipment",
+      "name": "半導體設備",
+      "stage": "上游",
+      "aliases": [
+        "半導體設備",
+        "Semiconductor Equipment"
+      ],
+      "upstream": [
+        "semiconductor_materials"
+      ],
+      "downstream": [
+        "semiconductor_foundry",
+        "semiconductor_osat",
+        "silicon_wafer"
+      ],
+      "pricing_power": "技術壟斷驅動",
+      "pricing_logic": "EUV等關鍵設備供應商少，新產線建置期議價力強。",
+      "chokepoint_notes": "光刻、蝕刻、沉積設備高度集中於少數廠商。",
+      "leaders": [
+        {
+          "symbol": "ASML",
+          "name": "ASML",
+          "market": "US",
+          "role": "EUV光刻獨占"
+        },
+        {
+          "symbol": "AMAT",
+          "name": "Applied Materials",
+          "market": "US",
+          "role": "半導體設備龍頭"
+        },
+        {
+          "symbol": "LRCX",
+          "name": "Lam Research",
+          "market": "US",
+          "role": "蝕刻/沉積設備"
+        },
+        {
+          "symbol": "8035.T",
+          "name": "Tokyo Electron",
+          "market": "JP",
+          "role": "日本設備龍頭"
+        }
+      ]
+    },
+    {
+      "id": "semiconductor_materials",
+      "name": "半導體材料",
+      "stage": "上游",
+      "aliases": [
+        "半導體材料",
+        "光阻",
+        "電子特氣"
+      ],
+      "upstream": [
+        "resin_materials"
+      ],
+      "downstream": [
+        "semiconductor_foundry",
+        "semiconductor_equipment",
+        "silicon_wafer"
+      ],
+      "pricing_power": "認證門檻驅動",
+      "pricing_logic": "認證週期長的材料供應商在景氣上行期漲價能力較強。",
+      "chokepoint_notes": "光阻、特氣、靶材等關鍵材料供應商集中。",
+      "leaders": [
+        {
+          "symbol": "ENTG",
+          "name": "Entegris",
+          "market": "US",
+          "role": "半導體材料"
+        },
+        {
+          "symbol": "4063.T",
+          "name": "Shin-Etsu Chemical",
+          "market": "JP",
+          "role": "矽晶圓/材料"
+        }
+      ]
+    },
+    {
+      "id": "silicon_wafer",
+      "name": "矽晶圓",
+      "stage": "上游",
+      "aliases": [
+        "矽晶圓",
+        "晶圓材料",
+        "Wafer"
+      ],
+      "upstream": [
+        "semiconductor_materials"
+      ],
+      "downstream": [
+        "semiconductor_foundry",
+        "semiconductor_fabless"
+      ],
+      "pricing_power": "產能周期驅動",
+      "pricing_logic": "晶圓廠擴產帶動矽晶圓需求，供給集中時價格彈性大。",
+      "chokepoint_notes": "全球矽晶圓產能集中於信越、SUMCO等少數廠商。",
+      "leaders": [
+        {
+          "symbol": "4063.T",
+          "name": "Shin-Etsu",
+          "market": "JP",
+          "role": "矽晶圓龍頭"
+        },
+        {
+          "symbol": "3436.T",
+          "name": "SUMCO",
+          "market": "JP",
+          "role": "12吋矽晶圓"
+        }
+      ]
+    },
+    {
+      "id": "abf_substrate",
+      "name": "ABF載板",
+      "stage": "上游",
+      "aliases": [
+        "ABF載板",
+        "ABF",
+        "先進封裝-載板"
+      ],
+      "upstream": [
+        "copper_foil",
+        "resin_materials",
+        "glass_fiber"
+      ],
+      "downstream": [
+        "semiconductor_osat",
+        "advanced_packaging",
+        "networking_ic"
+      ],
+      "pricing_power": "高階認證驅動",
+      "pricing_logic": "ABF載板認證期長、供應商少，AI/HPC需求上升時漲價明顯。",
+      "chokepoint_notes": "ABF載板產能高度集中，為先進封裝關鍵瓶頸。",
+      "leaders": [
+        {
+          "symbol": "4062.T",
+          "name": "Ibiden",
+          "market": "JP",
+          "role": "ABF載板龍頭"
+        },
+        {
+          "symbol": "3037.TW",
+          "name": "Unimicron (TW)",
+          "market": "TW",
+          "role": "台系載板"
+        }
+      ]
+    },
+    {
+      "id": "bt_substrate",
+      "name": "BT載板",
+      "stage": "上游",
+      "aliases": [
+        "BT載板",
+        "BT基板"
+      ],
+      "upstream": [
+        "copper_foil",
+        "resin_materials"
+      ],
+      "downstream": [
+        "semiconductor_osat",
+        "networking_ic"
+      ],
+      "pricing_power": "規模驅動",
+      "pricing_logic": "消費性晶片載板競爭較激烈，車規/高階規格議價力較好。",
+      "chokepoint_notes": "韓日台載板廠為主要供應來源。",
+      "leaders": [
+        {
+          "symbol": "4062.T",
+          "name": "Ibiden",
+          "market": "JP",
+          "role": "載板綜合"
+        }
+      ]
+    },
+    {
+      "id": "dram",
+      "name": "DRAM",
+      "stage": "中游",
+      "aliases": [
+        "記憶體-DRAM",
+        "DRAM",
+        "DDR4",
+        "DDR5"
+      ],
+      "upstream": [
+        "semiconductor_equipment",
+        "semiconductor_materials"
+      ],
+      "downstream": [
+        "memory_module",
+        "server_odm",
+        "ai_accelerator"
+      ],
+      "pricing_power": "高循環性",
+      "pricing_logic": "供給集中且庫存偏低時原廠漲價通常可向模組與終端傳導。",
+      "chokepoint_notes": "DRAM產能集中於三星、SK海力士、美光三大廠。",
+      "leaders": [
+        {
+          "symbol": "MU",
+          "name": "Micron",
+          "market": "US",
+          "role": "DRAM三大廠"
+        },
+        {
+          "symbol": "000660.KS",
+          "name": "SK Hynix",
+          "market": "KR",
+          "role": "HBM/DRAM龍頭"
+        },
+        {
+          "symbol": "005930.KS",
+          "name": "Samsung",
+          "market": "KR",
+          "role": "DRAM最大產能"
+        }
+      ]
+    },
+    {
+      "id": "nand_flash",
+      "name": "NAND Flash",
+      "stage": "中游",
+      "aliases": [
+        "記憶體-Flash",
+        "NAND",
+        "NAND Flash"
+      ],
+      "upstream": [
+        "semiconductor_equipment",
+        "semiconductor_materials"
+      ],
+      "downstream": [
+        "storage_ssd",
+        "memory_module",
+        "consumer_electronics"
+      ],
+      "pricing_power": "中等",
+      "pricing_logic": "標準品供給增加時下游先面臨庫存與毛利壓力。",
+      "chokepoint_notes": "NAND產能同樣集中於少數原廠。",
+      "leaders": [
+        {
+          "symbol": "MU",
+          "name": "Micron",
+          "market": "US",
+          "role": "NAND/DRAM"
+        },
+        {
+          "symbol": "WDC",
+          "name": "Western Digital",
+          "market": "US",
+          "role": "NAND/儲存"
+        }
+      ]
+    },
+    {
+      "id": "nor_flash",
+      "name": "NOR Flash",
+      "stage": "中游",
+      "aliases": [
+        "NOR Flash",
+        "NOR",
+        "序列式Flash"
+      ],
+      "upstream": [
+        "semiconductor_foundry"
+      ],
+      "downstream": [
+        "automotive_electronics",
+        "industrial_pc",
+        "networking_equipment"
+      ],
+      "pricing_power": "利基產品驅動",
+      "pricing_logic": "車規與工控認證門檻高，供給緊張時漲價能力較強。",
+      "chokepoint_notes": "NOR Flash供應商較少，車用需求推升供給壓力。",
+      "leaders": [
+        {
+          "symbol": "MCHP",
+          "name": "Microchip",
+          "market": "US",
+          "role": "NOR/MCU"
+        },
+        {
+          "symbol": "MU",
+          "name": "Micron",
+          "market": "US",
+          "role": "NOR供應"
+        }
+      ]
+    },
+    {
+      "id": "memory_module",
+      "name": "記憶體模組",
+      "stage": "下游",
+      "aliases": [
+        "記憶體模組",
+        "模組廠",
+        "Memory Module"
+      ],
+      "upstream": [
+        "dram",
+        "nand_flash"
+      ],
+      "downstream": [
+        "server_odm",
+        "consumer_electronics",
+        "industrial_pc"
+      ],
+      "pricing_power": "原廠報價驅動",
+      "pricing_logic": "模組廠議價力弱於原廠，DRAM漲價時通常被動跟漲。",
+      "chokepoint_notes": "原廠配貨與合約價主導模組廠毛利。",
+      "leaders": [
+        {
+          "symbol": "SMCI",
+          "name": "Super Micro",
+          "market": "US",
+          "role": "伺服器/記憶體整合"
+        }
+      ]
+    },
+    {
+      "id": "memory_ic_design",
+      "name": "記憶體IC設計",
+      "stage": "中游",
+      "aliases": [
+        "記憶體-IC設計",
+        "記憶體設計",
+        "特殊型記憶體"
+      ],
+      "upstream": [
+        "semiconductor_foundry",
+        "advanced_packaging"
+      ],
+      "downstream": [
+        "ai_accelerator",
+        "networking_equipment",
+        "consumer_electronics"
+      ],
+      "pricing_power": "產品差異化",
+      "pricing_logic": "客製化與認證門檻越高，成本較能轉嫁。",
+      "chokepoint_notes": "先進製程與HBM產能為瓶頸。",
+      "leaders": [
+        {
+          "symbol": "MU",
+          "name": "Micron",
+          "market": "US",
+          "role": "記憶體技術"
+        },
+        {
+          "symbol": "000660.KS",
+          "name": "SK Hynix",
+          "market": "KR",
+          "role": "HBM領先"
+        }
+      ]
+    },
+    {
+      "id": "mlcc",
+      "name": "MLCC",
+      "stage": "中游",
+      "aliases": [
+        "被動元件-MLCC",
+        "MLCC",
+        "積層陶瓷電容"
+      ],
+      "upstream": [
+        "ceramic_powder",
+        "metal_materials"
+      ],
+      "downstream": [
+        "automotive_electronics",
+        "consumer_electronics",
+        "server_odm"
+      ],
+      "pricing_power": "規模與規格驅動",
+      "pricing_logic": "車規與高階MLCC認證期長，龍頭較能轉嫁成本。",
+      "chokepoint_notes": "日系三強（村田、TDK、太陽誘電）主導高階規格。",
+      "leaders": [
+        {
+          "symbol": "6981.T",
+          "name": "Murata",
+          "market": "JP",
+          "role": "全球MLCC龍頭"
+        },
+        {
+          "symbol": "6762.T",
+          "name": "TDK",
+          "market": "JP",
+          "role": "車規MLCC"
+        },
+        {
+          "symbol": "6976.T",
+          "name": "Taiyo Yuden",
+          "market": "JP",
+          "role": "高容值MLCC"
+        }
+      ]
+    },
+    {
+      "id": "chip_resistor",
+      "name": "晶片電阻",
+      "stage": "中游",
+      "aliases": [
+        "被動元件-晶片電阻",
+        "晶片電阻",
+        "電阻器"
+      ],
+      "upstream": [
+        "metal_materials",
+        "ceramic_powder"
+      ],
+      "downstream": [
+        "automotive_electronics",
+        "consumer_electronics",
+        "pcb"
+      ],
+      "pricing_power": "規模驅動",
+      "pricing_logic": "一般規格競爭激烈；車規/高精密規格議價力較好。",
+      "chokepoint_notes": "日系與台系大廠主導，景氣反轉時庫存調整快。",
+      "leaders": [
+        {
+          "symbol": "6981.T",
+          "name": "Murata",
+          "market": "JP",
+          "role": "被動元件綜合"
+        },
+        {
+          "symbol": "6762.T",
+          "name": "TDK",
+          "market": "JP",
+          "role": "電阻/電感"
+        }
+      ]
+    },
+    {
+      "id": "inductor",
+      "name": "電感/磁性元件",
+      "stage": "中游",
+      "aliases": [
+        "被動元件-電感",
+        "電感",
+        "磁性元件"
+      ],
+      "upstream": [
+        "metal_materials"
+      ],
+      "downstream": [
+        "power_supply",
+        "automotive_electronics",
+        "server_odm"
+      ],
+      "pricing_power": "客製化驅動",
+      "pricing_logic": "客製化電感認證期長，標準品競爭激烈。",
+      "chokepoint_notes": "車用與電源應用拉長交期。",
+      "leaders": [
+        {
+          "symbol": "6762.T",
+          "name": "TDK",
+          "market": "JP",
+          "role": "電感龍頭"
+        }
+      ]
+    },
+    {
+      "id": "aluminum_cap",
+      "name": "鋁質/固態電容",
+      "stage": "中游",
+      "aliases": [
+        "被動元件-鋁質",
+        "鋁質電容",
+        "固態電容"
+      ],
+      "upstream": [
+        "metal_materials"
+      ],
+      "downstream": [
+        "power_supply",
+        "pcb",
+        "consumer_electronics"
+      ],
+      "pricing_power": "規模驅動",
+      "pricing_logic": "鋁電為成熟產品，漲價通常跟隨原物料。",
+      "chokepoint_notes": "日系與台系供應為主。",
+      "leaders": [
+        {
+          "symbol": "6762.T",
+          "name": "TDK",
+          "market": "JP",
+          "role": "電容綜合"
+        }
+      ]
+    },
+    {
+      "id": "copper_foil",
+      "name": "銅箔",
+      "stage": "上游",
+      "aliases": [
+        "PCB上游-銅箔",
+        "銅箔",
+        "HVLP銅箔"
+      ],
+      "upstream": [
+        "copper_commodity"
+      ],
+      "downstream": [
+        "ccl",
+        "pcb",
+        "abf_substrate"
+      ],
+      "pricing_power": "高階規格較強",
+      "pricing_logic": "HVLP等高階認證材料供給受限時漲價較能向CCL傳導。",
+      "chokepoint_notes": "高階HVLP銅箔產能集中，AI伺服器PCB需求推升瓶頸。",
+      "leaders": [
+        {
+          "symbol": "HG=F",
+          "name": "Copper Futures",
+          "market": "COMEX",
+          "role": "銅價基準"
+        },
+        {
+          "symbol": "FCX",
+          "name": "Freeport-McMoRan",
+          "market": "US",
+          "role": "銅礦龍頭"
+        },
+        {
+          "symbol": "SCCO",
+          "name": "Southern Copper",
+          "market": "US",
+          "role": "銅礦"
+        }
+      ]
+    },
+    {
+      "id": "glass_fiber",
+      "name": "玻纖布",
+      "stage": "上游",
+      "aliases": [
+        "PCB上游-玻纖布",
+        "玻纖布",
+        "玻璃纖維布"
+      ],
+      "upstream": [
+        "resin_materials"
+      ],
+      "downstream": [
+        "ccl",
+        "pcb"
+      ],
+      "pricing_power": "產能周期驅動",
+      "pricing_logic": "玻纖布漲價通常向CCL與PCB傳導，但時差取決於庫存。",
+      "chokepoint_notes": "日東紡等日系廠商主導高階玻纖布。",
+      "leaders": [
+        {
+          "symbol": "3110.T",
+          "name": "Nittobo",
+          "market": "JP",
+          "role": "玻纖布龍頭"
+        }
+      ]
+    },
+    {
+      "id": "ccl",
+      "name": "CCL銅箔基板",
+      "stage": "上游",
+      "aliases": [
+        "PCB上游-銅箔基板(CCL)",
+        "CCL",
+        "銅箔基板"
+      ],
+      "upstream": [
+        "copper_foil",
+        "glass_fiber",
+        "resin_materials"
+      ],
+      "downstream": [
+        "pcb",
+        "hdi_pcb",
+        "server_odm"
+      ],
+      "pricing_power": "高階規格較強",
+      "pricing_logic": "低損耗材料需長期認證且供應商集中，可隨上游成本調價。",
+      "chokepoint_notes": "高頻高速CCL供應商少，AI伺服器需求推升瓶頸。",
+      "leaders": [
+        {
+          "symbol": "ROG",
+          "name": "Rogers",
+          "market": "US",
+          "role": "高頻CCL"
+        },
+        {
+          "symbol": "3110.T",
+          "name": "Nittobo",
+          "market": "JP",
+          "role": "玻纖/CCL上游"
+        }
+      ]
+    },
+    {
+      "id": "pcb",
+      "name": "PCB板廠",
+      "stage": "中游",
+      "aliases": [
+        "PCB",
+        "PCB-板廠",
+        "印刷電路板"
+      ],
+      "upstream": [
+        "ccl",
+        "copper_foil"
+      ],
+      "downstream": [
+        "server_odm",
+        "networking_equipment",
+        "consumer_electronics"
+      ],
+      "pricing_power": "認證與層數驅動",
+      "pricing_logic": "高層數/高頻PCB認證期長，一般PCB競爭激烈。",
+      "chokepoint_notes": "AI伺服器高階PCB產能為瓶頸。",
+      "leaders": [
+        {
+          "symbol": "ENTG",
+          "name": "Entegris",
+          "market": "US",
+          "role": "PCB材料"
+        }
+      ]
+    },
+    {
+      "id": "hdi_pcb",
+      "name": "HDI/高階PCB",
+      "stage": "中游",
+      "aliases": [
+        "HDI",
+        "高階PCB",
+        "AI伺服器PCB"
+      ],
+      "upstream": [
+        "ccl",
+        "copper_foil",
+        "abf_substrate"
+      ],
+      "downstream": [
+        "server_odm",
+        "ai_accelerator",
+        "networking_equipment"
+      ],
+      "pricing_power": "高階認證驅動",
+      "pricing_logic": "AI伺服器多層板供不應求時議價力強。",
+      "chokepoint_notes": "高階PCB產能緊俏，為AI供應鏈關鍵環節。",
+      "leaders": [
+        {
+          "symbol": "SMCI",
+          "name": "Super Micro",
+          "market": "US",
+          "role": "AI伺服器需求指標"
+        }
+      ]
+    },
+    {
+      "id": "optical_transceiver",
+      "name": "光收發模組",
+      "stage": "中游",
+      "aliases": [
+        "光通訊",
+        "光模組",
+        "800G光通訊"
+      ],
+      "upstream": [
+        "semiconductor_fabless",
+        "cpo_optical"
+      ],
+      "downstream": [
+        "networking_equipment",
+        "server_odm"
+      ],
+      "pricing_power": "認證與良率驅動",
+      "pricing_logic": "高速世代初期供應與良率受限，合格供應商較有議價力。",
+      "chokepoint_notes": "800G/1.6T光模組產能為資料中心瓶頸。",
+      "leaders": [
+        {
+          "symbol": "LITE",
+          "name": "Lumentum",
+          "market": "US",
+          "role": "光通訊元件"
+        },
+        {
+          "symbol": "COHR",
+          "name": "Coherent",
+          "market": "US",
+          "role": "光模組/雷射"
+        },
+        {
+          "symbol": "AAOI",
+          "name": "Applied Optoelectronics",
+          "market": "US",
+          "role": "資料中心光模組"
+        },
+        {
+          "symbol": "FN",
+          "name": "Fabrinet",
+          "market": "US",
+          "role": "光模組代工"
+        }
+      ]
+    },
+    {
+      "id": "cpo_optical",
+      "name": "CPO/矽光子",
+      "stage": "中游",
+      "aliases": [
+        "CPO",
+        "矽光子",
+        "矽光",
+        "Co-Packaged Optics"
+      ],
+      "upstream": [
+        "semiconductor_fabless",
+        "semiconductor_foundry"
+      ],
+      "downstream": [
+        "optical_transceiver",
+        "networking_equipment",
+        "ai_accelerator"
+      ],
+      "pricing_power": "技術領先驅動",
+      "pricing_logic": "CPO為新世代技術，初期供應商少、議價力強。",
+      "chokepoint_notes": "矽光子晶片與封裝為CPO關鍵瓶頸。",
+      "leaders": [
+        {
+          "symbol": "LITE",
+          "name": "Lumentum",
+          "market": "US",
+          "role": "矽光/CPO"
+        },
+        {
+          "symbol": "COHR",
+          "name": "Coherent",
+          "market": "US",
+          "role": "CPO整合"
+        },
+        {
+          "symbol": "AVGO",
+          "name": "Broadcom",
+          "market": "US",
+          "role": "矽光子交換器"
+        }
+      ]
+    },
+    {
+      "id": "networking_ic",
+      "name": "網通IC",
+      "stage": "中游",
+      "aliases": [
+        "網通IC",
+        "乙太網路控制器",
+        "Wi-Fi"
+      ],
+      "upstream": [
+        "semiconductor_foundry",
+        "advanced_packaging"
+      ],
+      "downstream": [
+        "networking_equipment",
+        "server_odm",
+        "consumer_electronics"
+      ],
+      "pricing_power": "平台與規格驅動",
+      "pricing_logic": "新規格導入與軟硬體整合可提高議價力。",
+      "chokepoint_notes": "高速交換器晶片供應集中。",
+      "leaders": [
+        {
+          "symbol": "AVGO",
+          "name": "Broadcom",
+          "market": "US",
+          "role": "交換器晶片"
+        },
+        {
+          "symbol": "MRVL",
+          "name": "Marvell",
+          "market": "US",
+          "role": "資料中心網通IC"
+        },
+        {
+          "symbol": "QCOM",
+          "name": "Qualcomm",
+          "market": "US",
+          "role": "Wi-Fi/連線IC"
+        }
+      ]
+    },
+    {
+      "id": "networking_equipment",
+      "name": "網通設備",
+      "stage": "下游",
+      "aliases": [
+        "網通設備",
+        "交換器",
+        "路由器"
+      ],
+      "upstream": [
+        "networking_ic",
+        "optical_transceiver",
+        "pcb"
+      ],
+      "downstream": [
+        "server_odm",
+        "consumer_electronics"
+      ],
+      "pricing_power": "品牌與平台驅動",
+      "pricing_logic": "具品牌與客戶黏著度者可轉嫁零組件成本。",
+      "chokepoint_notes": "高速交換器與光模組為設備廠交期瓶頸。",
+      "leaders": [
+        {
+          "symbol": "CSCO",
+          "name": "Cisco",
+          "market": "US",
+          "role": "企業網通"
+        },
+        {
+          "symbol": "ANET",
+          "name": "Arista Networks",
+          "market": "US",
+          "role": "資料中心交換器"
+        }
+      ]
+    },
+    {
+      "id": "server_odm",
+      "name": "伺服器ODM",
+      "stage": "下游",
+      "aliases": [
+        "伺服器代工-ODM",
+        "伺服器ODM",
+        "AI伺服器"
+      ],
+      "upstream": [
+        "ai_accelerator",
+        "dram",
+        "hdi_pcb",
+        "cooling_thermal",
+        "power_supply"
+      ],
+      "downstream": [
+        "consumer_electronics"
+      ],
+      "pricing_power": "規模但毛利受限",
+      "pricing_logic": "材料通常可按合約轉嫁，但ODM毛利率薄。",
+      "chokepoint_notes": "GPU、記憶體、散熱短缺時ODM營運資金承壓。",
+      "leaders": [
+        {
+          "symbol": "DELL",
+          "name": "Dell",
+          "market": "US",
+          "role": "伺服器品牌"
+        },
+        {
+          "symbol": "HPE",
+          "name": "HPE",
+          "market": "US",
+          "role": "企業伺服器"
+        },
+        {
+          "symbol": "SMCI",
+          "name": "Super Micro",
+          "market": "US",
+          "role": "AI伺服器ODM"
+        }
+      ]
+    },
+    {
+      "id": "cooling_thermal",
+      "name": "散熱/液冷",
+      "stage": "中游",
+      "aliases": [
+        "伺服器散熱",
+        "液冷",
+        "散熱",
+        "伺服器散熱-液冷"
+      ],
+      "upstream": [
+        "metal_materials",
+        "copper_commodity"
+      ],
+      "downstream": [
+        "server_odm",
+        "ai_accelerator"
+      ],
+      "pricing_power": "客製化認證",
+      "pricing_logic": "高功耗平台散熱需共同設計與認證，滲透初期較有議價力。",
+      "chokepoint_notes": "AI伺服器液冷滲透推升散熱模組需求。",
+      "leaders": [
+        {
+          "symbol": "VRT",
+          "name": "Vertiv",
+          "market": "US",
+          "role": "資料中心散熱/電源"
+        },
+        {
+          "symbol": "MOD",
+          "name": "Modine",
+          "market": "US",
+          "role": "熱管理"
+        }
+      ]
+    },
+    {
+      "id": "power_supply",
+      "name": "電源供應",
+      "stage": "中游",
+      "aliases": [
+        "電源",
+        "電源供應",
+        "電源管理",
+        "PSU"
+      ],
+      "upstream": [
+        "semiconductor_fabless",
+        "inductor",
+        "aluminum_cap"
+      ],
+      "downstream": [
+        "server_odm",
+        "networking_equipment",
+        "consumer_electronics"
+      ],
+      "pricing_power": "規模驅動",
+      "pricing_logic": "標準電源競爭激烈；高功率/車規規格議價力較好。",
+      "chokepoint_notes": "車用與AI高功率電源認證門檻高。",
+      "leaders": [
+        {
+          "symbol": "DELTA",
+          "name": "Delta Electronics",
+          "market": "TW",
+          "role": "電源龍頭"
+        }
+      ]
+    },
+    {
+      "id": "bmc_management",
+      "name": "BMC/管理晶片",
+      "stage": "中游",
+      "aliases": [
+        "BMC",
+        "伺服器管理",
+        "IPMI"
+      ],
+      "upstream": [
+        "semiconductor_foundry"
+      ],
+      "downstream": [
+        "server_odm",
+        "networking_equipment"
+      ],
+      "pricing_power": "平台驅動",
+      "pricing_logic": "BMC為伺服器標配，供應商少、替換成本高。",
+      "chokepoint_notes": "ASPEED等少數廠商主導BMC市場。",
+      "leaders": [
+        {
+          "symbol": "MCHP",
+          "name": "Microchip",
+          "market": "US",
+          "role": "BMC/MCU"
+        }
+      ]
+    },
+    {
+      "id": "display_driver_ic",
+      "name": "面板驅動IC",
+      "stage": "中游",
+      "aliases": [
+        "驅動IC",
+        "面板驅動",
+        "DDIC"
+      ],
+      "upstream": [
+        "semiconductor_foundry"
+      ],
+      "downstream": [
+        "display_panel",
+        "automotive_electronics"
+      ],
+      "pricing_power": "景氣周期驅動",
+      "pricing_logic": "面板景氣反轉時驅動IC價格壓力大。",
+      "chokepoint_notes": "驅動IC與面板產能連動。",
+      "leaders": [
+        {
+          "symbol": "NXPI",
+          "name": "NXP",
+          "market": "US",
+          "role": "車用/顯示IC"
+        }
+      ]
+    },
+    {
+      "id": "display_panel",
+      "name": "顯示面板",
+      "stage": "下游",
+      "aliases": [
+        "面板",
+        "顯示",
+        "LCD",
+        "OLED"
+      ],
+      "upstream": [
+        "display_driver_ic"
+      ],
+      "downstream": [
+        "consumer_electronics",
+        "automotive_electronics"
+      ],
+      "pricing_power": "產能周期驅動",
+      "pricing_logic": "面板為高度周期產業，供過於求時價格快速下跌。",
+      "chokepoint_notes": "韓台中大尺寸面板產能影響全球供給。",
+      "leaders": [
+        {
+          "symbol": "LPL",
+          "name": "LG Display",
+          "market": "US",
+          "role": "面板廠"
+        }
+      ]
+    },
+    {
+      "id": "camera_optics",
+      "name": "鏡頭光學",
+      "stage": "中游",
+      "aliases": [
+        "光學",
+        "鏡頭",
+        "光學模組",
+        "Camera Module"
+      ],
+      "upstream": [
+        "display_panel"
+      ],
+      "downstream": [
+        "smartphone_odm",
+        "automotive_electronics"
+      ],
+      "pricing_power": "技術驅動",
+      "pricing_logic": "高階鏡頭模組認證門檻高，標準品競爭激烈。",
+      "chokepoint_notes": "手機多鏡頭趨勢推升光學需求。",
+      "leaders": [
+        {
+          "symbol": "AAPL",
+          "name": "Apple",
+          "market": "US",
+          "role": "光學需求指標"
+        }
+      ]
+    },
+    {
+      "id": "connector",
+      "name": "連接器",
+      "stage": "中游",
+      "aliases": [
+        "連接器",
+        "高速傳輸",
+        "Connector"
+      ],
+      "upstream": [
+        "metal_materials"
+      ],
+      "downstream": [
+        "server_odm",
+        "automotive_electronics",
+        "consumer_electronics"
+      ],
+      "pricing_power": "認證驅動",
+      "pricing_logic": "高速連接器認證期長，車規規格議價力較好。",
+      "chokepoint_notes": "AI伺服器高速連接器需求上升。",
+      "leaders": [
+        {
+          "symbol": "APH",
+          "name": "Amphenol",
+          "market": "US",
+          "role": "連接器龍頭"
+        }
+      ]
+    },
+    {
+      "id": "quartz_crystal",
+      "name": "石英元件",
+      "stage": "中游",
+      "aliases": [
+        "石英",
+        "晶振",
+        "時脈"
+      ],
+      "upstream": [
+        "semiconductor_materials"
+      ],
+      "downstream": [
+        "networking_equipment",
+        "automotive_electronics",
+        "consumer_electronics"
+      ],
+      "pricing_power": "利基驅動",
+      "pricing_logic": "車規石英元件認證門檻高。",
+      "chokepoint_notes": "日系石英元件廠商主導。",
+      "leaders": [
+        {
+          "symbol": "6976.T",
+          "name": "Taiyo Yuden",
+          "market": "JP",
+          "role": "石英/被動元件"
+        }
+      ]
+    },
+    {
+      "id": "led_epitaxy",
+      "name": "LED/化合物半導體",
+      "stage": "中游",
+      "aliases": [
+        "LED",
+        "化合物半導體",
+        "GaN",
+        "SiC"
+      ],
+      "upstream": [
+        "semiconductor_materials"
+      ],
+      "downstream": [
+        "automotive_electronics",
+        "power_supply",
+        "display_panel"
+      ],
+      "pricing_power": "技術驅動",
+      "pricing_logic": "SiC/GaN功率元件供給緊張時漲價明顯。",
+      "chokepoint_notes": "SiC晶圓產能為電動車瓶頸。",
+      "leaders": [
+        {
+          "symbol": "ON",
+          "name": "onsemi",
+          "market": "US",
+          "role": "SiC功率"
+        },
+        {
+          "symbol": "WOLF",
+          "name": "Wolfspeed",
+          "market": "US",
+          "role": "SiC晶圓"
+        }
+      ]
+    },
+    {
+      "id": "automotive_electronics",
+      "name": "車用電子",
+      "stage": "下游",
+      "aliases": [
+        "車用電子",
+        "車電",
+        "ADAS"
+      ],
+      "upstream": [
+        "semiconductor_fabless",
+        "mlcc",
+        "connector"
+      ],
+      "downstream": [],
+      "pricing_power": "認證驅動",
+      "pricing_logic": "車規認證門檻高，供給緊張時漲價可部分轉嫁。",
+      "chokepoint_notes": "車規晶片與被動元件交期為瓶頸。",
+      "leaders": [
+        {
+          "symbol": "NXPI",
+          "name": "NXP",
+          "market": "US",
+          "role": "車用半導體"
+        },
+        {
+          "symbol": "STM",
+          "name": "STMicro",
+          "market": "US",
+          "role": "車用MCU"
+        }
+      ]
+    },
+    {
+      "id": "ic_distribution",
+      "name": "IC通路",
+      "stage": "下游",
+      "aliases": [
+        "IC通路",
+        "通路商",
+        "IC通路-手機/消費"
+      ],
+      "upstream": [
+        "semiconductor_fabless",
+        "dram",
+        "nand_flash"
+      ],
+      "downstream": [
+        "consumer_electronics",
+        "automotive_electronics"
+      ],
+      "pricing_power": "庫存周期驅動",
+      "pricing_logic": "通路商受原廠配貨與庫存周期影響，漲價時通常被動跟漲。",
+      "chokepoint_notes": "原廠配貨決定通路庫存水位。",
+      "leaders": [
+        {
+          "symbol": "AVT",
+          "name": "Avnet",
+          "market": "US",
+          "role": "IC通路"
+        }
+      ]
+    },
+    {
+      "id": "ai_accelerator",
+      "name": "AI加速器/GPU",
+      "stage": "中游",
+      "aliases": [
+        "AI加速器",
+        "GPU",
+        "AI/HPC"
+      ],
+      "upstream": [
+        "semiconductor_foundry",
+        "advanced_packaging",
+        "dram",
+        "hdi_pcb"
+      ],
+      "downstream": [
+        "server_odm",
+        "networking_equipment"
+      ],
+      "pricing_power": "技術壟斷驅動",
+      "pricing_logic": "GPU供不應求時議價力極強，帶動整條供應鏈。",
+      "chokepoint_notes": "CoWoS封裝與HBM為AI晶片關鍵瓶頸。",
+      "leaders": [
+        {
+          "symbol": "NVDA",
+          "name": "NVIDIA",
+          "market": "US",
+          "role": "GPU壟斷"
+        },
+        {
+          "symbol": "AMD",
+          "name": "AMD",
+          "market": "US",
+          "role": "AI加速器"
+        }
+      ]
+    },
+    {
+      "id": "advanced_packaging",
+      "name": "先進封裝",
+      "stage": "中游",
+      "aliases": [
+        "先進封裝",
+        "CoWoS",
+        "InFO",
+        "2.5D封裝"
+      ],
+      "upstream": [
+        "abf_substrate",
+        "semiconductor_equipment"
+      ],
+      "downstream": [
+        "ai_accelerator",
+        "semiconductor_fabless",
+        "networking_ic"
+      ],
+      "pricing_power": "產能稀缺驅動",
+      "pricing_logic": "CoWoS產能緊俏時封裝漲價明顯。",
+      "chokepoint_notes": "台積電CoWoS產能為AI供應鏈最大瓶頸之一。",
+      "leaders": [
+        {
+          "symbol": "TSM",
+          "name": "TSMC",
+          "market": "US",
+          "role": "CoWoS主導"
+        },
+        {
+          "symbol": "ASX",
+          "name": "ASE",
+          "market": "US",
+          "role": "封裝產能"
+        }
+      ]
+    },
+    {
+      "id": "storage_ssd",
+      "name": "SSD/儲存",
+      "stage": "下游",
+      "aliases": [
+        "SSD",
+        "儲存",
+        "企業級儲存"
+      ],
+      "upstream": [
+        "nand_flash",
+        "memory_module"
+      ],
+      "downstream": [
+        "server_odm",
+        "consumer_electronics"
+      ],
+      "pricing_power": "原廠驅動",
+      "pricing_logic": "NAND價格周期主導SSD毛利。",
+      "chokepoint_notes": "NAND原廠減產/增產直接影響SSD價格。",
+      "leaders": [
+        {
+          "symbol": "WDC",
+          "name": "Western Digital",
+          "market": "US",
+          "role": "儲存裝置"
+        }
+      ]
+    },
+    {
+      "id": "copper_commodity",
+      "name": "銅原料",
+      "stage": "上游",
+      "aliases": [
+        "銅",
+        "銅價",
+        "銅礦"
+      ],
+      "upstream": [],
+      "downstream": [
+        "copper_foil",
+        "connector",
+        "cooling_thermal"
+      ],
+      "pricing_power": "大宗商品",
+      "pricing_logic": "銅價上漲通常向銅箔與PCB傳導，但加工利差可能先被壓縮。",
+      "chokepoint_notes": "全球銅礦供給與中國需求主導銅價。",
+      "leaders": [
+        {
+          "symbol": "HG=F",
+          "name": "Copper Futures",
+          "market": "COMEX",
+          "role": "銅價基準"
+        },
+        {
+          "symbol": "FCX",
+          "name": "Freeport-McMoRan",
+          "market": "US",
+          "role": "銅礦"
+        }
+      ]
+    },
+    {
+      "id": "resin_materials",
+      "name": "樹脂材料",
+      "stage": "上游",
+      "aliases": [
+        "樹脂",
+        "環氧樹脂",
+        "PCB樹脂"
+      ],
+      "upstream": [],
+      "downstream": [
+        "ccl",
+        "glass_fiber",
+        "abf_substrate"
+      ],
+      "pricing_power": "原物料驅動",
+      "pricing_logic": "油價與化工景氣影響樹脂成本。",
+      "chokepoint_notes": "高階低損耗樹脂供應商少。",
+      "leaders": [
+        {
+          "symbol": "DOW",
+          "name": "Dow Inc",
+          "market": "US",
+          "role": "化工材料"
+        }
+      ]
+    },
+    {
+      "id": "ceramic_powder",
+      "name": "陶瓷粉體",
+      "stage": "上游",
+      "aliases": [
+        "陶瓷粉",
+        "陶瓷材料"
+      ],
+      "upstream": [],
+      "downstream": [
+        "mlcc",
+        "chip_resistor"
+      ],
+      "pricing_power": "認證驅動",
+      "pricing_logic": "高純度陶瓷粉體供應商少。",
+      "chokepoint_notes": "日系粉體廠商主導高階規格。",
+      "leaders": [
+        {
+          "symbol": "6981.T",
+          "name": "Murata",
+          "market": "JP",
+          "role": "陶瓷材料/MLCC"
+        }
+      ]
+    },
+    {
+      "id": "metal_materials",
+      "name": "金屬材料",
+      "stage": "上游",
+      "aliases": [
+        "金屬材料",
+        "鈀金",
+        "鎳"
+      ],
+      "upstream": [
+        "copper_commodity"
+      ],
+      "downstream": [
+        "mlcc",
+        "chip_resistor",
+        "inductor",
+        "connector"
+      ],
+      "pricing_power": "大宗商品",
+      "pricing_logic": "貴金屬與基本金屬價格影響被動元件成本。",
+      "chokepoint_notes": "鈀金等貴金屬供給影響MLCC成本。",
+      "leaders": [
+        {
+          "symbol": "HG=F",
+          "name": "Copper Futures",
+          "market": "COMEX",
+          "role": "金屬價格指標"
+        }
+      ]
+    },
+    {
+      "id": "consumer_electronics",
+      "name": "消費電子",
+      "stage": "下游",
+      "aliases": [
+        "消費電子",
+        "3C",
+        "手機/消費"
+      ],
+      "upstream": [
+        "semiconductor_fabless",
+        "mlcc",
+        "display_panel"
+      ],
+      "downstream": [],
+      "pricing_power": "品牌驅動",
+      "pricing_logic": "消費電子價格競爭激烈，零組件漲價難完全轉嫁。",
+      "chokepoint_notes": "手機出貨量影響多條零組件鏈。",
+      "leaders": [
+        {
+          "symbol": "AAPL",
+          "name": "Apple",
+          "market": "US",
+          "role": "消費電子需求"
+        }
+      ]
+    },
+    {
+      "id": "smartphone_odm",
+      "name": "手機ODM",
+      "stage": "下游",
+      "aliases": [
+        "手機ODM",
+        "手機代工"
+      ],
+      "upstream": [
+        "semiconductor_fabless",
+        "camera_optics",
+        "mlcc"
+      ],
+      "downstream": [
+        "consumer_electronics"
+      ],
+      "pricing_power": "規模驅動",
+      "pricing_logic": "手機ODM毛利率薄，零組件漲價壓力大。",
+      "chokepoint_notes": "手機出貨衰退時零組件去庫存壓力大。",
+      "leaders": [
+        {
+          "symbol": "AAPL",
+          "name": "Apple",
+          "market": "US",
+          "role": "手機需求指標"
+        }
+      ]
+    },
+    {
+      "id": "industrial_pc",
+      "name": "工業電腦",
+      "stage": "下游",
+      "aliases": [
+        "工業電腦",
+        "工控",
+        "IPC"
+      ],
+      "upstream": [
+        "semiconductor_fabless",
+        "connector",
+        "power_supply"
+      ],
+      "downstream": [],
+      "pricing_power": "客製化驅動",
+      "pricing_logic": "工控客製化程度高，議價力優於消費電子。",
+      "chokepoint_notes": "車用/工控晶片交期影響出貨。",
+      "leaders": [
+        {
+          "symbol": "HON",
+          "name": "Honeywell",
+          "market": "US",
+          "role": "工控/自動化"
+        }
+      ]
+    },
+    {
+      "id": "wire_bonding",
+      "name": "導線架",
+      "stage": "上游",
+      "aliases": [
+        "導線架",
+        "Lead Frame"
+      ],
+      "upstream": [
+        "metal_materials"
+      ],
+      "downstream": [
+        "semiconductor_osat",
+        "led_epitaxy"
+      ],
+      "pricing_power": "規模驅動",
+      "pricing_logic": "導線架為成熟產品，價格跟隨金屬成本。",
+      "chokepoint_notes": "台系導線架廠供應全球封測廠。",
+      "leaders": [
+        {
+          "symbol": "ASX",
+          "name": "ASE",
+          "market": "US",
+          "role": "封測/導線架需求"
+        }
+      ]
+    },
+    {
+      "id": "emi_shielding",
+      "name": "EMI屏蔽",
+      "stage": "中游",
+      "aliases": [
+        "EMI",
+        "屏蔽",
+        "電磁屏蔽"
+      ],
+      "upstream": [
+        "metal_materials"
+      ],
+      "downstream": [
+        "semiconductor_osat",
+        "smartphone_odm"
+      ],
+      "pricing_power": "認證驅動",
+      "pricing_logic": "5G/高頻應用推升EMI屏蔽需求。",
+      "chokepoint_notes": "高階屏蔽材料供應商少。",
+      "leaders": [
+        {
+          "symbol": "APH",
+          "name": "Amphenol",
+          "market": "US",
+          "role": "連接/屏蔽"
+        }
+      ]
+    },
+    {
+      "id": "pcb_equipment",
+      "name": "PCB設備",
+      "stage": "上游",
+      "aliases": [
+        "PCB設備",
+        "鑽孔機",
+        "曝光機"
+      ],
+      "upstream": [],
+      "downstream": [
+        "pcb",
+        "hdi_pcb"
+      ],
+      "pricing_power": "技術驅動",
+      "pricing_logic": "PCB擴產周期帶動設備需求。",
+      "chokepoint_notes": "日系PCB設備廠商主導高階市場。",
+      "leaders": [
+        {
+          "symbol": "8035.T",
+          "name": "Tokyo Electron",
+          "market": "JP",
+          "role": "半導體/PCB設備"
+        }
+      ]
+    }
+  ]
+}

@@ -98,6 +98,7 @@ from backend.services.valuation_engine import (
     valuation_detail_index,
 )
 from backend.services.entry_signal import build_entry_signals
+from backend.services.industry_taxonomy import supply_chain_map_payload
 from backend.services.stock_analysis import stock_analysis_payload
 from backend.services.screen_cache import cached_screen, invalidate_as_of
 from backend.services.etf_holdings_loader import (
@@ -1817,6 +1818,12 @@ def api_market_entry_signals(
 ):
     ids = [s.strip() for s in (stock_ids or "").split(",") if s.strip()] or None
     return build_entry_signals(db, stock_ids=ids, as_of=as_of, limit=limit)
+
+
+@app.get("/api/market/supply-chain-map")
+def api_market_supply_chain_map(db: Session = Depends(get_db)):
+    """全市場產業 segment 總表（單一靜態資產）。"""
+    return supply_chain_map_payload(db)
 
 
 @app.get("/api/watchlist/build-candidates")

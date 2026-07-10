@@ -253,35 +253,72 @@
     </div>
 
     <div v-if="supplyChain" class="card supply-chain-block">
-      <div class="section-head"><div><p class="eyebrow">SUPPLY CHAIN</p><h3>產業定位與價格傳導</h3></div><span class="source-badge">規則 + 市場快照</span></div>
+      <div class="section-head"><div><p class="eyebrow">SUPPLY CHAIN</p><h3>產業定位與價格傳導</h3></div><span class="source-badge">curated + 市場快照</span></div>
       <div class="position-line">
-        <div><span>產業環節</span><strong>{{ supplyChain.stage }} · {{ supplyChain.position }}</strong></div>
+        <div><span>產業環節</span><strong>{{ supplyChain.stage }} · {{ supplyChain.position || supplyChain.primary_segment?.name }}</strong></div>
         <div><span>議價能力</span><strong>{{ supplyChain.pricing_power }}</strong></div>
       </div>
-      <div class="supply-tags"><span v-for="tag in supplyChain.tags" :key="tag">{{ tag }}</span></div>
+      <div class="supply-tags">
+        <span v-for="seg in supplyChain.segments || []" :key="seg.id" :class="['segment-tag', seg.is_primary ? 'primary' : 'secondary']">
+          {{ seg.name }}<em v-if="seg.is_primary">主</em>
+        </span>
+        <span v-for="tag in supplyChain.tags" :key="tag" class="topic-tag">{{ tag }}</span>
+      </div>
       <div class="chain-flow">
         <div class="chain-node">
-          <span>上游</span><strong>{{ (supplyChain.upstream?.groups || []).join(' / ') || '待補' }}</strong>
+          <span>上游</span>
+          <strong>{{ (supplyChain.upstream?.segments || []).map(s => s.name).join(' / ') || '待補' }}</strong>
           <div class="chain-links"><router-link v-for="row in supplyChain.upstream?.stocks || []" :key="row.stock_id" :to="`/chart?stock_id=${row.stock_id}`">{{ row.name }} {{ row.stock_id }}</router-link></div>
         </div>
         <div class="chain-arrow">→</div>
         <div class="chain-node current">
-          <span>目前環節</span><strong>{{ supplyChain.precise_group || supplyChain.industry }}</strong>
+          <span>目前環節</span><strong>{{ supplyChain.primary_segment?.name || supplyChain.precise_group || supplyChain.industry }}</strong>
           <div class="chain-links"><router-link v-for="row in supplyChain.peers?.stocks || []" :key="row.stock_id" :to="`/chart?stock_id=${row.stock_id}`">{{ row.name }} {{ row.stock_id }}</router-link></div>
         </div>
         <div class="chain-arrow">→</div>
         <div class="chain-node">
-          <span>下游</span><strong>{{ (supplyChain.downstream?.groups || []).join(' / ') || '待補' }}</strong>
+          <span>下游</span>
+          <strong>{{ (supplyChain.downstream?.segments || []).map(s => s.name).join(' / ') || '待補' }}</strong>
           <div class="chain-links"><router-link v-for="row in supplyChain.downstream?.stocks || []" :key="row.stock_id" :to="`/chart?stock_id=${row.stock_id}`">{{ row.name }} {{ row.stock_id }}</router-link></div>
         </div>
       </div>
-      <p class="pricing-logic">{{ supplyChain.pricing_logic }}</p>
+      <div v-if="supplyChain.transmission?.length" class="transmission-cards">
+        <div v-for="(item, idx) in supplyChain.transmission" :key="idx" :class="['transmission-card', item.type]">
+          <div class="transmission-head">
+            <span>{{ transmissionTypeLabel(item.type) }}</span>
+            <em>{{ transmissionDirectionLabel(item.direction) }}</em>
+          </div>
+          <p>{{ item.impact }}</p>
+          <ul v-if="item.evidence?.length"><li v-for="(ev, eidx) in item.evidence" :key="eidx">{{ ev }}</li></ul>
+        </div>
+      </div>
+      <p v-else-if="supplyChain.pricing_logic" class="pricing-logic">{{ supplyChain.pricing_logic }}</p>
+      <div v-if="supplyChain.chokepoint" class="chokepoint-card">
+        <div class="chokepoint-head">
+          <strong>咽喉／漲價壓力</strong>
+          <span :class="chokepointTone(supplyChain.chokepoint.score)">{{ supplyChain.chokepoint.score }}/100</span>
+        </div>
+        <ul v-if="supplyChain.chokepoint.evidence?.length">
+          <li v-for="(ev, idx) in supplyChain.chokepoint.evidence" :key="idx">{{ ev }}</li>
+        </ul>
+        <p v-else class="muted small">尚無足夠證據計算咽喉分數。</p>
+      </div>
       <div v-if="supplyChain.global_leaders?.length" class="global-leaders">
         <div v-for="leader in supplyChain.global_leaders" :key="leader.symbol" class="leader-row">
-          <div><strong>{{ leader.name }}</strong><span>{{ leader.symbol }} · {{ leader.date || '等待更新' }}</span></div>
-          <strong>{{ leader.price == null ? '—' : `${leader.currency} ${fmtNumber(leader.price, 2)}` }}</strong>
-          <em :class="metricTone(leader.change_pct, true)">{{ fmtPct(leader.change_pct) }}</em>
+          <div>
+            <strong>{{ leader.name }}</strong>
+            <span>{{ leader.symbol }} · {{ leader.date || '等待更新' }}</span>
+            <em v-if="leader.trend" :class="['trend-badge', leader.trend]">{{ trendLabel(leader.trend) }}</em>
+            <em v-else-if="leader.status === 'pending_refresh'" class="trend-badge pending">待更新</em>
+          </div>
+          <strong>{{ leader.price == null ? '—' : `${leader.currency || ''} ${fmtNumber(leader.price, 2)}` }}</strong>
+          <div class="leader-changes">
+            <em :class="metricTone(leader.change_pct, true)">{{ fmtPct(leader.change_pct) }}</em>
+            <small v-if="leader.ret_20d != null">20日 {{ fmtPct(leader.ret_20d) }}</small>
+            <small v-if="leader.ret_60d != null">60日 {{ fmtPct(leader.ret_60d) }}</small>
+          </div>
           <a v-if="leader.headlines?.[0]?.url" :href="leader.headlines[0].url" target="_blank" rel="noopener">{{ leader.headlines[0].title }}</a>
+          <span v-else-if="leader.status === 'pending_refresh'" class="muted small">海外指標待排程更新</span>
         </div>
       </div>
       <p class="muted small supply-note">{{ supplyChain.method_note }}</p>
@@ -677,6 +714,41 @@ function metricTone(v, positiveGood = true) {
   const isPos = n > 0;
   if (positiveGood) return isPos ? "tone-good" : "tone-bad";
   return isPos ? "tone-bad" : "tone-good";
+}
+
+function trendLabel(value) {
+  return {
+    strong_up: "強勢多頭",
+    up: "多頭",
+    neutral: "盤整",
+    down: "空頭",
+    strong_down: "強勢空頭",
+    pending: "待更新",
+  }[value] || value || "盤整";
+}
+
+function transmissionTypeLabel(value) {
+  return {
+    cost_pressure: "成本壓力",
+    pass_through: "轉嫁能力",
+    momentum_drag: "動能拖累",
+    neutral: "中性觀察",
+  }[value] || "傳導訊號";
+}
+
+function transmissionDirectionLabel(value) {
+  return {
+    upstream_rising: "上游偏強",
+    upstream_bearish: "上游偏弱",
+    insufficient_upstream: "上游訊號不足",
+  }[value] || value || "";
+}
+
+function chokepointTone(score) {
+  const n = Number(score || 0);
+  if (n >= 70) return "chokepoint-high";
+  if (n >= 40) return "chokepoint-mid";
+  return "chokepoint-low";
 }
 
 const chipAsOfMismatch = computed(() => {
@@ -2224,7 +2296,34 @@ onUnmounted(() => {
 .position-line span { display: block; color: var(--muted); font-size: 0.68rem; }
 .position-line strong { display: block; margin-top: 0.18rem; font-size: 0.9rem; }
 .supply-tags { display: flex; flex-wrap: wrap; gap: 0.35rem; margin-top: 0.65rem; }
-.supply-tags span { padding: 0.2rem 0.45rem; border-radius: 4px; background: var(--accent-weak); color: var(--accent); font-size: 0.7rem; font-weight: 700; }
+.supply-tags .segment-tag,
+.supply-tags .topic-tag { padding: 0.2rem 0.45rem; border-radius: 4px; font-size: 0.7rem; font-weight: 700; }
+.supply-tags .segment-tag { background: var(--accent-weak); color: var(--accent); }
+.supply-tags .segment-tag.primary { outline: 1px solid var(--accent); }
+.supply-tags .segment-tag.secondary { opacity: 0.85; }
+.supply-tags .segment-tag em { margin-left: 0.2rem; font-size: 0.62rem; font-style: normal; opacity: 0.8; }
+.supply-tags .topic-tag { background: var(--panel); color: var(--text-2); border: 1px solid var(--border); font-weight: 600; }
+.transmission-cards { display: grid; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); gap: 0.55rem; margin-top: 0.75rem; }
+.transmission-card { padding: 0.6rem; border: 1px solid var(--border); background: var(--panel); font-size: 0.76rem; line-height: 1.45; }
+.transmission-card.cost_pressure { border-left: 3px solid var(--negative); }
+.transmission-card.pass_through { border-left: 3px solid var(--positive); }
+.transmission-card.momentum_drag { border-left: 3px solid var(--warn); }
+.transmission-head { display: flex; justify-content: space-between; gap: 0.5rem; margin-bottom: 0.25rem; font-weight: 700; }
+.transmission-head em { font-style: normal; color: var(--muted); font-weight: 600; font-size: 0.68rem; }
+.transmission-card ul { margin: 0.35rem 0 0; padding-left: 1rem; color: var(--text-2); }
+.chokepoint-card { margin-top: 0.75rem; padding: 0.65rem; border: 1px solid var(--border); background: var(--warn-weak); }
+.chokepoint-head { display: flex; justify-content: space-between; align-items: center; gap: 0.5rem; margin-bottom: 0.35rem; }
+.chokepoint-head span { padding: 0.15rem 0.45rem; border-radius: 4px; font-size: 0.72rem; font-weight: 700; }
+.chokepoint-high { background: var(--negative-weak); color: var(--negative); }
+.chokepoint-mid { background: var(--warn-weak); color: var(--warn); }
+.chokepoint-low { background: var(--positive-weak); color: var(--positive); }
+.chokepoint-card ul { margin: 0; padding-left: 1rem; font-size: 0.74rem; line-height: 1.45; color: var(--text-2); }
+.trend-badge { display: inline-block; margin-left: 0.35rem; padding: 0.1rem 0.35rem; border-radius: 4px; font-size: 0.62rem; font-style: normal; font-weight: 700; }
+.trend-badge.strong_up, .trend-badge.up { background: var(--positive-weak); color: var(--positive); }
+.trend-badge.neutral, .trend-badge.pending { background: var(--panel); color: var(--muted); }
+.trend-badge.down, .trend-badge.strong_down { background: var(--negative-weak); color: var(--negative); }
+.leader-changes { display: flex; flex-direction: column; gap: 0.1rem; align-items: flex-end; }
+.leader-changes small { color: var(--muted); font-size: 0.62rem; }
 .chain-flow { display: grid; grid-template-columns: minmax(0, 1fr) 28px minmax(0, 1fr) 28px minmax(0, 1fr); align-items: stretch; margin-top: 0.75rem; }
 .chain-node { min-width: 0; padding: 0.65rem; border: 1px solid var(--border); background: var(--panel); }
 .chain-node.current { border-color: var(--accent); background: var(--accent-weak); }
@@ -2235,7 +2334,7 @@ onUnmounted(() => {
 .chain-links a { color: var(--accent); font-size: 0.66rem; text-decoration: none; }
 .pricing-logic { margin: 0.75rem 0 0; padding: 0.6rem; border-left: 3px solid var(--warn); background: var(--warn-weak); color: var(--text-2); font-size: 0.78rem; line-height: 1.5; }
 .global-leaders { margin-top: 0.7rem; border-top: 1px solid var(--border); }
-.leader-row { display: grid; grid-template-columns: minmax(150px, 1fr) auto auto minmax(220px, 2fr); gap: 0.7rem; align-items: center; padding: 0.55rem 0; border-bottom: 1px solid var(--border); }
+.leader-row { display: grid; grid-template-columns: minmax(150px, 1.4fr) auto auto minmax(180px, 2fr); gap: 0.7rem; align-items: center; padding: 0.55rem 0; border-bottom: 1px solid var(--border); }
 .leader-row > div span { display: block; color: var(--muted); font-size: 0.65rem; }
 .leader-row > strong, .leader-row > em { font-size: 0.78rem; font-style: normal; }
 .leader-row > a { min-width: 0; color: var(--accent); font-size: 0.7rem; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }

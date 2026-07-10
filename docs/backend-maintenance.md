@@ -1,5 +1,7 @@
 # 後台管理與維護交接手冊
 
+> **維護者請注意**：修改資料管線、靜態匯出、估值／分點／型態邏輯、排程、環境變數或排錯流程時，請**同步更新本文件**（以及 `AGENTS.md`／`README.md`／`docs/deployment.md` 中相關章節），讓後續 agent 能接手而不靠口頭傳承。細節請見 `AGENTS.md` 的「Handover documentation」一節。
+
 本專案正式站採「GitHub Actions 背景更新 SQLite cache，再匯出 Cloudflare Pages 靜態 JSON」架構。線上使用者開頁只讀 CDN 靜態檔，不會即時觸發抓資料。
 
 這是免費額度下的刻意選擇，不是忘了接資料庫。全市場約 2,000 檔、每檔多年 K 線與逐分點資料，不適合在每次頁面請求時用 Cloudflare D1 Free 掃描。D1 Free 的每日 row read/write 與 5 GB 帳戶儲存額度應留給精簡事件或使用者狀態；原始歷史與全市場運算由 GitHub Actions 的 SQLite 完成，結果再由 Pages CDN 提供。若未來改為付費動態 Worker，可把每日摘要表搬到 D1，但不要把逐筆歷史無條件全鏡像。
@@ -88,7 +90,15 @@
 
 `backend/services/warrant_flow.py` 讀取 TWSE `t187ap42_L` 與 TPEx `mopsfin_t187ap42_O`，但不保存數萬筆逐權證原始列，只按「日期 × 標的股票」彙總認購／認售成交量與成交額。公開資料沒有帳戶身分，因此 UI 必須稱為「權證大額活動代理」，不可宣稱已辨識特定大戶。異常規則以近期成交額倍數和認購／認售占比判斷，第一期只建立 baseline。
 
-`backend/services/supply_chain_intelligence.py` 依精細族群提供上中下游、價格傳導規則與海外指標股。海外價格用免金鑰市場日線，新聞用 Google News RSS；外部來源失敗只保留既有快照，不中斷部署。產業鏈與議價力是規則推論，新增族群時要同步補 `_PROFILES`，不可把推論寫成公司已公告事實。
+`backend/services/supply_chain_intelligence.py` 與 `backend/services/price_transmission.py` 提供產業定位、上下游、海外龍頭趨勢、價格傳導與咽喉分數。資料來源：
+
+- `backend/data/industry_chain.json`：約 50 個電子業 segment（上下游 segment id、議價力、龍頭 symbol）。
+- `backend/data/stock_segments.json`：個股多標籤歸屬（含 primary）。
+- `backend/services/industry_taxonomy.py`：建 `stock_segment_map`（curated 優先，keyword 兜底），並由 primary segment 回填 `precise_group`。
+- `global_indicator_kline`：Yahoo `range=6mo` 日線 + 趨勢分類（`strong_up/up/neutral/down/strong_down`）。
+- `segment_metrics` / `segment_news_signal`：族群營收 YoY 聚合、台股 20 日動能、龍頭趨勢彙總、zh-TW 漲價/缺貨新聞。
+
+排程：`refresh_stock_themes()` 會跑 taxonomy build；`daily/full/bootstrap` 另跑 `refresh_global_indicators()` 與 `refresh_segment_metrics()`。外部來源失敗只保留既有快照，不中斷部署。傳導結論必須附證據，不可寫成公司已公告事實。靜態匯出新增單一資產 `/api/market/supply-chain-map`；每檔 `/analysis` 內嵌 `supply_chain`（含 `segments`、`transmission[]`、`chokepoint`）。
 
 ## 主題標籤
 
@@ -102,7 +112,7 @@
 
 - `_TAG_KEYWORDS`：通用關鍵字，例如 HBM、CoWoS、矽光、矽電容。
 - `_HOT_TOPIC_OVERRIDES`：高確定個股題材，例如 `6531` 愛普的記憶體設計與矽電容。
-- `backend/data/stock_themes.json`：可維護的大量靜態映射。可比族群應優先寫入此檔，例如 `2327` 國巨、`2492` 華新科、`3026` 禾伸堂都歸為 `被動元件-MLCC`，避免只停留在「電子零組件業」。
+- `backend/data/stock_themes.json`：可維護的大量靜態映射。可比族群應優先寫入 `backend/data/stock_segments.json`（多標籤）與 `industry_chain.json`（segment 定義），例如 `2327` 國巨可同時標 MLCC + 晶片電阻。
 
 ## 關鍵分點與建倉訊號
 

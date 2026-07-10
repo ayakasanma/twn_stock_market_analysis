@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import statistics
 import time
 import xml.etree.ElementTree as ET
 from concurrent.futures import ThreadPoolExecutor, as_completed
@@ -13,10 +14,18 @@ from sqlalchemy import text
 from sqlalchemy.orm import Session
 
 from backend.services.bulk_write import upsert_many
+from backend.services.industry_taxonomy import (
+    get_segment_stocks,
+    get_stock_segments,
+    load_industry_chain,
+    segment_by_id,
+)
+from backend.services.price_transmission import transmission_for_stock
 
 
 _HEADERS = {"User-Agent": "Mozilla/5.0 stock-analysis-data-loader"}
-_UPSERT_SQL = """
+
+_SNAPSHOT_UPSERT = """
 INSERT INTO global_indicator_snapshot(
   date, symbol, name, price, change_pct, currency, market_time,
   headlines_json, updated_at
@@ -31,188 +40,187 @@ ON CONFLICT(date, symbol) DO UPDATE SET
   headlines_json=excluded.headlines_json, updated_at=excluded.updated_at
 """
 
-_PROFILES: dict[str, dict[str, Any]] = {
-    "記憶體-DRAM": {
-        "stage": "中游",
-        "position": "DRAM 製造與報價循環",
-        "tags": ["DRAM", "DDR4/DDR5", "記憶體報價"],
-        "upstream": ["半導體材料", "半導體設備"],
-        "downstream": ["記憶體模組", "伺服器代工-ODM", "消費電子"],
-        "pricing_power": "高循環性",
-        "pricing_logic": "供給集中且庫存偏低時，原廠漲價通常可向模組與終端傳導；擴產或庫存反轉時，獲利彈性也會快速收斂。",
-        "leaders": [("mu.us", "Micron"), ("wdc.us", "Western Digital")],
-    },
-    "記憶體-Flash": {
-        "stage": "中游",
-        "position": "NOR/NAND Flash 設計或製造",
-        "tags": ["NAND", "NOR Flash", "儲存"],
-        "upstream": ["半導體材料", "晶圓代工"],
-        "downstream": ["SSD/儲存", "消費電子", "車用電子"],
-        "pricing_power": "中等",
-        "pricing_logic": "漲價能否傳導取決於產品差異化與長約；標準品供給增加時，下游通常先面臨庫存與毛利壓力。",
-        "leaders": [("mu.us", "Micron"), ("wdc.us", "Western Digital")],
-    },
-    "記憶體-IC設計": {
-        "stage": "中游",
-        "position": "特殊記憶體與控制 IC 設計",
-        "tags": ["記憶體設計", "AI/HPC", "特殊型記憶體"],
-        "upstream": ["晶圓代工", "先進封裝"],
-        "downstream": ["AI加速器", "網通設備", "消費電子"],
-        "pricing_power": "產品差異化",
-        "pricing_logic": "客製化與認證門檻越高，成本較能轉嫁；標準品比重高時仍會受到代工與封測成本擠壓。",
-        "leaders": [("mu.us", "Micron"), ("mchp.us", "Microchip")],
-    },
-    "被動元件-MLCC": {
-        "stage": "中游",
-        "position": "MLCC 與被動元件供應",
-        "tags": ["MLCC", "高容值", "車用被動元件"],
-        "upstream": ["陶瓷粉體", "金屬材料"],
-        "downstream": ["車用電子", "消費電子", "伺服器/PC-綜合"],
-        "pricing_power": "規模與規格驅動",
-        "pricing_logic": "車規與高階 MLCC 認證期長，龍頭較能轉嫁成本；一般消費規格競爭高，下游需求弱時容易承壓。",
-        "leaders": [("ttdky.us", "TDK ADR"), ("mraay.us", "Murata ADR")],
-    },
-    "PCB上游-銅箔": {
-        "stage": "上游",
-        "position": "PCB 電解銅箔與高階 HVLP 材料",
-        "tags": ["HVLP銅箔", "AI伺服器PCB", "高頻高速材料"],
-        "upstream": ["銅原料", "電力與化學品"],
-        "downstream": ["PCB上游-銅箔基板(CCL)", "PCB", "伺服器代工-ODM"],
-        "pricing_power": "高階規格較強",
-        "pricing_logic": "HVLP 等高階認證材料供給受限時，漲價較能向 CCL 傳導；一般銅箔同質性高，銅價上升可能先壓縮加工利差。",
-        "leaders": [("fcx.us", "Freeport-McMoRan"), ("scco.us", "Southern Copper")],
-    },
-    "PCB上游-銅箔基板(CCL)": {
-        "stage": "上游",
-        "position": "高頻高速 CCL 材料",
-        "tags": ["CCL", "低損耗材料", "AI伺服器PCB"],
-        "upstream": ["PCB上游-銅箔", "PCB上游-玻纖布", "樹脂材料"],
-        "downstream": ["PCB", "網通設備", "伺服器代工-ODM"],
-        "pricing_power": "高階規格較強",
-        "pricing_logic": "低損耗材料需長期認證且供應商集中，可隨銅箔與玻纖布成本調價；一般 CCL 競爭較高，成本傳導會有時差。",
-        "leaders": [("rog.us", "Rogers"), ("entg.us", "Entegris")],
-    },
-    "網通IC": {
-        "stage": "中游",
-        "position": "乙太網路、Wi-Fi 與交換器連線 IC",
-        "tags": ["乙太網路控制器", "Wi-Fi 7", "網通IC"],
-        "upstream": ["晶圓代工", "IC設計服務"],
-        "downstream": ["網通設備", "伺服器代工-ODM", "消費電子"],
-        "pricing_power": "平台與規格驅動",
-        "pricing_logic": "新規格導入與軟硬體整合可提高議價力；成熟連線 IC 競爭高，晶圓成本上升時下游品牌可能承壓。",
-        "leaders": [("avgo.us", "Broadcom"), ("mrvl.us", "Marvell"), ("qcom.us", "Qualcomm")],
-    },
-    "網通設備": {
-        "stage": "下游",
-        "position": "交換器、路由器與企業網路設備",
-        "tags": ["交換器", "高速網路", "資料中心"],
-        "upstream": ["網通IC", "PCB", "光通訊"],
-        "downstream": ["雲端/資料中心", "電信營運商", "企業IT"],
-        "pricing_power": "品牌與平台驅動",
-        "pricing_logic": "具品牌、作業系統與客戶黏著度者可轉嫁零組件成本；白牌設備則較容易被上游晶片與光模組漲價壓縮毛利。",
-        "leaders": [("csco.us", "Cisco"), ("anet.us", "Arista Networks")],
-    },
-    "光通訊": {
-        "stage": "中游",
-        "position": "高速光模組與光電元件",
-        "tags": ["800G/1.6T", "光模組", "資料中心互連"],
-        "upstream": ["雷射晶片", "光學元件", "晶圓代工"],
-        "downstream": ["網通設備", "雲端/資料中心"],
-        "pricing_power": "認證與良率驅動",
-        "pricing_logic": "高速世代初期供應與良率受限，合格供應商較有議價力；規格成熟後價格下降速度通常加快。",
-        "leaders": [("cohr.us", "Coherent"), ("lite.us", "Lumentum")],
-    },
-    "伺服器代工-ODM": {
-        "stage": "下游",
-        "position": "AI 與雲端伺服器整機設計製造",
-        "tags": ["AI伺服器", "ODM", "資料中心"],
-        "upstream": ["GPU/加速器", "記憶體-DRAM", "PCB", "伺服器散熱-液冷"],
-        "downstream": ["雲端服務商", "企業IT"],
-        "pricing_power": "規模但毛利受限",
-        "pricing_logic": "材料通常可按合約轉嫁，但 ODM 毛利率薄；若 GPU、記憶體或散熱短缺且客戶不接受調價，營運資金與毛利會承壓。",
-        "leaders": [("dell.us", "Dell"), ("hpe.us", "HPE"), ("smci.us", "Super Micro")],
-    },
-    "伺服器/PC-綜合": {
-        "stage": "下游",
-        "position": "伺服器與 PC 系統供應",
-        "tags": ["伺服器", "PC", "供應鏈管理"],
-        "upstream": ["處理器", "記憶體-DRAM", "PCB"],
-        "downstream": ["雲端服務商", "企業IT", "消費通路"],
-        "pricing_power": "客戶組合驅動",
-        "pricing_logic": "企業與雲端專案較能依 BOM 調價，消費 PC 價格競爭高，零組件漲價較容易壓縮毛利。",
-        "leaders": [("dell.us", "Dell"), ("hpq.us", "HP")],
-    },
-    "伺服器散熱": {
-        "stage": "中游",
-        "position": "風冷與液冷散熱模組",
-        "tags": ["液冷", "散熱", "AI伺服器"],
-        "upstream": ["銅鋁材料", "泵浦與風扇"],
-        "downstream": ["伺服器代工-ODM", "雲端/資料中心"],
-        "pricing_power": "客製化認證",
-        "pricing_logic": "高功耗平台散熱需共同設計與認證，滲透初期較有議價力；標準風冷產品同質性高。",
-        "leaders": [("vrt.us", "Vertiv"), ("mod.us", "Modine")],
-    },
-    "半導體": {
-        "stage": "中游",
-        "position": "半導體設計、製造或封測",
-        "tags": ["半導體", "電子供應鏈"],
-        "upstream": ["半導體設備", "半導體材料"],
-        "downstream": ["消費電子", "車用電子", "雲端/資料中心"],
-        "pricing_power": "製程與產品組合驅動",
-        "pricing_logic": "先進製程、差異化產品與高產能利用率可提高議價力；成熟標準品供過於求時成本不易完全轉嫁。",
-        "leaders": [("soxx.us", "iShares Semiconductor ETF"), ("nvda.us", "NVIDIA")],
-    },
-}
+_KLINE_UPSERT = """
+INSERT INTO global_indicator_kline(
+  symbol, date, close, volume, ret_5d, ret_20d, ret_60d,
+  ma20, ma60, drawdown_60d, consecutive_down_weeks, trend, updated_at
+)
+VALUES(
+  :symbol, :date, :close, :volume, :ret_5d, :ret_20d, :ret_60d,
+  :ma20, :ma60, :drawdown_60d, :consecutive_down_weeks, :trend, :updated_at
+)
+ON CONFLICT(symbol, date) DO UPDATE SET
+  close=excluded.close, volume=excluded.volume,
+  ret_5d=excluded.ret_5d, ret_20d=excluded.ret_20d, ret_60d=excluded.ret_60d,
+  ma20=excluded.ma20, ma60=excluded.ma60, drawdown_60d=excluded.drawdown_60d,
+  consecutive_down_weeks=excluded.consecutive_down_weeks,
+  trend=excluded.trend, updated_at=excluded.updated_at
+"""
 
 
-def _profile_for(group: str) -> dict[str, Any]:
-    if group in _PROFILES:
-        return _PROFILES[group]
-    for key, profile in _PROFILES.items():
-        if group.startswith(key) or key in group:
-            return profile
-    if "散熱" in group:
-        return _PROFILES["伺服器散熱"]
-    if "網通" in group:
-        return _PROFILES["網通設備"]
-    if "半導體" in group or "IC" in group:
-        return _PROFILES["半導體"]
+def ensure_global_indicator_kline_table(db: Session) -> None:
+    db.execute(
+        text(
+            """
+            CREATE TABLE IF NOT EXISTS global_indicator_kline (
+              symbol TEXT NOT NULL,
+              date TEXT NOT NULL,
+              close REAL,
+              volume REAL,
+              ret_5d REAL,
+              ret_20d REAL,
+              ret_60d REAL,
+              ma20 REAL,
+              ma60 REAL,
+              drawdown_60d REAL,
+              consecutive_down_weeks INTEGER,
+              trend TEXT,
+              updated_at TEXT,
+              PRIMARY KEY (symbol, date)
+            )
+            """
+        )
+    )
+
+
+def _normalize_symbol(symbol: str) -> str:
+    return str(symbol or "").strip().lower()
+
+
+def _all_leaders() -> list[tuple[str, str]]:
+    leaders: list[tuple[str, str]] = []
+    seen: set[str] = set()
+    for seg in load_industry_chain().get("segments") or []:
+        for leader in seg.get("leaders") or []:
+            symbol = _normalize_symbol(str(leader.get("symbol") or ""))
+            name = str(leader.get("name") or symbol).strip()
+            if symbol and symbol not in seen:
+                leaders.append((symbol, name))
+                seen.add(symbol)
+    return leaders
+
+
+def _pct_return(closes: list[float], days: int) -> float | None:
+    if len(closes) <= days or days <= 0:
+        return None
+    base = closes[-days - 1]
+    latest = closes[-1]
+    if base <= 0:
+        return None
+    return (latest - base) / base * 100.0
+
+
+def _moving_average(values: list[float], window: int) -> float | None:
+    if len(values) < window:
+        return None
+    return statistics.mean(values[-window:])
+
+
+def _weekly_closes(timestamps: list[int], closes: list[float]) -> list[float]:
+    if not timestamps or not closes:
+        return []
+    weekly: dict[str, float] = {}
+    for ts, close in zip(timestamps, closes):
+        dt = datetime.fromtimestamp(int(ts), tz=timezone.utc)
+        key = f"{dt.isocalendar().year}-W{dt.isocalendar().week:02d}"
+        weekly[key] = float(close)
+    return [weekly[k] for k in sorted(weekly.keys())]
+
+
+def _consecutive_down_weeks(weekly: list[float]) -> int:
+    if len(weekly) < 2:
+        return 0
+    count = 0
+    for i in range(len(weekly) - 1, 0, -1):
+        if weekly[i] < weekly[i - 1]:
+            count += 1
+        else:
+            break
+    return count
+
+
+def classify_trend(
+    closes: list[float],
+    *,
+    timestamps: list[int] | None = None,
+) -> dict[str, Any]:
+    if len(closes) < 5:
+        return {
+            "trend": "neutral",
+            "ret_5d": None,
+            "ret_20d": None,
+            "ret_60d": None,
+            "ma20": None,
+            "ma60": None,
+            "drawdown_60d": None,
+            "consecutive_down_weeks": 0,
+        }
+    ret_5 = _pct_return(closes, 5)
+    ret_20 = _pct_return(closes, 20) if len(closes) > 20 else None
+    ret_60 = _pct_return(closes, 60) if len(closes) > 60 else None
+    ma20 = _moving_average(closes, 20)
+    ma60 = _moving_average(closes, 60)
+    latest = closes[-1]
+    window = closes[-60:] if len(closes) >= 60 else closes
+    peak = max(window) if window else latest
+    drawdown = (latest - peak) / peak * 100.0 if peak > 0 else None
+    weekly = _weekly_closes(timestamps or [], closes) if timestamps else []
+    down_weeks = _consecutive_down_weeks(weekly)
+
+    trend = "neutral"
+    if ret_20 is not None and ret_60 is not None and ma20 and ma60:
+        if ret_20 >= 10 and ret_60 >= 15 and latest >= ma20 >= ma60:
+            trend = "strong_up"
+        elif ret_20 >= 3 and latest >= ma20:
+            trend = "up"
+        elif ret_20 <= -10 and ret_60 <= -15 and latest <= ma20 <= ma60:
+            trend = "strong_down"
+        elif ret_20 <= -3 and latest <= ma20:
+            trend = "down"
+        elif down_weeks >= 3 and (ret_20 or 0) <= 0:
+            trend = "down"
+    elif ret_5 is not None:
+        if ret_5 >= 5:
+            trend = "up"
+        elif ret_5 <= -5:
+            trend = "down"
+
     return {
-        "stage": "產業鏈中游",
-        "position": group or "產業定位待補",
-        "tags": [group] if group else [],
-        "upstream": [],
-        "downstream": [],
-        "pricing_power": "待觀察",
-        "pricing_logic": "需依產品差異化、供給集中度、合約調價條款與下游客戶黏著度判斷成本能否轉嫁。",
-        "leaders": [("spy.us", "S&P 500 ETF")],
+        "trend": trend,
+        "ret_5d": ret_5,
+        "ret_20d": ret_20,
+        "ret_60d": ret_60,
+        "ma20": ma20,
+        "ma60": ma60,
+        "drawdown_60d": drawdown,
+        "consecutive_down_weeks": down_weeks,
     }
 
 
-def _market_history(symbol: str) -> tuple[str, float, float | None, str]:
-    yahoo_symbol = str(symbol).lower().removesuffix(".us").upper()
+def _yahoo_history(symbol: str) -> tuple[list[int], list[float], list[float | None], str]:
+    yahoo_symbol = str(symbol).upper()
     last_error: Exception | None = None
     for attempt in range(3):
         host = "query2.finance.yahoo.com" if attempt % 2 == 0 else "query1.finance.yahoo.com"
         try:
             response = requests.get(
-                f"https://{host}/v8/finance/chart/{quote_plus(yahoo_symbol)}?range=5d&interval=1d",
+                f"https://{host}/v8/finance/chart/{quote_plus(yahoo_symbol)}?range=6mo&interval=1d",
                 headers=_HEADERS,
                 timeout=30,
             )
             response.raise_for_status()
             result = (response.json().get("chart", {}).get("result") or [None])[0] or {}
-            timestamps = result.get("timestamp") or []
-            closes = ((result.get("indicators", {}).get("quote") or [{}])[0].get("close") or [])
-            valid = [(int(ts), float(close)) for ts, close in zip(timestamps, closes) if close is not None]
-            if not valid:
+            timestamps = [int(ts) for ts in (result.get("timestamp") or [])]
+            quote = (result.get("indicators", {}).get("quote") or [{}])[0]
+            closes = [float(c) for c in (quote.get("close") or []) if c is not None]
+            volumes = quote.get("volume") or []
+            if not closes:
                 raise ValueError(f"no price history for {yahoo_symbol}")
-            latest_ts, price = valid[-1]
-            previous = valid[-2][1] if len(valid) >= 2 else None
-            change_pct = (price - previous) / previous * 100.0 if previous else None
             currency = str(result.get("meta", {}).get("currency") or "USD")
-            snapshot_date = datetime.fromtimestamp(latest_ts, tz=timezone.utc).date().isoformat()
-            return snapshot_date, price, change_pct, currency
+            # align timestamps to closes length
+            if len(timestamps) > len(closes):
+                timestamps = timestamps[-len(closes) :]
+            return timestamps, closes, volumes, currency
         except Exception as exc:
             last_error = exc
             time.sleep(0.4 * (attempt + 1))
@@ -240,32 +248,28 @@ def _news(symbol: str, name: str) -> list[dict[str, str]]:
     return items
 
 
-def _all_leaders() -> list[tuple[str, str]]:
-    leaders: list[tuple[str, str]] = []
-    seen: set[str] = set()
-    for profile in _PROFILES.values():
-        for symbol, name in profile.get("leaders") or []:
-            symbol = str(symbol).lower()
-            if symbol not in seen:
-                leaders.append((symbol, name))
-                seen.add(symbol)
-    return leaders
-
-
 def refresh_global_indicators(db: Session, max_workers: int = 6) -> dict[str, Any]:
     now = datetime.now(timezone.utc).isoformat(timespec="seconds")
+    ensure_global_indicator_kline_table(db)
     results: list[dict[str, Any]] = []
+    kline_rows: list[dict[str, Any]] = []
     failures: list[dict[str, str]] = []
 
-    def _one(symbol: str, name: str) -> dict[str, Any]:
-        snapshot_date, price, change_pct, currency = _market_history(symbol)
+    def _one(symbol: str, name: str) -> tuple[dict[str, Any], dict[str, Any]]:
+        timestamps, closes, volumes, currency = _yahoo_history(symbol)
+        trend_data = classify_trend(closes, timestamps=timestamps)
+        latest_ts = timestamps[-1] if timestamps else int(datetime.now(timezone.utc).timestamp())
+        snapshot_date = datetime.fromtimestamp(latest_ts, tz=timezone.utc).date().isoformat()
+        price = closes[-1]
+        previous = closes[-2] if len(closes) >= 2 else None
+        change_pct = (price - previous) / previous * 100.0 if previous else None
         try:
             headlines = _news(symbol, name)
         except Exception:
             headlines = []
-        return {
+        snapshot = {
             "date": snapshot_date,
-            "symbol": symbol,
+            "symbol": _normalize_symbol(symbol),
             "name": name,
             "price": price,
             "change_pct": change_pct,
@@ -274,19 +278,45 @@ def refresh_global_indicators(db: Session, max_workers: int = 6) -> dict[str, An
             "headlines_json": json.dumps(headlines, ensure_ascii=False),
             "updated_at": now,
         }
+        kline = {
+            "symbol": _normalize_symbol(symbol),
+            "date": snapshot_date,
+            "close": price,
+            "volume": float(volumes[-1]) if volumes and volumes[-1] is not None else None,
+            "ret_5d": trend_data.get("ret_5d"),
+            "ret_20d": trend_data.get("ret_20d"),
+            "ret_60d": trend_data.get("ret_60d"),
+            "ma20": trend_data.get("ma20"),
+            "ma60": trend_data.get("ma60"),
+            "drawdown_60d": trend_data.get("drawdown_60d"),
+            "consecutive_down_weeks": trend_data.get("consecutive_down_weeks"),
+            "trend": trend_data.get("trend"),
+            "updated_at": now,
+        }
+        return snapshot, kline
 
     with ThreadPoolExecutor(max_workers=max(1, min(max_workers, 8))) as pool:
         futures = {pool.submit(_one, symbol, name): (symbol, name) for symbol, name in _all_leaders()}
         for future in as_completed(futures):
             symbol, _ = futures[future]
             try:
-                results.append(future.result())
+                snapshot, kline = future.result()
+                results.append(snapshot)
+                kline_rows.append(kline)
             except Exception as exc:
                 failures.append({"symbol": symbol, "error": str(exc)[:200]})
     if results:
-        upsert_many(db, _UPSERT_SQL, results)
+        upsert_many(db, _SNAPSHOT_UPSERT, results)
+    if kline_rows:
+        upsert_many(db, _KLINE_UPSERT, kline_rows)
+    if results or kline_rows:
         db.commit()
-    return {"rows_upserted": len(results), "failed_count": len(failures), "failed": failures}
+    return {
+        "rows_upserted": len(results),
+        "kline_upserted": len(kline_rows),
+        "failed_count": len(failures),
+        "failed": failures,
+    }
 
 
 def _theme_row(db: Session, stock_id: str) -> dict[str, Any]:
@@ -318,63 +348,44 @@ def _theme_row(db: Session, stock_id: str) -> dict[str, Any]:
     }
 
 
-def _related_stocks(
-    db: Session,
-    groups: list[str],
-    stock_id: str,
-    limit: int = 12,
-    *,
-    exact: bool = False,
-    exclude_groups: list[str] | None = None,
-) -> list[dict[str, Any]]:
-    if not groups:
-        return []
-    conditions: list[str] = []
-    params: dict[str, Any] = {"sid": stock_id, "limit": limit}
-    for index, group in enumerate(groups):
-        params[f"g{index}"] = group if exact else f"%{group}%"
-        conditions.append(f"c.precise_group {'=' if exact else 'LIKE'} :g{index}")
-    exclusions: list[str] = []
-    for index, group in enumerate(exclude_groups or []):
-        params[f"xg{index}"] = group
-        exclusions.append(f"c.precise_group<>:xg{index}")
-    exclusion_sql = f" AND {' AND '.join(exclusions)}" if exclusions else ""
-    rows = db.execute(
-        text(
-            f"""
-            SELECT c.stock_id, c.name, c.precise_group, COALESCE(k.volume, 0) AS volume
-            FROM stock_theme_cache c
-            LEFT JOIN kline_technical k
-              ON k.stock_id=c.stock_id
-             AND k.date=(SELECT MAX(date) FROM kline_technical WHERE stock_id=c.stock_id)
-            WHERE c.stock_id<>:sid AND ({' OR '.join(conditions)}) {exclusion_sql}
-            ORDER BY volume DESC, c.stock_id
-            LIMIT :limit
-            """
-        ),
-        params,
-    ).fetchall()
-    return [
-        {"stock_id": str(row[0]), "name": str(row[1] or ""), "group": str(row[2] or "")}
-        for row in rows
-    ]
-
-
-def _latest_leaders(db: Session, leaders: list[tuple[str, str]]) -> list[dict[str, Any]]:
+def _latest_leaders(db: Session, segment_ids: list[str]) -> list[dict[str, Any]]:
+    ensure_global_indicator_kline_table(db)
+    seg_map = segment_by_id()
+    leaders: list[tuple[str, str]] = []
+    seen: set[str] = set()
+    for seg_id in segment_ids:
+        for leader in seg_map.get(seg_id, {}).get("leaders") or []:
+            symbol = _normalize_symbol(str(leader.get("symbol") or ""))
+            name = str(leader.get("name") or symbol)
+            if symbol and symbol not in seen:
+                leaders.append((symbol, name))
+                seen.add(symbol)
     out: list[dict[str, Any]] = []
     for symbol, fallback_name in leaders:
         row = db.execute(
             text(
                 """
-                SELECT date, symbol, name, price, change_pct, currency, market_time, headlines_json
-                FROM global_indicator_snapshot
-                WHERE symbol=:symbol ORDER BY date DESC LIMIT 1
+                SELECT g.date, g.symbol, s.name, g.close, s.change_pct, s.currency,
+                       s.market_time, s.headlines_json,
+                       g.ret_20d, g.ret_60d, g.trend, g.drawdown_60d, g.consecutive_down_weeks
+                FROM global_indicator_kline g
+                LEFT JOIN global_indicator_snapshot s
+                  ON s.symbol=g.symbol AND s.date=g.date
+                WHERE g.symbol=:symbol
+                ORDER BY g.date DESC LIMIT 1
                 """
             ),
-            {"symbol": str(symbol).lower()},
+            {"symbol": symbol},
         ).fetchone()
         if not row:
-            out.append({"symbol": symbol, "name": fallback_name, "status": "pending_refresh", "headlines": []})
+            out.append(
+                {
+                    "symbol": symbol.upper(),
+                    "name": fallback_name,
+                    "status": "pending_refresh",
+                    "headlines": [],
+                }
+            )
             continue
         try:
             headlines = json.loads(row[7] or "[]")
@@ -383,50 +394,109 @@ def _latest_leaders(db: Session, leaders: list[tuple[str, str]]) -> list[dict[st
         out.append(
             {
                 "date": str(row[0]),
-                "symbol": str(row[1]).upper().removesuffix(".US"),
+                "symbol": str(row[1]).upper(),
                 "name": str(row[2] or fallback_name),
                 "price": float(row[3]) if row[3] is not None else None,
                 "change_pct": float(row[4]) if row[4] is not None else None,
                 "currency": str(row[5] or ""),
-                "market_time": str(row[6] or ""),
+                "market_time": str(row[6] or row[0]),
+                "ret_20d": float(row[8]) if row[8] is not None else None,
+                "ret_60d": float(row[9]) if row[9] is not None else None,
+                "trend": str(row[10] or "neutral"),
+                "drawdown_60d": float(row[11]) if row[11] is not None else None,
+                "consecutive_down_weeks": int(row[12] or 0),
                 "headlines": headlines if isinstance(headlines, list) else [],
             }
         )
     return out
 
 
+def _segment_groups(segment_ids: list[str]) -> list[dict[str, str]]:
+    seg_map = segment_by_id()
+    return [
+        {
+            "id": sid,
+            "name": str(seg_map.get(sid, {}).get("name") or sid),
+        }
+        for sid in segment_ids
+    ]
+
+
 def supply_chain_snapshot(db: Session, stock_id: str) -> dict[str, Any]:
     theme = _theme_row(db, stock_id)
-    profile = _profile_for(theme["precise_group"])
-    current_groups = [theme["precise_group"]] if theme["precise_group"] else []
-    tags = list(dict.fromkeys([*(theme.get("tags") or []), *(profile.get("tags") or [])]))[:10]
+    segments = get_stock_segments(db, stock_id)
+    seg_map = segment_by_id()
+
+    if not segments:
+        fallback_group = theme.get("precise_group") or theme.get("industry") or "未知"
+        segments = [
+            {
+                "id": "unknown",
+                "name": fallback_group,
+                "is_primary": True,
+                "stage": "待觀察",
+                "pricing_power": "待觀察",
+                "pricing_logic": "尚無 curated 產業標籤，待排程重建主題後再比對。",
+                "source": "fallback",
+            }
+        ]
+
+    primary = next((s for s in segments if s.get("is_primary")), segments[0])
+    primary_id = str(primary.get("id") or "")
+    primary_seg = seg_map.get(primary_id, {})
+
+    upstream_ids: list[str] = []
+    downstream_ids: list[str] = []
+    peer_ids: list[str] = []
+    for seg in segments:
+        sid = str(seg.get("id") or "")
+        meta = seg_map.get(sid, {})
+        upstream_ids.extend(meta.get("upstream") or [])
+        downstream_ids.extend(meta.get("downstream") or [])
+        if sid:
+            peer_ids.append(sid)
+    upstream_ids = list(dict.fromkeys(upstream_ids))
+    downstream_ids = list(dict.fromkeys(downstream_ids))
+    peer_ids = list(dict.fromkeys(peer_ids))
+
+    tags = list(
+        dict.fromkeys(
+            [
+                *(theme.get("tags") or []),
+                *[str(s.get("name") or "") for s in segments],
+            ]
+        )
+    )[:12]
+
+    transmission, chokepoint = transmission_for_stock(db, stock_id)
+    leader_segment_ids = list(dict.fromkeys([*(s.get("id") for s in segments if s.get("id")), *upstream_ids, *downstream_ids]))
+
     return {
         "stock_id": stock_id,
         "name": theme["name"],
         "industry": theme["industry"],
-        "precise_group": theme["precise_group"],
-        "stage": profile["stage"],
-        "position": profile["position"],
+        "precise_group": primary.get("name") or theme.get("precise_group") or "",
+        "segments": segments,
+        "primary_segment": primary,
+        "stage": primary.get("stage") or primary_seg.get("stage") or "待觀察",
+        "position": primary.get("name") or theme.get("precise_group") or "",
         "tags": tags,
-        "pricing_power": profile["pricing_power"],
-        "pricing_logic": profile["pricing_logic"],
+        "pricing_power": primary.get("pricing_power") or primary_seg.get("pricing_power") or "待觀察",
+        "pricing_logic": primary.get("pricing_logic") or primary_seg.get("pricing_logic") or "",
         "upstream": {
-            "groups": profile.get("upstream") or [],
-            "stocks": _related_stocks(db, profile.get("upstream") or [], stock_id),
+            "segments": _segment_groups(upstream_ids),
+            "stocks": get_segment_stocks(db, upstream_ids, exclude_stock_id=stock_id),
         },
         "peers": {
-            "groups": current_groups,
-            "stocks": _related_stocks(db, current_groups, stock_id, exact=True),
+            "segments": _segment_groups(peer_ids),
+            "stocks": get_segment_stocks(db, peer_ids, exclude_stock_id=stock_id),
         },
         "downstream": {
-            "groups": profile.get("downstream") or [],
-            "stocks": _related_stocks(
-                db,
-                profile.get("downstream") or [],
-                stock_id,
-                exclude_groups=current_groups,
-            ),
+            "segments": _segment_groups(downstream_ids),
+            "stocks": get_segment_stocks(db, downstream_ids, exclude_stock_id=stock_id),
         },
-        "global_leaders": _latest_leaders(db, profile.get("leaders") or []),
-        "method_note": "產業鏈由公司主題標籤與人工維護規則對應；價格傳導為情境推論，需搭配公司公告與法說驗證。",
+        "global_leaders": _latest_leaders(db, leader_segment_ids),
+        "transmission": transmission,
+        "chokepoint": chokepoint,
+        "method_note": "產業鏈由 curated 標籤與 stock_segment_map 精確 join；價格傳導與咽喉分數附證據，需搭配公司公告與法說驗證。",
     }

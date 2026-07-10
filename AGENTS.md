@@ -6,6 +6,19 @@ This repo is a Taiwan stock "chip strategy" screener: a **FastAPI backend** (`ba
 
 Before changing production data refresh, valuation, static export, or theme-label behavior, read `docs/backend-maintenance.md`. It documents the GitHub Actions -> SQLite cache -> static API -> Cloudflare Pages flow and the handoff rules for later agents.
 
+### Handover documentation (keep in sync)
+
+When you change production behavior, data contracts, workflows, env vars, troubleshooting steps, or operational runbooks, **update the handover docs in the same PR/commit** so the next agent inherits accurate context. Do not leave behavior changes undocumented.
+
+| Doc | Update when you change… |
+| --- | --- |
+| `docs/backend-maintenance.md` | Refresh pipeline, static export URLs/slugs, valuation/branch/pattern logic, data-quality rules, schedule/concurrency, env vars (`DATA_REFRESH_*`), incident root causes, troubleshooting table |
+| `AGENTS.md` | Dev-only gotchas, local run commands, static-pipeline contracts, exporter/analysis payload shape |
+| `README.md` | User-facing setup, high-level feature list, manual data-load endpoints |
+| `docs/deployment.md` | Cloudflare Pages / GitHub Actions secrets, deploy steps, production URLs |
+
+Minimum bar for `backend-maintenance.md`: new/changed data sources, API/static URL contracts, pipeline stages, env vars with defaults, known failure modes, and any "do not do X" constraints (e.g. volume units, Pages 20k asset budget). Prefer concrete examples (stock IDs, endpoint paths, cron times) over vague summaries.
+
 ### Services
 
 | Service | Dev command (from repo root) | Port | Notes |
@@ -32,7 +45,7 @@ External data source notes: TWSE public API and FinMind free tier are reachable.
 
 Production uses `.github/workflows/deploy-cloudflare-pages.yml` and `scripts/export_static_api.py`. The static site reads JSON from `frontend/public/static-api`; browser-side writes and long-running refresh buttons are disabled in `VITE_STATIC_API=true` mode, except the watchlist which is intentionally browser-local. The valuation page depends on `/api/valuation?sort=stock_id&direction=asc&limit=5000`, `/api/valuation/detail-index?quarters=8`, `/api/market/entry-signals?limit=5000`, and per-stock `/api/stocks/{stock_id}/analysis`; if a frontend URL changes, update the exporter too. The exporter deliberately includes all market K-line / chip / ETF reverse-lookup / integrated-analysis files (seven files per stock) so any valuation or ETF name can open the K-line page; stay below the Cloudflare Pages Free 20,000 asset limit.
 
-Per-stock `/api/stocks/{stock_id}/analysis` also includes `institutional`, `chip_conclusion`, `etf`, `derivatives`, `warrants`, and `supply_chain`. Keep the fallback in `scripts/export_static_api.py` in sync whenever this contract changes.
+Per-stock `/api/stocks/{stock_id}/analysis` also includes `institutional`, `chip_conclusion`, `etf`, `derivatives`, `warrants`, and `supply_chain`. The `supply_chain` payload now includes `segments[]`, `primary_segment`, curated `upstream/peers/downstream` with `segments` + `stocks`, `global_leaders` with `trend/ret_20d/ret_60d`, `transmission[]`, and `chokepoint`. Keep the fallback in `scripts/export_static_api.py` in sync whenever this contract changes. Also export `/api/market/supply-chain-map` as a single market-wide asset (do not add per-stock supply-chain files).
 
 It also embeds up to 60 daily history points for each of the top 20 key branches plus `recent_battle`. Keep this inside the existing per-stock analysis asset; exporting one asset per stock/branch pair would exceed the Cloudflare Pages Free asset budget. The chart combines pattern and branch markers, so never call `setMarkers([])` for one overlay without preserving the other marker set.
 

@@ -1,0 +1,7242 @@
+{
+  "version": 1,
+  "updated_at": "2026-07-11",
+  "stocks": {
+    "1101": {
+      "segments": [
+        {
+          "id": "consumer_electronics",
+          "is_primary": true
+        }
+      ]
+    },
+    "1102": {
+      "segments": [
+        {
+          "id": "consumer_electronics",
+          "is_primary": true
+        }
+      ]
+    },
+    "1301": {
+      "segments": [
+        {
+          "id": "glass_fiber",
+          "is_primary": true
+        }
+      ]
+    },
+    "1303": {
+      "segments": [
+        {
+          "id": "glass_fiber",
+          "is_primary": true
+        }
+      ]
+    },
+    "1304": {
+      "segments": [
+        {
+          "id": "resin_materials",
+          "is_primary": true
+        }
+      ]
+    },
+    "1312": {
+      "segments": [
+        {
+          "id": "resin_materials",
+          "is_primary": true
+        }
+      ]
+    },
+    "1326": {
+      "segments": [
+        {
+          "id": "glass_fiber",
+          "is_primary": true
+        }
+      ]
+    },
+    "1402": {
+      "segments": [
+        {
+          "id": "glass_fiber",
+          "is_primary": true
+        }
+      ]
+    },
+    "1476": {
+      "segments": [
+        {
+          "id": "metal_materials",
+          "is_primary": true
+        }
+      ]
+    },
+    "1504": {
+      "segments": [
+        {
+          "id": "metal_materials",
+          "is_primary": true
+        }
+      ]
+    },
+    "1569": {
+      "segments": [
+        {
+          "id": "silicon_wafer",
+          "is_primary": true
+        }
+      ]
+    },
+    "1605": {
+      "segments": [
+        {
+          "id": "power_supply",
+          "is_primary": true
+        }
+      ]
+    },
+    "1802": {
+      "segments": [
+        {
+          "id": "ccl",
+          "is_primary": true
+        }
+      ]
+    },
+    "1815": {
+      "segments": [
+        {
+          "id": "glass_fiber",
+          "is_primary": true
+        }
+      ]
+    },
+    "2002": {
+      "segments": [
+        {
+          "id": "metal_materials",
+          "is_primary": true
+        }
+      ]
+    },
+    "2006": {
+      "segments": [
+        {
+          "id": "metal_materials",
+          "is_primary": true
+        }
+      ]
+    },
+    "2014": {
+      "segments": [
+        {
+          "id": "wire_bonding",
+          "is_primary": true
+        }
+      ]
+    },
+    "2015": {
+      "segments": [
+        {
+          "id": "wire_bonding",
+          "is_primary": true
+        }
+      ]
+    },
+    "2027": {
+      "segments": [
+        {
+          "id": "pcb_equipment",
+          "is_primary": true
+        }
+      ]
+    },
+    "2034": {
+      "segments": [
+        {
+          "id": "pcb_equipment",
+          "is_primary": true
+        }
+      ]
+    },
+    "2105": {
+      "segments": [
+        {
+          "id": "resin_materials",
+          "is_primary": true
+        }
+      ]
+    },
+    "2207": {
+      "segments": [
+        {
+          "id": "automotive_electronics",
+          "is_primary": true
+        }
+      ]
+    },
+    "2227": {
+      "segments": [
+        {
+          "id": "automotive_electronics",
+          "is_primary": true
+        }
+      ]
+    },
+    "2301": {
+      "segments": [
+        {
+          "id": "power_supply",
+          "is_primary": true
+        }
+      ]
+    },
+    "2303": {
+      "segments": [
+        {
+          "id": "semiconductor_foundry",
+          "is_primary": true
+        }
+      ]
+    },
+    "2308": {
+      "segments": [
+        {
+          "id": "automotive_electronics",
+          "is_primary": true
+        }
+      ]
+    },
+    "2312": {
+      "segments": [
+        {
+          "id": "pcb",
+          "is_primary": true
+        }
+      ]
+    },
+    "2313": {
+      "segments": [
+        {
+          "id": "hdi_pcb",
+          "is_primary": true
+        }
+      ]
+    },
+    "2316": {
+      "segments": [
+        {
+          "id": "pcb",
+          "is_primary": true
+        }
+      ]
+    },
+    "2323": {
+      "segments": [
+        {
+          "id": "pcb",
+          "is_primary": true
+        }
+      ]
+    },
+    "2324": {
+      "segments": [
+        {
+          "id": "server_odm",
+          "is_primary": true
+        }
+      ]
+    },
+    "2327": {
+      "segments": [
+        {
+          "id": "mlcc",
+          "is_primary": true
+        },
+        {
+          "id": "chip_resistor",
+          "is_primary": false
+        }
+      ]
+    },
+    "2328": {
+      "segments": [
+        {
+          "id": "connector",
+          "is_primary": true
+        }
+      ]
+    },
+    "2329": {
+      "segments": [
+        {
+          "id": "connector",
+          "is_primary": true
+        }
+      ]
+    },
+    "2330": {
+      "segments": [
+        {
+          "id": "semiconductor_foundry",
+          "is_primary": true
+        }
+      ]
+    },
+    "2331": {
+      "segments": [
+        {
+          "id": "semiconductor_fabless",
+          "is_primary": true
+        }
+      ]
+    },
+    "2332": {
+      "segments": [
+        {
+          "id": "semiconductor_fabless",
+          "is_primary": true
+        }
+      ]
+    },
+    "2337": {
+      "segments": [
+        {
+          "id": "nand_flash",
+          "is_primary": true
+        },
+        {
+          "id": "nor_flash",
+          "is_primary": false
+        }
+      ]
+    },
+    "2338": {
+      "segments": [
+        {
+          "id": "semiconductor_fabless",
+          "is_primary": true
+        }
+      ]
+    },
+    "2340": {
+      "segments": [
+        {
+          "id": "semiconductor_fabless",
+          "is_primary": true
+        }
+      ]
+    },
+    "2342": {
+      "segments": [
+        {
+          "id": "semiconductor_fabless",
+          "is_primary": true
+        }
+      ]
+    },
+    "2344": {
+      "segments": [
+        {
+          "id": "dram",
+          "is_primary": true
+        }
+      ]
+    },
+    "2345": {
+      "segments": [
+        {
+          "id": "storage_ssd",
+          "is_primary": true
+        }
+      ]
+    },
+    "2347": {
+      "segments": [
+        {
+          "id": "ic_distribution",
+          "is_primary": true
+        }
+      ]
+    },
+    "2348": {
+      "segments": [
+        {
+          "id": "semiconductor_fabless",
+          "is_primary": true
+        }
+      ]
+    },
+    "2349": {
+      "segments": [
+        {
+          "id": "semiconductor_fabless",
+          "is_primary": true
+        }
+      ]
+    },
+    "2351": {
+      "segments": [
+        {
+          "id": "semiconductor_fabless",
+          "is_primary": true
+        }
+      ]
+    },
+    "2352": {
+      "segments": [
+        {
+          "id": "semiconductor_fabless",
+          "is_primary": true
+        }
+      ]
+    },
+    "2353": {
+      "segments": [
+        {
+          "id": "server_odm",
+          "is_primary": true
+        }
+      ]
+    },
+    "2354": {
+      "segments": [
+        {
+          "id": "semiconductor_fabless",
+          "is_primary": true
+        }
+      ]
+    },
+    "2355": {
+      "segments": [
+        {
+          "id": "semiconductor_fabless",
+          "is_primary": true
+        }
+      ]
+    },
+    "2356": {
+      "segments": [
+        {
+          "id": "smartphone_odm",
+          "is_primary": true
+        }
+      ]
+    },
+    "2357": {
+      "segments": [
+        {
+          "id": "server_odm",
+          "is_primary": true
+        }
+      ]
+    },
+    "2358": {
+      "segments": [
+        {
+          "id": "semiconductor_fabless",
+          "is_primary": true
+        }
+      ]
+    },
+    "2359": {
+      "segments": [
+        {
+          "id": "semiconductor_fabless",
+          "is_primary": true
+        }
+      ]
+    },
+    "2360": {
+      "segments": [
+        {
+          "id": "semiconductor_fabless",
+          "is_primary": true
+        }
+      ]
+    },
+    "2362": {
+      "segments": [
+        {
+          "id": "semiconductor_fabless",
+          "is_primary": true
+        }
+      ]
+    },
+    "2363": {
+      "segments": [
+        {
+          "id": "semiconductor_fabless",
+          "is_primary": true
+        }
+      ]
+    },
+    "2364": {
+      "segments": [
+        {
+          "id": "semiconductor_fabless",
+          "is_primary": true
+        }
+      ]
+    },
+    "2365": {
+      "segments": [
+        {
+          "id": "semiconductor_fabless",
+          "is_primary": true
+        }
+      ]
+    },
+    "2367": {
+      "segments": [
+        {
+          "id": "pcb",
+          "is_primary": true
+        }
+      ]
+    },
+    "2368": {
+      "segments": [
+        {
+          "id": "hdi_pcb",
+          "is_primary": true
+        }
+      ]
+    },
+    "2369": {
+      "segments": [
+        {
+          "id": "semiconductor_fabless",
+          "is_primary": true
+        }
+      ]
+    },
+    "2371": {
+      "segments": [
+        {
+          "id": "semiconductor_fabless",
+          "is_primary": true
+        }
+      ]
+    },
+    "2373": {
+      "segments": [
+        {
+          "id": "semiconductor_fabless",
+          "is_primary": true
+        }
+      ]
+    },
+    "2374": {
+      "segments": [
+        {
+          "id": "semiconductor_fabless",
+          "is_primary": true
+        }
+      ]
+    },
+    "2375": {
+      "segments": [
+        {
+          "id": "aluminum_cap",
+          "is_primary": true
+        }
+      ]
+    },
+    "2376": {
+      "segments": [
+        {
+          "id": "semiconductor_fabless",
+          "is_primary": true
+        }
+      ]
+    },
+    "2377": {
+      "segments": [
+        {
+          "id": "semiconductor_fabless",
+          "is_primary": true
+        }
+      ]
+    },
+    "2379": {
+      "segments": [
+        {
+          "id": "semiconductor_fabless",
+          "is_primary": true
+        }
+      ]
+    },
+    "2380": {
+      "segments": [
+        {
+          "id": "semiconductor_fabless",
+          "is_primary": true
+        }
+      ]
+    },
+    "2382": {
+      "segments": [
+        {
+          "id": "smartphone_odm",
+          "is_primary": false
+        },
+        {
+          "id": "server_odm",
+          "is_primary": true
+        }
+      ]
+    },
+    "2383": {
+      "segments": [
+        {
+          "id": "ccl",
+          "is_primary": true
+        }
+      ]
+    },
+    "2385": {
+      "segments": [
+        {
+          "id": "semiconductor_fabless",
+          "is_primary": true
+        }
+      ]
+    },
+    "2387": {
+      "segments": [
+        {
+          "id": "semiconductor_fabless",
+          "is_primary": true
+        }
+      ]
+    },
+    "2388": {
+      "segments": [
+        {
+          "id": "semiconductor_fabless",
+          "is_primary": true
+        }
+      ]
+    },
+    "2390": {
+      "segments": [
+        {
+          "id": "semiconductor_fabless",
+          "is_primary": true
+        }
+      ]
+    },
+    "2392": {
+      "segments": [
+        {
+          "id": "connector",
+          "is_primary": true
+        }
+      ]
+    },
+    "2393": {
+      "segments": [
+        {
+          "id": "led_epitaxy",
+          "is_primary": true
+        }
+      ]
+    },
+    "2395": {
+      "segments": [
+        {
+          "id": "semiconductor_fabless",
+          "is_primary": true
+        }
+      ]
+    },
+    "2401": {
+      "segments": [
+        {
+          "id": "semiconductor_fabless",
+          "is_primary": true
+        }
+      ]
+    },
+    "2402": {
+      "segments": [
+        {
+          "id": "semiconductor_fabless",
+          "is_primary": true
+        }
+      ]
+    },
+    "2404": {
+      "segments": [
+        {
+          "id": "semiconductor_fabless",
+          "is_primary": true
+        }
+      ]
+    },
+    "2406": {
+      "segments": [
+        {
+          "id": "semiconductor_fabless",
+          "is_primary": true
+        }
+      ]
+    },
+    "2408": {
+      "segments": [
+        {
+          "id": "nor_flash",
+          "is_primary": true
+        },
+        {
+          "id": "semiconductor_fabless",
+          "is_primary": false
+        }
+      ]
+    },
+    "2409": {
+      "segments": [
+        {
+          "id": "display_panel",
+          "is_primary": true
+        }
+      ]
+    },
+    "2412": {
+      "segments": [
+        {
+          "id": "semiconductor_fabless",
+          "is_primary": true
+        }
+      ]
+    },
+    "2413": {
+      "segments": [
+        {
+          "id": "semiconductor_fabless",
+          "is_primary": true
+        }
+      ]
+    },
+    "2415": {
+      "segments": [
+        {
+          "id": "semiconductor_fabless",
+          "is_primary": true
+        }
+      ]
+    },
+    "2417": {
+      "segments": [
+        {
+          "id": "semiconductor_fabless",
+          "is_primary": true
+        }
+      ]
+    },
+    "2419": {
+      "segments": [
+        {
+          "id": "networking_equipment",
+          "is_primary": true
+        }
+      ]
+    },
+    "2420": {
+      "segments": [
+        {
+          "id": "semiconductor_fabless",
+          "is_primary": true
+        }
+      ]
+    },
+    "2421": {
+      "segments": [
+        {
+          "id": "cooling_thermal",
+          "is_primary": true
+        }
+      ]
+    },
+    "2423": {
+      "segments": [
+        {
+          "id": "semiconductor_fabless",
+          "is_primary": true
+        }
+      ]
+    },
+    "2424": {
+      "segments": [
+        {
+          "id": "semiconductor_fabless",
+          "is_primary": true
+        }
+      ]
+    },
+    "2425": {
+      "segments": [
+        {
+          "id": "semiconductor_fabless",
+          "is_primary": true
+        }
+      ]
+    },
+    "2426": {
+      "segments": [
+        {
+          "id": "semiconductor_fabless",
+          "is_primary": true
+        }
+      ]
+    },
+    "2427": {
+      "segments": [
+        {
+          "id": "semiconductor_fabless",
+          "is_primary": true
+        }
+      ]
+    },
+    "2428": {
+      "segments": [
+        {
+          "id": "semiconductor_fabless",
+          "is_primary": true
+        }
+      ]
+    },
+    "2429": {
+      "segments": [
+        {
+          "id": "semiconductor_fabless",
+          "is_primary": true
+        }
+      ]
+    },
+    "2430": {
+      "segments": [
+        {
+          "id": "semiconductor_fabless",
+          "is_primary": true
+        }
+      ]
+    },
+    "2431": {
+      "segments": [
+        {
+          "id": "semiconductor_fabless",
+          "is_primary": true
+        }
+      ]
+    },
+    "2432": {
+      "segments": [
+        {
+          "id": "semiconductor_fabless",
+          "is_primary": true
+        }
+      ]
+    },
+    "2433": {
+      "segments": [
+        {
+          "id": "semiconductor_fabless",
+          "is_primary": true
+        }
+      ]
+    },
+    "2434": {
+      "segments": [
+        {
+          "id": "semiconductor_fabless",
+          "is_primary": true
+        }
+      ]
+    },
+    "2436": {
+      "segments": [
+        {
+          "id": "semiconductor_fabless",
+          "is_primary": true
+        }
+      ]
+    },
+    "2438": {
+      "segments": [
+        {
+          "id": "semiconductor_fabless",
+          "is_primary": true
+        }
+      ]
+    },
+    "2439": {
+      "segments": [
+        {
+          "id": "ic_distribution",
+          "is_primary": true
+        }
+      ]
+    },
+    "2440": {
+      "segments": [
+        {
+          "id": "semiconductor_fabless",
+          "is_primary": true
+        }
+      ]
+    },
+    "2441": {
+      "segments": [
+        {
+          "id": "semiconductor_osat",
+          "is_primary": true
+        }
+      ]
+    },
+    "2442": {
+      "segments": [
+        {
+          "id": "semiconductor_fabless",
+          "is_primary": true
+        }
+      ]
+    },
+    "2443": {
+      "segments": [
+        {
+          "id": "semiconductor_fabless",
+          "is_primary": true
+        }
+      ]
+    },
+    "2444": {
+      "segments": [
+        {
+          "id": "networking_equipment",
+          "is_primary": true
+        }
+      ]
+    },
+    "2448": {
+      "segments": [
+        {
+          "id": "led_epitaxy",
+          "is_primary": true
+        }
+      ]
+    },
+    "2449": {
+      "segments": [
+        {
+          "id": "advanced_packaging",
+          "is_primary": true
+        }
+      ]
+    },
+    "2450": {
+      "segments": [
+        {
+          "id": "semiconductor_fabless",
+          "is_primary": true
+        }
+      ]
+    },
+    "2451": {
+      "segments": [
+        {
+          "id": "semiconductor_fabless",
+          "is_primary": true
+        }
+      ]
+    },
+    "2453": {
+      "segments": [
+        {
+          "id": "semiconductor_fabless",
+          "is_primary": true
+        }
+      ]
+    },
+    "2454": {
+      "segments": [
+        {
+          "id": "semiconductor_fabless",
+          "is_primary": true
+        }
+      ]
+    },
+    "2455": {
+      "segments": [
+        {
+          "id": "networking_equipment",
+          "is_primary": true
+        }
+      ]
+    },
+    "2457": {
+      "segments": [
+        {
+          "id": "semiconductor_fabless",
+          "is_primary": true
+        }
+      ]
+    },
+    "2458": {
+      "segments": [
+        {
+          "id": "semiconductor_fabless",
+          "is_primary": true
+        }
+      ]
+    },
+    "2459": {
+      "segments": [
+        {
+          "id": "semiconductor_fabless",
+          "is_primary": true
+        }
+      ]
+    },
+    "2460": {
+      "segments": [
+        {
+          "id": "semiconductor_fabless",
+          "is_primary": true
+        }
+      ]
+    },
+    "2461": {
+      "segments": [
+        {
+          "id": "semiconductor_fabless",
+          "is_primary": true
+        }
+      ]
+    },
+    "2462": {
+      "segments": [
+        {
+          "id": "semiconductor_fabless",
+          "is_primary": true
+        }
+      ]
+    },
+    "2464": {
+      "segments": [
+        {
+          "id": "semiconductor_fabless",
+          "is_primary": true
+        }
+      ]
+    },
+    "2465": {
+      "segments": [
+        {
+          "id": "semiconductor_fabless",
+          "is_primary": true
+        }
+      ]
+    },
+    "2466": {
+      "segments": [
+        {
+          "id": "semiconductor_fabless",
+          "is_primary": true
+        }
+      ]
+    },
+    "2467": {
+      "segments": [
+        {
+          "id": "semiconductor_fabless",
+          "is_primary": true
+        }
+      ]
+    },
+    "2468": {
+      "segments": [
+        {
+          "id": "semiconductor_fabless",
+          "is_primary": true
+        }
+      ]
+    },
+    "2471": {
+      "segments": [
+        {
+          "id": "semiconductor_fabless",
+          "is_primary": true
+        }
+      ]
+    },
+    "2472": {
+      "segments": [
+        {
+          "id": "semiconductor_fabless",
+          "is_primary": true
+        }
+      ]
+    },
+    "2474": {
+      "segments": [
+        {
+          "id": "semiconductor_fabless",
+          "is_primary": true
+        }
+      ]
+    },
+    "2476": {
+      "segments": [
+        {
+          "id": "chip_resistor",
+          "is_primary": true
+        }
+      ]
+    },
+    "2477": {
+      "segments": [
+        {
+          "id": "semiconductor_fabless",
+          "is_primary": true
+        }
+      ]
+    },
+    "2478": {
+      "segments": [
+        {
+          "id": "semiconductor_fabless",
+          "is_primary": true
+        }
+      ]
+    },
+    "2480": {
+      "segments": [
+        {
+          "id": "semiconductor_fabless",
+          "is_primary": true
+        }
+      ]
+    },
+    "2481": {
+      "segments": [
+        {
+          "id": "semiconductor_fabless",
+          "is_primary": true
+        }
+      ]
+    },
+    "2482": {
+      "segments": [
+        {
+          "id": "semiconductor_fabless",
+          "is_primary": true
+        }
+      ]
+    },
+    "2483": {
+      "segments": [
+        {
+          "id": "semiconductor_fabless",
+          "is_primary": true
+        }
+      ]
+    },
+    "2484": {
+      "segments": [
+        {
+          "id": "quartz_crystal",
+          "is_primary": true
+        }
+      ]
+    },
+    "2485": {
+      "segments": [
+        {
+          "id": "semiconductor_fabless",
+          "is_primary": true
+        }
+      ]
+    },
+    "2486": {
+      "segments": [
+        {
+          "id": "semiconductor_fabless",
+          "is_primary": true
+        }
+      ]
+    },
+    "2488": {
+      "segments": [
+        {
+          "id": "semiconductor_fabless",
+          "is_primary": true
+        }
+      ]
+    },
+    "2489": {
+      "segments": [
+        {
+          "id": "semiconductor_fabless",
+          "is_primary": true
+        }
+      ]
+    },
+    "2491": {
+      "segments": [
+        {
+          "id": "semiconductor_fabless",
+          "is_primary": true
+        }
+      ]
+    },
+    "2492": {
+      "segments": [
+        {
+          "id": "inductor",
+          "is_primary": false
+        },
+        {
+          "id": "mlcc",
+          "is_primary": true
+        }
+      ]
+    },
+    "2493": {
+      "segments": [
+        {
+          "id": "semiconductor_fabless",
+          "is_primary": true
+        }
+      ]
+    },
+    "2495": {
+      "segments": [
+        {
+          "id": "semiconductor_fabless",
+          "is_primary": true
+        }
+      ]
+    },
+    "2496": {
+      "segments": [
+        {
+          "id": "semiconductor_fabless",
+          "is_primary": true
+        }
+      ]
+    },
+    "2497": {
+      "segments": [
+        {
+          "id": "semiconductor_fabless",
+          "is_primary": true
+        }
+      ]
+    },
+    "2498": {
+      "segments": [
+        {
+          "id": "semiconductor_fabless",
+          "is_primary": true
+        }
+      ]
+    },
+    "3002": {
+      "segments": [
+        {
+          "id": "semiconductor_fabless",
+          "is_primary": true
+        }
+      ]
+    },
+    "3003": {
+      "segments": [
+        {
+          "id": "semiconductor_fabless",
+          "is_primary": true
+        }
+      ]
+    },
+    "3004": {
+      "segments": [
+        {
+          "id": "semiconductor_fabless",
+          "is_primary": true
+        }
+      ]
+    },
+    "3005": {
+      "segments": [
+        {
+          "id": "semiconductor_fabless",
+          "is_primary": true
+        }
+      ]
+    },
+    "3006": {
+      "segments": [
+        {
+          "id": "memory_ic_design",
+          "is_primary": true
+        }
+      ]
+    },
+    "3007": {
+      "segments": [
+        {
+          "id": "semiconductor_fabless",
+          "is_primary": true
+        }
+      ]
+    },
+    "3008": {
+      "segments": [
+        {
+          "id": "camera_optics",
+          "is_primary": true
+        }
+      ]
+    },
+    "3010": {
+      "segments": [
+        {
+          "id": "semiconductor_fabless",
+          "is_primary": true
+        }
+      ]
+    },
+    "3011": {
+      "segments": [
+        {
+          "id": "semiconductor_fabless",
+          "is_primary": true
+        }
+      ]
+    },
+    "3013": {
+      "segments": [
+        {
+          "id": "server_odm",
+          "is_primary": true
+        }
+      ]
+    },
+    "3014": {
+      "segments": [
+        {
+          "id": "semiconductor_fabless",
+          "is_primary": true
+        }
+      ]
+    },
+    "3015": {
+      "segments": [
+        {
+          "id": "semiconductor_fabless",
+          "is_primary": true
+        }
+      ]
+    },
+    "3016": {
+      "segments": [
+        {
+          "id": "semiconductor_fabless",
+          "is_primary": true
+        }
+      ]
+    },
+    "3017": {
+      "segments": [
+        {
+          "id": "cooling_thermal",
+          "is_primary": true
+        }
+      ]
+    },
+    "3018": {
+      "segments": [
+        {
+          "id": "semiconductor_fabless",
+          "is_primary": true
+        }
+      ]
+    },
+    "3019": {
+      "segments": [
+        {
+          "id": "ic_distribution",
+          "is_primary": true
+        }
+      ]
+    },
+    "3021": {
+      "segments": [
+        {
+          "id": "semiconductor_fabless",
+          "is_primary": true
+        }
+      ]
+    },
+    "3022": {
+      "segments": [
+        {
+          "id": "semiconductor_fabless",
+          "is_primary": true
+        }
+      ]
+    },
+    "3023": {
+      "segments": [
+        {
+          "id": "connector",
+          "is_primary": true
+        }
+      ]
+    },
+    "3024": {
+      "segments": [
+        {
+          "id": "semiconductor_fabless",
+          "is_primary": true
+        }
+      ]
+    },
+    "3025": {
+      "segments": [
+        {
+          "id": "semiconductor_fabless",
+          "is_primary": true
+        }
+      ]
+    },
+    "3026": {
+      "segments": [
+        {
+          "id": "mlcc",
+          "is_primary": true
+        }
+      ]
+    },
+    "3027": {
+      "segments": [
+        {
+          "id": "semiconductor_fabless",
+          "is_primary": true
+        }
+      ]
+    },
+    "3028": {
+      "segments": [
+        {
+          "id": "semiconductor_fabless",
+          "is_primary": true
+        }
+      ]
+    },
+    "3029": {
+      "segments": [
+        {
+          "id": "networking_equipment",
+          "is_primary": true
+        }
+      ]
+    },
+    "3030": {
+      "segments": [
+        {
+          "id": "led_epitaxy",
+          "is_primary": true
+        }
+      ]
+    },
+    "3031": {
+      "segments": [
+        {
+          "id": "display_driver_ic",
+          "is_primary": true
+        }
+      ]
+    },
+    "3032": {
+      "segments": [
+        {
+          "id": "semiconductor_fabless",
+          "is_primary": true
+        }
+      ]
+    },
+    "3033": {
+      "segments": [
+        {
+          "id": "semiconductor_fabless",
+          "is_primary": true
+        }
+      ]
+    },
+    "3034": {
+      "segments": [
+        {
+          "id": "networking_ic",
+          "is_primary": true
+        }
+      ]
+    },
+    "3035": {
+      "segments": [
+        {
+          "id": "semiconductor_fabless",
+          "is_primary": true
+        }
+      ]
+    },
+    "3036": {
+      "segments": [
+        {
+          "id": "ic_distribution",
+          "is_primary": true
+        }
+      ]
+    },
+    "3037": {
+      "segments": [
+        {
+          "id": "abf_substrate",
+          "is_primary": true
+        },
+        {
+          "id": "hdi_pcb",
+          "is_primary": false
+        }
+      ]
+    },
+    "3038": {
+      "segments": [
+        {
+          "id": "display_driver_ic",
+          "is_primary": true
+        }
+      ]
+    },
+    "3039": {
+      "segments": [
+        {
+          "id": "semiconductor_fabless",
+          "is_primary": true
+        }
+      ]
+    },
+    "3040": {
+      "segments": [
+        {
+          "id": "semiconductor_fabless",
+          "is_primary": true
+        }
+      ]
+    },
+    "3041": {
+      "segments": [
+        {
+          "id": "semiconductor_fabless",
+          "is_primary": true
+        }
+      ]
+    },
+    "3042": {
+      "segments": [
+        {
+          "id": "quartz_crystal",
+          "is_primary": true
+        }
+      ]
+    },
+    "3043": {
+      "segments": [
+        {
+          "id": "semiconductor_fabless",
+          "is_primary": true
+        }
+      ]
+    },
+    "3044": {
+      "segments": [
+        {
+          "id": "semiconductor_fabless",
+          "is_primary": true
+        }
+      ]
+    },
+    "3045": {
+      "segments": [
+        {
+          "id": "semiconductor_fabless",
+          "is_primary": true
+        }
+      ]
+    },
+    "3046": {
+      "segments": [
+        {
+          "id": "semiconductor_fabless",
+          "is_primary": true
+        }
+      ]
+    },
+    "3047": {
+      "segments": [
+        {
+          "id": "semiconductor_fabless",
+          "is_primary": true
+        }
+      ]
+    },
+    "3048": {
+      "segments": [
+        {
+          "id": "semiconductor_fabless",
+          "is_primary": true
+        }
+      ]
+    },
+    "3049": {
+      "segments": [
+        {
+          "id": "semiconductor_fabless",
+          "is_primary": true
+        }
+      ]
+    },
+    "3050": {
+      "segments": [
+        {
+          "id": "semiconductor_fabless",
+          "is_primary": true
+        }
+      ]
+    },
+    "3051": {
+      "segments": [
+        {
+          "id": "semiconductor_fabless",
+          "is_primary": true
+        }
+      ]
+    },
+    "3052": {
+      "segments": [
+        {
+          "id": "semiconductor_fabless",
+          "is_primary": true
+        }
+      ]
+    },
+    "3054": {
+      "segments": [
+        {
+          "id": "semiconductor_fabless",
+          "is_primary": true
+        }
+      ]
+    },
+    "3055": {
+      "segments": [
+        {
+          "id": "semiconductor_fabless",
+          "is_primary": true
+        }
+      ]
+    },
+    "3056": {
+      "segments": [
+        {
+          "id": "semiconductor_fabless",
+          "is_primary": true
+        }
+      ]
+    },
+    "3057": {
+      "segments": [
+        {
+          "id": "semiconductor_fabless",
+          "is_primary": true
+        }
+      ]
+    },
+    "3058": {
+      "segments": [
+        {
+          "id": "semiconductor_fabless",
+          "is_primary": true
+        }
+      ]
+    },
+    "3059": {
+      "segments": [
+        {
+          "id": "semiconductor_fabless",
+          "is_primary": true
+        }
+      ]
+    },
+    "3060": {
+      "segments": [
+        {
+          "id": "semiconductor_fabless",
+          "is_primary": true
+        }
+      ]
+    },
+    "3062": {
+      "segments": [
+        {
+          "id": "semiconductor_fabless",
+          "is_primary": true
+        }
+      ]
+    },
+    "3078": {
+      "segments": [
+        {
+          "id": "semiconductor_fabless",
+          "is_primary": true
+        }
+      ]
+    },
+    "3081": {
+      "segments": [
+        {
+          "id": "optical_transceiver",
+          "is_primary": true
+        }
+      ]
+    },
+    "3088": {
+      "segments": [
+        {
+          "id": "semiconductor_fabless",
+          "is_primary": true
+        }
+      ]
+    },
+    "3090": {
+      "segments": [
+        {
+          "id": "semiconductor_fabless",
+          "is_primary": true
+        }
+      ]
+    },
+    "3092": {
+      "segments": [
+        {
+          "id": "semiconductor_fabless",
+          "is_primary": true
+        }
+      ]
+    },
+    "3093": {
+      "segments": [
+        {
+          "id": "semiconductor_fabless",
+          "is_primary": true
+        }
+      ]
+    },
+    "3094": {
+      "segments": [
+        {
+          "id": "semiconductor_fabless",
+          "is_primary": true
+        }
+      ]
+    },
+    "3105": {
+      "segments": [
+        {
+          "id": "semiconductor_fabless",
+          "is_primary": true
+        }
+      ]
+    },
+    "3114": {
+      "segments": [
+        {
+          "id": "semiconductor_fabless",
+          "is_primary": true
+        }
+      ]
+    },
+    "3118": {
+      "segments": [
+        {
+          "id": "semiconductor_fabless",
+          "is_primary": true
+        }
+      ]
+    },
+    "3122": {
+      "segments": [
+        {
+          "id": "semiconductor_fabless",
+          "is_primary": true
+        }
+      ]
+    },
+    "3128": {
+      "segments": [
+        {
+          "id": "semiconductor_fabless",
+          "is_primary": true
+        }
+      ]
+    },
+    "3130": {
+      "segments": [
+        {
+          "id": "semiconductor_fabless",
+          "is_primary": true
+        }
+      ]
+    },
+    "3131": {
+      "segments": [
+        {
+          "id": "semiconductor_equipment",
+          "is_primary": true
+        }
+      ]
+    },
+    "3134": {
+      "segments": [
+        {
+          "id": "semiconductor_equipment",
+          "is_primary": true
+        }
+      ]
+    },
+    "3138": {
+      "segments": [
+        {
+          "id": "semiconductor_fabless",
+          "is_primary": true
+        }
+      ]
+    },
+    "3141": {
+      "segments": [
+        {
+          "id": "semiconductor_fabless",
+          "is_primary": true
+        }
+      ]
+    },
+    "3147": {
+      "segments": [
+        {
+          "id": "semiconductor_fabless",
+          "is_primary": true
+        }
+      ]
+    },
+    "3149": {
+      "segments": [
+        {
+          "id": "semiconductor_fabless",
+          "is_primary": true
+        }
+      ]
+    },
+    "3150": {
+      "segments": [
+        {
+          "id": "semiconductor_fabless",
+          "is_primary": true
+        }
+      ]
+    },
+    "3162": {
+      "segments": [
+        {
+          "id": "semiconductor_fabless",
+          "is_primary": true
+        }
+      ]
+    },
+    "3163": {
+      "segments": [
+        {
+          "id": "semiconductor_fabless",
+          "is_primary": true
+        }
+      ]
+    },
+    "3164": {
+      "segments": [
+        {
+          "id": "networking_equipment",
+          "is_primary": true
+        }
+      ]
+    },
+    "3167": {
+      "segments": [
+        {
+          "id": "semiconductor_fabless",
+          "is_primary": true
+        }
+      ]
+    },
+    "3168": {
+      "segments": [
+        {
+          "id": "semiconductor_fabless",
+          "is_primary": true
+        }
+      ]
+    },
+    "3169": {
+      "segments": [
+        {
+          "id": "semiconductor_fabless",
+          "is_primary": true
+        }
+      ]
+    },
+    "3171": {
+      "segments": [
+        {
+          "id": "semiconductor_fabless",
+          "is_primary": true
+        }
+      ]
+    },
+    "3176": {
+      "segments": [
+        {
+          "id": "semiconductor_fabless",
+          "is_primary": true
+        }
+      ]
+    },
+    "3188": {
+      "segments": [
+        {
+          "id": "semiconductor_fabless",
+          "is_primary": true
+        }
+      ]
+    },
+    "3189": {
+      "segments": [
+        {
+          "id": "abf_substrate",
+          "is_primary": true
+        }
+      ]
+    },
+    "3205": {
+      "segments": [
+        {
+          "id": "semiconductor_fabless",
+          "is_primary": true
+        }
+      ]
+    },
+    "3206": {
+      "segments": [
+        {
+          "id": "semiconductor_fabless",
+          "is_primary": true
+        }
+      ]
+    },
+    "3209": {
+      "segments": [
+        {
+          "id": "semiconductor_fabless",
+          "is_primary": true
+        }
+      ]
+    },
+    "3211": {
+      "segments": [
+        {
+          "id": "chip_resistor",
+          "is_primary": true
+        }
+      ]
+    },
+    "3213": {
+      "segments": [
+        {
+          "id": "semiconductor_fabless",
+          "is_primary": true
+        }
+      ]
+    },
+    "3217": {
+      "segments": [
+        {
+          "id": "semiconductor_fabless",
+          "is_primary": true
+        }
+      ]
+    },
+    "3218": {
+      "segments": [
+        {
+          "id": "semiconductor_fabless",
+          "is_primary": true
+        }
+      ]
+    },
+    "3224": {
+      "segments": [
+        {
+          "id": "semiconductor_fabless",
+          "is_primary": true
+        }
+      ]
+    },
+    "3226": {
+      "segments": [
+        {
+          "id": "semiconductor_fabless",
+          "is_primary": true
+        }
+      ]
+    },
+    "3227": {
+      "segments": [
+        {
+          "id": "semiconductor_fabless",
+          "is_primary": true
+        }
+      ]
+    },
+    "3228": {
+      "segments": [
+        {
+          "id": "semiconductor_fabless",
+          "is_primary": true
+        }
+      ]
+    },
+    "3229": {
+      "segments": [
+        {
+          "id": "camera_optics",
+          "is_primary": true
+        }
+      ]
+    },
+    "3230": {
+      "segments": [
+        {
+          "id": "semiconductor_fabless",
+          "is_primary": true
+        }
+      ]
+    },
+    "3231": {
+      "segments": [
+        {
+          "id": "server_odm",
+          "is_primary": true
+        }
+      ]
+    },
+    "3232": {
+      "segments": [
+        {
+          "id": "semiconductor_fabless",
+          "is_primary": true
+        }
+      ]
+    },
+    "3234": {
+      "segments": [
+        {
+          "id": "optical_transceiver",
+          "is_primary": true
+        }
+      ]
+    },
+    "3236": {
+      "segments": [
+        {
+          "id": "semiconductor_fabless",
+          "is_primary": true
+        }
+      ]
+    },
+    "3257": {
+      "segments": [
+        {
+          "id": "semiconductor_fabless",
+          "is_primary": true
+        }
+      ]
+    },
+    "3259": {
+      "segments": [
+        {
+          "id": "semiconductor_fabless",
+          "is_primary": true
+        }
+      ]
+    },
+    "3260": {
+      "segments": [
+        {
+          "id": "memory_module",
+          "is_primary": true
+        }
+      ]
+    },
+    "3264": {
+      "segments": [
+        {
+          "id": "semiconductor_fabless",
+          "is_primary": true
+        }
+      ]
+    },
+    "3265": {
+      "segments": [
+        {
+          "id": "semiconductor_osat",
+          "is_primary": true
+        }
+      ]
+    },
+    "3289": {
+      "segments": [
+        {
+          "id": "semiconductor_fabless",
+          "is_primary": true
+        }
+      ]
+    },
+    "3290": {
+      "segments": [
+        {
+          "id": "semiconductor_fabless",
+          "is_primary": true
+        }
+      ]
+    },
+    "3293": {
+      "segments": [
+        {
+          "id": "semiconductor_fabless",
+          "is_primary": true
+        }
+      ]
+    },
+    "3294": {
+      "segments": [
+        {
+          "id": "semiconductor_fabless",
+          "is_primary": true
+        }
+      ]
+    },
+    "3296": {
+      "segments": [
+        {
+          "id": "inductor",
+          "is_primary": true
+        }
+      ]
+    },
+    "3305": {
+      "segments": [
+        {
+          "id": "semiconductor_fabless",
+          "is_primary": true
+        }
+      ]
+    },
+    "3310": {
+      "segments": [
+        {
+          "id": "semiconductor_fabless",
+          "is_primary": true
+        }
+      ]
+    },
+    "3311": {
+      "segments": [
+        {
+          "id": "semiconductor_fabless",
+          "is_primary": true
+        }
+      ]
+    },
+    "3312": {
+      "segments": [
+        {
+          "id": "semiconductor_fabless",
+          "is_primary": true
+        }
+      ]
+    },
+    "3321": {
+      "segments": [
+        {
+          "id": "semiconductor_fabless",
+          "is_primary": true
+        }
+      ]
+    },
+    "3324": {
+      "segments": [
+        {
+          "id": "cooling_thermal",
+          "is_primary": true
+        }
+      ]
+    },
+    "3338": {
+      "segments": [
+        {
+          "id": "semiconductor_fabless",
+          "is_primary": true
+        }
+      ]
+    },
+    "3346": {
+      "segments": [
+        {
+          "id": "semiconductor_fabless",
+          "is_primary": true
+        }
+      ]
+    },
+    "3356": {
+      "segments": [
+        {
+          "id": "semiconductor_fabless",
+          "is_primary": true
+        }
+      ]
+    },
+    "3372": {
+      "segments": [
+        {
+          "id": "semiconductor_fabless",
+          "is_primary": true
+        }
+      ]
+    },
+    "3373": {
+      "segments": [
+        {
+          "id": "semiconductor_fabless",
+          "is_primary": true
+        }
+      ]
+    },
+    "3374": {
+      "segments": [
+        {
+          "id": "semiconductor_osat",
+          "is_primary": true
+        }
+      ]
+    },
+    "3376": {
+      "segments": [
+        {
+          "id": "semiconductor_fabless",
+          "is_primary": true
+        }
+      ]
+    },
+    "3380": {
+      "segments": [
+        {
+          "id": "semiconductor_fabless",
+          "is_primary": true
+        }
+      ]
+    },
+    "3402": {
+      "segments": [
+        {
+          "id": "semiconductor_fabless",
+          "is_primary": true
+        }
+      ]
+    },
+    "3406": {
+      "segments": [
+        {
+          "id": "camera_optics",
+          "is_primary": true
+        }
+      ]
+    },
+    "3413": {
+      "segments": [
+        {
+          "id": "semiconductor_fabless",
+          "is_primary": true
+        }
+      ]
+    },
+    "3416": {
+      "segments": [
+        {
+          "id": "semiconductor_fabless",
+          "is_primary": true
+        }
+      ]
+    },
+    "3419": {
+      "segments": [
+        {
+          "id": "semiconductor_fabless",
+          "is_primary": true
+        }
+      ]
+    },
+    "3426": {
+      "segments": [
+        {
+          "id": "semiconductor_fabless",
+          "is_primary": true
+        }
+      ]
+    },
+    "3430": {
+      "segments": [
+        {
+          "id": "semiconductor_fabless",
+          "is_primary": true
+        }
+      ]
+    },
+    "3432": {
+      "segments": [
+        {
+          "id": "semiconductor_fabless",
+          "is_primary": true
+        }
+      ]
+    },
+    "3434": {
+      "segments": [
+        {
+          "id": "semiconductor_fabless",
+          "is_primary": true
+        }
+      ]
+    },
+    "3437": {
+      "segments": [
+        {
+          "id": "semiconductor_fabless",
+          "is_primary": true
+        }
+      ]
+    },
+    "3441": {
+      "segments": [
+        {
+          "id": "semiconductor_fabless",
+          "is_primary": true
+        }
+      ]
+    },
+    "3443": {
+      "segments": [
+        {
+          "id": "semiconductor_fabless",
+          "is_primary": true
+        }
+      ]
+    },
+    "3444": {
+      "segments": [
+        {
+          "id": "semiconductor_fabless",
+          "is_primary": true
+        }
+      ]
+    },
+    "3447": {
+      "segments": [
+        {
+          "id": "semiconductor_fabless",
+          "is_primary": true
+        }
+      ]
+    },
+    "3450": {
+      "segments": [
+        {
+          "id": "semiconductor_fabless",
+          "is_primary": true
+        }
+      ]
+    },
+    "3454": {
+      "segments": [
+        {
+          "id": "semiconductor_fabless",
+          "is_primary": true
+        }
+      ]
+    },
+    "3455": {
+      "segments": [
+        {
+          "id": "semiconductor_fabless",
+          "is_primary": true
+        }
+      ]
+    },
+    "3466": {
+      "segments": [
+        {
+          "id": "semiconductor_fabless",
+          "is_primary": true
+        }
+      ]
+    },
+    "3479": {
+      "segments": [
+        {
+          "id": "semiconductor_fabless",
+          "is_primary": true
+        }
+      ]
+    },
+    "3481": {
+      "segments": [
+        {
+          "id": "display_driver_ic",
+          "is_primary": true
+        }
+      ]
+    },
+    "3483": {
+      "segments": [
+        {
+          "id": "semiconductor_fabless",
+          "is_primary": true
+        }
+      ]
+    },
+    "3484": {
+      "segments": [
+        {
+          "id": "semiconductor_fabless",
+          "is_primary": true
+        }
+      ]
+    },
+    "3491": {
+      "segments": [
+        {
+          "id": "semiconductor_fabless",
+          "is_primary": true
+        }
+      ]
+    },
+    "3498": {
+      "segments": [
+        {
+          "id": "camera_optics",
+          "is_primary": true
+        }
+      ]
+    },
+    "3501": {
+      "segments": [
+        {
+          "id": "semiconductor_fabless",
+          "is_primary": true
+        }
+      ]
+    },
+    "3504": {
+      "segments": [
+        {
+          "id": "semiconductor_fabless",
+          "is_primary": true
+        }
+      ]
+    },
+    "3515": {
+      "segments": [
+        {
+          "id": "semiconductor_fabless",
+          "is_primary": true
+        }
+      ]
+    },
+    "3516": {
+      "segments": [
+        {
+          "id": "semiconductor_fabless",
+          "is_primary": true
+        }
+      ]
+    },
+    "3518": {
+      "segments": [
+        {
+          "id": "semiconductor_fabless",
+          "is_primary": true
+        }
+      ]
+    },
+    "3520": {
+      "segments": [
+        {
+          "id": "semiconductor_fabless",
+          "is_primary": true
+        }
+      ]
+    },
+    "3521": {
+      "segments": [
+        {
+          "id": "semiconductor_fabless",
+          "is_primary": true
+        }
+      ]
+    },
+    "3522": {
+      "segments": [
+        {
+          "id": "semiconductor_fabless",
+          "is_primary": true
+        }
+      ]
+    },
+    "3523": {
+      "segments": [
+        {
+          "id": "semiconductor_fabless",
+          "is_primary": true
+        }
+      ]
+    },
+    "3526": {
+      "segments": [
+        {
+          "id": "semiconductor_fabless",
+          "is_primary": true
+        }
+      ]
+    },
+    "3527": {
+      "segments": [
+        {
+          "id": "semiconductor_fabless",
+          "is_primary": true
+        }
+      ]
+    },
+    "3528": {
+      "segments": [
+        {
+          "id": "semiconductor_fabless",
+          "is_primary": true
+        }
+      ]
+    },
+    "3529": {
+      "segments": [
+        {
+          "id": "semiconductor_fabless",
+          "is_primary": true
+        }
+      ]
+    },
+    "3530": {
+      "segments": [
+        {
+          "id": "semiconductor_fabless",
+          "is_primary": true
+        }
+      ]
+    },
+    "3531": {
+      "segments": [
+        {
+          "id": "semiconductor_fabless",
+          "is_primary": true
+        }
+      ]
+    },
+    "3532": {
+      "segments": [
+        {
+          "id": "silicon_wafer",
+          "is_primary": true
+        }
+      ]
+    },
+    "3533": {
+      "segments": [
+        {
+          "id": "connector",
+          "is_primary": true
+        }
+      ]
+    },
+    "3535": {
+      "segments": [
+        {
+          "id": "semiconductor_fabless",
+          "is_primary": true
+        }
+      ]
+    },
+    "3536": {
+      "segments": [
+        {
+          "id": "semiconductor_fabless",
+          "is_primary": true
+        }
+      ]
+    },
+    "3540": {
+      "segments": [
+        {
+          "id": "semiconductor_fabless",
+          "is_primary": true
+        }
+      ]
+    },
+    "3543": {
+      "segments": [
+        {
+          "id": "semiconductor_fabless",
+          "is_primary": true
+        }
+      ]
+    },
+    "3545": {
+      "segments": [
+        {
+          "id": "semiconductor_fabless",
+          "is_primary": true
+        }
+      ]
+    },
+    "3548": {
+      "segments": [
+        {
+          "id": "semiconductor_fabless",
+          "is_primary": true
+        }
+      ]
+    },
+    "3550": {
+      "segments": [
+        {
+          "id": "semiconductor_fabless",
+          "is_primary": true
+        }
+      ]
+    },
+    "3551": {
+      "segments": [
+        {
+          "id": "semiconductor_fabless",
+          "is_primary": true
+        }
+      ]
+    },
+    "3552": {
+      "segments": [
+        {
+          "id": "semiconductor_fabless",
+          "is_primary": true
+        }
+      ]
+    },
+    "3556": {
+      "segments": [
+        {
+          "id": "semiconductor_fabless",
+          "is_primary": true
+        }
+      ]
+    },
+    "3557": {
+      "segments": [
+        {
+          "id": "semiconductor_fabless",
+          "is_primary": true
+        }
+      ]
+    },
+    "3558": {
+      "segments": [
+        {
+          "id": "networking_equipment",
+          "is_primary": true
+        }
+      ]
+    },
+    "3563": {
+      "segments": [
+        {
+          "id": "semiconductor_fabless",
+          "is_primary": true
+        }
+      ]
+    },
+    "3567": {
+      "segments": [
+        {
+          "id": "semiconductor_fabless",
+          "is_primary": true
+        }
+      ]
+    },
+    "3570": {
+      "segments": [
+        {
+          "id": "semiconductor_fabless",
+          "is_primary": true
+        }
+      ]
+    },
+    "3576": {
+      "segments": [
+        {
+          "id": "semiconductor_fabless",
+          "is_primary": true
+        }
+      ]
+    },
+    "3581": {
+      "segments": [
+        {
+          "id": "semiconductor_fabless",
+          "is_primary": true
+        }
+      ]
+    },
+    "3583": {
+      "segments": [
+        {
+          "id": "nor_flash",
+          "is_primary": true
+        }
+      ]
+    },
+    "3587": {
+      "segments": [
+        {
+          "id": "semiconductor_equipment",
+          "is_primary": true
+        }
+      ]
+    },
+    "3588": {
+      "segments": [
+        {
+          "id": "semiconductor_fabless",
+          "is_primary": true
+        }
+      ]
+    },
+    "3591": {
+      "segments": [
+        {
+          "id": "semiconductor_fabless",
+          "is_primary": true
+        }
+      ]
+    },
+    "3592": {
+      "segments": [
+        {
+          "id": "semiconductor_fabless",
+          "is_primary": true
+        }
+      ]
+    },
+    "3593": {
+      "segments": [
+        {
+          "id": "semiconductor_fabless",
+          "is_primary": true
+        }
+      ]
+    },
+    "3594": {
+      "segments": [
+        {
+          "id": "semiconductor_fabless",
+          "is_primary": true
+        }
+      ]
+    },
+    "3596": {
+      "segments": [
+        {
+          "id": "semiconductor_fabless",
+          "is_primary": true
+        }
+      ]
+    },
+    "3597": {
+      "segments": [
+        {
+          "id": "semiconductor_fabless",
+          "is_primary": true
+        }
+      ]
+    },
+    "3603": {
+      "segments": [
+        {
+          "id": "semiconductor_fabless",
+          "is_primary": true
+        }
+      ]
+    },
+    "3605": {
+      "segments": [
+        {
+          "id": "semiconductor_fabless",
+          "is_primary": true
+        }
+      ]
+    },
+    "3607": {
+      "segments": [
+        {
+          "id": "semiconductor_fabless",
+          "is_primary": true
+        }
+      ]
+    },
+    "3611": {
+      "segments": [
+        {
+          "id": "semiconductor_fabless",
+          "is_primary": true
+        }
+      ]
+    },
+    "3617": {
+      "segments": [
+        {
+          "id": "semiconductor_fabless",
+          "is_primary": true
+        }
+      ]
+    },
+    "3622": {
+      "segments": [
+        {
+          "id": "semiconductor_fabless",
+          "is_primary": true
+        }
+      ]
+    },
+    "3624": {
+      "segments": [
+        {
+          "id": "semiconductor_fabless",
+          "is_primary": true
+        }
+      ]
+    },
+    "3625": {
+      "segments": [
+        {
+          "id": "semiconductor_fabless",
+          "is_primary": true
+        }
+      ]
+    },
+    "3645": {
+      "segments": [
+        {
+          "id": "semiconductor_fabless",
+          "is_primary": true
+        }
+      ]
+    },
+    "3652": {
+      "segments": [
+        {
+          "id": "semiconductor_fabless",
+          "is_primary": true
+        }
+      ]
+    },
+    "3653": {
+      "segments": [
+        {
+          "id": "cooling_thermal",
+          "is_primary": true
+        }
+      ]
+    },
+    "3661": {
+      "segments": [
+        {
+          "id": "ai_accelerator",
+          "is_primary": true
+        }
+      ]
+    },
+    "3663": {
+      "segments": [
+        {
+          "id": "cpo_optical",
+          "is_primary": true
+        },
+        {
+          "id": "optical_transceiver",
+          "is_primary": false
+        }
+      ]
+    },
+    "3664": {
+      "segments": [
+        {
+          "id": "semiconductor_fabless",
+          "is_primary": true
+        }
+      ]
+    },
+    "3665": {
+      "segments": [
+        {
+          "id": "automotive_electronics",
+          "is_primary": true
+        }
+      ]
+    },
+    "3666": {
+      "segments": [
+        {
+          "id": "semiconductor_fabless",
+          "is_primary": true
+        }
+      ]
+    },
+    "3673": {
+      "segments": [
+        {
+          "id": "semiconductor_fabless",
+          "is_primary": true
+        }
+      ]
+    },
+    "3679": {
+      "segments": [
+        {
+          "id": "semiconductor_fabless",
+          "is_primary": true
+        }
+      ]
+    },
+    "3680": {
+      "segments": [
+        {
+          "id": "semiconductor_equipment",
+          "is_primary": true
+        }
+      ]
+    },
+    "3684": {
+      "segments": [
+        {
+          "id": "semiconductor_fabless",
+          "is_primary": true
+        }
+      ]
+    },
+    "3685": {
+      "segments": [
+        {
+          "id": "semiconductor_fabless",
+          "is_primary": true
+        }
+      ]
+    },
+    "3686": {
+      "segments": [
+        {
+          "id": "semiconductor_fabless",
+          "is_primary": true
+        }
+      ]
+    },
+    "3689": {
+      "segments": [
+        {
+          "id": "semiconductor_fabless",
+          "is_primary": true
+        }
+      ]
+    },
+    "3691": {
+      "segments": [
+        {
+          "id": "networking_equipment",
+          "is_primary": true
+        }
+      ]
+    },
+    "3693": {
+      "segments": [
+        {
+          "id": "semiconductor_fabless",
+          "is_primary": true
+        }
+      ]
+    },
+    "3694": {
+      "segments": [
+        {
+          "id": "semiconductor_fabless",
+          "is_primary": true
+        }
+      ]
+    },
+    "3701": {
+      "segments": [
+        {
+          "id": "semiconductor_fabless",
+          "is_primary": true
+        }
+      ]
+    },
+    "3702": {
+      "segments": [
+        {
+          "id": "ic_distribution",
+          "is_primary": true
+        }
+      ]
+    },
+    "3703": {
+      "segments": [
+        {
+          "id": "semiconductor_fabless",
+          "is_primary": true
+        }
+      ]
+    },
+    "3704": {
+      "segments": [
+        {
+          "id": "semiconductor_fabless",
+          "is_primary": true
+        }
+      ]
+    },
+    "3705": {
+      "segments": [
+        {
+          "id": "semiconductor_fabless",
+          "is_primary": true
+        }
+      ]
+    },
+    "3706": {
+      "segments": [
+        {
+          "id": "industrial_pc",
+          "is_primary": true
+        }
+      ]
+    },
+    "3707": {
+      "segments": [
+        {
+          "id": "semiconductor_fabless",
+          "is_primary": true
+        }
+      ]
+    },
+    "3708": {
+      "segments": [
+        {
+          "id": "semiconductor_fabless",
+          "is_primary": true
+        }
+      ]
+    },
+    "3710": {
+      "segments": [
+        {
+          "id": "semiconductor_fabless",
+          "is_primary": true
+        }
+      ]
+    },
+    "3711": {
+      "segments": [
+        {
+          "id": "advanced_packaging",
+          "is_primary": false
+        },
+        {
+          "id": "semiconductor_osat",
+          "is_primary": true
+        }
+      ]
+    },
+    "3712": {
+      "segments": [
+        {
+          "id": "semiconductor_fabless",
+          "is_primary": true
+        }
+      ]
+    },
+    "3714": {
+      "segments": [
+        {
+          "id": "led_epitaxy",
+          "is_primary": true
+        }
+      ]
+    },
+    "3715": {
+      "segments": [
+        {
+          "id": "semiconductor_fabless",
+          "is_primary": true
+        }
+      ]
+    },
+    "4104": {
+      "segments": [
+        {
+          "id": "semiconductor_fabless",
+          "is_primary": true
+        }
+      ]
+    },
+    "4106": {
+      "segments": [
+        {
+          "id": "semiconductor_fabless",
+          "is_primary": true
+        }
+      ]
+    },
+    "4114": {
+      "segments": [
+        {
+          "id": "semiconductor_fabless",
+          "is_primary": true
+        }
+      ]
+    },
+    "4119": {
+      "segments": [
+        {
+          "id": "semiconductor_fabless",
+          "is_primary": true
+        }
+      ]
+    },
+    "4123": {
+      "segments": [
+        {
+          "id": "semiconductor_fabless",
+          "is_primary": true
+        }
+      ]
+    },
+    "4128": {
+      "segments": [
+        {
+          "id": "semiconductor_fabless",
+          "is_primary": true
+        }
+      ]
+    },
+    "4133": {
+      "segments": [
+        {
+          "id": "semiconductor_fabless",
+          "is_primary": true
+        }
+      ]
+    },
+    "4137": {
+      "segments": [
+        {
+          "id": "semiconductor_fabless",
+          "is_primary": true
+        }
+      ]
+    },
+    "4142": {
+      "segments": [
+        {
+          "id": "semiconductor_fabless",
+          "is_primary": true
+        }
+      ]
+    },
+    "4147": {
+      "segments": [
+        {
+          "id": "semiconductor_fabless",
+          "is_primary": true
+        }
+      ]
+    },
+    "4153": {
+      "segments": [
+        {
+          "id": "semiconductor_fabless",
+          "is_primary": true
+        }
+      ]
+    },
+    "4162": {
+      "segments": [
+        {
+          "id": "semiconductor_fabless",
+          "is_primary": true
+        }
+      ]
+    },
+    "4164": {
+      "segments": [
+        {
+          "id": "semiconductor_fabless",
+          "is_primary": true
+        }
+      ]
+    },
+    "4190": {
+      "segments": [
+        {
+          "id": "semiconductor_fabless",
+          "is_primary": true
+        }
+      ]
+    },
+    "4304": {
+      "segments": [
+        {
+          "id": "semiconductor_fabless",
+          "is_primary": true
+        }
+      ]
+    },
+    "4305": {
+      "segments": [
+        {
+          "id": "semiconductor_fabless",
+          "is_primary": true
+        }
+      ]
+    },
+    "4306": {
+      "segments": [
+        {
+          "id": "semiconductor_fabless",
+          "is_primary": true
+        }
+      ]
+    },
+    "4414": {
+      "segments": [
+        {
+          "id": "semiconductor_fabless",
+          "is_primary": true
+        }
+      ]
+    },
+    "4426": {
+      "segments": [
+        {
+          "id": "semiconductor_fabless",
+          "is_primary": true
+        }
+      ]
+    },
+    "4438": {
+      "segments": [
+        {
+          "id": "semiconductor_fabless",
+          "is_primary": true
+        }
+      ]
+    },
+    "4439": {
+      "segments": [
+        {
+          "id": "semiconductor_fabless",
+          "is_primary": true
+        }
+      ]
+    },
+    "4440": {
+      "segments": [
+        {
+          "id": "semiconductor_fabless",
+          "is_primary": true
+        }
+      ]
+    },
+    "4526": {
+      "segments": [
+        {
+          "id": "semiconductor_fabless",
+          "is_primary": true
+        }
+      ]
+    },
+    "4532": {
+      "segments": [
+        {
+          "id": "semiconductor_fabless",
+          "is_primary": true
+        }
+      ]
+    },
+    "4536": {
+      "segments": [
+        {
+          "id": "semiconductor_fabless",
+          "is_primary": true
+        }
+      ]
+    },
+    "4541": {
+      "segments": [
+        {
+          "id": "semiconductor_fabless",
+          "is_primary": true
+        }
+      ]
+    },
+    "4545": {
+      "segments": [
+        {
+          "id": "semiconductor_fabless",
+          "is_primary": true
+        }
+      ]
+    },
+    "4551": {
+      "segments": [
+        {
+          "id": "semiconductor_fabless",
+          "is_primary": true
+        }
+      ]
+    },
+    "4552": {
+      "segments": [
+        {
+          "id": "semiconductor_fabless",
+          "is_primary": true
+        }
+      ]
+    },
+    "4555": {
+      "segments": [
+        {
+          "id": "semiconductor_fabless",
+          "is_primary": true
+        }
+      ]
+    },
+    "4557": {
+      "segments": [
+        {
+          "id": "semiconductor_fabless",
+          "is_primary": true
+        }
+      ]
+    },
+    "4560": {
+      "segments": [
+        {
+          "id": "semiconductor_fabless",
+          "is_primary": true
+        }
+      ]
+    },
+    "4562": {
+      "segments": [
+        {
+          "id": "semiconductor_fabless",
+          "is_primary": true
+        }
+      ]
+    },
+    "4564": {
+      "segments": [
+        {
+          "id": "semiconductor_fabless",
+          "is_primary": true
+        }
+      ]
+    },
+    "4566": {
+      "segments": [
+        {
+          "id": "semiconductor_fabless",
+          "is_primary": true
+        }
+      ]
+    },
+    "4569": {
+      "segments": [
+        {
+          "id": "semiconductor_fabless",
+          "is_primary": true
+        }
+      ]
+    },
+    "4571": {
+      "segments": [
+        {
+          "id": "semiconductor_fabless",
+          "is_primary": true
+        }
+      ]
+    },
+    "4572": {
+      "segments": [
+        {
+          "id": "semiconductor_fabless",
+          "is_primary": true
+        }
+      ]
+    },
+    "4576": {
+      "segments": [
+        {
+          "id": "semiconductor_fabless",
+          "is_primary": true
+        }
+      ]
+    },
+    "4581": {
+      "segments": [
+        {
+          "id": "semiconductor_fabless",
+          "is_primary": true
+        }
+      ]
+    },
+    "4583": {
+      "segments": [
+        {
+          "id": "semiconductor_fabless",
+          "is_primary": true
+        }
+      ]
+    },
+    "4588": {
+      "segments": [
+        {
+          "id": "semiconductor_fabless",
+          "is_primary": true
+        }
+      ]
+    },
+    "4720": {
+      "segments": [
+        {
+          "id": "semiconductor_fabless",
+          "is_primary": true
+        }
+      ]
+    },
+    "4722": {
+      "segments": [
+        {
+          "id": "semiconductor_fabless",
+          "is_primary": true
+        }
+      ]
+    },
+    "4736": {
+      "segments": [
+        {
+          "id": "semiconductor_fabless",
+          "is_primary": true
+        }
+      ]
+    },
+    "4737": {
+      "segments": [
+        {
+          "id": "semiconductor_fabless",
+          "is_primary": true
+        }
+      ]
+    },
+    "4749": {
+      "segments": [
+        {
+          "id": "semiconductor_fabless",
+          "is_primary": true
+        }
+      ]
+    },
+    "4755": {
+      "segments": [
+        {
+          "id": "semiconductor_fabless",
+          "is_primary": true
+        }
+      ]
+    },
+    "4763": {
+      "segments": [
+        {
+          "id": "semiconductor_fabless",
+          "is_primary": true
+        }
+      ]
+    },
+    "4764": {
+      "segments": [
+        {
+          "id": "semiconductor_fabless",
+          "is_primary": true
+        }
+      ]
+    },
+    "4766": {
+      "segments": [
+        {
+          "id": "semiconductor_fabless",
+          "is_primary": true
+        }
+      ]
+    },
+    "4770": {
+      "segments": [
+        {
+          "id": "semiconductor_fabless",
+          "is_primary": true
+        }
+      ]
+    },
+    "4772": {
+      "segments": [
+        {
+          "id": "semiconductor_fabless",
+          "is_primary": true
+        }
+      ]
+    },
+    "4804": {
+      "segments": [
+        {
+          "id": "semiconductor_fabless",
+          "is_primary": true
+        }
+      ]
+    },
+    "4904": {
+      "segments": [
+        {
+          "id": "semiconductor_fabless",
+          "is_primary": true
+        }
+      ]
+    },
+    "4906": {
+      "segments": [
+        {
+          "id": "semiconductor_fabless",
+          "is_primary": true
+        }
+      ]
+    },
+    "4908": {
+      "segments": [
+        {
+          "id": "semiconductor_fabless",
+          "is_primary": true
+        }
+      ]
+    },
+    "4912": {
+      "segments": [
+        {
+          "id": "semiconductor_fabless",
+          "is_primary": true
+        }
+      ]
+    },
+    "4915": {
+      "segments": [
+        {
+          "id": "semiconductor_fabless",
+          "is_primary": true
+        }
+      ]
+    },
+    "4916": {
+      "segments": [
+        {
+          "id": "connector",
+          "is_primary": true
+        }
+      ]
+    },
+    "4919": {
+      "segments": [
+        {
+          "id": "semiconductor_fabless",
+          "is_primary": true
+        }
+      ]
+    },
+    "4927": {
+      "segments": [
+        {
+          "id": "semiconductor_fabless",
+          "is_primary": true
+        }
+      ]
+    },
+    "4930": {
+      "segments": [
+        {
+          "id": "semiconductor_fabless",
+          "is_primary": true
+        }
+      ]
+    },
+    "4934": {
+      "segments": [
+        {
+          "id": "semiconductor_fabless",
+          "is_primary": true
+        }
+      ]
+    },
+    "4935": {
+      "segments": [
+        {
+          "id": "semiconductor_fabless",
+          "is_primary": true
+        }
+      ]
+    },
+    "4938": {
+      "segments": [
+        {
+          "id": "semiconductor_fabless",
+          "is_primary": true
+        }
+      ]
+    },
+    "4942": {
+      "segments": [
+        {
+          "id": "semiconductor_fabless",
+          "is_primary": true
+        }
+      ]
+    },
+    "4943": {
+      "segments": [
+        {
+          "id": "semiconductor_fabless",
+          "is_primary": true
+        }
+      ]
+    },
+    "4949": {
+      "segments": [
+        {
+          "id": "semiconductor_fabless",
+          "is_primary": true
+        }
+      ]
+    },
+    "4951": {
+      "segments": [
+        {
+          "id": "semiconductor_fabless",
+          "is_primary": true
+        }
+      ]
+    },
+    "4952": {
+      "segments": [
+        {
+          "id": "semiconductor_fabless",
+          "is_primary": true
+        }
+      ]
+    },
+    "4953": {
+      "segments": [
+        {
+          "id": "semiconductor_fabless",
+          "is_primary": true
+        }
+      ]
+    },
+    "4956": {
+      "segments": [
+        {
+          "id": "semiconductor_fabless",
+          "is_primary": true
+        }
+      ]
+    },
+    "4958": {
+      "segments": [
+        {
+          "id": "pcb",
+          "is_primary": true
+        }
+      ]
+    },
+    "4960": {
+      "segments": [
+        {
+          "id": "semiconductor_fabless",
+          "is_primary": true
+        }
+      ]
+    },
+    "4961": {
+      "segments": [
+        {
+          "id": "semiconductor_fabless",
+          "is_primary": true
+        }
+      ]
+    },
+    "4966": {
+      "segments": [
+        {
+          "id": "semiconductor_fabless",
+          "is_primary": true
+        }
+      ]
+    },
+    "4967": {
+      "segments": [
+        {
+          "id": "memory_module",
+          "is_primary": true
+        }
+      ]
+    },
+    "4968": {
+      "segments": [
+        {
+          "id": "semiconductor_fabless",
+          "is_primary": true
+        }
+      ]
+    },
+    "4971": {
+      "segments": [
+        {
+          "id": "semiconductor_fabless",
+          "is_primary": true
+        }
+      ]
+    },
+    "4973": {
+      "segments": [
+        {
+          "id": "semiconductor_fabless",
+          "is_primary": true
+        }
+      ]
+    },
+    "4974": {
+      "segments": [
+        {
+          "id": "semiconductor_fabless",
+          "is_primary": true
+        }
+      ]
+    },
+    "4976": {
+      "segments": [
+        {
+          "id": "semiconductor_fabless",
+          "is_primary": true
+        }
+      ]
+    },
+    "4977": {
+      "segments": [
+        {
+          "id": "optical_transceiver",
+          "is_primary": true
+        }
+      ]
+    },
+    "4979": {
+      "segments": [
+        {
+          "id": "cpo_optical",
+          "is_primary": true
+        }
+      ]
+    },
+    "4987": {
+      "segments": [
+        {
+          "id": "semiconductor_fabless",
+          "is_primary": true
+        }
+      ]
+    },
+    "4989": {
+      "segments": [
+        {
+          "id": "semiconductor_fabless",
+          "is_primary": true
+        }
+      ]
+    },
+    "4991": {
+      "segments": [
+        {
+          "id": "semiconductor_fabless",
+          "is_primary": true
+        }
+      ]
+    },
+    "4994": {
+      "segments": [
+        {
+          "id": "semiconductor_fabless",
+          "is_primary": true
+        }
+      ]
+    },
+    "4995": {
+      "segments": [
+        {
+          "id": "semiconductor_fabless",
+          "is_primary": true
+        }
+      ]
+    },
+    "4999": {
+      "segments": [
+        {
+          "id": "chip_resistor",
+          "is_primary": true
+        }
+      ]
+    },
+    "5203": {
+      "segments": [
+        {
+          "id": "semiconductor_fabless",
+          "is_primary": true
+        }
+      ]
+    },
+    "5215": {
+      "segments": [
+        {
+          "id": "semiconductor_fabless",
+          "is_primary": true
+        }
+      ]
+    },
+    "5222": {
+      "segments": [
+        {
+          "id": "semiconductor_fabless",
+          "is_primary": true
+        }
+      ]
+    },
+    "5225": {
+      "segments": [
+        {
+          "id": "semiconductor_fabless",
+          "is_primary": true
+        }
+      ]
+    },
+    "5234": {
+      "segments": [
+        {
+          "id": "semiconductor_fabless",
+          "is_primary": true
+        }
+      ]
+    },
+    "5243": {
+      "segments": [
+        {
+          "id": "semiconductor_fabless",
+          "is_primary": true
+        }
+      ]
+    },
+    "5244": {
+      "segments": [
+        {
+          "id": "semiconductor_fabless",
+          "is_primary": true
+        }
+      ]
+    },
+    "5251": {
+      "segments": [
+        {
+          "id": "semiconductor_fabless",
+          "is_primary": true
+        }
+      ]
+    },
+    "5269": {
+      "segments": [
+        {
+          "id": "semiconductor_fabless",
+          "is_primary": true
+        }
+      ]
+    },
+    "5272": {
+      "segments": [
+        {
+          "id": "semiconductor_fabless",
+          "is_primary": true
+        }
+      ]
+    },
+    "5274": {
+      "segments": [
+        {
+          "id": "ai_accelerator",
+          "is_primary": true
+        }
+      ]
+    },
+    "5284": {
+      "segments": [
+        {
+          "id": "semiconductor_fabless",
+          "is_primary": true
+        }
+      ]
+    },
+    "5285": {
+      "segments": [
+        {
+          "id": "semiconductor_fabless",
+          "is_primary": true
+        }
+      ]
+    },
+    "5288": {
+      "segments": [
+        {
+          "id": "semiconductor_fabless",
+          "is_primary": true
+        }
+      ]
+    },
+    "5292": {
+      "segments": [
+        {
+          "id": "semiconductor_fabless",
+          "is_primary": true
+        }
+      ]
+    },
+    "5302": {
+      "segments": [
+        {
+          "id": "semiconductor_fabless",
+          "is_primary": true
+        }
+      ]
+    },
+    "5309": {
+      "segments": [
+        {
+          "id": "semiconductor_fabless",
+          "is_primary": true
+        }
+      ]
+    },
+    "5314": {
+      "segments": [
+        {
+          "id": "semiconductor_fabless",
+          "is_primary": true
+        }
+      ]
+    },
+    "5315": {
+      "segments": [
+        {
+          "id": "semiconductor_fabless",
+          "is_primary": true
+        }
+      ]
+    },
+    "5321": {
+      "segments": [
+        {
+          "id": "semiconductor_fabless",
+          "is_primary": true
+        }
+      ]
+    },
+    "5340": {
+      "segments": [
+        {
+          "id": "semiconductor_fabless",
+          "is_primary": true
+        }
+      ]
+    },
+    "5344": {
+      "segments": [
+        {
+          "id": "semiconductor_fabless",
+          "is_primary": true
+        }
+      ]
+    },
+    "5347": {
+      "segments": [
+        {
+          "id": "silicon_wafer",
+          "is_primary": true
+        },
+        {
+          "id": "semiconductor_foundry",
+          "is_primary": false
+        }
+      ]
+    },
+    "5351": {
+      "segments": [
+        {
+          "id": "memory_module",
+          "is_primary": true
+        }
+      ]
+    },
+    "5353": {
+      "segments": [
+        {
+          "id": "semiconductor_fabless",
+          "is_primary": true
+        }
+      ]
+    },
+    "5371": {
+      "segments": [
+        {
+          "id": "semiconductor_fabless",
+          "is_primary": true
+        }
+      ]
+    },
+    "5381": {
+      "segments": [
+        {
+          "id": "semiconductor_fabless",
+          "is_primary": true
+        }
+      ]
+    },
+    "5386": {
+      "segments": [
+        {
+          "id": "semiconductor_fabless",
+          "is_primary": true
+        }
+      ]
+    },
+    "5388": {
+      "segments": [
+        {
+          "id": "networking_equipment",
+          "is_primary": true
+        }
+      ]
+    },
+    "5392": {
+      "segments": [
+        {
+          "id": "semiconductor_fabless",
+          "is_primary": true
+        }
+      ]
+    },
+    "5425": {
+      "segments": [
+        {
+          "id": "semiconductor_fabless",
+          "is_primary": true
+        }
+      ]
+    },
+    "5434": {
+      "segments": [
+        {
+          "id": "semiconductor_equipment",
+          "is_primary": true
+        }
+      ]
+    },
+    "5439": {
+      "segments": [
+        {
+          "id": "semiconductor_fabless",
+          "is_primary": true
+        }
+      ]
+    },
+    "5443": {
+      "segments": [
+        {
+          "id": "semiconductor_fabless",
+          "is_primary": true
+        }
+      ]
+    },
+    "5457": {
+      "segments": [
+        {
+          "id": "semiconductor_fabless",
+          "is_primary": true
+        }
+      ]
+    },
+    "5465": {
+      "segments": [
+        {
+          "id": "semiconductor_fabless",
+          "is_primary": true
+        }
+      ]
+    },
+    "5469": {
+      "segments": [
+        {
+          "id": "semiconductor_fabless",
+          "is_primary": true
+        }
+      ]
+    },
+    "5471": {
+      "segments": [
+        {
+          "id": "semiconductor_fabless",
+          "is_primary": true
+        }
+      ]
+    },
+    "5483": {
+      "segments": [
+        {
+          "id": "semiconductor_fabless",
+          "is_primary": true
+        }
+      ]
+    },
+    "5484": {
+      "segments": [
+        {
+          "id": "semiconductor_fabless",
+          "is_primary": true
+        }
+      ]
+    },
+    "5498": {
+      "segments": [
+        {
+          "id": "semiconductor_fabless",
+          "is_primary": true
+        }
+      ]
+    },
+    "5515": {
+      "segments": [
+        {
+          "id": "semiconductor_fabless",
+          "is_primary": true
+        }
+      ]
+    },
+    "5519": {
+      "segments": [
+        {
+          "id": "semiconductor_fabless",
+          "is_primary": true
+        }
+      ]
+    },
+    "5521": {
+      "segments": [
+        {
+          "id": "semiconductor_fabless",
+          "is_primary": true
+        }
+      ]
+    },
+    "5522": {
+      "segments": [
+        {
+          "id": "semiconductor_fabless",
+          "is_primary": true
+        }
+      ]
+    },
+    "5525": {
+      "segments": [
+        {
+          "id": "semiconductor_fabless",
+          "is_primary": true
+        }
+      ]
+    },
+    "5531": {
+      "segments": [
+        {
+          "id": "semiconductor_fabless",
+          "is_primary": true
+        }
+      ]
+    },
+    "5533": {
+      "segments": [
+        {
+          "id": "semiconductor_fabless",
+          "is_primary": true
+        }
+      ]
+    },
+    "5534": {
+      "segments": [
+        {
+          "id": "semiconductor_fabless",
+          "is_primary": true
+        }
+      ]
+    },
+    "5536": {
+      "segments": [
+        {
+          "id": "semiconductor_fabless",
+          "is_primary": true
+        }
+      ]
+    },
+    "5538": {
+      "segments": [
+        {
+          "id": "semiconductor_fabless",
+          "is_primary": true
+        }
+      ]
+    },
+    "5546": {
+      "segments": [
+        {
+          "id": "semiconductor_fabless",
+          "is_primary": true
+        }
+      ]
+    },
+    "5607": {
+      "segments": [
+        {
+          "id": "semiconductor_fabless",
+          "is_primary": true
+        }
+      ]
+    },
+    "5608": {
+      "segments": [
+        {
+          "id": "semiconductor_fabless",
+          "is_primary": true
+        }
+      ]
+    },
+    "5871": {
+      "segments": [
+        {
+          "id": "semiconductor_fabless",
+          "is_primary": true
+        }
+      ]
+    },
+    "5876": {
+      "segments": [
+        {
+          "id": "semiconductor_fabless",
+          "is_primary": true
+        }
+      ]
+    },
+    "5880": {
+      "segments": [
+        {
+          "id": "semiconductor_fabless",
+          "is_primary": true
+        }
+      ]
+    },
+    "5904": {
+      "segments": [
+        {
+          "id": "semiconductor_fabless",
+          "is_primary": true
+        }
+      ]
+    },
+    "5905": {
+      "segments": [
+        {
+          "id": "semiconductor_fabless",
+          "is_primary": true
+        }
+      ]
+    },
+    "5906": {
+      "segments": [
+        {
+          "id": "semiconductor_fabless",
+          "is_primary": true
+        }
+      ]
+    },
+    "5907": {
+      "segments": [
+        {
+          "id": "semiconductor_fabless",
+          "is_primary": true
+        }
+      ]
+    },
+    "6015": {
+      "segments": [
+        {
+          "id": "semiconductor_fabless",
+          "is_primary": true
+        }
+      ]
+    },
+    "6016": {
+      "segments": [
+        {
+          "id": "semiconductor_fabless",
+          "is_primary": true
+        }
+      ]
+    },
+    "6024": {
+      "segments": [
+        {
+          "id": "semiconductor_fabless",
+          "is_primary": true
+        }
+      ]
+    },
+    "6104": {
+      "segments": [
+        {
+          "id": "semiconductor_fabless",
+          "is_primary": true
+        }
+      ]
+    },
+    "6108": {
+      "segments": [
+        {
+          "id": "semiconductor_fabless",
+          "is_primary": true
+        }
+      ]
+    },
+    "6112": {
+      "segments": [
+        {
+          "id": "semiconductor_fabless",
+          "is_primary": true
+        }
+      ]
+    },
+    "6115": {
+      "segments": [
+        {
+          "id": "semiconductor_fabless",
+          "is_primary": true
+        }
+      ]
+    },
+    "6116": {
+      "segments": [
+        {
+          "id": "semiconductor_fabless",
+          "is_primary": true
+        }
+      ]
+    },
+    "6117": {
+      "segments": [
+        {
+          "id": "semiconductor_fabless",
+          "is_primary": true
+        }
+      ]
+    },
+    "6120": {
+      "segments": [
+        {
+          "id": "semiconductor_fabless",
+          "is_primary": true
+        }
+      ]
+    },
+    "6121": {
+      "segments": [
+        {
+          "id": "aluminum_cap",
+          "is_primary": true
+        }
+      ]
+    },
+    "6125": {
+      "segments": [
+        {
+          "id": "semiconductor_fabless",
+          "is_primary": true
+        }
+      ]
+    },
+    "6128": {
+      "segments": [
+        {
+          "id": "semiconductor_fabless",
+          "is_primary": true
+        }
+      ]
+    },
+    "6133": {
+      "segments": [
+        {
+          "id": "semiconductor_fabless",
+          "is_primary": true
+        }
+      ]
+    },
+    "6136": {
+      "segments": [
+        {
+          "id": "semiconductor_fabless",
+          "is_primary": true
+        }
+      ]
+    },
+    "6139": {
+      "segments": [
+        {
+          "id": "semiconductor_fabless",
+          "is_primary": true
+        }
+      ]
+    },
+    "6142": {
+      "segments": [
+        {
+          "id": "semiconductor_fabless",
+          "is_primary": true
+        }
+      ]
+    },
+    "6147": {
+      "segments": [
+        {
+          "id": "semiconductor_fabless",
+          "is_primary": true
+        }
+      ]
+    },
+    "6152": {
+      "segments": [
+        {
+          "id": "semiconductor_fabless",
+          "is_primary": true
+        }
+      ]
+    },
+    "6153": {
+      "segments": [
+        {
+          "id": "abf_substrate",
+          "is_primary": true
+        }
+      ]
+    },
+    "6155": {
+      "segments": [
+        {
+          "id": "semiconductor_fabless",
+          "is_primary": true
+        }
+      ]
+    },
+    "6164": {
+      "segments": [
+        {
+          "id": "semiconductor_fabless",
+          "is_primary": true
+        }
+      ]
+    },
+    "6165": {
+      "segments": [
+        {
+          "id": "semiconductor_fabless",
+          "is_primary": true
+        }
+      ]
+    },
+    "6166": {
+      "segments": [
+        {
+          "id": "semiconductor_fabless",
+          "is_primary": true
+        }
+      ]
+    },
+    "6168": {
+      "segments": [
+        {
+          "id": "semiconductor_fabless",
+          "is_primary": true
+        }
+      ]
+    },
+    "6176": {
+      "segments": [
+        {
+          "id": "semiconductor_fabless",
+          "is_primary": true
+        }
+      ]
+    },
+    "6177": {
+      "segments": [
+        {
+          "id": "semiconductor_fabless",
+          "is_primary": true
+        }
+      ]
+    },
+    "6182": {
+      "segments": [
+        {
+          "id": "semiconductor_fabless",
+          "is_primary": true
+        }
+      ]
+    },
+    "6183": {
+      "segments": [
+        {
+          "id": "semiconductor_fabless",
+          "is_primary": true
+        }
+      ]
+    },
+    "6184": {
+      "segments": [
+        {
+          "id": "semiconductor_fabless",
+          "is_primary": true
+        }
+      ]
+    },
+    "6187": {
+      "segments": [
+        {
+          "id": "semiconductor_equipment",
+          "is_primary": true
+        }
+      ]
+    },
+    "6188": {
+      "segments": [
+        {
+          "id": "semiconductor_fabless",
+          "is_primary": true
+        }
+      ]
+    },
+    "6189": {
+      "segments": [
+        {
+          "id": "semiconductor_fabless",
+          "is_primary": true
+        }
+      ]
+    },
+    "6190": {
+      "segments": [
+        {
+          "id": "semiconductor_fabless",
+          "is_primary": true
+        }
+      ]
+    },
+    "6191": {
+      "segments": [
+        {
+          "id": "inductor",
+          "is_primary": true
+        }
+      ]
+    },
+    "6192": {
+      "segments": [
+        {
+          "id": "semiconductor_fabless",
+          "is_primary": true
+        }
+      ]
+    },
+    "6196": {
+      "segments": [
+        {
+          "id": "semiconductor_fabless",
+          "is_primary": true
+        }
+      ]
+    },
+    "6197": {
+      "segments": [
+        {
+          "id": "semiconductor_fabless",
+          "is_primary": true
+        }
+      ]
+    },
+    "6201": {
+      "segments": [
+        {
+          "id": "semiconductor_fabless",
+          "is_primary": true
+        }
+      ]
+    },
+    "6202": {
+      "segments": [
+        {
+          "id": "semiconductor_fabless",
+          "is_primary": true
+        }
+      ]
+    },
+    "6205": {
+      "segments": [
+        {
+          "id": "semiconductor_fabless",
+          "is_primary": true
+        }
+      ]
+    },
+    "6206": {
+      "segments": [
+        {
+          "id": "semiconductor_fabless",
+          "is_primary": true
+        }
+      ]
+    },
+    "6209": {
+      "segments": [
+        {
+          "id": "semiconductor_fabless",
+          "is_primary": true
+        }
+      ]
+    },
+    "6213": {
+      "segments": [
+        {
+          "id": "hdi_pcb",
+          "is_primary": true
+        }
+      ]
+    },
+    "6214": {
+      "segments": [
+        {
+          "id": "semiconductor_fabless",
+          "is_primary": true
+        }
+      ]
+    },
+    "6215": {
+      "segments": [
+        {
+          "id": "semiconductor_fabless",
+          "is_primary": true
+        }
+      ]
+    },
+    "6216": {
+      "segments": [
+        {
+          "id": "semiconductor_fabless",
+          "is_primary": true
+        }
+      ]
+    },
+    "6222": {
+      "segments": [
+        {
+          "id": "semiconductor_fabless",
+          "is_primary": true
+        }
+      ]
+    },
+    "6223": {
+      "segments": [
+        {
+          "id": "semiconductor_equipment",
+          "is_primary": true
+        }
+      ]
+    },
+    "6225": {
+      "segments": [
+        {
+          "id": "semiconductor_fabless",
+          "is_primary": true
+        }
+      ]
+    },
+    "6226": {
+      "segments": [
+        {
+          "id": "semiconductor_fabless",
+          "is_primary": true
+        }
+      ]
+    },
+    "6230": {
+      "segments": [
+        {
+          "id": "cooling_thermal",
+          "is_primary": true
+        }
+      ]
+    },
+    "6231": {
+      "segments": [
+        {
+          "id": "semiconductor_fabless",
+          "is_primary": true
+        }
+      ]
+    },
+    "6235": {
+      "segments": [
+        {
+          "id": "semiconductor_fabless",
+          "is_primary": true
+        }
+      ]
+    },
+    "6239": {
+      "segments": [
+        {
+          "id": "semiconductor_osat",
+          "is_primary": false
+        },
+        {
+          "id": "semiconductor_fabless",
+          "is_primary": true
+        }
+      ]
+    },
+    "6243": {
+      "segments": [
+        {
+          "id": "semiconductor_fabless",
+          "is_primary": true
+        }
+      ]
+    },
+    "6245": {
+      "segments": [
+        {
+          "id": "semiconductor_fabless",
+          "is_primary": true
+        }
+      ]
+    },
+    "6257": {
+      "segments": [
+        {
+          "id": "semiconductor_fabless",
+          "is_primary": true
+        }
+      ]
+    },
+    "6269": {
+      "segments": [
+        {
+          "id": "semiconductor_fabless",
+          "is_primary": true
+        }
+      ]
+    },
+    "6271": {
+      "segments": [
+        {
+          "id": "wire_bonding",
+          "is_primary": true
+        }
+      ]
+    },
+    "6274": {
+      "segments": [
+        {
+          "id": "copper_foil",
+          "is_primary": true
+        }
+      ]
+    },
+    "6277": {
+      "segments": [
+        {
+          "id": "semiconductor_fabless",
+          "is_primary": true
+        }
+      ]
+    },
+    "6278": {
+      "segments": [
+        {
+          "id": "semiconductor_fabless",
+          "is_primary": true
+        }
+      ]
+    },
+    "6281": {
+      "segments": [
+        {
+          "id": "semiconductor_fabless",
+          "is_primary": true
+        }
+      ]
+    },
+    "6282": {
+      "segments": [
+        {
+          "id": "power_supply",
+          "is_primary": true
+        }
+      ]
+    },
+    "6283": {
+      "segments": [
+        {
+          "id": "semiconductor_fabless",
+          "is_primary": true
+        }
+      ]
+    },
+    "6284": {
+      "segments": [
+        {
+          "id": "semiconductor_fabless",
+          "is_primary": true
+        }
+      ]
+    },
+    "6285": {
+      "segments": [
+        {
+          "id": "networking_equipment",
+          "is_primary": true
+        }
+      ]
+    },
+    "6288": {
+      "segments": [
+        {
+          "id": "led_epitaxy",
+          "is_primary": true
+        }
+      ]
+    },
+    "6290": {
+      "segments": [
+        {
+          "id": "semiconductor_fabless",
+          "is_primary": true
+        }
+      ]
+    },
+    "6405": {
+      "segments": [
+        {
+          "id": "semiconductor_fabless",
+          "is_primary": true
+        }
+      ]
+    },
+    "6409": {
+      "segments": [
+        {
+          "id": "semiconductor_fabless",
+          "is_primary": true
+        }
+      ]
+    },
+    "6411": {
+      "segments": [
+        {
+          "id": "semiconductor_fabless",
+          "is_primary": true
+        }
+      ]
+    },
+    "6412": {
+      "segments": [
+        {
+          "id": "power_supply",
+          "is_primary": true
+        }
+      ]
+    },
+    "6414": {
+      "segments": [
+        {
+          "id": "industrial_pc",
+          "is_primary": true
+        }
+      ]
+    },
+    "6415": {
+      "segments": [
+        {
+          "id": "automotive_electronics",
+          "is_primary": true
+        }
+      ]
+    },
+    "6416": {
+      "segments": [
+        {
+          "id": "industrial_pc",
+          "is_primary": true
+        }
+      ]
+    },
+    "6417": {
+      "segments": [
+        {
+          "id": "semiconductor_fabless",
+          "is_primary": true
+        }
+      ]
+    },
+    "6423": {
+      "segments": [
+        {
+          "id": "semiconductor_fabless",
+          "is_primary": true
+        }
+      ]
+    },
+    "6426": {
+      "segments": [
+        {
+          "id": "semiconductor_fabless",
+          "is_primary": true
+        }
+      ]
+    },
+    "6431": {
+      "segments": [
+        {
+          "id": "semiconductor_fabless",
+          "is_primary": true
+        }
+      ]
+    },
+    "6438": {
+      "segments": [
+        {
+          "id": "semiconductor_fabless",
+          "is_primary": true
+        }
+      ]
+    },
+    "6441": {
+      "segments": [
+        {
+          "id": "semiconductor_fabless",
+          "is_primary": true
+        }
+      ]
+    },
+    "6442": {
+      "segments": [
+        {
+          "id": "optical_transceiver",
+          "is_primary": true
+        }
+      ]
+    },
+    "6443": {
+      "segments": [
+        {
+          "id": "display_panel",
+          "is_primary": true
+        }
+      ]
+    },
+    "6446": {
+      "segments": [
+        {
+          "id": "semiconductor_fabless",
+          "is_primary": true
+        }
+      ]
+    },
+    "6449": {
+      "segments": [
+        {
+          "id": "semiconductor_fabless",
+          "is_primary": true
+        }
+      ]
+    },
+    "6451": {
+      "segments": [
+        {
+          "id": "semiconductor_fabless",
+          "is_primary": true
+        }
+      ]
+    },
+    "6456": {
+      "segments": [
+        {
+          "id": "semiconductor_fabless",
+          "is_primary": true
+        }
+      ]
+    },
+    "6461": {
+      "segments": [
+        {
+          "id": "semiconductor_fabless",
+          "is_primary": true
+        }
+      ]
+    },
+    "6462": {
+      "segments": [
+        {
+          "id": "semiconductor_fabless",
+          "is_primary": true
+        }
+      ]
+    },
+    "6464": {
+      "segments": [
+        {
+          "id": "semiconductor_fabless",
+          "is_primary": true
+        }
+      ]
+    },
+    "6470": {
+      "segments": [
+        {
+          "id": "semiconductor_fabless",
+          "is_primary": true
+        }
+      ]
+    },
+    "6472": {
+      "segments": [
+        {
+          "id": "semiconductor_fabless",
+          "is_primary": true
+        }
+      ]
+    },
+    "6477": {
+      "segments": [
+        {
+          "id": "semiconductor_fabless",
+          "is_primary": true
+        }
+      ]
+    },
+    "6482": {
+      "segments": [
+        {
+          "id": "semiconductor_fabless",
+          "is_primary": true
+        }
+      ]
+    },
+    "6488": {
+      "segments": [
+        {
+          "id": "silicon_wafer",
+          "is_primary": true
+        }
+      ]
+    },
+    "6491": {
+      "segments": [
+        {
+          "id": "semiconductor_fabless",
+          "is_primary": true
+        }
+      ]
+    },
+    "6494": {
+      "segments": [
+        {
+          "id": "semiconductor_fabless",
+          "is_primary": true
+        }
+      ]
+    },
+    "6499": {
+      "segments": [
+        {
+          "id": "semiconductor_fabless",
+          "is_primary": true
+        }
+      ]
+    },
+    "6504": {
+      "segments": [
+        {
+          "id": "semiconductor_fabless",
+          "is_primary": true
+        }
+      ]
+    },
+    "6505": {
+      "segments": [
+        {
+          "id": "semiconductor_fabless",
+          "is_primary": true
+        }
+      ]
+    },
+    "6509": {
+      "segments": [
+        {
+          "id": "semiconductor_fabless",
+          "is_primary": true
+        }
+      ]
+    },
+    "6510": {
+      "segments": [
+        {
+          "id": "semiconductor_equipment",
+          "is_primary": true
+        }
+      ]
+    },
+    "6512": {
+      "segments": [
+        {
+          "id": "semiconductor_fabless",
+          "is_primary": true
+        }
+      ]
+    },
+    "6515": {
+      "segments": [
+        {
+          "id": "semiconductor_fabless",
+          "is_primary": true
+        }
+      ]
+    },
+    "6523": {
+      "segments": [
+        {
+          "id": "semiconductor_fabless",
+          "is_primary": true
+        }
+      ]
+    },
+    "6525": {
+      "segments": [
+        {
+          "id": "semiconductor_fabless",
+          "is_primary": true
+        }
+      ]
+    },
+    "6526": {
+      "segments": [
+        {
+          "id": "semiconductor_fabless",
+          "is_primary": true
+        }
+      ]
+    },
+    "6531": {
+      "segments": [
+        {
+          "id": "memory_ic_design",
+          "is_primary": true
+        }
+      ]
+    },
+    "6532": {
+      "segments": [
+        {
+          "id": "semiconductor_fabless",
+          "is_primary": true
+        }
+      ]
+    },
+    "6533": {
+      "segments": [
+        {
+          "id": "semiconductor_fabless",
+          "is_primary": true
+        }
+      ]
+    },
+    "6535": {
+      "segments": [
+        {
+          "id": "semiconductor_fabless",
+          "is_primary": true
+        }
+      ]
+    },
+    "6541": {
+      "segments": [
+        {
+          "id": "semiconductor_fabless",
+          "is_primary": true
+        }
+      ]
+    },
+    "6547": {
+      "segments": [
+        {
+          "id": "semiconductor_fabless",
+          "is_primary": true
+        }
+      ]
+    },
+    "6548": {
+      "segments": [
+        {
+          "id": "semiconductor_fabless",
+          "is_primary": true
+        }
+      ]
+    },
+    "6550": {
+      "segments": [
+        {
+          "id": "semiconductor_fabless",
+          "is_primary": true
+        }
+      ]
+    },
+    "6552": {
+      "segments": [
+        {
+          "id": "semiconductor_fabless",
+          "is_primary": true
+        }
+      ]
+    },
+    "6558": {
+      "segments": [
+        {
+          "id": "semiconductor_fabless",
+          "is_primary": true
+        }
+      ]
+    },
+    "6561": {
+      "segments": [
+        {
+          "id": "semiconductor_fabless",
+          "is_primary": true
+        }
+      ]
+    },
+    "6568": {
+      "segments": [
+        {
+          "id": "semiconductor_fabless",
+          "is_primary": true
+        }
+      ]
+    },
+    "6573": {
+      "segments": [
+        {
+          "id": "semiconductor_fabless",
+          "is_primary": true
+        }
+      ]
+    },
+    "6579": {
+      "segments": [
+        {
+          "id": "semiconductor_fabless",
+          "is_primary": true
+        }
+      ]
+    },
+    "6581": {
+      "segments": [
+        {
+          "id": "semiconductor_fabless",
+          "is_primary": true
+        }
+      ]
+    },
+    "6582": {
+      "segments": [
+        {
+          "id": "semiconductor_fabless",
+          "is_primary": true
+        }
+      ]
+    },
+    "6585": {
+      "segments": [
+        {
+          "id": "semiconductor_fabless",
+          "is_primary": true
+        }
+      ]
+    },
+    "6588": {
+      "segments": [
+        {
+          "id": "semiconductor_fabless",
+          "is_primary": true
+        }
+      ]
+    },
+    "6591": {
+      "segments": [
+        {
+          "id": "semiconductor_fabless",
+          "is_primary": true
+        }
+      ]
+    },
+    "6592": {
+      "segments": [
+        {
+          "id": "semiconductor_fabless",
+          "is_primary": true
+        }
+      ]
+    },
+    "6598": {
+      "segments": [
+        {
+          "id": "semiconductor_fabless",
+          "is_primary": true
+        }
+      ]
+    },
+    "6605": {
+      "segments": [
+        {
+          "id": "semiconductor_fabless",
+          "is_primary": true
+        }
+      ]
+    },
+    "6606": {
+      "segments": [
+        {
+          "id": "semiconductor_fabless",
+          "is_primary": true
+        }
+      ]
+    },
+    "6612": {
+      "segments": [
+        {
+          "id": "semiconductor_fabless",
+          "is_primary": true
+        }
+      ]
+    },
+    "6615": {
+      "segments": [
+        {
+          "id": "semiconductor_fabless",
+          "is_primary": true
+        }
+      ]
+    },
+    "6617": {
+      "segments": [
+        {
+          "id": "semiconductor_fabless",
+          "is_primary": true
+        }
+      ]
+    },
+    "6625": {
+      "segments": [
+        {
+          "id": "semiconductor_fabless",
+          "is_primary": true
+        }
+      ]
+    },
+    "6641": {
+      "segments": [
+        {
+          "id": "semiconductor_fabless",
+          "is_primary": true
+        }
+      ]
+    },
+    "6643": {
+      "segments": [
+        {
+          "id": "semiconductor_fabless",
+          "is_primary": true
+        }
+      ]
+    },
+    "6645": {
+      "segments": [
+        {
+          "id": "semiconductor_fabless",
+          "is_primary": true
+        }
+      ]
+    },
+    "6651": {
+      "segments": [
+        {
+          "id": "semiconductor_fabless",
+          "is_primary": true
+        }
+      ]
+    },
+    "6655": {
+      "segments": [
+        {
+          "id": "semiconductor_fabless",
+          "is_primary": true
+        }
+      ]
+    },
+    "6657": {
+      "segments": [
+        {
+          "id": "semiconductor_fabless",
+          "is_primary": true
+        }
+      ]
+    },
+    "6658": {
+      "segments": [
+        {
+          "id": "semiconductor_fabless",
+          "is_primary": true
+        }
+      ]
+    },
+    "6664": {
+      "segments": [
+        {
+          "id": "semiconductor_fabless",
+          "is_primary": true
+        }
+      ]
+    },
+    "6666": {
+      "segments": [
+        {
+          "id": "semiconductor_fabless",
+          "is_primary": true
+        }
+      ]
+    },
+    "6668": {
+      "segments": [
+        {
+          "id": "semiconductor_fabless",
+          "is_primary": true
+        }
+      ]
+    },
+    "6669": {
+      "segments": [
+        {
+          "id": "ai_accelerator",
+          "is_primary": true
+        }
+      ]
+    },
+    "6670": {
+      "segments": [
+        {
+          "id": "semiconductor_fabless",
+          "is_primary": true
+        }
+      ]
+    },
+    "6671": {
+      "segments": [
+        {
+          "id": "semiconductor_fabless",
+          "is_primary": true
+        }
+      ]
+    },
+    "6672": {
+      "segments": [
+        {
+          "id": "semiconductor_fabless",
+          "is_primary": true
+        }
+      ]
+    },
+    "6674": {
+      "segments": [
+        {
+          "id": "semiconductor_fabless",
+          "is_primary": true
+        }
+      ]
+    },
+    "6679": {
+      "segments": [
+        {
+          "id": "semiconductor_fabless",
+          "is_primary": true
+        }
+      ]
+    },
+    "6680": {
+      "segments": [
+        {
+          "id": "semiconductor_fabless",
+          "is_primary": true
+        }
+      ]
+    },
+    "6683": {
+      "segments": [
+        {
+          "id": "semiconductor_fabless",
+          "is_primary": true
+        }
+      ]
+    },
+    "6684": {
+      "segments": [
+        {
+          "id": "semiconductor_fabless",
+          "is_primary": true
+        }
+      ]
+    },
+    "6689": {
+      "segments": [
+        {
+          "id": "semiconductor_fabless",
+          "is_primary": true
+        }
+      ]
+    },
+    "6691": {
+      "segments": [
+        {
+          "id": "semiconductor_fabless",
+          "is_primary": true
+        }
+      ]
+    },
+    "6695": {
+      "segments": [
+        {
+          "id": "semiconductor_fabless",
+          "is_primary": true
+        }
+      ]
+    },
+    "6698": {
+      "segments": [
+        {
+          "id": "semiconductor_fabless",
+          "is_primary": true
+        }
+      ]
+    },
+    "6706": {
+      "segments": [
+        {
+          "id": "semiconductor_fabless",
+          "is_primary": true
+        }
+      ]
+    },
+    "6715": {
+      "segments": [
+        {
+          "id": "semiconductor_fabless",
+          "is_primary": true
+        }
+      ]
+    },
+    "6719": {
+      "segments": [
+        {
+          "id": "semiconductor_fabless",
+          "is_primary": true
+        }
+      ]
+    },
+    "6727": {
+      "segments": [
+        {
+          "id": "semiconductor_fabless",
+          "is_primary": true
+        }
+      ]
+    },
+    "6732": {
+      "segments": [
+        {
+          "id": "semiconductor_fabless",
+          "is_primary": true
+        }
+      ]
+    },
+    "6739": {
+      "segments": [
+        {
+          "id": "semiconductor_fabless",
+          "is_primary": true
+        }
+      ]
+    },
+    "6741": {
+      "segments": [
+        {
+          "id": "semiconductor_fabless",
+          "is_primary": true
+        }
+      ]
+    },
+    "6742": {
+      "segments": [
+        {
+          "id": "semiconductor_fabless",
+          "is_primary": true
+        }
+      ]
+    },
+    "6743": {
+      "segments": [
+        {
+          "id": "semiconductor_fabless",
+          "is_primary": true
+        }
+      ]
+    },
+    "6752": {
+      "segments": [
+        {
+          "id": "semiconductor_fabless",
+          "is_primary": true
+        }
+      ]
+    },
+    "6753": {
+      "segments": [
+        {
+          "id": "semiconductor_fabless",
+          "is_primary": true
+        }
+      ]
+    },
+    "6754": {
+      "segments": [
+        {
+          "id": "semiconductor_fabless",
+          "is_primary": true
+        }
+      ]
+    },
+    "6756": {
+      "segments": [
+        {
+          "id": "semiconductor_fabless",
+          "is_primary": true
+        }
+      ]
+    },
+    "6757": {
+      "segments": [
+        {
+          "id": "semiconductor_fabless",
+          "is_primary": true
+        }
+      ]
+    },
+    "6761": {
+      "segments": [
+        {
+          "id": "semiconductor_fabless",
+          "is_primary": true
+        }
+      ]
+    },
+    "6763": {
+      "segments": [
+        {
+          "id": "semiconductor_fabless",
+          "is_primary": true
+        }
+      ]
+    },
+    "6768": {
+      "segments": [
+        {
+          "id": "semiconductor_fabless",
+          "is_primary": true
+        }
+      ]
+    },
+    "6770": {
+      "segments": [
+        {
+          "id": "semiconductor_foundry",
+          "is_primary": true
+        }
+      ]
+    },
+    "6771": {
+      "segments": [
+        {
+          "id": "semiconductor_fabless",
+          "is_primary": true
+        }
+      ]
+    },
+    "6776": {
+      "segments": [
+        {
+          "id": "semiconductor_fabless",
+          "is_primary": true
+        }
+      ]
+    },
+    "6781": {
+      "segments": [
+        {
+          "id": "semiconductor_fabless",
+          "is_primary": true
+        }
+      ]
+    },
+    "6782": {
+      "segments": [
+        {
+          "id": "semiconductor_fabless",
+          "is_primary": true
+        }
+      ]
+    },
+    "6785": {
+      "segments": [
+        {
+          "id": "semiconductor_fabless",
+          "is_primary": true
+        }
+      ]
+    },
+    "6789": {
+      "segments": [
+        {
+          "id": "semiconductor_equipment",
+          "is_primary": true
+        }
+      ]
+    },
+    "6790": {
+      "segments": [
+        {
+          "id": "semiconductor_fabless",
+          "is_primary": true
+        }
+      ]
+    },
+    "6792": {
+      "segments": [
+        {
+          "id": "semiconductor_fabless",
+          "is_primary": true
+        }
+      ]
+    },
+    "6796": {
+      "segments": [
+        {
+          "id": "semiconductor_fabless",
+          "is_primary": true
+        }
+      ]
+    },
+    "6799": {
+      "segments": [
+        {
+          "id": "semiconductor_fabless",
+          "is_primary": true
+        }
+      ]
+    },
+    "6803": {
+      "segments": [
+        {
+          "id": "semiconductor_fabless",
+          "is_primary": true
+        }
+      ]
+    },
+    "6805": {
+      "segments": [
+        {
+          "id": "semiconductor_fabless",
+          "is_primary": true
+        }
+      ]
+    },
+    "6806": {
+      "segments": [
+        {
+          "id": "semiconductor_fabless",
+          "is_primary": true
+        }
+      ]
+    },
+    "6829": {
+      "segments": [
+        {
+          "id": "semiconductor_fabless",
+          "is_primary": true
+        }
+      ]
+    },
+    "6830": {
+      "segments": [
+        {
+          "id": "semiconductor_fabless",
+          "is_primary": true
+        }
+      ]
+    },
+    "6834": {
+      "segments": [
+        {
+          "id": "semiconductor_fabless",
+          "is_primary": true
+        }
+      ]
+    },
+    "6835": {
+      "segments": [
+        {
+          "id": "semiconductor_fabless",
+          "is_primary": true
+        }
+      ]
+    },
+    "6841": {
+      "segments": [
+        {
+          "id": "semiconductor_fabless",
+          "is_primary": true
+        }
+      ]
+    },
+    "6843": {
+      "segments": [
+        {
+          "id": "semiconductor_fabless",
+          "is_primary": true
+        }
+      ]
+    },
+    "6854": {
+      "segments": [
+        {
+          "id": "semiconductor_fabless",
+          "is_primary": true
+        }
+      ]
+    },
+    "6861": {
+      "segments": [
+        {
+          "id": "semiconductor_fabless",
+          "is_primary": true
+        }
+      ]
+    },
+    "6862": {
+      "segments": [
+        {
+          "id": "semiconductor_fabless",
+          "is_primary": true
+        }
+      ]
+    },
+    "6863": {
+      "segments": [
+        {
+          "id": "semiconductor_fabless",
+          "is_primary": true
+        }
+      ]
+    },
+    "6869": {
+      "segments": [
+        {
+          "id": "semiconductor_fabless",
+          "is_primary": true
+        }
+      ]
+    },
+    "6873": {
+      "segments": [
+        {
+          "id": "semiconductor_fabless",
+          "is_primary": true
+        }
+      ]
+    },
+    "6885": {
+      "segments": [
+        {
+          "id": "semiconductor_fabless",
+          "is_primary": true
+        }
+      ]
+    },
+    "6890": {
+      "segments": [
+        {
+          "id": "semiconductor_fabless",
+          "is_primary": true
+        }
+      ]
+    },
+    "6901": {
+      "segments": [
+        {
+          "id": "semiconductor_fabless",
+          "is_primary": true
+        }
+      ]
+    },
+    "6902": {
+      "segments": [
+        {
+          "id": "semiconductor_fabless",
+          "is_primary": true
+        }
+      ]
+    },
+    "6906": {
+      "segments": [
+        {
+          "id": "semiconductor_fabless",
+          "is_primary": true
+        }
+      ]
+    },
+    "6913": {
+      "segments": [
+        {
+          "id": "semiconductor_fabless",
+          "is_primary": true
+        }
+      ]
+    },
+    "6916": {
+      "segments": [
+        {
+          "id": "semiconductor_fabless",
+          "is_primary": true
+        }
+      ]
+    },
+    "6919": {
+      "segments": [
+        {
+          "id": "semiconductor_fabless",
+          "is_primary": true
+        }
+      ]
+    },
+    "6922": {
+      "segments": [
+        {
+          "id": "semiconductor_fabless",
+          "is_primary": true
+        }
+      ]
+    },
+    "6923": {
+      "segments": [
+        {
+          "id": "semiconductor_fabless",
+          "is_primary": true
+        }
+      ]
+    },
+    "6928": {
+      "segments": [
+        {
+          "id": "semiconductor_fabless",
+          "is_primary": true
+        }
+      ]
+    },
+    "6933": {
+      "segments": [
+        {
+          "id": "semiconductor_fabless",
+          "is_primary": true
+        }
+      ]
+    },
+    "6936": {
+      "segments": [
+        {
+          "id": "semiconductor_fabless",
+          "is_primary": true
+        }
+      ]
+    },
+    "6937": {
+      "segments": [
+        {
+          "id": "semiconductor_fabless",
+          "is_primary": true
+        }
+      ]
+    },
+    "6944": {
+      "segments": [
+        {
+          "id": "semiconductor_fabless",
+          "is_primary": true
+        }
+      ]
+    },
+    "6949": {
+      "segments": [
+        {
+          "id": "semiconductor_fabless",
+          "is_primary": true
+        }
+      ]
+    },
+    "6951": {
+      "segments": [
+        {
+          "id": "semiconductor_fabless",
+          "is_primary": true
+        }
+      ]
+    },
+    "6952": {
+      "segments": [
+        {
+          "id": "semiconductor_fabless",
+          "is_primary": true
+        }
+      ]
+    },
+    "6957": {
+      "segments": [
+        {
+          "id": "semiconductor_fabless",
+          "is_primary": true
+        }
+      ]
+    },
+    "6958": {
+      "segments": [
+        {
+          "id": "semiconductor_fabless",
+          "is_primary": true
+        }
+      ]
+    },
+    "6962": {
+      "segments": [
+        {
+          "id": "semiconductor_fabless",
+          "is_primary": true
+        }
+      ]
+    },
+    "6965": {
+      "segments": [
+        {
+          "id": "semiconductor_fabless",
+          "is_primary": true
+        }
+      ]
+    },
+    "6969": {
+      "segments": [
+        {
+          "id": "semiconductor_fabless",
+          "is_primary": true
+        }
+      ]
+    },
+    "6988": {
+      "segments": [
+        {
+          "id": "semiconductor_fabless",
+          "is_primary": true
+        }
+      ]
+    },
+    "6994": {
+      "segments": [
+        {
+          "id": "semiconductor_fabless",
+          "is_primary": true
+        }
+      ]
+    },
+    "7705": {
+      "segments": [
+        {
+          "id": "semiconductor_fabless",
+          "is_primary": true
+        }
+      ]
+    },
+    "8011": {
+      "segments": [
+        {
+          "id": "semiconductor_fabless",
+          "is_primary": true
+        }
+      ]
+    },
+    "8016": {
+      "segments": [
+        {
+          "id": "semiconductor_fabless",
+          "is_primary": true
+        }
+      ]
+    },
+    "8021": {
+      "segments": [
+        {
+          "id": "semiconductor_fabless",
+          "is_primary": true
+        }
+      ]
+    },
+    "8028": {
+      "segments": [
+        {
+          "id": "semiconductor_equipment",
+          "is_primary": true
+        }
+      ]
+    },
+    "8033": {
+      "segments": [
+        {
+          "id": "semiconductor_fabless",
+          "is_primary": true
+        }
+      ]
+    },
+    "8039": {
+      "segments": [
+        {
+          "id": "semiconductor_fabless",
+          "is_primary": true
+        }
+      ]
+    },
+    "8040": {
+      "segments": [
+        {
+          "id": "aluminum_cap",
+          "is_primary": true
+        }
+      ]
+    },
+    "8043": {
+      "segments": [
+        {
+          "id": "semiconductor_fabless",
+          "is_primary": true
+        }
+      ]
+    },
+    "8044": {
+      "segments": [
+        {
+          "id": "semiconductor_fabless",
+          "is_primary": true
+        }
+      ]
+    },
+    "8045": {
+      "segments": [
+        {
+          "id": "semiconductor_fabless",
+          "is_primary": true
+        }
+      ]
+    },
+    "8046": {
+      "segments": [
+        {
+          "id": "abf_substrate",
+          "is_primary": true
+        }
+      ]
+    },
+    "8048": {
+      "segments": [
+        {
+          "id": "semiconductor_fabless",
+          "is_primary": true
+        }
+      ]
+    },
+    "8049": {
+      "segments": [
+        {
+          "id": "semiconductor_fabless",
+          "is_primary": true
+        }
+      ]
+    },
+    "8050": {
+      "segments": [
+        {
+          "id": "semiconductor_fabless",
+          "is_primary": true
+        }
+      ]
+    },
+    "8054": {
+      "segments": [
+        {
+          "id": "semiconductor_fabless",
+          "is_primary": true
+        }
+      ]
+    },
+    "8059": {
+      "segments": [
+        {
+          "id": "semiconductor_fabless",
+          "is_primary": true
+        }
+      ]
+    },
+    "8064": {
+      "segments": [
+        {
+          "id": "semiconductor_fabless",
+          "is_primary": true
+        }
+      ]
+    },
+    "8066": {
+      "segments": [
+        {
+          "id": "semiconductor_fabless",
+          "is_primary": true
+        }
+      ]
+    },
+    "8067": {
+      "segments": [
+        {
+          "id": "semiconductor_fabless",
+          "is_primary": true
+        }
+      ]
+    },
+    "8068": {
+      "segments": [
+        {
+          "id": "semiconductor_fabless",
+          "is_primary": true
+        }
+      ]
+    },
+    "8069": {
+      "segments": [
+        {
+          "id": "semiconductor_fabless",
+          "is_primary": true
+        }
+      ]
+    },
+    "8070": {
+      "segments": [
+        {
+          "id": "semiconductor_fabless",
+          "is_primary": true
+        }
+      ]
+    },
+    "8072": {
+      "segments": [
+        {
+          "id": "semiconductor_fabless",
+          "is_primary": true
+        }
+      ]
+    },
+    "8074": {
+      "segments": [
+        {
+          "id": "semiconductor_fabless",
+          "is_primary": true
+        }
+      ]
+    },
+    "8076": {
+      "segments": [
+        {
+          "id": "semiconductor_fabless",
+          "is_primary": true
+        }
+      ]
+    },
+    "8077": {
+      "segments": [
+        {
+          "id": "semiconductor_fabless",
+          "is_primary": true
+        }
+      ]
+    },
+    "8081": {
+      "segments": [
+        {
+          "id": "semiconductor_fabless",
+          "is_primary": true
+        }
+      ]
+    },
+    "8084": {
+      "segments": [
+        {
+          "id": "semiconductor_fabless",
+          "is_primary": true
+        }
+      ]
+    },
+    "8085": {
+      "segments": [
+        {
+          "id": "semiconductor_fabless",
+          "is_primary": true
+        }
+      ]
+    },
+    "8086": {
+      "segments": [
+        {
+          "id": "semiconductor_fabless",
+          "is_primary": true
+        }
+      ]
+    },
+    "8087": {
+      "segments": [
+        {
+          "id": "semiconductor_fabless",
+          "is_primary": true
+        }
+      ]
+    },
+    "8088": {
+      "segments": [
+        {
+          "id": "semiconductor_fabless",
+          "is_primary": true
+        }
+      ]
+    },
+    "8089": {
+      "segments": [
+        {
+          "id": "semiconductor_fabless",
+          "is_primary": true
+        }
+      ]
+    },
+    "8091": {
+      "segments": [
+        {
+          "id": "ic_distribution",
+          "is_primary": true
+        }
+      ]
+    },
+    "8092": {
+      "segments": [
+        {
+          "id": "semiconductor_fabless",
+          "is_primary": true
+        }
+      ]
+    },
+    "8093": {
+      "segments": [
+        {
+          "id": "semiconductor_fabless",
+          "is_primary": true
+        }
+      ]
+    },
+    "8096": {
+      "segments": [
+        {
+          "id": "semiconductor_fabless",
+          "is_primary": true
+        }
+      ]
+    },
+    "8097": {
+      "segments": [
+        {
+          "id": "semiconductor_fabless",
+          "is_primary": true
+        }
+      ]
+    },
+    "8099": {
+      "segments": [
+        {
+          "id": "semiconductor_fabless",
+          "is_primary": true
+        }
+      ]
+    },
+    "8101": {
+      "segments": [
+        {
+          "id": "semiconductor_fabless",
+          "is_primary": true
+        }
+      ]
+    },
+    "8103": {
+      "segments": [
+        {
+          "id": "semiconductor_fabless",
+          "is_primary": true
+        }
+      ]
+    },
+    "8104": {
+      "segments": [
+        {
+          "id": "semiconductor_fabless",
+          "is_primary": true
+        }
+      ]
+    },
+    "8105": {
+      "segments": [
+        {
+          "id": "semiconductor_fabless",
+          "is_primary": true
+        }
+      ]
+    },
+    "8107": {
+      "segments": [
+        {
+          "id": "semiconductor_fabless",
+          "is_primary": true
+        }
+      ]
+    },
+    "8110": {
+      "segments": [
+        {
+          "id": "semiconductor_fabless",
+          "is_primary": true
+        }
+      ]
+    },
+    "8112": {
+      "segments": [
+        {
+          "id": "semiconductor_fabless",
+          "is_primary": true
+        }
+      ]
+    },
+    "8114": {
+      "segments": [
+        {
+          "id": "semiconductor_fabless",
+          "is_primary": true
+        }
+      ]
+    },
+    "8131": {
+      "segments": [
+        {
+          "id": "semiconductor_fabless",
+          "is_primary": true
+        }
+      ]
+    },
+    "8150": {
+      "segments": [
+        {
+          "id": "semiconductor_fabless",
+          "is_primary": true
+        }
+      ]
+    },
+    "8155": {
+      "segments": [
+        {
+          "id": "semiconductor_osat",
+          "is_primary": true
+        }
+      ]
+    },
+    "8163": {
+      "segments": [
+        {
+          "id": "semiconductor_fabless",
+          "is_primary": true
+        }
+      ]
+    },
+    "8201": {
+      "segments": [
+        {
+          "id": "semiconductor_fabless",
+          "is_primary": true
+        }
+      ]
+    },
+    "8210": {
+      "segments": [
+        {
+          "id": "server_odm",
+          "is_primary": true
+        }
+      ]
+    },
+    "8213": {
+      "segments": [
+        {
+          "id": "semiconductor_fabless",
+          "is_primary": true
+        }
+      ]
+    },
+    "8215": {
+      "segments": [
+        {
+          "id": "semiconductor_fabless",
+          "is_primary": true
+        }
+      ]
+    },
+    "8222": {
+      "segments": [
+        {
+          "id": "semiconductor_fabless",
+          "is_primary": true
+        }
+      ]
+    },
+    "8249": {
+      "segments": [
+        {
+          "id": "semiconductor_fabless",
+          "is_primary": true
+        }
+      ]
+    },
+    "8261": {
+      "segments": [
+        {
+          "id": "semiconductor_fabless",
+          "is_primary": true
+        }
+      ]
+    },
+    "8271": {
+      "segments": [
+        {
+          "id": "memory_module",
+          "is_primary": true
+        }
+      ]
+    },
+    "8277": {
+      "segments": [
+        {
+          "id": "semiconductor_fabless",
+          "is_primary": true
+        }
+      ]
+    },
+    "8284": {
+      "segments": [
+        {
+          "id": "semiconductor_fabless",
+          "is_primary": true
+        }
+      ]
+    },
+    "8299": {
+      "segments": [
+        {
+          "id": "memory_module",
+          "is_primary": true
+        }
+      ]
+    },
+    "8341": {
+      "segments": [
+        {
+          "id": "semiconductor_fabless",
+          "is_primary": true
+        }
+      ]
+    },
+    "8349": {
+      "segments": [
+        {
+          "id": "semiconductor_fabless",
+          "is_primary": true
+        }
+      ]
+    },
+    "8358": {
+      "segments": [
+        {
+          "id": "emi_shielding",
+          "is_primary": false
+        },
+        {
+          "id": "copper_foil",
+          "is_primary": true
+        }
+      ]
+    },
+    "8367": {
+      "segments": [
+        {
+          "id": "semiconductor_fabless",
+          "is_primary": true
+        }
+      ]
+    },
+    "8374": {
+      "segments": [
+        {
+          "id": "semiconductor_fabless",
+          "is_primary": true
+        }
+      ]
+    },
+    "8383": {
+      "segments": [
+        {
+          "id": "semiconductor_fabless",
+          "is_primary": true
+        }
+      ]
+    },
+    "8404": {
+      "segments": [
+        {
+          "id": "semiconductor_fabless",
+          "is_primary": true
+        }
+      ]
+    },
+    "8411": {
+      "segments": [
+        {
+          "id": "semiconductor_fabless",
+          "is_primary": true
+        }
+      ]
+    },
+    "8422": {
+      "segments": [
+        {
+          "id": "semiconductor_fabless",
+          "is_primary": true
+        }
+      ]
+    },
+    "8429": {
+      "segments": [
+        {
+          "id": "semiconductor_fabless",
+          "is_primary": true
+        }
+      ]
+    },
+    "8431": {
+      "segments": [
+        {
+          "id": "semiconductor_fabless",
+          "is_primary": true
+        }
+      ]
+    },
+    "8436": {
+      "segments": [
+        {
+          "id": "semiconductor_fabless",
+          "is_primary": true
+        }
+      ]
+    },
+    "8442": {
+      "segments": [
+        {
+          "id": "semiconductor_fabless",
+          "is_primary": true
+        }
+      ]
+    },
+    "8443": {
+      "segments": [
+        {
+          "id": "semiconductor_fabless",
+          "is_primary": true
+        }
+      ]
+    },
+    "8454": {
+      "segments": [
+        {
+          "id": "semiconductor_fabless",
+          "is_primary": true
+        }
+      ]
+    },
+    "8462": {
+      "segments": [
+        {
+          "id": "semiconductor_fabless",
+          "is_primary": true
+        }
+      ]
+    },
+    "8463": {
+      "segments": [
+        {
+          "id": "semiconductor_fabless",
+          "is_primary": true
+        }
+      ]
+    },
+    "8464": {
+      "segments": [
+        {
+          "id": "semiconductor_fabless",
+          "is_primary": true
+        }
+      ]
+    },
+    "8466": {
+      "segments": [
+        {
+          "id": "semiconductor_fabless",
+          "is_primary": true
+        }
+      ]
+    },
+    "8467": {
+      "segments": [
+        {
+          "id": "semiconductor_fabless",
+          "is_primary": true
+        }
+      ]
+    },
+    "8473": {
+      "segments": [
+        {
+          "id": "semiconductor_fabless",
+          "is_primary": true
+        }
+      ]
+    },
+    "8476": {
+      "segments": [
+        {
+          "id": "semiconductor_fabless",
+          "is_primary": true
+        }
+      ]
+    },
+    "8478": {
+      "segments": [
+        {
+          "id": "semiconductor_fabless",
+          "is_primary": true
+        }
+      ]
+    },
+    "8481": {
+      "segments": [
+        {
+          "id": "semiconductor_fabless",
+          "is_primary": true
+        }
+      ]
+    },
+    "8482": {
+      "segments": [
+        {
+          "id": "semiconductor_fabless",
+          "is_primary": true
+        }
+      ]
+    },
+    "8488": {
+      "segments": [
+        {
+          "id": "semiconductor_fabless",
+          "is_primary": true
+        }
+      ]
+    },
+    "8499": {
+      "segments": [
+        {
+          "id": "semiconductor_fabless",
+          "is_primary": true
+        }
+      ]
+    },
+    "8926": {
+      "segments": [
+        {
+          "id": "semiconductor_fabless",
+          "is_primary": true
+        }
+      ]
+    },
+    "8936": {
+      "segments": [
+        {
+          "id": "semiconductor_fabless",
+          "is_primary": true
+        }
+      ]
+    },
+    "8937": {
+      "segments": [
+        {
+          "id": "semiconductor_fabless",
+          "is_primary": true
+        }
+      ]
+    },
+    "8938": {
+      "segments": [
+        {
+          "id": "semiconductor_fabless",
+          "is_primary": true
+        }
+      ]
+    },
+    "8940": {
+      "segments": [
+        {
+          "id": "semiconductor_fabless",
+          "is_primary": true
+        }
+      ]
+    },
+    "8941": {
+      "segments": [
+        {
+          "id": "semiconductor_fabless",
+          "is_primary": true
+        }
+      ]
+    },
+    "8942": {
+      "segments": [
+        {
+          "id": "semiconductor_fabless",
+          "is_primary": true
+        }
+      ]
+    },
+    "8996": {
+      "segments": [
+        {
+          "id": "cooling_thermal",
+          "is_primary": true
+        }
+      ]
+    },
+    "9904": {
+      "segments": [
+        {
+          "id": "semiconductor_fabless",
+          "is_primary": true
+        }
+      ]
+    },
+    "9905": {
+      "segments": [
+        {
+          "id": "semiconductor_fabless",
+          "is_primary": true
+        }
+      ]
+    },
+    "9906": {
+      "segments": [
+        {
+          "id": "semiconductor_fabless",
+          "is_primary": true
+        }
+      ]
+    },
+    "9907": {
+      "segments": [
+        {
+          "id": "semiconductor_fabless",
+          "is_primary": true
+        }
+      ]
+    },
+    "9908": {
+      "segments": [
+        {
+          "id": "semiconductor_fabless",
+          "is_primary": true
+        }
+      ]
+    },
+    "9910": {
+      "segments": [
+        {
+          "id": "semiconductor_fabless",
+          "is_primary": true
+        }
+      ]
+    },
+    "9911": {
+      "segments": [
+        {
+          "id": "semiconductor_fabless",
+          "is_primary": true
+        }
+      ]
+    },
+    "9912": {
+      "segments": [
+        {
+          "id": "semiconductor_fabless",
+          "is_primary": true
+        }
+      ]
+    },
+    "9914": {
+      "segments": [
+        {
+          "id": "semiconductor_fabless",
+          "is_primary": true
+        }
+      ]
+    },
+    "9917": {
+      "segments": [
+        {
+          "id": "semiconductor_fabless",
+          "is_primary": true
+        }
+      ]
+    },
+    "9918": {
+      "segments": [
+        {
+          "id": "semiconductor_fabless",
+          "is_primary": true
+        }
+      ]
+    },
+    "9919": {
+      "segments": [
+        {
+          "id": "semiconductor_fabless",
+          "is_primary": true
+        }
+      ]
+    },
+    "9921": {
+      "segments": [
+        {
+          "id": "semiconductor_fabless",
+          "is_primary": true
+        }
+      ]
+    },
+    "9924": {
+      "segments": [
+        {
+          "id": "semiconductor_fabless",
+          "is_primary": true
+        }
+      ]
+    },
+    "9925": {
+      "segments": [
+        {
+          "id": "semiconductor_fabless",
+          "is_primary": true
+        }
+      ]
+    },
+    "9926": {
+      "segments": [
+        {
+          "id": "semiconductor_fabless",
+          "is_primary": true
+        }
+      ]
+    },
+    "9927": {
+      "segments": [
+        {
+          "id": "semiconductor_fabless",
+          "is_primary": true
+        }
+      ]
+    },
+    "9928": {
+      "segments": [
+        {
+          "id": "semiconductor_fabless",
+          "is_primary": true
+        }
+      ]
+    },
+    "9929": {
+      "segments": [
+        {
+          "id": "semiconductor_fabless",
+          "is_primary": true
+        }
+      ]
+    },
+    "9930": {
+      "segments": [
+        {
+          "id": "semiconductor_fabless",
+          "is_primary": true
+        }
+      ]
+    },
+    "9931": {
+      "segments": [
+        {
+          "id": "semiconductor_fabless",
+          "is_primary": true
+        }
+      ]
+    },
+    "9933": {
+      "segments": [
+        {
+          "id": "semiconductor_fabless",
+          "is_primary": true
+        }
+      ]
+    },
+    "9934": {
+      "segments": [
+        {
+          "id": "semiconductor_fabless",
+          "is_primary": true
+        }
+      ]
+    },
+    "9935": {
+      "segments": [
+        {
+          "id": "semiconductor_fabless",
+          "is_primary": true
+        }
+      ]
+    },
+    "9937": {
+      "segments": [
+        {
+          "id": "semiconductor_fabless",
+          "is_primary": true
+        }
+      ]
+    },
+    "9938": {
+      "segments": [
+        {
+          "id": "semiconductor_fabless",
+          "is_primary": true
+        }
+      ]
+    },
+    "9939": {
+      "segments": [
+        {
+          "id": "semiconductor_fabless",
+          "is_primary": true
+        }
+      ]
+    },
+    "9940": {
+      "segments": [
+        {
+          "id": "semiconductor_fabless",
+          "is_primary": true
+        }
+      ]
+    },
+    "9941": {
+      "segments": [
+        {
+          "id": "semiconductor_fabless",
+          "is_primary": true
+        }
+      ]
+    },
+    "9942": {
+      "segments": [
+        {
+          "id": "semiconductor_fabless",
+          "is_primary": true
+        }
+      ]
+    },
+    "9943": {
+      "segments": [
+        {
+          "id": "semiconductor_fabless",
+          "is_primary": true
+        }
+      ]
+    },
+    "9944": {
+      "segments": [
+        {
+          "id": "semiconductor_fabless",
+          "is_primary": true
+        }
+      ]
+    },
+    "9945": {
+      "segments": [
+        {
+          "id": "semiconductor_fabless",
+          "is_primary": true
+        }
+      ]
+    },
+    "9946": {
+      "segments": [
+        {
+          "id": "semiconductor_fabless",
+          "is_primary": true
+        }
+      ]
+    },
+    "9955": {
+      "segments": [
+        {
+          "id": "semiconductor_fabless",
+          "is_primary": true
+        }
+      ]
+    },
+    "9958": {
+      "segments": [
+        {
+          "id": "semiconductor_fabless",
+          "is_primary": true
+        }
+      ]
+    }
+  }
+}

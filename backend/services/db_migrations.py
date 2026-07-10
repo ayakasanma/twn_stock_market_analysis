@@ -40,6 +40,10 @@ INDEXES = [
     "CREATE INDEX IF NOT EXISTS idx_futures_stock_date ON stock_futures_snapshot(stock_id, date)",
     "CREATE INDEX IF NOT EXISTS idx_warrant_flow_stock_date ON warrant_flow_snapshot(stock_id, date)",
     "CREATE INDEX IF NOT EXISTS idx_global_indicator_symbol_date ON global_indicator_snapshot(symbol, date)",
+    "CREATE INDEX IF NOT EXISTS idx_global_indicator_kline_symbol_date ON global_indicator_kline(symbol, date)",
+    "CREATE INDEX IF NOT EXISTS idx_stock_segment_map_segment ON stock_segment_map(segment_id, stock_id)",
+    "CREATE INDEX IF NOT EXISTS idx_segment_metrics_segment_date ON segment_metrics(segment_id, date)",
+    "CREATE INDEX IF NOT EXISTS idx_segment_news_segment_date ON segment_news_signal(segment_id, date)",
     "CREATE INDEX IF NOT EXISTS idx_data_quality_type_run ON data_quality_audit(check_type, run_at)",
 ]
 
@@ -311,6 +315,72 @@ def ensure_market_intelligence_tables(conn) -> None:
               headlines_json TEXT,
               updated_at TEXT,
               PRIMARY KEY (date, symbol)
+            )
+            """
+        )
+    )
+    conn.execute(
+        text(
+            """
+            CREATE TABLE IF NOT EXISTS global_indicator_kline (
+              symbol TEXT NOT NULL,
+              date TEXT NOT NULL,
+              close REAL,
+              volume REAL,
+              ret_5d REAL,
+              ret_20d REAL,
+              ret_60d REAL,
+              ma20 REAL,
+              ma60 REAL,
+              drawdown_60d REAL,
+              consecutive_down_weeks INTEGER,
+              trend TEXT,
+              updated_at TEXT,
+              PRIMARY KEY (symbol, date)
+            )
+            """
+        )
+    )
+    conn.execute(
+        text(
+            """
+            CREATE TABLE IF NOT EXISTS stock_segment_map (
+              stock_id TEXT NOT NULL,
+              segment_id TEXT NOT NULL,
+              is_primary INTEGER NOT NULL DEFAULT 0,
+              source TEXT,
+              updated_at TEXT,
+              PRIMARY KEY (stock_id, segment_id)
+            )
+            """
+        )
+    )
+    conn.execute(
+        text(
+            """
+            CREATE TABLE IF NOT EXISTS segment_metrics (
+              segment_id TEXT NOT NULL,
+              date TEXT NOT NULL,
+              revenue_yoy_median REAL,
+              revenue_yoy_accel REAL,
+              tw_momentum_20d REAL,
+              leader_trend_summary TEXT,
+              updated_at TEXT,
+              PRIMARY KEY (segment_id, date)
+            )
+            """
+        )
+    )
+    conn.execute(
+        text(
+            """
+            CREATE TABLE IF NOT EXISTS segment_news_signal (
+              segment_id TEXT NOT NULL,
+              date TEXT NOT NULL,
+              hit_count INTEGER DEFAULT 0,
+              headlines_json TEXT,
+              updated_at TEXT,
+              PRIMARY KEY (segment_id, date)
             )
             """
         )

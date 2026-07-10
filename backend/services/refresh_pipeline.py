@@ -18,6 +18,8 @@ from backend.services.derivatives_loader import refresh_derivatives
 from backend.services.data_quality import audit_and_repair_kline_data
 from backend.services.warrant_flow import refresh_warrant_flows
 from backend.services.supply_chain_intelligence import refresh_global_indicators
+from backend.services.industry_taxonomy import build_stock_segment_map
+from backend.services.price_transmission import refresh_segment_metrics
 from backend.services.pattern_ranker import get_pattern_rankings
 from backend.services.public_data_loader import (
     load_custodian_tdcc,
@@ -328,7 +330,8 @@ def refresh_stock_themes(db: Session, progress_cb: Progress | None = None) -> di
     try:
         rebuilt = rebuild_stock_theme_cache(db)
         refined = secondary_refine_theme_cache(db)
-        return {"rebuilt": rebuilt, "refined": refined}
+        taxonomy = build_stock_segment_map(db)
+        return {"rebuilt": rebuilt, "refined": refined, "taxonomy": taxonomy}
     except Exception as exc:
         return {"status": "failed", "error": str(exc)[:300]}
 
@@ -505,6 +508,11 @@ def run_refresh_pipeline(
                 result["global_indicators"] = refresh_global_indicators(db)
             except Exception as exc:
                 result["global_indicators"] = {"status": "failed", "error": str(exc)[:300]}
+            _report(progress_cb, "重算族群價格傳導指標", 89)
+            try:
+                result["segment_transmission"] = refresh_segment_metrics(db)
+            except Exception as exc:
+                result["segment_transmission"] = {"status": "failed", "error": str(exc)[:300]}
         if mode in {"daily", "full", "bootstrap"}:
             result["valuation_inputs"] = ensure_valuation_inputs(db, progress_cb=progress_cb)
         _report(progress_cb, "重建估值快照", 96)
