@@ -2,7 +2,7 @@
   <div class="key-branch">
     <div class="tabs card">
       <button :class="{ active: tab === 'screen' }" @click="tab = 'screen'">關鍵分點（每日掃描）</button>
-      <button v-if="!isStaticApiMode" :class="{ active: tab === 'deep' }" @click="tab = 'deep'">個股深度分析（回測驗證）</button>
+      <button :class="{ active: tab === 'deep' }" @click="tab = 'deep'">個股深度分析（回測驗證）</button>
     </div>
 
     <!-- ============== TAB 1 : 每日掃描 ============== -->
@@ -69,7 +69,7 @@
             </td>
             <td>{{ labelNature(r.top_branch_nature) }}</td>
             <td :class="r.next_day_risk ? 'negative' : 'positive'">{{ r.next_day_risk ? "高" : "低" }}</td>
-            <td><button v-if="!isStaticApiMode" class="mini" @click="openDeep(r.stock_id)">回測</button></td>
+            <td><button class="mini" @click="openDeep(r.stock_id)">回測</button></td>
           </tr>
         </tbody>
       </table>
@@ -91,16 +91,16 @@
           <input v-model.trim="deep.stockId" placeholder="例如 2330" @keyup.enter="runDeep()" />
         </label>
         <label>回看天數
-          <input type="number" min="60" max="720" step="30" v-model.number="deep.lookbackDays" />
+          <input type="number" min="60" max="720" step="30" v-model.number="deep.lookbackDays" :disabled="isStaticApiMode" />
         </label>
         <label>前瞻短
-          <input type="number" min="1" max="20" v-model.number="deep.fwdShort" />
+          <input type="number" min="1" max="20" v-model.number="deep.fwdShort" :disabled="isStaticApiMode" />
         </label>
         <label>前瞻長
-          <input type="number" min="1" max="40" v-model.number="deep.fwdLong" />
+          <input type="number" min="1" max="40" v-model.number="deep.fwdLong" :disabled="isStaticApiMode" />
         </label>
         <label>Top N
-          <input type="number" min="5" max="60" step="5" v-model.number="deep.limit" />
+          <input type="number" min="5" max="60" step="5" v-model.number="deep.limit" :disabled="isStaticApiMode" />
         </label>
         <button :disabled="deep.loading || !deep.stockId" @click="runDeep(true)">
           {{ deep.loading ? "分析中…" : "開始分析" }}
@@ -163,11 +163,13 @@
               </td>
               <td>
                 <button
+                  v-if="!isStaticApiMode"
                   class="link-btn"
                   @click="openOverlay(deep.result.stock_id, b.securities_trader_id, b.securities_trader)"
                 >
                   {{ b.securities_trader || "-" }}
                 </button>
+                <strong v-else>{{ b.securities_trader || "-" }}</strong>
                 <span class="muted">({{ b.securities_trader_id }})</span>
               </td>
               <td>{{ b.events }}</td>
@@ -187,7 +189,7 @@
           </tbody>
         </table>
         <p v-else class="muted">
-          區間內沒有該股的分點資料。請先用「補抓歷史」或在 K 線 AI 頁面的「永豐主力進出」載入資料。
+          {{ isStaticApiMode ? "區間內尚無該股分點歷史；背景排程會依成交活躍度漸進回補。" : "區間內沒有該股的分點資料，請先補抓歷史。" }}
         </p>
       </div>
 
@@ -615,10 +617,12 @@ async function runDeep(force = false) {
     fwd_long: deep.fwdLong,
     limit: deep.limit,
   }).toString();
-  const url = `/api/stocks/${encodeURIComponent(deep.stockId)}/key-branches?${qs}`;
+  const url = isStaticApiMode
+    ? `/api/stocks/${encodeURIComponent(deep.stockId)}/analysis`
+    : `/api/stocks/${encodeURIComponent(deep.stockId)}/key-branches?${qs}`;
   try {
     const data = await cachedFetch(`key-branch-deep:${url}`, () => fetchJson(url), { force });
-    deep.result = data;
+    deep.result = isStaticApiMode ? data?.key_branches || null : data;
   } catch (e) {
     deep.error = e.message || "分析失敗";
     deep.result = null;
@@ -681,7 +685,7 @@ onMounted(() => {
   fetchData(false);
   const params = new URLSearchParams(window.location.search);
   const sid = params.get("stock_id");
-  if (sid && !isStaticApiMode) {
+  if (sid) {
     deep.stockId = sid;
     tab.value = "deep";
     runDeep(false);

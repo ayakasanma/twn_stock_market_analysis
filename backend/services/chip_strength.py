@@ -103,21 +103,40 @@ def main_force_ratio(db: Session, stock_id: str, as_of: date) -> Optional[float]
 
 def custodian_change_rate(db: Session, stock_id: str, as_of: date, weeks: int = 2) -> Optional[float]:
     """集保戶數變化率 %。(本期-上期)/上期*100。"""
+    summary = custodian_change_summary(db, stock_id, as_of)
+    return summary["change_rate_pct"]
+
+
+def custodian_change_summary(db: Session, stock_id: str, as_of: date) -> dict[str, Any]:
+    """回傳最近兩期集保總戶數與日期，避免 UI 只看到無法解釋的百分比。"""
     rows = db.execute(
         text("""
-            SELECT date, SUM(people) AS total FROM custodian_shareholders
-            WHERE stock_id = :sid AND date <= :ed
-            GROUP BY date ORDER BY date DESC LIMIT 5
+            SELECT date, people AS total FROM custodian_shareholders
+            WHERE stock_id = :sid AND holding_shares_level = '17' AND date <= :ed
+            ORDER BY date DESC LIMIT 2
         """),
         {"sid": stock_id, "ed": as_of},
     ).fetchall()
-    if len(rows) < 2:
-        return None
-    cur = rows[0][1]
-    prev = rows[-1][1]
-    if prev and prev > 0:
-        return (cur - prev) / prev * 100
-    return None
+    current_date = str(rows[0][0]) if rows else None
+    current_people = int(rows[0][1]) if rows and rows[0][1] is not None else None
+    previous_date = str(rows[1][0]) if len(rows) >= 2 else None
+    previous_people = int(rows[1][1]) if len(rows) >= 2 and rows[1][1] is not None else None
+    change_rate = None
+    if current_people is not None and previous_people and previous_people > 0:
+        change_rate = (current_people - previous_people) / previous_people * 100.0
+    return {
+        "current_date": current_date,
+        "current_people": current_people,
+        "previous_date": previous_date,
+        "previous_people": previous_people,
+        "change_people": (
+            current_people - previous_people
+            if current_people is not None and previous_people is not None
+            else None
+        ),
+        "change_rate_pct": change_rate,
+        "snapshot_count": len(rows),
+    }
 
 
 def profit_ratio(db: Session, stock_id: str, as_of: date, lookback: int = 20) -> Optional[float]:
@@ -153,13 +172,15 @@ def profit_ratio(db: Session, stock_id: str, as_of: date, lookback: int = 20) ->
 def chip_strength_summary(db: Session, stock_id: str, as_of: date) -> dict:
     """籌碼強弱摘要。主力比會自動回補至最近一筆法人或分點資料日。"""
     m_pct, m_date, m_src = resolve_main_force_ratio(db, stock_id, as_of)
+    custodian = custodian_change_summary(db, stock_id, as_of)
     return {
         "stock_id": stock_id,
         "as_of": str(as_of),
         "main_force_ratio_pct": m_pct,
         "main_force_ratio_date": str(m_date) if m_date else None,
         "main_force_ratio_source": m_src,
-        "custodian_change_rate_pct": custodian_change_rate(db, stock_id, as_of),
+        "custodian_change_rate_pct": custodian["change_rate_pct"],
+        "custodian": custodian,
         "profit_ratio_pct": profit_ratio(db, stock_id, as_of),
     }
 

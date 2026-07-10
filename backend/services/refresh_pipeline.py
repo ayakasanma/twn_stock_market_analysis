@@ -14,9 +14,11 @@ from backend.services.etf_holdings_loader import (
     load_etf_holdings,
     load_etf_list,
 )
+from backend.services.derivatives_loader import refresh_derivatives
 from backend.services.pattern_ranker import get_pattern_rankings
 from backend.services.public_data_loader import (
     load_custodian_tdcc,
+    load_custodian_tdcc_history,
     load_twse_public_data,
     select_active_stock_ids,
 )
@@ -269,6 +271,36 @@ def refresh_custodian_data(db: Session, progress_cb: Progress | None = None) -> 
     _report(progress_cb, "更新集保戶數", 84)
     try:
         result = load_custodian_tdcc(db)
+        missing_rows = db.execute(
+            text(
+                """
+                SELECT s.stock_id
+                FROM stock_basic s
+                LEFT JOIN (
+                  SELECT stock_id, COUNT(DISTINCT date) AS date_n
+                  FROM custodian_shareholders
+                  GROUP BY stock_id
+                ) c ON c.stock_id=s.stock_id
+                LEFT JOIN kline_technical k
+                  ON k.stock_id=s.stock_id
+                 AND k.date=(SELECT MAX(date) FROM kline_technical WHERE stock_id=s.stock_id)
+                WHERE LENGTH(s.stock_id)=4
+                  AND s.stock_id GLOB '[0-9][0-9][0-9][0-9]'
+                  AND COALESCE(c.date_n, 0) < 2
+                ORDER BY COALESCE(k.volume, 0) DESC, s.stock_id
+                LIMIT 240
+                """
+            )
+        ).fetchall()
+        missing_ids = [str(row[0]) for row in missing_rows if row and row[0]]
+        if missing_ids:
+            _report(progress_cb, "回補集保兩週比較基準", 85)
+            result["history_backfill"] = load_custodian_tdcc_history(
+                db,
+                missing_ids,
+                weeks=2,
+                max_workers=6,
+            )
         result["status"] = "tdcc_latest"
         return result
     except Exception as exc:
@@ -431,6 +463,10 @@ def run_refresh_pipeline(
 
     if mode in {"daily", "full", "bootstrap"}:
         result["custodian"] = refresh_custodian_data(db, progress_cb=progress_cb)
+
+    if mode in {"daily", "full", "bootstrap"}:
+        _report(progress_cb, "更新可轉債與股票期貨", 86)
+        result["derivatives"] = refresh_derivatives(db)
 
     if mode in {"daily", "full", "bootstrap", "warm"}:
         result["themes"] = refresh_stock_themes(db, progress_cb=progress_cb)

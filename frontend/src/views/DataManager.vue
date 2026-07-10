@@ -115,6 +115,7 @@
           <option value="market">行情</option>
           <option value="chips">籌碼</option>
           <option value="etf">ETF</option>
+          <option value="derivatives">衍生商品</option>
           <option value="analysis">分析</option>
         </select>
       </div>

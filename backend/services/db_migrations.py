@@ -36,6 +36,8 @@ INDEXES = [
     "CREATE INDEX IF NOT EXISTS idx_screen_cache_lookup ON screen_result_cache(screen_type, as_of, params_hash)",
     "CREATE INDEX IF NOT EXISTS idx_etf_holdings_etf_date ON etf_holdings(etf_id, date)",
     "CREATE INDEX IF NOT EXISTS idx_etf_holdings_stock_date ON etf_holdings(stock_id, date)",
+    "CREATE INDEX IF NOT EXISTS idx_cb_stock_date ON convertible_bond_snapshot(stock_id, date)",
+    "CREATE INDEX IF NOT EXISTS idx_futures_stock_date ON stock_futures_snapshot(stock_id, date)",
 ]
 
 
@@ -214,9 +216,53 @@ def ensure_financial_tables_inline(conn) -> None:
     migrate_quarterly_eps_columns(conn)
 
 
+def ensure_derivative_tables(conn) -> None:
+    conn.execute(
+        text(
+            """
+            CREATE TABLE IF NOT EXISTS convertible_bond_snapshot (
+              date TEXT NOT NULL,
+              stock_id TEXT NOT NULL,
+              bond_code TEXT NOT NULL,
+              short_name TEXT,
+              issue_date TEXT,
+              maturity_date TEXT,
+              issue_amount REAL,
+              outstanding_amount REAL,
+              conversion_price REAL,
+              listing_status TEXT,
+              updated_at TEXT,
+              PRIMARY KEY (date, bond_code)
+            )
+            """
+        )
+    )
+    conn.execute(
+        text(
+            """
+            CREATE TABLE IF NOT EXISTS stock_futures_snapshot (
+              date TEXT NOT NULL,
+              stock_id TEXT NOT NULL,
+              contract TEXT NOT NULL,
+              contract_month TEXT NOT NULL,
+              settlement_price REAL,
+              last_price REAL,
+              volume INTEGER,
+              open_interest INTEGER,
+              spot_close REAL,
+              basis_pct REAL,
+              updated_at TEXT,
+              PRIMARY KEY (date, contract, contract_month)
+            )
+            """
+        )
+    )
+
+
 def run_migrations(engine: Engine) -> None:
     with engine.begin() as conn:
         ensure_financial_tables_inline(conn)
         ensure_valuation_tables(conn)
         ensure_etf_tables(conn)
+        ensure_derivative_tables(conn)
         ensure_indexes(conn)
