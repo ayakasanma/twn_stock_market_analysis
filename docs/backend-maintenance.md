@@ -11,7 +11,7 @@
 5. 前端 build：`VITE_STATIC_API=true npm run build`
 6. 部署：Wrangler Direct Upload 到 Cloudflare Pages
 
-排程預設台北時間平日 17:10。使用者開網頁不直接抓市場資料；資料更新由這個排程在背景完成，部署後前端會讀取最新 CDN 靜態 JSON。手動重新部署時，在 GitHub Actions 執行 `Deploy static site to Cloudflare Pages`，`refresh_mode` 可用：
+排程預設台北時間平日 17:10，並在週六 09:30 補跑一次。後者專門避免 TDCC 週五較晚發布股權分散表時必須等到下週一。使用者開網頁不直接抓市場資料；資料更新由這個排程在背景完成，部署後前端會讀取最新 CDN 靜態 JSON。手動重新部署時，在 GitHub Actions 執行 `Deploy static site to Cloudflare Pages`，`refresh_mode` 可用：
 
 | mode | 用途 |
 | --- | --- |
