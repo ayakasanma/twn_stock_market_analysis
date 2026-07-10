@@ -46,6 +46,11 @@
           · 量能占比 {{ fmtNumber(selectedBranch.market_volume_pct, 2) }}% · 加權強度 {{ fmtNumber(selectedBranch.strength_score, 1) }}
         </span>
         <span v-if="tf !== 'D'" class="muted small">分點日別標記只顯示在日 K。</span>
+        <div v-if="recentBranchHistory.length" class="branch-history-strip" aria-label="最近分點進出">
+          <span v-for="item in recentBranchHistory" :key="item.date" :class="Number(item.net) >= 0 ? 'buy' : 'sell'">
+            {{ item.date.slice(5) }} <b>{{ signedInteger(item.net) }}</b>
+          </span>
+        </div>
       </div>
       <p v-if="error" class="error">{{ error }}</p>
       <p v-else-if="loading" class="loading">載入中…</p>
@@ -952,6 +957,9 @@ const availableBranches = computed(() => {
 const selectedBranch = computed(() => (
   availableBranches.value
 ).find((row) => String(row.securities_trader_id) === String(selectedBranchId.value)) || null);
+const recentBranchHistory = computed(() => (
+  selectedBranch.value?.history || []
+).slice(-10).reverse());
 
 const kbNeedBackfill = computed(() => {
   const d = kbResult.value?.coverage?.days || 0;
@@ -1523,16 +1531,23 @@ function refreshBranchMarkers() {
     applyChartMarkers();
     return;
   }
-  branchMarkers = (row.history || [])
-    .filter((item) => Number(item.net || 0) !== 0)
-    .map((item) => {
+  const history = (row.history || []).filter((item) => Number(item.net || 0) !== 0);
+  const labeled = new Set([
+    ...history
+      .map((item, index) => ({ index, volume: Math.abs(Number(item.net || 0)) }))
+      .sort((a, b) => b.volume - a.volume)
+      .slice(0, 5)
+      .map((item) => item.index),
+    ...history.slice(-3).map((_, offset) => history.length - 3 + offset).filter((index) => index >= 0),
+  ]);
+  branchMarkers = history.map((item, index) => {
       const isBuy = Number(item.net) > 0;
       return {
         time: item.date,
         position: isBuy ? "belowBar" : "aboveBar",
         color: isBuy ? "#e0271c" : "#1d9a44",
         shape: isBuy ? "arrowUp" : "arrowDown",
-        text: `${isBuy ? "買" : "賣"} ${markerLots(item.net)}`,
+        text: labeled.has(index) ? `${isBuy ? "買" : "賣"} ${markerLots(item.net)}` : "",
       };
     });
   applyChartMarkers();
@@ -2090,6 +2105,11 @@ onUnmounted(() => {
 .branch-overlay-toolbar > label:first-child { display: inline-flex; align-items: center; gap: 0.45rem; color: var(--muted); font-size: 0.75rem; }
 .branch-overlay-toolbar select { width: min(430px, 62vw); }
 .branch-overlay-meta { color: var(--text-2); font-size: 0.72rem; }
+.branch-history-strip { flex: 1 0 100%; display: flex; gap: 0.35rem; overflow-x: auto; padding: 0.1rem 0 0.2rem; scrollbar-width: thin; }
+.branch-history-strip span { flex: 0 0 auto; padding: 0.2rem 0.35rem; border-left: 2px solid var(--positive); background: var(--positive-weak); color: var(--text-2); font-size: 0.66rem; }
+.branch-history-strip span.sell { border-color: var(--negative); background: var(--negative-weak); }
+.branch-history-strip b { color: var(--positive); }
+.branch-history-strip .sell b { color: var(--negative); }
 .branch-battle { margin: 0.65rem 0; padding: 0.7rem; border: 1px solid var(--border); background: var(--panel); }
 .battle-head { display: flex; align-items: center; justify-content: space-between; gap: 0.75rem; }
 .battle-head > span { font-size: 0.8rem; font-weight: 800; }
