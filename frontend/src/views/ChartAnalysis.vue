@@ -1532,14 +1532,16 @@ function refreshBranchMarkers() {
     return;
   }
   const history = (row.history || []).filter((item) => Number(item.net || 0) !== 0);
+  const strongestIndex = (side) => history.reduce((best, item, index) => {
+    const net = Number(item.net || 0);
+    if ((side === "buy" && net <= 0) || (side === "sell" && net >= 0)) return best;
+    return best < 0 || Math.abs(net) > Math.abs(Number(history[best]?.net || 0)) ? index : best;
+  }, -1);
   const labeled = new Set([
-    ...history
-      .map((item, index) => ({ index, volume: Math.abs(Number(item.net || 0)) }))
-      .sort((a, b) => b.volume - a.volume)
-      .slice(0, 5)
-      .map((item) => item.index),
-    ...history.slice(-3).map((_, offset) => history.length - 3 + offset).filter((index) => index >= 0),
-  ]);
+    strongestIndex("buy"),
+    strongestIndex("sell"),
+    history.length - 1,
+  ].filter((index) => index >= 0));
   branchMarkers = history.map((item, index) => {
       const isBuy = Number(item.net) > 0;
       return {
