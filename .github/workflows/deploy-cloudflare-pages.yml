@@ -4,6 +4,10 @@ on:
   schedule:
     # Taiwan market post-close, 17:10 Asia/Taipei.
     - cron: "10 9 * * 1-5"
+    # TDCC publishes the weekly shareholder-distribution CSV on Fridays, but
+    # publication can occur after the market-close run. Re-run Saturday 09:30
+    # Asia/Taipei so the public snapshot reaches the CDN without waiting Monday.
+    - cron: "30 1 * * 6"
   workflow_dispatch:
     inputs:
       refresh_mode:
