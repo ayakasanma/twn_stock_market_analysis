@@ -56,16 +56,28 @@
     "theme_tags": ["CCL", "伺服器板材", "高速傳輸材料"]
   },
   "2382": {
-    "precise_group": "PCB上游-銅箔基板(CCL)",
-    "theme_tags": ["CCL", "高速板材", "AI伺服器材料"]
+    "precise_group": "伺服器代工-ODM",
+    "theme_tags": ["AI伺服器", "雲端資料中心", "ODM"]
   },
   "3189": {
+    "precise_group": "先進封裝-ABF載板",
+    "theme_tags": ["ABF載板", "先進封裝", "高階IC載板"]
+  },
+  "8358": {
     "precise_group": "PCB上游-銅箔",
-    "theme_tags": ["銅箔", "高頻高速銅箔", "伺服器板材受惠"]
+    "theme_tags": ["HVLP銅箔", "AI伺服器PCB", "高頻高速材料"]
+  },
+  "2379": {
+    "precise_group": "網通IC-乙太網路/Wi-Fi",
+    "theme_tags": ["乙太網路控制器", "Wi-Fi 7", "網通IC"]
   },
   "3037": {
-    "precise_group": "伺服器代工-ODM",
-    "theme_tags": ["伺服器代工", "雲端資料中心", "AI伺服器"]
+    "precise_group": "PCB-高階多層/HDI",
+    "theme_tags": ["HDI", "ABF載板", "AI伺服器PCB"]
+  },
+  "4989": {
+    "precise_group": "PCB上游-銅箔",
+    "theme_tags": ["電解銅箔", "鋰電池銅箔", "PCB材料"]
   },
   "6669": {
     "precise_group": "伺服器代工-ODM",

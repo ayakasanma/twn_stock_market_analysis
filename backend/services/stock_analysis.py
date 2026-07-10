@@ -8,10 +8,14 @@ from sqlalchemy.orm import Session
 
 from backend.services.chip_strength import chip_strength_series, chip_strength_summary
 from backend.services.derivatives_loader import derivative_snapshot
+from backend.services.etf_holdings_loader import stock_etf_exposure
+from backend.services.institutional_behavior import chip_conclusion, institutional_behavior_summary
 from backend.services.key_branch_analyzer import analyze_stock_key_branches, history_coverage
 from backend.services.kline_read import get_kline_series, get_stock_name
 from backend.services.pattern_detector import detect_patterns
 from backend.services.valuation_engine import get_valuation
+from backend.services.warrant_flow import warrant_flow_snapshot
+from backend.services.supply_chain_intelligence import supply_chain_snapshot
 
 
 def _as_date(value: Any) -> date:
@@ -63,6 +67,7 @@ def stock_analysis_payload(db: Session, stock_id: str) -> dict[str, Any]:
             "note": "觀察區間內尚無個股分點歷史；背景排程會依成交活躍度漸進回補。",
         }
     key_branches["coverage"] = history_coverage(db, stock_id, lookback_days=180)
+    institutional = institutional_behavior_summary(db, stock_id, as_of)
 
     return {
         "stock_id": stock_id,
@@ -73,5 +78,10 @@ def stock_analysis_payload(db: Session, stock_id: str) -> dict[str, Any]:
         "chip_series": chip_series,
         "patterns": patterns,
         "key_branches": key_branches,
+        "institutional": institutional,
+        "chip_conclusion": chip_conclusion(chip, institutional, key_branches),
+        "etf": stock_etf_exposure(db, stock_id),
         "derivatives": derivative_snapshot(db, stock_id),
+        "warrants": warrant_flow_snapshot(db, stock_id),
+        "supply_chain": supply_chain_snapshot(db, stock_id),
     }

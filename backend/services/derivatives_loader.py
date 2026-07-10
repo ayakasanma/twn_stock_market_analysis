@@ -282,9 +282,34 @@ def derivative_snapshot(db: Session, stock_id: str) -> dict[str, Any]:
         far = float(futures[1].get("settlement_price") or 0)
         if near > 0 and far > 0:
             term_spread_pct = (far - near) / near * 100.0
+    near_basis = float(futures[0].get("basis_pct") or 0.0) if futures else None
+    if near_basis is None:
+        basis_impact = "no_data"
+    elif abs(near_basis) >= 1.5:
+        basis_impact = "material"
+    elif abs(near_basis) >= 0.5:
+        basis_impact = "notable"
+    else:
+        basis_impact = "normal"
     return {
         "stock_id": stock_id,
         "convertible_bonds": convertible_bonds,
         "stock_futures": futures,
         "term_spread_pct": term_spread_pct,
+        "interpretation": {
+            "basis": {
+                "value_pct": near_basis,
+                "impact": basis_impact,
+                "meaning": "正基差代表期貨相對現貨溢價，常見於偏多預期或持有成本；負基差代表折價，可能反映避險或短線謹慎。",
+                "thresholds": "絕對值低於 0.5% 多屬一般，0.5% 至 1.5% 值得留意，1.5% 以上影響較明顯。",
+            },
+            "term_spread": {
+                "value_pct": term_spread_pct,
+                "meaning": "遠月高於近月為正價差，反之為逆價差；需同時觀察成交量與未平倉量，單日價差不等同方向訊號。",
+            },
+            "convertible_bond": {
+                "meaning": "轉換價值指數超過 100 代表股價高於轉換價；若未轉換餘額仍高，潛在轉換稀釋需留意。",
+                "watch_threshold": "轉換價值指數約 90 起進入觀察，110 以上且未轉換比例 30% 以上列為較明顯稀釋風險。",
+            },
+        },
     }

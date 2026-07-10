@@ -32,6 +32,12 @@ External data source notes: TWSE public API and FinMind free tier are reachable.
 
 Production uses `.github/workflows/deploy-cloudflare-pages.yml` and `scripts/export_static_api.py`. The static site reads JSON from `frontend/public/static-api`; browser-side writes and long-running refresh buttons are disabled in `VITE_STATIC_API=true` mode, except the watchlist which is intentionally browser-local. The valuation page depends on `/api/valuation?sort=stock_id&direction=asc&limit=5000`, `/api/valuation/detail-index?quarters=8`, `/api/market/entry-signals?limit=5000`, and per-stock `/api/stocks/{stock_id}/analysis`; if a frontend URL changes, update the exporter too. The exporter deliberately includes all market K-line / chip / ETF reverse-lookup / integrated-analysis files (seven files per stock) so any valuation or ETF name can open the K-line page; stay below the Cloudflare Pages Free 20,000 asset limit.
 
+Per-stock `/api/stocks/{stock_id}/analysis` also includes `institutional`, `chip_conclusion`, `etf`, `derivatives`, `warrants`, and `supply_chain`. Keep the fallback in `scripts/export_static_api.py` in sync whenever this contract changes.
+
+Pattern rankings use one canonical static master (`top_n=200`, `min_volume=0`); static-mode volume, timeframe, and direction filters run in the browser. Do not add one exported file per filter combination.
+
+Daily deploys fetch the latest broker flow for every four-digit stock. `.github/workflows/backfill-mainforce.yml` progressively adds 45-day history for 240 stocks each week. TWSE institutional data alone is incomplete: TPEx stocks rely on `_fetch_tpex_institutional()`.
+
 ### Gotchas
 
 - `scripts/seed_sample_data.py` has a broken import (`from backend.models import Base` — `Base` lives in `backend.database`) and fails immediately. Load data via the API endpoints above instead.

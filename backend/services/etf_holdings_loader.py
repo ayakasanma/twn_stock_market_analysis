@@ -559,6 +559,38 @@ def stock_etf_reverse_lookup(db: Session, stock_id: str) -> dict[str, Any]:
     return {"stock_id": stock_id, "holder_count": holder_count, "items": items}
 
 
+def stock_etf_exposure(db: Session, stock_id: str) -> dict[str, Any]:
+    """Compact ETF holding/flow interpretation for one stock workbench."""
+    payload = stock_etf_reverse_lookup(db, stock_id)
+    items = payload.get("items") or []
+    comparable = [row for row in items if row.get("change_shares") is not None]
+    net_change = sum(float(row.get("change_shares") or 0.0) for row in comparable)
+    buying = [row for row in comparable if float(row.get("change_shares") or 0.0) > 0]
+    selling = [row for row in comparable if float(row.get("change_shares") or 0.0) < 0]
+    ranked = sorted(items, key=lambda row: float(row.get("weight_pct") or 0.0), reverse=True)
+    top_buying = sorted(buying, key=lambda row: float(row.get("change_shares") or 0.0), reverse=True)[:5]
+    top_selling = sorted(selling, key=lambda row: float(row.get("change_shares") or 0.0))[:5]
+    if not comparable:
+        signal = "insufficient_history"
+    elif net_change > 0 and len(buying) >= len(selling):
+        signal = "net_inflow"
+    elif net_change < 0 and len(selling) > len(buying):
+        signal = "net_outflow"
+    else:
+        signal = "mixed"
+    return {
+        **payload,
+        "total_weight_pct": round(sum(float(row.get("weight_pct") or 0.0) for row in items), 2),
+        "net_change_shares": round(net_change),
+        "buying_etf_count": len(buying),
+        "selling_etf_count": len(selling),
+        "signal": signal,
+        "top_holdings": ranked[:8],
+        "top_buying": top_buying,
+        "top_selling": top_selling,
+    }
+
+
 def etf_top_holdings_ranking(db: Session, only_active: bool = True, limit: int = 50) -> dict[str, Any]:
     """ETF 重倉股排行：最新快照中，個股被持有的合計權重與 ETF 檔數。"""
     latest = latest_holding_date(db)

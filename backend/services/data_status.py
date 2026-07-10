@@ -105,6 +105,8 @@ def database_status(db: Session) -> dict[str, Any]:
     etf_holdings = _coverage_counts(db, "etf_holdings", "stock_id", "date")
     convertible_bonds = _coverage_counts(db, "convertible_bond_snapshot", "stock_id", "date")
     stock_futures = _coverage_counts(db, "stock_futures_snapshot", "stock_id", "date")
+    warrants = _coverage_counts(db, "warrant_flow_snapshot", "stock_id", "date")
+    global_indicators = _coverage_counts(db, "global_indicator_snapshot", "symbol", "date")
     etf_basic = _table_summary(db, "etf_basic")
 
     kline_ready_240 = int(
@@ -187,6 +189,8 @@ def database_status(db: Session) -> dict[str, Any]:
         },
         {"key": "convertible_bonds", "label": "可轉債", "group": "derivatives", **convertible_bonds},
         {"key": "stock_futures", "label": "股票期貨", "group": "derivatives", **stock_futures},
+        {"key": "warrant_flows", "label": "權證活動代理", "group": "derivatives", **warrants},
+        {"key": "global_indicators", "label": "海外指標股", "group": "supply_chain", **global_indicators},
         {"key": "valuation_snapshot", "label": "估值快照", "group": "analysis", **_table_summary(db, "valuation_snapshot")},
         {"key": "screen_result_cache", "label": "篩選快取", "group": "analysis", **_table_summary(db, "screen_result_cache")},
     ]
@@ -197,7 +201,7 @@ def database_status(db: Session) -> dict[str, Any]:
         "limits": {
             "kline_ready_bars": KLINE_READY_BARS,
             "current_runtime": "sqlite_actions_cache_or_local",
-            "cloudflare_d1_free_per_database_bytes": 500 * 1024 * 1024,
+            "cloudflare_d1_max_database_bytes": 10 * 1024 * 1024 * 1024,
             "cloudflare_d1_free_account_bytes": 5 * 1024 * 1024 * 1024,
             "github_actions_cache_repository_bytes": 10 * 1024 * 1024 * 1024,
         },
@@ -220,6 +224,8 @@ def database_status(db: Session) -> dict[str, Any]:
             },
             "convertible_bonds": convertible_bonds,
             "stock_futures": stock_futures,
+            "warrant_flows": warrants,
+            "global_indicators": global_indicators,
         },
         "categories": categories,
     }
@@ -267,6 +273,8 @@ def stock_data_coverage(
               d.first_date AS mainforce_first,
               d.latest_date AS mainforce_latest,
               COALESCE(e.etf_count, 0) AS etf_holder_count
+              ,COALESCE(w.rows_n, 0) AS warrant_rows
+              ,w.latest_date AS warrant_latest
             FROM stock_basic s
             LEFT JOIN (
               SELECT stock_id, COUNT(*) rows_n, MIN(date) first_date, MAX(date) latest_date
@@ -290,6 +298,10 @@ def stock_data_coverage(
               WHERE date = (SELECT MAX(date) FROM etf_holdings)
               GROUP BY stock_id
             ) e ON e.stock_id = s.stock_id
+            LEFT JOIN (
+              SELECT stock_id, COUNT(*) rows_n, MAX(date) latest_date
+              FROM warrant_flow_snapshot GROUP BY stock_id
+            ) w ON w.stock_id = s.stock_id
             WHERE {FOUR_DIGIT_STOCK_SQL.replace("stock_id", "s.stock_id")}
             ORDER BY s.stock_id
             """

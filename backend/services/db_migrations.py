@@ -38,6 +38,8 @@ INDEXES = [
     "CREATE INDEX IF NOT EXISTS idx_etf_holdings_stock_date ON etf_holdings(stock_id, date)",
     "CREATE INDEX IF NOT EXISTS idx_cb_stock_date ON convertible_bond_snapshot(stock_id, date)",
     "CREATE INDEX IF NOT EXISTS idx_futures_stock_date ON stock_futures_snapshot(stock_id, date)",
+    "CREATE INDEX IF NOT EXISTS idx_warrant_flow_stock_date ON warrant_flow_snapshot(stock_id, date)",
+    "CREATE INDEX IF NOT EXISTS idx_global_indicator_symbol_date ON global_indicator_snapshot(symbol, date)",
 ]
 
 
@@ -259,10 +261,51 @@ def ensure_derivative_tables(conn) -> None:
     )
 
 
+def ensure_market_intelligence_tables(conn) -> None:
+    conn.execute(
+        text(
+            """
+            CREATE TABLE IF NOT EXISTS warrant_flow_snapshot (
+              date TEXT NOT NULL,
+              stock_id TEXT NOT NULL,
+              call_amount REAL,
+              put_amount REAL,
+              call_volume REAL,
+              put_volume REAL,
+              active_call_count INTEGER,
+              active_put_count INTEGER,
+              total_warrant_count INTEGER,
+              updated_at TEXT,
+              PRIMARY KEY (date, stock_id)
+            )
+            """
+        )
+    )
+    conn.execute(
+        text(
+            """
+            CREATE TABLE IF NOT EXISTS global_indicator_snapshot (
+              date TEXT NOT NULL,
+              symbol TEXT NOT NULL,
+              name TEXT,
+              price REAL,
+              change_pct REAL,
+              currency TEXT,
+              market_time TEXT,
+              headlines_json TEXT,
+              updated_at TEXT,
+              PRIMARY KEY (date, symbol)
+            )
+            """
+        )
+    )
+
+
 def run_migrations(engine: Engine) -> None:
     with engine.begin() as conn:
         ensure_financial_tables_inline(conn)
         ensure_valuation_tables(conn)
         ensure_etf_tables(conn)
         ensure_derivative_tables(conn)
+        ensure_market_intelligence_tables(conn)
         ensure_indexes(conn)

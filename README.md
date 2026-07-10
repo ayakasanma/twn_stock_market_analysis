@@ -19,7 +19,7 @@ uvicorn backend.main:app --host 0.0.0.0 --port 8000
 ```
 
 可選：設定 `.env` 中的 `FINMIND_TOKEN`（FinMind 會員 token，用於分點資料與更多資料量）。  
-**免費分點**：僅上櫃可從[櫃買中心](https://www.tpex.org.tw/web/stock/aftertrading/broker_trading/brokerBS.php)手動下載「券商買賣日報」CSV，再以 `POST /api/data/import-tpex-broker-csv` 上傳匯入。詳見 `docs/免費分點資料來源說明.md`。
+**免費分點**：正式排程以永豐公開主力頁抓全市場最新分點，並由每週 workflow 漸進回補歷史。TPEx 券商 CSV 手動匯入仍保留作為除錯與備援。詳見 `docs/免費分點資料來源說明.md`。
 
 ## 前端
 
@@ -35,7 +35,7 @@ npm run dev
 
 完全免費且最快的部署路徑是 Cloudflare Pages 靜態前端，加上 GitHub Actions 盤後產生靜態 JSON cache。使用者開頁時只讀 CDN 靜態檔，不等待後端抓資料。詳見 `docs/deployment.md`。
 
-雲端排程會在背景更新 K 線、三大法人、TDCC 最新集保戶數、ETF 持股、最新月營收與關鍵分點歷史，再把結果匯出成 static API；網頁不會在使用者開頁時即時抓資料。正式站已預匯出全市場日／週／月 K 線，因此估值表與 ETF 頁的股票名稱可直接進入 K 線；自選股則保存在使用者目前的瀏覽器並使用每日預算好的建倉訊號。
+雲端排程會在背景更新 K 線、上市／上櫃三大法人、TDCC 最新集保戶數、ETF 持股、最新月營收、全市場最新分點、權證活動與海外指標，再把結果匯出成 static API；網頁不會在使用者開頁時等待外部抓資料。正式站已預匯出全市場日／週／月 K 線，因此估值表與 ETF 頁的股票名稱可直接進入 K 線；自選股則保存在使用者目前的瀏覽器並使用每日預算好的建倉訊號。
 
 資料庫管理頁：`/data-manager`。線上免費靜態版會顯示排程匯出的資料覆蓋率；本機或動態後端模式可從此頁觸發 K 線、TDCC 集保、ETF 持股更新並查看 job 進度。
 
@@ -50,7 +50,7 @@ npm run dev
 
 雲端靜態部署不使用上述手動載入流程；它由 GitHub Actions workflow `Deploy static site to Cloudflare Pages` 自動排程抓資料。
 
-目前雲端資料儲存在 GitHub Actions cache 內的 SQLite，再輸出成 Cloudflare Pages 靜態 JSON；不是 Cloudflare D1。D1 免費層仍可作為未來動態查詢方案，但目前最快的讀取路徑是 CDN 靜態 JSON。
+目前雲端資料儲存在 GitHub Actions cache 內的 SQLite，再輸出成 Cloudflare Pages 靜態 JSON；不是 Cloudflare D1。全市場多年 K 線與逐分點運算會超出 D1 Free 適合的每日讀寫範圍，目前最快且完全免費的讀取路徑是 CDN 靜態 JSON。技術型態會在排程中建立前 200 名母排行，瀏覽器再即時依成交量、週期與方向篩選。
 
 篩選結果：`GET /api/screen/rising`、`GET /api/screen/high-risk`、`GET /api/screen/seven-factors`、`GET /api/screen/signal/{stock_id}`。  
 儀表板：`GET /api/dashboard`。  

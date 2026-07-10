@@ -1438,7 +1438,7 @@ def api_screen_triple_confirm(
 @app.get("/api/screen/pattern-rankings")
 def api_screen_pattern_rankings(
     force: bool = Query(False, description="是否強制重算全市場技術型態排行"),
-    top_n: int = Query(20, ge=1, le=50),
+    top_n: int = Query(20, ge=1, le=200),
     min_volume: float = Query(0.0, ge=0.0, description="最低成交量門檻（張）"),
     db: Session = Depends(get_db),
 ):

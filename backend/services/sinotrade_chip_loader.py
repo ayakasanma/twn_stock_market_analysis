@@ -16,6 +16,7 @@ from backend.models import DailyChip
 
 SINO_ZCO_URL = "https://stockchannelnew.sinotrade.com.tw/z/zc/zco/zco_{stock_id}.djhtm"
 SINO_ZCO_RANGE_URL = "https://stockchannelnew.sinotrade.com.tw/z/zc/zco/zco.djhtm?a={stock_id}&e={start}&f={end}"
+_HEADERS = {"User-Agent": "Mozilla/5.0 stock-analysis-mainforce-loader"}
 urllib3.disable_warnings(InsecureRequestWarning)
 
 
@@ -103,7 +104,7 @@ def _fetch_sinotrade_mainforce(stock_id: str) -> tuple[date | None, list[dict]]:
     rows 欄位：securities_trader_id, securities_trader, buy, sell
     """
     url = SINO_ZCO_URL.format(stock_id=stock_id)
-    r = requests.get(url, timeout=30, verify=False)
+    r = requests.get(url, timeout=30, verify=False, headers=_HEADERS)
     r.raise_for_status()
     # 頁面宣告 big5；以 big5 解碼可避免中文亂碼
     text = r.content.decode("big5", errors="ignore")
@@ -114,7 +115,7 @@ def _fetch_sinotrade_mainforce(stock_id: str) -> tuple[date | None, list[dict]]:
 def _fetch_sinotrade_mainforce_by_date(stock_id: str, d: date) -> tuple[date | None, list[dict]]:
     ds = d.isoformat()
     url = SINO_ZCO_RANGE_URL.format(stock_id=stock_id, start=ds, end=ds)
-    r = requests.get(url, timeout=30, verify=False)
+    r = requests.get(url, timeout=30, verify=False, headers=_HEADERS)
     r.raise_for_status()
     text = r.content.decode("big5", errors="ignore")
     return _parse_mainforce_html(text)
@@ -124,24 +125,41 @@ def load_sinotrade_daily_chip(
     db: Session,
     stock_ids: list[str],
     trade_date_override: date | None = None,
+    max_workers: int = 10,
+    include_details: bool = True,
 ) -> dict:
     """
     從永豐主力進出頁抓取多檔分點並寫入 daily_chip。
     """
-    loaded_total = 0
-    details: list[dict] = []
-    for sid in stock_ids:
-        sid = str(sid).strip()
-        if not sid:
-            continue
+    ids = [str(sid).strip() for sid in stock_ids if str(sid).strip()]
+
+    def fetch_one(sid: str) -> dict:
         try:
             trade_date, items = _fetch_sinotrade_mainforce(sid)
             d = trade_date_override or trade_date
             if d is None:
-                details.append({"stock_id": sid, "loaded": 0, "error": "無法解析交易日"})
-                continue
+                return {"stock_id": sid, "loaded": 0, "error": "無法解析交易日", "items": []}
+            return {"stock_id": sid, "trade_date": str(d), "loaded": len(items), "items": items}
+        except Exception as exc:
+            return {"stock_id": sid, "loaded": 0, "error": str(exc), "items": []}
+
+    fetched: list[dict] = []
+    with ThreadPoolExecutor(max_workers=max(1, min(int(max_workers or 1), 12))) as pool:
+        futures = [pool.submit(fetch_one, sid) for sid in ids]
+        for future in as_completed(futures):
+            fetched.append(future.result())
+
+    loaded_total = 0
+    details: list[dict] = []
+    for result in fetched:
+        sid = result["stock_id"]
+        if result.get("error"):
+            details.append({"stock_id": sid, "loaded": 0, "error": result["error"]})
+            continue
+        try:
+            d = date.fromisoformat(str(result["trade_date"]))
             n = 0
-            for it in items:
+            for it in result.get("items") or []:
                 rec = DailyChip(
                     date=d,
                     stock_id=sid,
@@ -156,11 +174,21 @@ def load_sinotrade_daily_chip(
             db.commit()
             loaded_total += n
             details.append({"stock_id": sid, "trade_date": str(d), "loaded": n})
-        except Exception as e:
+        except Exception as exc:
             db.rollback()
-            details.append({"stock_id": sid, "loaded": 0, "error": str(e)})
+            details.append({"stock_id": sid, "loaded": 0, "error": str(exc)})
 
-    return {"loaded_total": loaded_total, "items": details}
+    failures = [row for row in details if row.get("error")]
+    output = {
+        "loaded_total": loaded_total,
+        "stocks_requested": len(ids),
+        "stocks_loaded": sum(1 for row in details if int(row.get("loaded") or 0) > 0),
+        "failed_count": len(failures),
+        "failed": failures[:50],
+    }
+    if include_details:
+        output["items"] = details
+    return output
 
 
 def load_sinotrade_daily_chip_history(
@@ -235,4 +263,3 @@ def load_sinotrade_daily_chip_history(
             details.append({"stock_id": sid, "date": res["date"], "loaded": n})
 
     return {"loaded_total": loaded_total, "days": day_count, "items": details}
-

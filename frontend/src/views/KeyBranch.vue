@@ -135,21 +135,30 @@
           </div>
         </div>
 
+        <div v-if="deep.result.recent_buying?.length || deep.result.recent_selling?.length" class="recent-flow">
+          <div><span>近 5 日主要買方</span><p><b v-for="row in deep.result.recent_buying || []" :key="row.securities_trader_id">{{ row.securities_trader }} {{ signed(row.recent_5d_net) }}</b></p></div>
+          <div><span>近 5 日主要賣方</span><p><b v-for="row in deep.result.recent_selling || []" :key="row.securities_trader_id">{{ row.securities_trader }} {{ signed(row.recent_5d_net) }}</b></p></div>
+        </div>
+
         <table v-if="deep.result.branches?.length">
           <thead>
             <tr>
               <th>關鍵度</th>
               <th>分點</th>
+              <th>通道性質</th>
               <th>事件數</th>
+              <th>樣本信心</th>
               <th>T+{{ deep.fwdShort }} 報酬</th>
               <th>T+{{ deep.fwdShort }} 勝率</th>
               <th>T+{{ deep.fwdLong }} 報酬</th>
               <th>T+{{ deep.fwdLong }} 勝率</th>
               <th>隔日沖率</th>
               <th>累積淨買</th>
+              <th>近 5 日</th>
+              <th>近 20 日</th>
+              <th>最後動作</th>
               <th>分點均價</th>
               <th>近成本</th>
-              <th>屬性</th>
               <th>評分依據</th>
             </tr>
           </thead>
@@ -172,7 +181,9 @@
                 <strong v-else>{{ b.securities_trader || "-" }}</strong>
                 <span class="muted">({{ b.securities_trader_id }})</span>
               </td>
+              <td>{{ labelNature(b.nature_tag) }}</td>
               <td>{{ b.events }}</td>
+              <td>{{ b.confidence_score == null ? "-" : Number(b.confidence_score).toFixed(0) + "%" }}</td>
               <td :class="classForReturn(b.edge_t5)">{{ fmtPct(b.edge_t5) }}</td>
               <td>{{ fmtRate(b.win_rate_t5) }}</td>
               <td :class="classForReturn(b.edge_t10)">{{ fmtPct(b.edge_t10) }}</td>
@@ -181,9 +192,11 @@
               <td :class="b.total_net >= 0 ? 'positive' : 'negative'">
                 {{ b.total_net?.toLocaleString() }}
               </td>
+              <td :class="classForReturn(b.recent_5d_net)">{{ signed(b.recent_5d_net) }}</td>
+              <td :class="classForReturn(b.recent_20d_net)">{{ signed(b.recent_20d_net) }}</td>
+              <td>{{ latestAction(b) }}</td>
               <td>{{ b.branch_vwap ? b.branch_vwap.toFixed(2) : "-" }}</td>
               <td>{{ b.near_cost_score == null ? "-" : (b.near_cost_score * 100).toFixed(0) + "%" }}</td>
-              <td>{{ labelNature(b.nature_tag) }}</td>
               <td class="reason">{{ (b.reasons || []).join("；") || "-" }}</td>
             </tr>
           </tbody>
@@ -304,16 +317,29 @@ function pct(v) {
 
 function labelNature(v) {
   const m = {
-    next_day: "隔日沖",
-    retail: "散戶",
-    company: "公司派",
+    next_day: "隔日沖型",
+    retail: "零售通路型",
+    company: "公司關聯通道",
     accumulate: "囤貨主力",
-    swing: "波段主力",
-    foreign: "外資",
-    trust: "投信",
-    dealer: "自營",
+    swing: "波段型分點",
+    foreign: "外資券商通道",
+    trust: "投信通道",
+    dealer: "自營通道",
   };
   return m[v] || (v || "-");
+}
+
+function signed(v) {
+  if (v == null || Number.isNaN(Number(v))) return "-";
+  const n = Math.round(Number(v));
+  return `${n > 0 ? "+" : ""}${n.toLocaleString("zh-TW")}`;
+}
+
+function latestAction(b) {
+  if (!b?.latest_activity_date) return "-";
+  const n = Number(b.latest_net || 0);
+  const amount = Math.abs(Math.round(n)).toLocaleString("zh-TW");
+  return `${b.latest_activity_date} ${n > 0 ? "買超 +" + amount : n < 0 ? "賣超 " + amount : "持平"}`;
 }
 
 async function fetchData(force = false) {
@@ -709,6 +735,13 @@ onUnmounted(() => {
 .filters label { font-size: 0.85rem; color: var(--muted); display: inline-flex; align-items: center; gap: 0.3rem; }
 .filters input { width: 110px; }
 .reason { max-width: 360px; }
+.deep-result { overflow-x: auto; }
+.deep-result table { min-width: 1500px; }
+.recent-flow { display: grid; grid-template-columns: 1fr 1fr; gap: .6rem; margin-bottom: .7rem; }
+.recent-flow > div { padding: .55rem; background: var(--panel); }
+.recent-flow span { color: var(--muted); font-size: .72rem; }
+.recent-flow p { display: flex; flex-wrap: wrap; gap: .35rem .7rem; margin: .3rem 0 0; }
+.recent-flow b { font-size: .76rem; }
 
 button.mini {
   padding: .25rem .6rem; font-size: .8rem;

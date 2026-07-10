@@ -15,7 +15,8 @@ class Settings(BaseSettings):
     data_refresh_bootstrap_limit: int = 0
     data_refresh_bootstrap_bars: int = 420
     data_refresh_max_workers: int = 4
-    data_refresh_mainforce_limit: int = 120
+    data_refresh_mainforce_limit: int = 0
+    data_refresh_mainforce_min_volume: int = 0
     data_refresh_mainforce_history_days: int = 45
     data_refresh_mainforce_min_history_days: int = 24
     data_refresh_mainforce_backfill_limit: int = 24

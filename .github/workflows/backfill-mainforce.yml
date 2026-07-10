@@ -1,0 +1,55 @@
+name: Backfill all-market broker history
+
+on:
+  schedule:
+    # Sunday 02:20 Asia/Taipei. The cache is consumed by the next site deploy.
+    - cron: "20 18 * * 6"
+  workflow_dispatch:
+    inputs:
+      stock_limit:
+        description: Number of stocks to backfill in this batch
+        required: false
+        default: "240"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: market-database-writer
+  cancel-in-progress: false
+
+jobs:
+  backfill:
+    runs-on: ubuntu-latest
+    timeout-minutes: 360
+    env:
+      DATABASE_URL: sqlite:///./chip_strategy.db
+      SCHEDULER_ENABLED: "false"
+      PYTHONUNBUFFERED: "1"
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Restore SQLite market cache
+        uses: actions/cache@v4
+        with:
+          path: |
+            chip_strategy.db
+            chip_strategy.db-shm
+            chip_strategy.db-wal
+          key: static-market-db-${{ github.run_id }}
+          restore-keys: |
+            static-market-db-
+
+      - name: Install backend dependencies
+        run: pip install -r requirements.txt
+
+      - name: Backfill broker branch history
+        env:
+          INPUT_LIMIT: ${{ github.event.inputs.stock_limit }}
+        run: |
+          set -euo pipefail
+          python scripts/backfill_mainforce.py --limit "${INPUT_LIMIT:-240}" --history-days 45 --min-days 24
