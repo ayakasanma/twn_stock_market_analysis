@@ -13,6 +13,8 @@
 5. 前端 build：`VITE_STATIC_API=true npm run build`
 6. 部署：Wrangler Direct Upload 到 Cloudflare Pages
 
+`kline_technical.volume` 的唯一合法單位是「張」，不是股。TWSE `MI_INDEX` 與 TPEx `TradingShares` 都回傳股數，必須在來源解析時除以 1000；永豐 DJ 日 K 已是張，不可再除一次。每日 pipeline 會重抓最近 35 個日曆日，以官方資料覆蓋末端舊列，避免只從 `MAX(date)+1` 開始而留下錯誤最後一根。
+
 排程預設台北時間平日 17:10，並在週六 09:30 補跑一次。後者專門避免 TDCC 週五較晚發布股權分散表時必須等到下週一。使用者開網頁不直接抓市場資料；資料更新由這個排程在背景完成，部署後前端會讀取最新 CDN 靜態 JSON。手動重新部署時，在 GitHub Actions 執行 `Deploy static site to Cloudflare Pages`，`refresh_mode` 可用：
 
 另有 `.github/workflows/backfill-mainforce.yml`，每週日 02:20（台北時間）輪替回補 240 檔、45 日分點歷史並寫回共用 Actions cache。每日部署負責全市場最新一日，每週 workflow 負責逐步提高回測樣本，兩者使用同一個 concurrency group，避免同時寫 SQLite。
@@ -24,6 +26,17 @@
 | `daily` | 平日盤後更新，正式站預設 |
 | `bootstrap` | 補齊基礎資料缺口，包含 K 線不足檔 |
 | `full` | 全量維護模式：補滿全市場不足的 K 線、更新資料源並重建靜態 JSON；資料管線大改後手動跑 |
+
+### K 線資料品質服務
+
+`backend/services/data_quality.py` 由 `run_refresh_pipeline()` 自動執行，結果寫入 `data_quality_audit`，並顯示在 `/data-manager`：
+
+- `daily` 掃最近 60 日；`full` / `bootstrap` 掃最近 2,000 日。
+- 同股前後各 12 根成交量取中位數。只有孤立值超過基準 300 倍，且除以 1000 後落在基準 0.1 至 10 倍，才自動修復為張。
+- OHLC 缺值、非正值、最高／最低價區間不合法及停更股票只列入報告，不自動猜值。
+- 本機動態後端可用 `POST /api/data/audit-kline-job?fix=true&lookback_days=45` 手動啟動；線上靜態版由 Actions 排程執行。
+
+2026-07-10 的事故根因是 TWSE/TPEx 最近日資料把股數寫入以張為單位的欄位，正式 CDN 全市場掃描在 1,974 檔中找到 797 根高度確定的 1000 倍異常。修復需同時保留三層防線：來源轉換、最近區間重疊更新、資料庫稽核；不可只在前端把 `M` 改成 `K`。
 
 ## 估值資料
 
@@ -110,6 +123,9 @@
 - 摩根大通、摩根士丹利、美林、瑞銀、花旗、野村、高盛等只標為「外資券商通道」，不等同外資帳戶本人。
 - `events < 8` 不可列為關鍵；分數用 `events / 12` 收縮，UI 同時顯示 confidence。
 - API 回傳 `recent_5d_net`、`recent_20d_net`、`latest_activity_date`、`latest_net`，並另列 `recent_buying` / `recent_selling`，讓賣方不會因累積淨賣而被整列排除。
+- 每個前 20 名分點另附最多 60 筆 `history[{date,buy,sell,net}]`。靜態匯出直接放在既有 `/api/stocks/{stock_id}/analysis`，不要建立「每檔股票 × 每個分點」的新檔案，否則會超過 Pages 20,000 asset 限制。
+- `recent_battle` 使用最近 5 個實際交易日，不用日曆日近似。單方強度為「50% 淨額占全股五日量能 + 35% 關鍵度×樣本信心 + 15% 主導分點集中度」，最後乘以五日分點資料覆蓋率；覆蓋少於 3 日必須回傳 `winner=insufficient`。
+- `/chart?stock_id=...&branch_id=...` 會把該分點的日別淨買賣疊在日 K；型態 markers 與分點 markers 必須分開保存再合併，清除型態時不可連分點標記一起清掉。
 - 投信作帳與疑似認賠壓力由 `institutional_behavior.py` 判斷，條件、成本估法和季底窗口都要保留在 payload，不能只輸出一句沒有依據的 AI 文案。
 
 ETF 持倉由 `stock_etf_exposure()` 加入個股 `/analysis` payload，包含持有 ETF、權重、最近增減與合計方向。只有一期快照時必須回傳 `insufficient_history`，不得把整個持倉誤算成當日買超。
@@ -131,6 +147,9 @@ ETF 持倉由 `stock_etf_exposure()` 加入個股 `/analysis` payload，包含�
 ```bash
 # 後端編譯檢查
 SCHEDULER_ENABLED=false ./venv/bin/python -m compileall backend scripts
+
+# 資料品質回歸測試
+SCHEDULER_ENABLED=false ./venv/bin/python -m unittest discover -s tests -v
 
 # 靜態匯出，不抓外部資料
 SCHEDULER_ENABLED=false ./venv/bin/python scripts/export_static_api.py --refresh-mode none --out frontend/public/static-api
@@ -160,7 +179,9 @@ SCHEDULER_ENABLED=false ./venv/bin/uvicorn backend.main:app --host 0.0.0.0 --por
 | 靜態頁 GET 404 | `scripts/export_static_api.py` 是否有匯出前端實際呼叫的 URL slug |
 | GitHub Actions 超時 | 先跑 `refresh_mode=bootstrap` 補資料，再跑 `daily`；也可暫降 `DATA_REFRESH_MAX_WORKERS` |
 | 上櫃股法人空白 | 檢查 TPEx `dailyTrade` 回傳與 `_fetch_tpex_institutional()` 欄位位置 |
+| 成交量突然放大約 1000 倍 | 先查 `/api/data/status` 的 `coverage.data_quality`；確認 TWSE/TPEx 來源有除以 1000，再跑 `audit-kline-job`。不要只改圖表格式 |
 | 分點被誤標散戶 | 查最新券商名稱是否符合 `_FOREIGN_CHANNEL_MARKERS`，並確認舊 cache 已被 override |
+| 分點攻防顯示樣本不足 | 查 `recent_battle.coverage_days` 與 `daily_chip` 最近五個交易日；每日只抓最新日，每週 workflow 才漸進補歷史 |
 | 型態頁 static GET 404 | 前端必須讀 canonical `top_n=200&min_volume=0`，門檻在瀏覽器套用 |
 | 海外指標空白 | 檢查 Yahoo chart 與 Google News RSS；失敗不應阻斷正式部署 |
 

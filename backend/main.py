@@ -115,6 +115,7 @@ from backend.services.etf_holdings_loader import (
     ensure_etf_history_ready,
 )
 from backend.services.data_status import database_status, stock_data_coverage
+from backend.services.data_quality import audit_and_repair_kline_data
 from backend.services.job_registry import create_job, get_job, run_in_background, update_job
 from backend.services.refresh_pipeline import run_refresh_pipeline
 from backend.services.stock_theme import rebuild_stock_theme_cache
@@ -693,6 +694,28 @@ def api_stock_data_coverage(
         limit=limit,
         offset=offset,
     )
+
+
+@app.post("/api/data/audit-kline-job")
+def api_audit_kline_job(
+    fix: bool = Query(True),
+    lookback_days: int = Query(45, ge=14, le=3650),
+):
+    """Run recent all-market K-line QA in the background; safe repairs only affect x1000 volume rows."""
+    job_id = create_job("audit_kline")
+
+    def _work():
+        from backend.database import SessionLocal
+
+        session = SessionLocal()
+        try:
+            update_job(job_id, progress=25, message="掃描同股成交量單位與 OHLC")
+            return audit_and_repair_kline_data(session, fix=fix, lookback_days=lookback_days)
+        finally:
+            session.close()
+
+    run_in_background(job_id, _work)
+    return {"job_id": job_id, "status": "pending", "fix": fix, "lookback_days": lookback_days}
 
 
 def _require_admin_refresh_token(x_admin_token: str | None) -> None:

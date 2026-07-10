@@ -51,6 +51,10 @@ def _to_float(raw: str | int | float | None) -> float | None:
         return None
 
 
+def _shares_to_lots(raw: str | int | float | None) -> int:
+    return int(_to_int(raw) / 1000)
+
+
 def _fetch_twse_daily_ohlcv(d: date) -> list[dict]:
     j = requests.get(
         "https://www.twse.com.tw/exchangeReport/MI_INDEX",
@@ -78,7 +82,8 @@ def _fetch_twse_daily_ohlcv(d: date) -> list[dict]:
                 "high": _to_float(r[6]),
                 "low": _to_float(r[7]),
                 "close": _to_float(r[8]),
-                "volume": _to_int(r[2]),
+                # MI_INDEX reports shares; kline_technical stores board lots.
+                "volume": _shares_to_lots(r[2]),
             }
         )
     return out
@@ -226,7 +231,8 @@ def _fetch_tpex_daily_ohlcv_range(start: date, end: date) -> list[dict]:
                 "high": _to_float(r.get("High")),
                 "low": _to_float(r.get("Low")),
                 "close": _to_float(r.get("Close")),
-                "volume": _to_int(r.get("TradingShares")),
+                # TPEx OpenAPI reports shares; kline_technical stores board lots.
+                "volume": _shares_to_lots(r.get("TradingShares")),
             }
         )
     # 若指定區間剛好沒有資料，回退到「最新可得交易日」（限 end 前 7 日內）
@@ -247,7 +253,7 @@ def _fetch_tpex_daily_ohlcv_range(start: date, end: date) -> list[dict]:
                         "high": _to_float(r.get("High")),
                         "low": _to_float(r.get("Low")),
                         "close": _to_float(r.get("Close")),
-                        "volume": _to_int(r.get("TradingShares")),
+                        "volume": _shares_to_lots(r.get("TradingShares")),
                     }
                 )
     return out
@@ -333,9 +339,6 @@ def reconcile_stock_kline_from_official(db: Session, stock_id: str, start: date,
     if market == "tpex":
         source = "tpex_openapi"
         rows = [x for x in _fetch_tpex_daily_ohlcv_range(start, end) if x["stock_id"] == sid]
-        # 統一為「張」
-        for x in rows:
-            x["volume"] = int((x.get("volume") or 0) / 1000)
     else:
         rows = _fetch_twse_stock_day(sid, start, end)
 

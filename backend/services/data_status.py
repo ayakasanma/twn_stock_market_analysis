@@ -9,6 +9,7 @@ from sqlalchemy.orm import Session
 
 from backend.database import database_url
 from backend.services.sql_compat import FOUR_DIGIT_STOCK_SQL
+from backend.services.data_quality import latest_kline_quality_audit
 
 
 KLINE_READY_BARS = 240
@@ -108,6 +109,7 @@ def database_status(db: Session) -> dict[str, Any]:
     warrants = _coverage_counts(db, "warrant_flow_snapshot", "stock_id", "date")
     global_indicators = _coverage_counts(db, "global_indicator_snapshot", "symbol", "date")
     etf_basic = _table_summary(db, "etf_basic")
+    quality = latest_kline_quality_audit(db)
 
     kline_ready_240 = int(
         _scalar(
@@ -193,6 +195,16 @@ def database_status(db: Session) -> dict[str, Any]:
         {"key": "global_indicators", "label": "海外指標股", "group": "supply_chain", **global_indicators},
         {"key": "valuation_snapshot", "label": "估值快照", "group": "analysis", **_table_summary(db, "valuation_snapshot")},
         {"key": "screen_result_cache", "label": "篩選快取", "group": "analysis", **_table_summary(db, "screen_result_cache")},
+        {
+            "key": "data_quality_audit",
+            "label": "K 線品質稽核",
+            "group": "market",
+            **_table_summary(db, "data_quality_audit"),
+            "latest_date": quality.get("run_at") if quality else None,
+            "affected_count": quality.get("affected_count") if quality else None,
+            "fixed_count": quality.get("fixed_count") if quality else None,
+            "volume_scale_suspects": quality.get("volume_scale_suspects") if quality else None,
+        },
     ]
 
     return {
@@ -226,6 +238,7 @@ def database_status(db: Session) -> dict[str, Any]:
             "stock_futures": stock_futures,
             "warrant_flows": warrants,
             "global_indicators": global_indicators,
+            "data_quality": quality,
         },
         "categories": categories,
     }
