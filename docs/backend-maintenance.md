@@ -115,18 +115,21 @@
 
 `backend/services/supply_chain_intelligence.py` 與 `backend/services/price_transmission.py` 提供產業定位、上下游、海外龍頭趨勢、價格傳導與咽喉分數。資料來源與契約：
 
-- `backend/data/industry_chain.json` v2：6 個電子／AI topics、51 個 segment、93 條有向 relation、明確 `pricing_power_level`、議價邏輯、瓶頸說明與海外龍頭。
-- `backend/data/stock_segments.json`：個股多標籤歸屬。新資料可填 `product_role`、`confidence`、`review_status`、`sources[]`；正式 curated 歸屬至少需一個 MOPS、交易所開放資料或公司公告等第一方來源。
+- `backend/data/industry_chain.json` v2：6 個電子／AI topics、54 個 segment、100 條有向 relation、明確 `pricing_power_level`、議價邏輯、瓶頸說明與海外龍頭。2026-07-12 新增光纖元件、化合物半導體晶圓代工、玻璃基板／TGV，避免把供應零件、晶圓代工與 IC 設計混在同一層。
+- `backend/data/stock_segments.json`：個股多標籤歸屬。新資料可填 `product_role`、`confidence`、`review_status`、`sources[]`；正式 curated 歸屬至少需一個 MOPS、交易所開放資料或公司公告等第一方來源。可另加 `profile{summary,products,positioning,status,reviewed_at,sources}` 與 `themes[{name,status,confidence,note,sources}]`，但必須把既有本業、已確認產品曝險與尚在驗證／放量觀察的題材分開。
 - 舊 curated 資料沒有偽造來源，預設 `confidence=0.65`、`needs_primary_evidence`；keyword fallback 為 `0.35`、`automatic_unverified`。`audit_industry_taxonomy()` 會產生待覆核清單。
 - `industry_event`：漲價、降價、缺貨、擴產、庫存與需求事件，保存方向、來源、發布日、信心與新鮮度；超過 30 日仍可顯示但標為過期。
 - `backend/services/industry_sources.py`：自動化來源白名單與禁止清單。財報狗、`ic.tpex.org.tw`、AI Stock Map 禁止排程爬取，只能人工抽樣比較；自動分類應使用 data.gov.tw、TWSE/TPEx OpenAPI、MOPS 與允許的公司公開資料。
 - `supply_chain_snapshot()`：依個股多 segment 組裝 `views[segment_id]`、`active_path`、`map_link`、結構化 `transmission[]`。傳導沿 relation 一至兩跳運算，必須回傳 path、confidence、as_of、sources；無資料時回 `insufficient`，不可冒充中性。
 - `global_indicator_kline`：Yahoo `range=6mo` 日線 + 趨勢分類（`strong_up/up/neutral/down/strong_down`）。
 - `segment_metrics` / `segment_news_signal`：族群營收 YoY、台股 20 日動能、龍頭趨勢與新聞摘要；新聞事件另正規化寫入 `industry_event`。
+- `segment_capital_flows()`：從最近 5 個 K 線交易日計算各 curated segment 的法人淨買金額、成交額與資金強度。`institutional_daily.buy/sell` 單位是股，`kline_technical.volume` 單位是張；淨買金額為 `股數 × 收盤價`，成交額為 `張數 × 1000 × 收盤價`。首頁熱力圖的同一股票可重複出現在多個環節，畫面必須保留此限制說明。
 
 排程：`refresh_stock_themes()` 會 build taxonomy 並執行 audit；`daily/full/bootstrap` 另跑海外指標、segment metrics 與事件更新。平日 17:10 及週六 09:30 都會輸出 audit，外部來源失敗保留既有快照。靜態匯出只新增 `/api/market/supply-chain-map` 與 `/api/market/stock-index` 兩個市場資產；每檔 `/analysis` 仍內嵌個股 supply chain，不建立每題材／每關係檔案。
 
-前端 `/industry-map` 桌面使用 Vue Flow + Dagre；節點是 segment，不是公司。手機切換成上中下游清單。K 線、關鍵分點、自選股、估值與 ETF 個股查詢共用 `StockSearch.vue`，實際 API 與 route 一律仍傳股票代號。
+前端首頁直接讀 `/api/market/supply-chain-map` 顯示五日法人資金／20 日動能熱力圖，並與 `/api/dashboard` 組合今日訊號；不要另建首頁專用快取。`/industry-map` 桌面使用 Vue Flow + Dagre，節點是 segment，不是公司，並可切換供應鏈／資金熱度；右側公司詳情顯示 profile、題材成熟度與來源。手機不掛載 Vue Flow，改用上中下游清單，避免隱藏畫布仍初始化造成警告。K 線、關鍵分點、自選股、估值與 ETF 個股查詢共用 `StockSearch.vue`，實際 API 與 route 一律仍傳股票代號。
+
+分類覆核範例：`3163` 波若威主分類為 `fiber_optic_components`，不是 `networking_ic`；`3558` 神準為 `networking_equipment`；`8086` 宏捷科為 `compound_semiconductor_foundry`；`3228` 金麗科回到 `semiconductor_fabless`。`3481` 群創保留 `display_panel` 主分類，FOPLP／先進封裝與 TGV 玻璃基板為次分類，TGV 標記 `qualification_and_ramp_watch`，不可直接寫成已貢獻主要營收。
 
 ## 主題標籤
 

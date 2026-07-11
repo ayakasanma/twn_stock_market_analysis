@@ -14,6 +14,7 @@ from backend.services.industry_taxonomy import (
     load_industry_chain,
     load_stock_segments,
     normalized_relations,
+    segment_capital_flows,
     segment_by_id,
 )
 from backend.services.industry_sources import automation_source_allowed, is_forbidden_automation_source
@@ -48,7 +49,7 @@ class TaxonomyLoadingTests(unittest.TestCase):
     def test_v2_topics_relations_and_pricing_levels_are_valid(self):
         self.assertGreaterEqual(len(industry_topics()), 5)
         relations = normalized_relations()
-        self.assertEqual(len(relations), 93)
+        self.assertEqual(len(relations), 100)
         segment_ids = set(segment_by_id())
         self.assertTrue(all(row["source"] in segment_ids and row["target"] in segment_ids for row in relations))
         self.assertTrue(all(row["source"] != row["target"] for row in relations))
@@ -60,6 +61,16 @@ class TaxonomyLoadingTests(unittest.TestCase):
         self.assertEqual([row["id"] for row in stocks["2327"]["segments"]], ["mlcc", "chip_resistor"])
         self.assertEqual(stocks["2330"]["segments"][0]["id"], "semiconductor_foundry")
         self.assertEqual(stocks["2379"]["segments"][0]["id"], "networking_ic")
+        self.assertEqual(stocks["3163"]["segments"][0]["id"], "fiber_optic_components")
+        self.assertEqual(stocks["3228"]["segments"][0]["id"], "semiconductor_fabless")
+        self.assertEqual(stocks["3558"]["segments"][0]["id"], "networking_equipment")
+        self.assertEqual(stocks["8086"]["segments"][0]["id"], "compound_semiconductor_foundry")
+        self.assertEqual(
+            [row["id"] for row in stocks["3481"]["segments"]],
+            ["display_panel", "advanced_packaging", "glass_substrate_packaging"],
+        )
+        self.assertTrue(stocks["3163"]["segments"][0].get("sources"))
+        self.assertTrue(stocks["3481"].get("themes"))
         self.assertNotIn("4904", stocks)
         self.assertEqual(stocks["2455"]["segments"][0]["id"], "led_epitaxy")
         self.assertEqual(stocks["6442"]["segments"][0]["id"], "optical_transceiver")
@@ -219,6 +230,84 @@ class TaxonomyBuildTests(unittest.TestCase):
                 text("SELECT COUNT(*) FROM stock_segment_map WHERE stock_id='4904'")
             ).scalar()
             self.assertEqual(excluded, 0)
+
+
+class SegmentCapitalFlowTests(unittest.TestCase):
+    def test_five_day_flow_uses_shares_and_lot_turnover_units(self):
+        engine = create_engine("sqlite+pysqlite:///:memory:")
+        with engine.begin() as conn:
+            conn.execute(text("CREATE TABLE stock_segment_map (stock_id TEXT, segment_id TEXT, source TEXT)"))
+            conn.execute(
+                text(
+                    """
+                    CREATE TABLE kline_technical (
+                      date TEXT, stock_id TEXT, close REAL, volume INTEGER
+                    )
+                    """
+                )
+            )
+            conn.execute(
+                text(
+                    """
+                    CREATE TABLE institutional_daily (
+                      date TEXT, stock_id TEXT, name TEXT, buy INTEGER, sell INTEGER
+                    )
+                    """
+                )
+            )
+            conn.execute(text("INSERT INTO stock_segment_map VALUES ('3163', 'fiber_optic_components', 'curated')"))
+            conn.execute(
+                text(
+                    """
+                    INSERT INTO kline_technical VALUES
+                      ('2026-07-10', '3163', 100, 1000),
+                      ('2026-07-09', '3163', 90, 2000)
+                    """
+                )
+            )
+            conn.execute(
+                text(
+                    """
+                    INSERT INTO institutional_daily VALUES
+                      ('2026-07-10', '3163', 'Foreign_Investor', 120000, 20000),
+                      ('2026-07-09', '3163', 'Investment_Trust', 10000, 60000)
+                    """
+                )
+            )
+        with Session(engine) as db:
+            result = segment_capital_flows(db, days=5)["fiber_optic_components"]
+        self.assertEqual(result["as_of"], "2026-07-10")
+        self.assertEqual(result["days"], 2)
+        self.assertAlmostEqual(result["institutional_net_million"], 5.5)
+        self.assertAlmostEqual(result["turnover_million"], 280.0)
+        self.assertEqual(result["stock_count_with_data"], 1)
+
+    def test_contiguous_share_volume_run_is_normalized_from_history(self):
+        engine = create_engine("sqlite+pysqlite:///:memory:")
+        with engine.begin() as conn:
+            conn.execute(text("CREATE TABLE stock_segment_map (stock_id TEXT, segment_id TEXT, source TEXT)"))
+            conn.execute(text("CREATE TABLE kline_technical (date TEXT, stock_id TEXT, close REAL, volume INTEGER)"))
+            conn.execute(text("CREATE TABLE institutional_daily (date TEXT, stock_id TEXT, name TEXT, buy INTEGER, sell INTEGER)"))
+            conn.execute(text("INSERT INTO stock_segment_map VALUES ('2408', 'dram', 'curated')"))
+            conn.execute(
+                text(
+                    """
+                    INSERT INTO kline_technical VALUES
+                      ('2026-07-01', '2408', 100, 1000),
+                      ('2026-07-02', '2408', 100, 1100),
+                      ('2026-07-03', '2408', 100, 900),
+                      ('2026-07-04', '2408', 100, 1050),
+                      ('2026-07-05', '2408', 100, 950),
+                      ('2026-07-06', '2408', 100, 1000000),
+                      ('2026-07-07', '2408', 100, 1100000),
+                      ('2026-07-08', '2408', 100, 900000)
+                    """
+                )
+            )
+        with Session(engine) as db:
+            result = segment_capital_flows(db, days=3)["dram"]
+        self.assertAlmostEqual(result["turnover_million"], 300.0)
+        self.assertEqual(result["flow_intensity_pct"], 0.0)
 
 
 if __name__ == "__main__":

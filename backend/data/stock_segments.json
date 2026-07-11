@@ -760,10 +760,73 @@
       ]
     },
     "3163": {
+      "profile": {
+        "summary": "波若威以 WDM 波分多工、光分路器、光纖陣列與光主被動元件為核心，產品供應 FTTx、資料中心與光收發模組客戶；公司不是網通 IC 設計商。",
+        "products": [
+          "WDM／CWDM／DWDM 元件",
+          "PLC 光分路器",
+          "IFA 光纖陣列與 IWA 濾波片陣列",
+          "光主被動模組與次系統"
+        ],
+        "positioning": "高速光通訊中的精密光路與光纖元件供應商",
+        "status": "company_confirmed",
+        "reviewed_at": "2026-07-12",
+        "sources": [
+          {
+            "title": "波若威公司概況與主要業務",
+            "url": "https://www.browave.com/Investors/category/20",
+            "type": "company"
+          },
+          {
+            "title": "波若威光收發模組內應用",
+            "url": "https://www.browave.com/Pages/26",
+            "type": "company_product"
+          }
+        ]
+      },
+      "themes": [
+        {
+          "name": "AI 資料中心光通訊",
+          "status": "confirmed_product_exposure",
+          "confidence": 0.9,
+          "note": "公司公開 IFA／IWA 元件供光收發模組客戶使用；題材曝險不等同 CPO 訂單已確認。",
+          "sources": [
+            {
+              "title": "波若威光收發模組內應用",
+              "url": "https://www.browave.com/Pages/26",
+              "type": "company_product"
+            }
+          ]
+        }
+      ],
       "segments": [
         {
-          "id": "networking_ic",
-          "is_primary": true
+          "id": "fiber_optic_components",
+          "is_primary": true,
+          "product_role": "WDM、光分路器、光纖陣列與光路整合元件",
+          "confidence": 0.97,
+          "review_status": "verified_primary",
+          "sources": [
+            {
+              "title": "波若威公司概況與主要業務",
+              "url": "https://www.browave.com/Investors/category/20",
+              "type": "company"
+            }
+          ]
+        },
+        {
+          "id": "optical_transceiver",
+          "is_primary": false,
+          "product_role": "供應光收發模組內部 IFA／IWA 光路組件，非完整模組主體",
+          "confidence": 0.9,
+          "review_status": "verified_primary",
+          "sources": [
+            {
+              "title": "波若威光收發模組內應用",
+              "url": "https://www.browave.com/Pages/26",
+              "type": "company_product"
+            }
+          ]
         }
       ]
     },
@@ -788,10 +851,39 @@
       ]
     },
     "3228": {
+      "profile": {
+        "summary": "金麗科是無晶圓廠 IC 設計公司，核心為低功耗微處理器、MCU／NPU 與 SoC 平台，應用涵蓋網路通訊與工業控制；不應與網通設備或單一網通 IC 類別混為一談。",
+        "products": [
+          "8／16／32 位元 CPU Core",
+          "MCU 與 NPU",
+          "低功耗 SoC",
+          "微處理器平台"
+        ],
+        "positioning": "處理器與系統整合晶片設計商",
+        "status": "company_confirmed",
+        "reviewed_at": "2026-07-12",
+        "sources": [
+          {
+            "title": "金麗科公司與產品概述",
+            "url": "https://www.rdc.com.tw/tw/about/detail",
+            "type": "company"
+          }
+        ]
+      },
       "segments": [
         {
-          "id": "networking_ic",
-          "is_primary": true
+          "id": "semiconductor_fabless",
+          "is_primary": true,
+          "product_role": "低功耗 CPU、MCU／NPU 與 SoC IC 設計",
+          "confidence": 0.95,
+          "review_status": "verified_primary",
+          "sources": [
+            {
+              "title": "金麗科公司與產品概述",
+              "url": "https://www.rdc.com.tw/tw/about/detail",
+              "type": "company"
+            }
+          ]
         }
       ]
     },
@@ -904,10 +996,95 @@
       ]
     },
     "3481": {
+      "profile": {
+        "summary": "群創以顯示面板為主要營運基礎，並利用既有大尺寸玻璃與面板級製程能力發展 FOPLP。公司已公開 TGV 玻璃基板、RDL-First 與 Chip-First 路線，但 TGV 應視為驗證與放量觀察，不等同已成為主要獲利來源。",
+        "products": [
+          "LCD／顯示面板",
+          "FOPLP 面板級封裝",
+          "TGV 玻璃基板",
+          "RDL-First 與 Chip-First 封裝"
+        ],
+        "positioning": "面板本業延伸至大尺寸玻璃與面板級半導體封裝",
+        "status": "company_confirmed_with_ramp_watch",
+        "reviewed_at": "2026-07-12",
+        "sources": [
+          {
+            "title": "群創 2025 上半年法人說明會：FOPLP Glass Solution Provider",
+            "url": "https://www.innolux.com/Uploads/InvestorEarningMeetings/%28%E4%B8%8B%E8%BC%89%E7%89%88%29%20CN%202025H1%20investor%20conference%20V2_1_7855dc.pdf",
+            "type": "company_ir"
+          }
+        ]
+      },
+      "themes": [
+        {
+          "name": "FOPLP 面板級封裝",
+          "status": "company_disclosed",
+          "confidence": 0.9,
+          "note": "公司已公開封裝平台與應用方向，營收貢獻仍應依財報與法說追蹤。",
+          "sources": [
+            {
+              "title": "群創 FOPLP 玻璃解決方案",
+              "url": "https://www.innolux.com/Uploads/InvestorEarningMeetings/%28%E4%B8%8B%E8%BC%89%E7%89%88%29%20CN%202025H1%20investor%20conference%20V2_1_7855dc.pdf",
+              "type": "company_ir"
+            }
+          ]
+        },
+        {
+          "name": "TGV 玻璃基板",
+          "status": "qualification_and_ramp_watch",
+          "confidence": 0.78,
+          "note": "技術與目標應用已由公司揭露；客戶認證、量產良率與實際營收仍需持續驗證。",
+          "sources": [
+            {
+              "title": "群創 TGV process on glass substrate",
+              "url": "https://www.innolux.com/Uploads/InvestorEarningMeetings/%28%E4%B8%8B%E8%BC%89%E7%89%88%29%20CN%202025H1%20investor%20conference%20V2_1_7855dc.pdf",
+              "type": "company_ir"
+            }
+          ]
+        }
+      ],
       "segments": [
         {
           "id": "display_panel",
-          "is_primary": true
+          "is_primary": true,
+          "product_role": "顯示面板既有主要業務",
+          "confidence": 0.98,
+          "review_status": "verified_primary",
+          "sources": [
+            {
+              "title": "群創 2025 上半年法人說明會",
+              "url": "https://www.innolux.com/Uploads/InvestorEarningMeetings/%28%E4%B8%8B%E8%BC%89%E7%89%88%29%20CN%202025H1%20investor%20conference%20V2_1_7855dc.pdf",
+              "type": "company_ir"
+            }
+          ]
+        },
+        {
+          "id": "advanced_packaging",
+          "is_primary": false,
+          "product_role": "FOPLP 面板級封裝平台",
+          "confidence": 0.86,
+          "review_status": "verified_secondary",
+          "sources": [
+            {
+              "title": "群創 FOPLP 玻璃解決方案",
+              "url": "https://www.innolux.com/Uploads/InvestorEarningMeetings/%28%E4%B8%8B%E8%BC%89%E7%89%88%29%20CN%202025H1%20investor%20conference%20V2_1_7855dc.pdf",
+              "type": "company_ir"
+            }
+          ]
+        },
+        {
+          "id": "glass_substrate_packaging",
+          "is_primary": false,
+          "product_role": "TGV 玻璃基板與 RDL 封裝技術，處於客戶驗證與放量觀察",
+          "confidence": 0.78,
+          "review_status": "verified_theme_not_revenue",
+          "sources": [
+            {
+              "title": "群創 TGV process on glass substrate",
+              "url": "https://www.innolux.com/Uploads/InvestorEarningMeetings/%28%E4%B8%8B%E8%BC%89%E7%89%88%29%20CN%202025H1%20investor%20conference%20V2_1_7855dc.pdf",
+              "type": "company_ir"
+            }
+          ]
         }
       ]
     },
@@ -944,10 +1121,39 @@
       ]
     },
     "3558": {
+      "profile": {
+        "summary": "神準從事企業無線網路、乙太網交換器、網路安全與網路運算設備的研發製造，具 ODM／OEM 與 EnGenius 品牌布局；分類應屬網通設備而非網通 IC。",
+        "products": [
+          "企業 Wi-Fi",
+          "乙太網交換器",
+          "網路安全設備",
+          "SmartNIC 與網路運算系統"
+        ],
+        "positioning": "企業網路與網路安全設備研製商",
+        "status": "company_confirmed",
+        "reviewed_at": "2026-07-12",
+        "sources": [
+          {
+            "title": "神準集團公司與產品概述",
+            "url": "https://www.senaonetworks.com/company/about-senao-networks/",
+            "type": "company"
+          }
+        ]
+      },
       "segments": [
         {
-          "id": "networking_ic",
-          "is_primary": true
+          "id": "networking_equipment",
+          "is_primary": true,
+          "product_role": "企業 Wi-Fi、交換器、網路安全與網路運算設備",
+          "confidence": 0.97,
+          "review_status": "verified_primary",
+          "sources": [
+            {
+              "title": "神準集團公司與產品概述",
+              "url": "https://www.senaonetworks.com/company/about-senao-networks/",
+              "type": "company"
+            }
+          ]
         }
       ]
     },
@@ -1564,10 +1770,39 @@
       ]
     },
     "8086": {
+      "profile": {
+        "summary": "宏捷科是專業六吋 GaAs 晶圓代工廠，提供 HBT、pHEMT 與 BiHEMT 製程，應用於行動通訊、Wi-Fi、衛星通訊與光通訊；不是網通 IC 設計商。",
+        "products": [
+          "GaAs HBT 晶圓代工",
+          "pHEMT／BiHEMT 製程",
+          "RF 功率放大器與開關製程",
+          "光電元件製程"
+        ],
+        "positioning": "III-V 族化合物半導體專業晶圓代工",
+        "status": "company_confirmed",
+        "reviewed_at": "2026-07-12",
+        "sources": [
+          {
+            "title": "宏捷科公司簡介與製程平台",
+            "url": "https://www.awsc.com.tw/profile.aspx",
+            "type": "company"
+          }
+        ]
+      },
       "segments": [
         {
-          "id": "networking_ic",
-          "is_primary": true
+          "id": "compound_semiconductor_foundry",
+          "is_primary": true,
+          "product_role": "GaAs HBT／pHEMT／BiHEMT 專業晶圓代工",
+          "confidence": 0.98,
+          "review_status": "verified_primary",
+          "sources": [
+            {
+              "title": "宏捷科公司簡介與製程平台",
+              "url": "https://www.awsc.com.tw/profile.aspx",
+              "type": "company"
+            }
+          ]
         }
       ]
     },
