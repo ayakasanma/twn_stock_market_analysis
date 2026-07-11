@@ -1,0 +1,338 @@
+<template>
+  <div class="app" :class="{ 'nav-open': navOpen }">
+    <aside class="sidebar">
+      <div class="brand">
+        <div class="brand-icon">籌</div>
+        <div class="brand-text">
+          <strong>籌碼策略選股</strong>
+          <span>Chip Strategy</span>
+        </div>
+      </div>
+      <nav class="nav">
+        <div v-for="g in groups" :key="g.label" class="nav-group">
+          <p class="nav-label">{{ g.label }}</p>
+          <router-link
+            v-for="item in g.items"
+            :key="item.to"
+            :to="item.to"
+            class="nav-item"
+            @click="navOpen = false"
+          >
+            <span class="nav-icon">{{ item.icon }}</span>
+            <span class="nav-text">{{ item.name }}</span>
+          </router-link>
+        </div>
+      </nav>
+    </aside>
+
+    <div v-if="navOpen" class="backdrop" @click="navOpen = false"></div>
+
+    <div class="body">
+      <header class="topbar">
+        <button class="menu-btn" aria-label="開啟選單" @click="navOpen = !navOpen">
+          <span></span><span></span><span></span>
+        </button>
+        <h1 class="page-title">{{ pageTitle }}</h1>
+      </header>
+      <main class="main">
+        <router-view />
+      </main>
+    </div>
+  </div>
+</template>
+
+<script setup>
+import { ref, computed } from "vue";
+import { useRoute } from "vue-router";
+
+const navOpen = ref(false);
+const route = useRoute();
+
+const groups = [
+  {
+    label: "總覽",
+    items: [
+      { to: "/", name: "首頁", icon: "🏠" },
+      { to: "/dashboard", name: "儀表板", icon: "📊" },
+      { to: "/data-manager", name: "資料庫", icon: "🗄️" },
+    ],
+  },
+  {
+    label: "選股策略",
+    items: [
+      { to: "/rising", name: "飆風向上股", icon: "🚀" },
+      { to: "/high-risk", name: "高危險出貨股", icon: "⚠️" },
+      { to: "/triple-confirm", name: "三重驗證策略", icon: "✅" },
+      { to: "/seven-factors", name: "七因子模型", icon: "🎯" },
+      { to: "/pattern-rankings", name: "技術型態排行", icon: "📈" },
+    ],
+  },
+  {
+    label: "籌碼追蹤",
+    items: [
+      { to: "/key-branch", name: "關鍵分點", icon: "🔍" },
+      { to: "/etf-flow", name: "ETF 進出", icon: "💼" },
+    ],
+  },
+  {
+    label: "分析工具",
+    items: [
+      { to: "/valuation", name: "估值表", icon: "💰" },
+      { to: "/chart", name: "K 線 AI", icon: "🤖" },
+      { to: "/watchlist", name: "自選股", icon: "⭐" },
+      { to: "/theme-manager", name: "主題標籤", icon: "🏷️" },
+    ],
+  },
+];
+
+const titleMap = {};
+for (const g of groups) for (const it of g.items) titleMap[it.to] = it.name;
+
+const pageTitle = computed(() => titleMap[route.path] || "籌碼策略選股");
+</script>
+
+<style>
+/* ============ Apple 風設計系統 ============ */
+:root {
+  --bg: #f5f5f7;
+  --card: #ffffff;
+  --panel: #f2f2f7;
+  --panel-2: #e8e8ed;
+  --panel-3: #dcdce1;
+  --border: rgba(60, 60, 67, 0.12);
+  --border-strong: rgba(60, 60, 67, 0.22);
+  --text: #1d1d1f;
+  --text-2: #48484d;
+  --muted: #86868b;
+  --accent: #0071e3;
+  --accent-hover: #0a7cf0;
+  --accent-weak: rgba(0, 113, 227, 0.1);
+  --positive: #1d9a44;
+  --positive-weak: rgba(52, 199, 89, 0.14);
+  --negative: #e0271c;
+  --negative-weak: rgba(255, 59, 48, 0.12);
+  --warn: #b25e00;
+  --warn-weak: rgba(255, 149, 0, 0.14);
+  --radius: 16px;
+  --radius-sm: 10px;
+  --shadow: 0 1px 2px rgba(0, 0, 0, 0.04), 0 8px 24px rgba(0, 0, 0, 0.06);
+  --shadow-lg: 0 4px 12px rgba(0, 0, 0, 0.08), 0 16px 48px rgba(0, 0, 0, 0.1);
+  --sidebar-w: 236px;
+}
+
+* { box-sizing: border-box; }
+
+body {
+  margin: 0;
+  font-family: -apple-system, BlinkMacSystemFont, "SF Pro TC", "SF Pro Display",
+    "PingFang TC", "Noto Sans TC", "Microsoft JhengHei", sans-serif;
+  background: var(--bg);
+  color: var(--text);
+  -webkit-font-smoothing: antialiased;
+}
+
+.app { min-height: 100vh; display: flex; }
+
+/* ---------- 側邊欄 ---------- */
+.sidebar {
+  position: fixed;
+  inset: 0 auto 0 0;
+  width: var(--sidebar-w);
+  padding: 1rem 0.75rem;
+  background: rgba(246, 246, 248, 0.85);
+  backdrop-filter: saturate(180%) blur(20px);
+  -webkit-backdrop-filter: saturate(180%) blur(20px);
+  border-right: 1px solid var(--border);
+  overflow-y: auto;
+  z-index: 100;
+  transition: transform 0.28s cubic-bezier(0.32, 0.72, 0, 1);
+}
+
+.brand {
+  display: flex;
+  align-items: center;
+  gap: 0.6rem;
+  padding: 0.35rem 0.6rem 1rem;
+}
+.brand-icon {
+  width: 38px;
+  height: 38px;
+  border-radius: 10px;
+  display: grid;
+  place-items: center;
+  font-weight: 700;
+  font-size: 1.15rem;
+  color: #fff;
+  background: linear-gradient(135deg, #0a84ff, #0055d4);
+  box-shadow: 0 2px 8px rgba(10, 132, 255, 0.35);
+}
+.brand-text { display: flex; flex-direction: column; line-height: 1.2; }
+.brand-text strong { font-size: 0.95rem; letter-spacing: 0.01em; }
+.brand-text span { font-size: 0.7rem; color: var(--muted); }
+
+.nav-group { margin-bottom: 0.9rem; }
+.nav-label {
+  margin: 0 0 0.25rem;
+  padding: 0 0.6rem;
+  font-size: 0.7rem;
+  font-weight: 600;
+  letter-spacing: 0.06em;
+  color: var(--muted);
+  text-transform: uppercase;
+}
+.nav-item {
+  display: flex;
+  align-items: center;
+  gap: 0.6rem;
+  padding: 0.5rem 0.6rem;
+  margin-bottom: 2px;
+  border-radius: var(--radius-sm);
+  color: var(--text-2);
+  text-decoration: none;
+  font-size: 0.92rem;
+  transition: background 0.15s;
+}
+.nav-item:hover { background: rgba(0, 0, 0, 0.05); }
+.nav-item.router-link-exact-active {
+  background: var(--accent);
+  color: #fff;
+  font-weight: 600;
+  box-shadow: 0 2px 8px rgba(0, 113, 227, 0.3);
+  transition: none;
+}
+.nav-icon { width: 1.4rem; text-align: center; font-size: 1rem; }
+
+/* ---------- 主內容 ---------- */
+.body { flex: 1; margin-left: var(--sidebar-w); min-width: 0; display: flex; flex-direction: column; }
+
+.topbar {
+  position: sticky;
+  top: 0;
+  z-index: 50;
+  display: flex;
+  align-items: center;
+  gap: 0.75rem;
+  padding: 0.8rem 1.5rem;
+  background: rgba(245, 245, 247, 0.8);
+  backdrop-filter: saturate(180%) blur(20px);
+  -webkit-backdrop-filter: saturate(180%) blur(20px);
+  border-bottom: 1px solid var(--border);
+}
+.page-title { margin: 0; font-size: 1.3rem; font-weight: 700; letter-spacing: -0.01em; }
+
+.menu-btn {
+  display: none;
+  flex-direction: column;
+  justify-content: center;
+  gap: 4px;
+  width: 38px;
+  height: 38px;
+  padding: 0 9px;
+  background: var(--card);
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  cursor: pointer;
+  box-shadow: none;
+}
+.menu-btn span { display: block; height: 2px; border-radius: 2px; background: var(--text); }
+.menu-btn:hover { background: var(--panel); }
+
+.backdrop {
+  position: fixed;
+  inset: 0;
+  background: rgba(0, 0, 0, 0.3);
+  backdrop-filter: blur(2px);
+  z-index: 90;
+}
+
+.main {
+  flex: 1;
+  padding: 1.5rem;
+  max-width: 1280px;
+  margin: 0 auto;
+  width: 100%;
+}
+
+@media (max-width: 920px) {
+  .sidebar { transform: translateX(-100%); box-shadow: none; }
+  .nav-open .sidebar { transform: translateX(0); box-shadow: var(--shadow-lg); }
+  .body { margin-left: 0; }
+  .menu-btn { display: flex; }
+}
+
+/* ---------- 卡片 ---------- */
+.card {
+  background: var(--card);
+  border: 1px solid rgba(60, 60, 67, 0.06);
+  border-radius: var(--radius);
+  padding: 1.25rem;
+  margin-bottom: 1.1rem;
+  box-shadow: var(--shadow);
+}
+.card h2 { margin: 0 0 0.75rem; font-size: 1.12rem; font-weight: 700; letter-spacing: -0.01em; }
+
+/* ---------- 表格 ---------- */
+table { width: 100%; border-collapse: collapse; font-size: 0.9rem; }
+th, td { padding: 0.55rem 0.75rem; text-align: left; border-bottom: 1px solid var(--border); }
+th {
+  background: transparent;
+  color: var(--muted);
+  font-weight: 600;
+  font-size: 0.78rem;
+  letter-spacing: 0.03em;
+}
+tr:hover { background: var(--panel); }
+thead tr:hover { background: transparent; }
+
+/* ---------- 按鈕 ---------- */
+button {
+  background: var(--accent);
+  color: #fff;
+  border: none;
+  padding: 0.5rem 1.1rem;
+  border-radius: 980px;
+  cursor: pointer;
+  font-size: 0.9rem;
+  font-weight: 500;
+  font-family: inherit;
+  transition: background 0.15s, transform 0.1s;
+}
+button:hover { background: var(--accent-hover); }
+button:active { transform: scale(0.98); }
+button:disabled { opacity: 0.45; cursor: not-allowed; }
+
+button.secondary {
+  background: var(--panel-2);
+  color: var(--text);
+}
+button.secondary:hover:not(:disabled) { background: var(--panel-3); }
+
+/* ---------- 表單元件 ---------- */
+input, select, textarea {
+  background: var(--card);
+  border: 1px solid var(--border-strong);
+  color: var(--text);
+  border-radius: var(--radius-sm);
+  padding: 0.45rem 0.65rem;
+  font-size: 0.9rem;
+  font-family: inherit;
+  transition: border-color 0.15s, box-shadow 0.15s;
+}
+input:focus, select:focus, textarea:focus {
+  outline: none;
+  border-color: var(--accent);
+  box-shadow: 0 0 0 3.5px var(--accent-weak);
+}
+
+/* ---------- 通用語意 ---------- */
+.positive { color: var(--positive); }
+.negative { color: var(--negative); }
+.muted { color: var(--muted); }
+.loading { color: var(--muted); }
+.error { color: var(--negative); }
+.warn { color: var(--warn); }
+.stock-link { color: var(--accent); text-decoration: none; font-weight: 500; }
+.stock-link:hover { text-decoration: underline; }
+.score { color: var(--warn); font-weight: 700; }
+.reason { color: var(--muted); font-size: 0.82rem; white-space: normal; line-height: 1.4; }
+</style>

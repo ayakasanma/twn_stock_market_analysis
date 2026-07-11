@@ -1,0 +1,108 @@
+name: Deploy static site to Cloudflare Pages
+
+on:
+  schedule:
+    # Taiwan market post-close, 17:10 Asia/Taipei.
+    - cron: "10 9 * * 1-5"
+    # TDCC publishes the weekly shareholder-distribution CSV on Fridays, but
+    # publication can occur after the market-close run. Re-run Saturday 09:30
+    # Asia/Taipei so the public snapshot reaches the CDN without waiting Monday.
+    - cron: "30 1 * * 6"
+  workflow_dispatch:
+    inputs:
+      refresh_mode:
+        description: none, warm, daily, bootstrap, or full
+        required: false
+        default: daily
+      project_name:
+        description: Cloudflare Pages project name
+        required: false
+        default: twn-stock-market-analysis
+
+permissions:
+  contents: read
+
+concurrency:
+  group: market-database-writer
+  cancel-in-progress: false
+
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    timeout-minutes: 180
+    env:
+      DATABASE_URL: sqlite:///./chip_strategy.db
+      SCHEDULER_ENABLED: "false"
+      AUTO_BOOTSTRAP_ETF_ON_START: "false"
+      DATA_REFRESH_BOOTSTRAP_LIMIT: "0"
+      DATA_REFRESH_BOOTSTRAP_BARS: "1280"
+      DATA_REFRESH_MAX_WORKERS: "4"
+      # 每日更新成交活躍分點，並分批回補歷史供關鍵分點回測。
+      # Fetch latest broker flow for the complete four-digit market in parallel.
+      DATA_REFRESH_MAINFORCE_LIMIT: "0"
+      DATA_REFRESH_MAINFORCE_MIN_VOLUME: "0"
+      DATA_REFRESH_MAINFORCE_HISTORY_DAYS: "45"
+      DATA_REFRESH_MAINFORCE_MIN_HISTORY_DAYS: "24"
+      DATA_REFRESH_MAINFORCE_BACKFILL_LIMIT: "24"
+      PYTHONUNBUFFERED: "1"
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: frontend/package-lock.json
+
+      - name: Restore SQLite market cache
+        uses: actions/cache@v4
+        with:
+          path: |
+            chip_strategy.db
+            chip_strategy.db-shm
+            chip_strategy.db-wal
+          key: static-market-db-${{ github.run_id }}
+          restore-keys: |
+            static-market-db-
+
+      - name: Install backend dependencies
+        run: pip install -r requirements.txt
+
+      - name: Install frontend dependencies
+        working-directory: frontend
+        run: npm ci
+
+      - name: Export static API cache
+        env:
+          REFRESH_MODE: ${{ github.event.inputs.refresh_mode }}
+        run: |
+          set -euo pipefail
+          MODE="${REFRESH_MODE:-daily}"
+          python scripts/export_static_api.py --refresh-mode "${MODE}" --out frontend/public/static-api
+
+      - name: Build static frontend
+        working-directory: frontend
+        run: VITE_STATIC_API=true npm run build
+
+      - name: Deploy to Cloudflare Pages
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          INPUT_PROJECT_NAME: ${{ github.event.inputs.project_name }}
+        run: |
+          set -euo pipefail
+          if [ -z "${CLOUDFLARE_API_TOKEN:-}" ]; then
+            echo "Missing CLOUDFLARE_API_TOKEN secret" >&2
+            exit 1
+          fi
+          if [ -z "${CLOUDFLARE_ACCOUNT_ID:-}" ]; then
+            echo "Missing CLOUDFLARE_ACCOUNT_ID secret" >&2
+            exit 1
+          fi
+          PROJECT_NAME="${INPUT_PROJECT_NAME:-twn-stock-market-analysis}"
+          npx wrangler@latest pages project create "${PROJECT_NAME}" --production-branch=main || true
+          npx wrangler@latest pages deploy frontend/dist --project-name="${PROJECT_NAME}" --branch=main --commit-dirty=true

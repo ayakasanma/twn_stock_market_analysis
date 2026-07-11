@@ -1,0 +1,399 @@
+# backend/services/sinotrade_market_loader.py
+# 免費資料管線：TWSE/TPEx OpenAPI 股票清單 + 永豐(DJ) K 線 / 季 EPS 爬蟲
+from __future__ import annotations
+
+import re
+from concurrent.futures import ThreadPoolExecutor, as_completed
+from datetime import date, datetime
+from typing import Any, Callable
+
+import requests
+from lxml import html as lxml_html
+from sqlalchemy import text
+from sqlalchemy.orm import Session
+
+from backend.services.bulk_write import upsert_many
+from backend.services.data_quality import normalize_mixed_volume_units
+from backend.services.sql_compat import FOUR_DIGIT_STOCK_SQL
+
+_HEADERS = {
+    "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36",
+    "Referer": "https://www.sinotrade.com.tw/Stock/Stock_3_1",
+}
+
+SINO_BCD_KLINE_URL = "https://stockchannelnew.sinotrade.com.tw/z/BCD/czkc1.djbcd?a={stock_id}&b=D&c={bars}"
+SINO_ZCD_EPS_URL = "https://stockchannelnew.sinotrade.com.tw/z/zc/zcd/zcd_{stock_id}.djhtm"
+
+_KLINE_UPSERT_SQL = """
+INSERT INTO kline_technical(date, stock_id, open, high, low, close, volume)
+VALUES(:date, :stock_id, :open, :high, :low, :close, :volume)
+ON CONFLICT(date, stock_id) DO UPDATE SET
+  open=excluded.open, high=excluded.high, low=excluded.low,
+  close=excluded.close, volume=excluded.volume
+"""
+
+_EPS_UPSERT_SQL = """
+INSERT INTO quarterly_eps(date, stock_id, eps_basic, eps_diluted, source, year, quarter, updated_at)
+VALUES(:date, :stock_id, :eps_basic, :eps_diluted, :source, :year, :quarter, :updated_at)
+ON CONFLICT(date, stock_id) DO UPDATE SET
+  eps_basic=CASE
+    WHEN quarterly_eps.source='pe_implied' OR quarterly_eps.source IS NULL THEN excluded.eps_basic
+    WHEN excluded.source='pe_implied' THEN quarterly_eps.eps_basic
+    ELSE excluded.eps_basic
+  END,
+  source=CASE
+    WHEN quarterly_eps.source='pe_implied' OR quarterly_eps.source IS NULL THEN excluded.source
+    WHEN excluded.source='pe_implied' THEN quarterly_eps.source
+    ELSE excluded.source
+  END,
+  year=excluded.year,
+  quarter=excluded.quarter,
+  updated_at=excluded.updated_at
+"""
+
+_QUARTER_END = {1: (3, 31), 2: (6, 30), 3: (9, 30), 4: (12, 31)}
+
+
+def _to_float(v: Any) -> float | None:
+    try:
+        s = str(v).strip().replace(",", "")
+        if s in {"", "-", "--", "N/A", "nan", "None"}:
+            return None
+        return float(s)
+    except Exception:
+        return None
+
+
+# ---------------------------------------------------------------------------
+# 1) 股票清單：TWSE / TPEx OpenAPI（免 FinMind）
+# ---------------------------------------------------------------------------
+
+def load_stock_list_free(db: Session) -> dict[str, Any]:
+    """從 TWSE / TPEx OpenAPI 載入上市+上櫃公司清單到 stock_basic。"""
+    rows: list[dict[str, Any]] = []
+    now_s = datetime.now().isoformat(timespec="seconds")
+
+    try:
+        arr = requests.get(
+            "https://openapi.twse.com.tw/v1/opendata/t187ap03_L",
+            timeout=45, verify=False, headers=_HEADERS,
+        ).json()
+        for r in arr if isinstance(arr, list) else []:
+            sid = str(r.get("公司代號") or "").strip()
+            if not (sid.isdigit() and len(sid) == 4):
+                continue
+            rows.append({
+                "stock_id": sid,
+                "name": str(r.get("公司簡稱") or "").strip(),
+                "industry": str(r.get("產業別") or "").strip(),
+                "type": "twse",
+                "updated_at": now_s,
+            })
+    except Exception:
+        pass
+
+    try:
+        arr = requests.get(
+            "https://www.tpex.org.tw/openapi/v1/mopsfin_t187ap03_O",
+            timeout=45, verify=False, headers=_HEADERS,
+        ).json()
+        for r in arr if isinstance(arr, list) else []:
+            sid = str(r.get("SecuritiesCompanyCode") or r.get("公司代號") or "").strip()
+            if not (sid.isdigit() and len(sid) == 4):
+                continue
+            rows.append({
+                "stock_id": sid,
+                "name": str(r.get("CompanyAbbreviation") or r.get("公司簡稱") or "").strip(),
+                "industry": str(r.get("SecuritiesIndustryCode") or r.get("產業別") or "").strip(),
+                "type": "tpex",
+                "updated_at": now_s,
+            })
+    except Exception:
+        pass
+
+    if not rows:
+        return {"loaded": 0, "error": "OpenAPI 無回應"}
+
+    dedup: dict[str, dict[str, Any]] = {}
+    for r in rows:
+        dedup[r["stock_id"]] = r
+
+    sql = """
+    INSERT INTO stock_basic(stock_id, name, industry, type, updated_at)
+    VALUES(:stock_id, :name, :industry, :type, :updated_at)
+    ON CONFLICT(stock_id) DO UPDATE SET
+      name=excluded.name,
+      industry=excluded.industry,
+      type=excluded.type,
+      updated_at=excluded.updated_at
+    """
+    n = upsert_many(db, sql, list(dedup.values()))
+    return {"loaded": n, "twse_tpex_total": len(dedup)}
+
+
+# ---------------------------------------------------------------------------
+# 2) K 線：永豐 DJ BCD feed（一次最多 ~1280 根日 K ≈ 5 年）
+# ---------------------------------------------------------------------------
+
+def _fetch_dj_kline(stock_id: str, bars: int = 1280) -> list[dict[str, Any]]:
+    url = SINO_BCD_KLINE_URL.format(stock_id=stock_id, bars=bars)
+    r = requests.get(url, timeout=30, verify=False, headers=_HEADERS)
+    r.raise_for_status()
+    raw = r.text.strip()
+    if not raw or "/" not in raw:
+        return []
+    segments = raw.split(" ")
+    if len(segments) < 6:
+        return []
+    dates = segments[0].split(",")
+    opens = segments[1].split(",")
+    highs = segments[2].split(",")
+    lows = segments[3].split(",")
+    closes = segments[4].split(",")
+    vols = segments[5].split(",")
+    n = min(len(dates), len(opens), len(highs), len(lows), len(closes), len(vols))
+    out: list[dict[str, Any]] = []
+    for i in range(n):
+        try:
+            d = datetime.strptime(dates[i], "%Y/%m/%d").date()
+        except Exception:
+            continue
+        o, h, lo, c = (_to_float(opens[i]), _to_float(highs[i]), _to_float(lows[i]), _to_float(closes[i]))
+        v = _to_float(vols[i])
+        if c is None:
+            continue
+        out.append({
+            "date": d.isoformat(),
+            "stock_id": stock_id,
+            "open": o, "high": h, "low": lo, "close": c,
+            "volume": int(v) if v is not None else None,
+        })
+    return normalize_mixed_volume_units(out)
+
+
+def load_sinotrade_kline(
+    db: Session,
+    stock_ids: list[str],
+    bars: int = 1280,
+    max_workers: int = 6,
+    recompute_indicators: bool = True,
+    progress_cb: Callable[[int, int], None] | None = None,
+) -> dict[str, Any]:
+    """從永豐 DJ feed 抓多檔日 K（約 5 年）並批次寫入 kline_technical。"""
+    total_rows = 0
+    ok_stocks = 0
+    failed: list[str] = []
+    done = 0
+
+    def _one(sid: str) -> tuple[str, list[dict[str, Any]]]:
+        try:
+            return sid, _fetch_dj_kline(sid, bars=bars)
+        except Exception:
+            return sid, []
+
+    buf: list[dict[str, Any]] = []
+    with ThreadPoolExecutor(max_workers=max_workers) as pool:
+        futures = [pool.submit(_one, str(s).strip()) for s in stock_ids if str(s).strip()]
+        for fut in as_completed(futures):
+            sid, rows = fut.result()
+            done += 1
+            if progress_cb:
+                progress_cb(done, len(futures))
+            if not rows:
+                failed.append(sid)
+                continue
+            ok_stocks += 1
+            buf.extend(rows)
+            if len(buf) >= 20000:
+                total_rows += upsert_many(db, _KLINE_UPSERT_SQL, buf)
+                buf = []
+    if buf:
+        total_rows += upsert_many(db, _KLINE_UPSERT_SQL, buf)
+
+    ind_updated = 0
+    if recompute_indicators and ok_stocks:
+        from backend.services.public_data_loader import _recompute_kline_indicators
+        ok_ids = [s for s in stock_ids if s not in set(failed)]
+        ind_updated = _recompute_kline_indicators(db, ok_ids)
+
+    return {
+        "stocks_requested": len(stock_ids),
+        "stocks_loaded": ok_stocks,
+        "rows_upserted": total_rows,
+        "indicators_updated": ind_updated,
+        "failed": failed[:20],
+        "failed_count": len(failed),
+    }
+
+
+# ---------------------------------------------------------------------------
+# 3) 季 EPS：永豐 DJ zcd 頁（20 季單季稅後 EPS ≈ 5 年）
+# ---------------------------------------------------------------------------
+
+def _fetch_dj_quarterly_eps(stock_id: str) -> list[dict[str, Any]]:
+    url = SINO_ZCD_EPS_URL.format(stock_id=stock_id)
+    r = requests.get(url, timeout=30, verify=False, headers=_HEADERS)
+    r.raise_for_status()
+    text_html = r.content.decode("big5", errors="ignore")
+    tree = lxml_html.fromstring(text_html)
+    now_s = datetime.now().isoformat(timespec="seconds")
+    out: list[dict[str, Any]] = []
+    for tr in tree.xpath("//tr[td[@class='t3n0']]"):
+        tds = tr.xpath("./td")
+        if len(tds) < 3:
+            continue
+        period = (tds[0].text_content() or "").strip()
+        m = re.match(r"^(\d{2,3})\.([1-4])Q$", period)
+        if not m:
+            continue
+        roc_y, q = int(m.group(1)), int(m.group(2))
+        ad_y = roc_y + 1911
+        eps = _to_float(tds[-1].text_content())  # 最後一欄 = 稅後每股盈餘(元)
+        if eps is None:
+            continue
+        mm, dd = _QUARTER_END[q]
+        out.append({
+            "date": date(ad_y, mm, dd).isoformat(),
+            "stock_id": stock_id,
+            "eps_basic": eps,
+            "eps_diluted": None,
+            "source": "sinotrade",
+            "year": ad_y,
+            "quarter": q,
+            "updated_at": now_s,
+        })
+    return out
+
+
+def load_real_eps_sinotrade(
+    db: Session,
+    stock_ids: list[str],
+    max_workers: int = 6,
+    progress_cb: Callable[[int, int], None] | None = None,
+) -> dict[str, Any]:
+    """從永豐 DJ 季損益頁抓單季稅後 EPS，批次寫入 quarterly_eps。"""
+    total_rows = 0
+    ok_stocks = 0
+    failed: list[str] = []
+    done = 0
+
+    def _one(sid: str) -> tuple[str, list[dict[str, Any]]]:
+        try:
+            return sid, _fetch_dj_quarterly_eps(sid)
+        except Exception:
+            return sid, []
+
+    buf: list[dict[str, Any]] = []
+    with ThreadPoolExecutor(max_workers=max_workers) as pool:
+        futures = [pool.submit(_one, str(s).strip()) for s in stock_ids if str(s).strip()]
+        for fut in as_completed(futures):
+            sid, rows = fut.result()
+            done += 1
+            if progress_cb:
+                progress_cb(done, len(futures))
+            if not rows:
+                failed.append(sid)
+                continue
+            ok_stocks += 1
+            buf.extend(rows)
+            if len(buf) >= 5000:
+                total_rows += upsert_many(db, _EPS_UPSERT_SQL, buf)
+                buf = []
+    if buf:
+        total_rows += upsert_many(db, _EPS_UPSERT_SQL, buf)
+
+    return {
+        "stocks_requested": len(stock_ids),
+        "stocks_loaded": ok_stocks,
+        "rows_upserted": total_rows,
+        "failed_count": len(failed),
+        "failed": failed[:20],
+    }
+
+
+# ---------------------------------------------------------------------------
+# 4) 一鍵初始化：清單 -> K 線 -> EPS -> 月均 PE -> 估值快照
+# ---------------------------------------------------------------------------
+
+def bootstrap_free_data(
+    db: Session,
+    limit: int = 0,
+    bars: int = 1280,
+    max_workers: int = 6,
+    progress_cb: Callable[[str, int], None] | None = None,
+) -> dict[str, Any]:
+    """
+    全免費資料一鍵初始化（不需 FinMind token）：
+    1. TWSE/TPEx OpenAPI 股票清單
+    2. 永豐 DJ 日 K（約 5 年）+ 技術指標
+    3. 永豐 DJ 季 EPS（20 季）
+    4. 月均 PE + 六階估值快照
+    limit>0 時只處理前 N 檔（測試用）。
+    """
+    def _report(stage: str, pct: int):
+        if progress_cb:
+            progress_cb(stage, pct)
+
+    _report("載入股票清單", 5)
+    stock_list_res = load_stock_list_free(db)
+
+    rows = db.execute(
+        text(
+            f"""
+            SELECT stock_id FROM stock_basic
+            WHERE {FOUR_DIGIT_STOCK_SQL}
+            ORDER BY stock_id
+            """
+        )
+    ).fetchall()
+    sids = [str(r[0]) for r in rows if r and r[0]]
+    if limit > 0:
+        sids = sids[:limit]
+
+    _report(f"載入 {len(sids)} 檔 K 線（永豐）", 15)
+    kline_res = load_sinotrade_kline(
+        db, sids, bars=bars, max_workers=max_workers,
+        progress_cb=lambda i, n: _report(f"K 線 {i}/{n}", 15 + int(i / max(n, 1) * 40)),
+    )
+
+    _report("補抓三大法人（TWSE 公開）", 56)
+    inst_res: dict[str, Any] = {"skipped": True}
+    latest_row = db.execute(text("SELECT MAX(date) FROM kline_technical")).fetchone()
+    if latest_row and latest_row[0]:
+        from datetime import date as _date, timedelta as _td
+        from backend.services.public_data_loader import load_twse_public_data
+
+        latest_d = latest_row[0]
+        if isinstance(latest_d, str):
+            latest_d = _date.fromisoformat(latest_d)
+        inst_start = latest_d - _td(days=35)
+        inst_res = load_twse_public_data(db, inst_start, latest_d, max_workers=max_workers)
+
+    _report("載入季 EPS（永豐）", 58)
+    eps_res = load_real_eps_sinotrade(
+        db, sids, max_workers=max_workers,
+        progress_cb=lambda i, n: _report(f"EPS {i}/{n}", 58 + int(i / max(n, 1) * 25)),
+    )
+
+    _report("計算月均 PE", 85)
+    from backend.services.valuation_engine import build_monthly_pe, rebuild_valuation_snapshot
+    pe_res = build_monthly_pe(db, years=5)
+
+    _report("重建估值快照", 93)
+    snap_res = rebuild_valuation_snapshot(db)
+
+    try:
+        from backend.services.screen_cache import invalidate_as_of
+        invalidate_as_of(db)
+    except Exception:
+        pass
+
+    _report("完成", 100)
+    return {
+        "stock_list": stock_list_res,
+        "kline": kline_res,
+        "institutional": inst_res,
+        "eps": eps_res,
+        "monthly_pe": pe_res,
+        "valuation": snap_res,
+    }

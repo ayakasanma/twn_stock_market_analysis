@@ -1,0 +1,397 @@
+# backend/services/db_migrations.py - DB pragmas, indexes, and schema migrations
+from sqlalchemy import inspect, text
+from sqlalchemy.engine import Engine
+
+
+def apply_sqlite_pragmas(dbapi_conn, _connection_record):
+    if dbapi_conn is None:
+        return
+    cursor = dbapi_conn.cursor()
+    cursor.execute("PRAGMA journal_mode=WAL")
+    cursor.execute("PRAGMA synchronous=NORMAL")
+    cursor.execute("PRAGMA cache_size=-64000")
+    cursor.execute("PRAGMA temp_store=MEMORY")
+    cursor.execute("PRAGMA mmap_size=268435456")
+    cursor.close()
+
+
+def register_sqlite_pragmas(engine: Engine) -> None:
+    if str(engine.url).startswith("sqlite"):
+        from sqlalchemy import event
+
+        event.listen(engine, "connect", apply_sqlite_pragmas)
+
+
+INDEXES = [
+    "CREATE INDEX IF NOT EXISTS idx_kline_stock_date ON kline_technical(stock_id, date)",
+    "CREATE INDEX IF NOT EXISTS idx_kline_date ON kline_technical(date)",
+    "CREATE INDEX IF NOT EXISTS idx_inst_stock_date ON institutional_daily(stock_id, date)",
+    "CREATE INDEX IF NOT EXISTS idx_inst_name_date ON institutional_daily(name, date)",
+    "CREATE INDEX IF NOT EXISTS idx_chip_stock_date ON daily_chip(stock_id, date)",
+    "CREATE INDEX IF NOT EXISTS idx_chip_trader_date ON daily_chip(securities_trader_id, date)",
+    "CREATE INDEX IF NOT EXISTS idx_custodian_stock_level_date ON custodian_shareholders(stock_id, holding_shares_level, date)",
+    "CREATE INDEX IF NOT EXISTS idx_monthly_pe_stock_ym ON monthly_pe(stock_id, ym)",
+    "CREATE INDEX IF NOT EXISTS idx_valuation_tier ON valuation_snapshot(tier)",
+    "CREATE INDEX IF NOT EXISTS idx_valuation_grade ON valuation_snapshot(eps_grade)",
+    "CREATE INDEX IF NOT EXISTS idx_screen_cache_lookup ON screen_result_cache(screen_type, as_of, params_hash)",
+    "CREATE INDEX IF NOT EXISTS idx_etf_holdings_etf_date ON etf_holdings(etf_id, date)",
+    "CREATE INDEX IF NOT EXISTS idx_etf_holdings_stock_date ON etf_holdings(stock_id, date)",
+    "CREATE INDEX IF NOT EXISTS idx_cb_stock_date ON convertible_bond_snapshot(stock_id, date)",
+    "CREATE INDEX IF NOT EXISTS idx_futures_stock_date ON stock_futures_snapshot(stock_id, date)",
+    "CREATE INDEX IF NOT EXISTS idx_warrant_flow_stock_date ON warrant_flow_snapshot(stock_id, date)",
+    "CREATE INDEX IF NOT EXISTS idx_global_indicator_symbol_date ON global_indicator_snapshot(symbol, date)",
+    "CREATE INDEX IF NOT EXISTS idx_global_indicator_kline_symbol_date ON global_indicator_kline(symbol, date)",
+    "CREATE INDEX IF NOT EXISTS idx_stock_segment_map_segment ON stock_segment_map(segment_id, stock_id)",
+    "CREATE INDEX IF NOT EXISTS idx_segment_metrics_segment_date ON segment_metrics(segment_id, date)",
+    "CREATE INDEX IF NOT EXISTS idx_segment_news_segment_date ON segment_news_signal(segment_id, date)",
+    "CREATE INDEX IF NOT EXISTS idx_data_quality_type_run ON data_quality_audit(check_type, run_at)",
+]
+
+
+def ensure_indexes(conn) -> None:
+    for stmt in INDEXES:
+        try:
+            conn.execute(text(stmt))
+        except Exception:
+            pass
+
+
+def _column_exists(conn, table: str, column: str) -> bool:
+    inspector = inspect(getattr(conn, "bind", conn))
+    if not inspector.has_table(table):
+        return False
+    return any(str(c["name"]) == column for c in inspector.get_columns(table))
+
+
+def _table_exists(conn, table: str) -> bool:
+    return inspect(getattr(conn, "bind", conn)).has_table(table)
+
+
+def migrate_quarterly_eps_columns(conn) -> None:
+    if not _table_exists(conn, "quarterly_eps"):
+        conn.execute(
+            text(
+                """
+                CREATE TABLE IF NOT EXISTS quarterly_eps (
+                  date TEXT NOT NULL,
+                  stock_id TEXT NOT NULL,
+                  eps_basic REAL,
+                  eps_diluted REAL,
+                  source TEXT,
+                  year INTEGER,
+                  quarter INTEGER,
+                  updated_at TEXT,
+                  PRIMARY KEY (date, stock_id)
+                )
+                """
+            )
+        )
+        return
+    cols = [
+        ("source", "TEXT"),
+        ("year", "INTEGER"),
+        ("quarter", "INTEGER"),
+    ]
+    for name, typ in cols:
+        if not _column_exists(conn, "quarterly_eps", name):
+            conn.execute(text(f"ALTER TABLE quarterly_eps ADD COLUMN {name} {typ}"))
+
+
+def ensure_valuation_tables(conn) -> None:
+    conn.execute(
+        text(
+            """
+            CREATE TABLE IF NOT EXISTS monthly_pe (
+              ym TEXT NOT NULL,
+              stock_id TEXT NOT NULL,
+              close_avg REAL,
+              ttm_eps REAL,
+              pe REAL,
+              updated_at TEXT,
+              PRIMARY KEY (ym, stock_id)
+            )
+            """
+        )
+    )
+    conn.execute(
+        text(
+            """
+            CREATE TABLE IF NOT EXISTS valuation_snapshot (
+              stock_id TEXT PRIMARY KEY,
+              as_of TEXT,
+              forecast_eps REAL,
+              forecast_method TEXT,
+              forecast_low_eps REAL,
+              forecast_high_eps REAL,
+              forecast_confidence TEXT,
+              forecast_signal_count INTEGER,
+              ttm_eps REAL,
+              annual_eps_est REAL,
+              pe_q1 REAL, pe_q2 REAL, pe_q3 REAL, pe_q4 REAL, pe_q5 REAL,
+              price_b1 REAL, price_b2 REAL, price_b3 REAL, price_b4 REAL, price_b5 REAL,
+              current_close REAL,
+              tier TEXT,
+              cycle_tier TEXT,
+              eps_grade TEXT,
+              pe_percentile REAL,
+              months_covered INTEGER,
+              status TEXT,
+              updated_at TEXT
+            )
+            """
+        )
+    )
+    for name, typ in [
+        ("forecast_low_eps", "REAL"),
+        ("forecast_high_eps", "REAL"),
+        ("forecast_confidence", "TEXT"),
+        ("forecast_signal_count", "INTEGER"),
+        ("cycle_tier", "TEXT"),
+    ]:
+        if not _column_exists(conn, "valuation_snapshot", name):
+            conn.execute(text(f"ALTER TABLE valuation_snapshot ADD COLUMN {name} {typ}"))
+    conn.execute(
+        text(
+            """
+            CREATE TABLE IF NOT EXISTS screen_result_cache (
+              screen_type TEXT NOT NULL,
+              as_of TEXT NOT NULL,
+              params_hash TEXT NOT NULL,
+              payload_json TEXT NOT NULL,
+              updated_at TEXT NOT NULL,
+              PRIMARY KEY (screen_type, as_of, params_hash)
+            )
+            """
+        )
+    )
+
+
+def ensure_etf_tables(conn) -> None:
+    conn.execute(
+        text(
+            """
+            CREATE TABLE IF NOT EXISTS etf_basic (
+              etf_id TEXT PRIMARY KEY,
+              name TEXT,
+              full_name TEXT,
+              issuer TEXT,
+              fund_type TEXT,
+              is_active INTEGER DEFAULT 0,
+              is_domestic INTEGER DEFAULT 1,
+              listed_date TEXT,
+              units_outstanding REAL,
+              updated_at TEXT
+            )
+            """
+        )
+    )
+    conn.execute(
+        text(
+            """
+            CREATE TABLE IF NOT EXISTS etf_holdings (
+              date TEXT NOT NULL,
+              etf_id TEXT NOT NULL,
+              stock_id TEXT NOT NULL,
+              stock_name TEXT,
+              weight_pct REAL,
+              shares REAL,
+              updated_at TEXT,
+              PRIMARY KEY (date, etf_id, stock_id)
+            )
+            """
+        )
+    )
+
+
+def ensure_financial_tables_inline(conn) -> None:
+    conn.execute(
+        text(
+            """
+            CREATE TABLE IF NOT EXISTS monthly_revenue (
+              date TEXT NOT NULL,
+              stock_id TEXT NOT NULL,
+              revenue REAL,
+              revenue_year INTEGER,
+              revenue_month INTEGER,
+              yoy_pct REAL,
+              updated_at TEXT,
+              PRIMARY KEY (date, stock_id)
+            )
+            """
+        )
+    )
+    migrate_quarterly_eps_columns(conn)
+
+
+def ensure_derivative_tables(conn) -> None:
+    conn.execute(
+        text(
+            """
+            CREATE TABLE IF NOT EXISTS convertible_bond_snapshot (
+              date TEXT NOT NULL,
+              stock_id TEXT NOT NULL,
+              bond_code TEXT NOT NULL,
+              short_name TEXT,
+              issue_date TEXT,
+              maturity_date TEXT,
+              issue_amount REAL,
+              outstanding_amount REAL,
+              conversion_price REAL,
+              listing_status TEXT,
+              updated_at TEXT,
+              PRIMARY KEY (date, bond_code)
+            )
+            """
+        )
+    )
+    conn.execute(
+        text(
+            """
+            CREATE TABLE IF NOT EXISTS stock_futures_snapshot (
+              date TEXT NOT NULL,
+              stock_id TEXT NOT NULL,
+              contract TEXT NOT NULL,
+              contract_month TEXT NOT NULL,
+              settlement_price REAL,
+              last_price REAL,
+              volume INTEGER,
+              open_interest INTEGER,
+              spot_close REAL,
+              basis_pct REAL,
+              updated_at TEXT,
+              PRIMARY KEY (date, contract, contract_month)
+            )
+            """
+        )
+    )
+
+
+def ensure_market_intelligence_tables(conn) -> None:
+    conn.execute(
+        text(
+            """
+            CREATE TABLE IF NOT EXISTS warrant_flow_snapshot (
+              date TEXT NOT NULL,
+              stock_id TEXT NOT NULL,
+              call_amount REAL,
+              put_amount REAL,
+              call_volume REAL,
+              put_volume REAL,
+              active_call_count INTEGER,
+              active_put_count INTEGER,
+              total_warrant_count INTEGER,
+              updated_at TEXT,
+              PRIMARY KEY (date, stock_id)
+            )
+            """
+        )
+    )
+    conn.execute(
+        text(
+            """
+            CREATE TABLE IF NOT EXISTS data_quality_audit (
+              audit_id TEXT PRIMARY KEY,
+              run_at TEXT NOT NULL,
+              check_type TEXT NOT NULL,
+              rows_checked INTEGER DEFAULT 0,
+              affected_count INTEGER DEFAULT 0,
+              fixed_count INTEGER DEFAULT 0,
+              details_json TEXT
+            )
+            """
+        )
+    )
+    conn.execute(
+        text(
+            """
+            CREATE TABLE IF NOT EXISTS global_indicator_snapshot (
+              date TEXT NOT NULL,
+              symbol TEXT NOT NULL,
+              name TEXT,
+              price REAL,
+              change_pct REAL,
+              currency TEXT,
+              market_time TEXT,
+              headlines_json TEXT,
+              updated_at TEXT,
+              PRIMARY KEY (date, symbol)
+            )
+            """
+        )
+    )
+    conn.execute(
+        text(
+            """
+            CREATE TABLE IF NOT EXISTS global_indicator_kline (
+              symbol TEXT NOT NULL,
+              date TEXT NOT NULL,
+              close REAL,
+              volume REAL,
+              ret_5d REAL,
+              ret_20d REAL,
+              ret_60d REAL,
+              ma20 REAL,
+              ma60 REAL,
+              drawdown_60d REAL,
+              consecutive_down_weeks INTEGER,
+              trend TEXT,
+              updated_at TEXT,
+              PRIMARY KEY (symbol, date)
+            )
+            """
+        )
+    )
+    conn.execute(
+        text(
+            """
+            CREATE TABLE IF NOT EXISTS stock_segment_map (
+              stock_id TEXT NOT NULL,
+              segment_id TEXT NOT NULL,
+              is_primary INTEGER NOT NULL DEFAULT 0,
+              source TEXT,
+              updated_at TEXT,
+              PRIMARY KEY (stock_id, segment_id)
+            )
+            """
+        )
+    )
+    conn.execute(
+        text(
+            """
+            CREATE TABLE IF NOT EXISTS segment_metrics (
+              segment_id TEXT NOT NULL,
+              date TEXT NOT NULL,
+              revenue_yoy_median REAL,
+              revenue_yoy_accel REAL,
+              tw_momentum_20d REAL,
+              leader_trend_summary TEXT,
+              updated_at TEXT,
+              PRIMARY KEY (segment_id, date)
+            )
+            """
+        )
+    )
+    conn.execute(
+        text(
+            """
+            CREATE TABLE IF NOT EXISTS segment_news_signal (
+              segment_id TEXT NOT NULL,
+              date TEXT NOT NULL,
+              hit_count INTEGER DEFAULT 0,
+              headlines_json TEXT,
+              updated_at TEXT,
+              PRIMARY KEY (segment_id, date)
+            )
+            """
+        )
+    )
+
+
+def run_migrations(engine: Engine) -> None:
+    with engine.begin() as conn:
+        ensure_financial_tables_inline(conn)
+        ensure_valuation_tables(conn)
+        ensure_etf_tables(conn)
+        ensure_derivative_tables(conn)
+        ensure_market_intelligence_tables(conn)
+        ensure_indexes(conn)

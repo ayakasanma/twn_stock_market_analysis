@@ -1,0 +1,62 @@
+# AGENTS.md
+
+## Cursor Cloud specific instructions
+
+This repo is a Taiwan stock "chip strategy" screener: a **FastAPI backend** (`backend/`, Python) plus a **Vue 3 + Vite frontend** (`frontend/`). Data lives in an embedded SQLite file (`chip_strategy.db`). Standard setup/run commands are in `README.md`; only the non-obvious caveats are captured here.
+
+Before changing production data refresh, valuation, static export, or theme-label behavior, read `docs/backend-maintenance.md`. It documents the GitHub Actions -> SQLite cache -> static API -> Cloudflare Pages flow and the handoff rules for later agents.
+
+### Handover documentation (keep in sync)
+
+When you change production behavior, data contracts, workflows, env vars, troubleshooting steps, or operational runbooks, **update the handover docs in the same PR/commit** so the next agent inherits accurate context. Do not leave behavior changes undocumented.
+
+| Doc | Update when you change… |
+| --- | --- |
+| `docs/backend-maintenance.md` | Refresh pipeline, static export URLs/slugs, valuation/branch/pattern logic, data-quality rules, schedule/concurrency, env vars (`DATA_REFRESH_*`), incident root causes, troubleshooting table |
+| `AGENTS.md` | Dev-only gotchas, local run commands, static-pipeline contracts, exporter/analysis payload shape |
+| `README.md` | User-facing setup, high-level feature list, manual data-load endpoints |
+| `docs/deployment.md` | Cloudflare Pages / GitHub Actions secrets, deploy steps, production URLs |
+
+Minimum bar for `backend-maintenance.md`: new/changed data sources, API/static URL contracts, pipeline stages, env vars with defaults, known failure modes, and any "do not do X" constraints (e.g. volume units, Pages 20k asset budget). Prefer concrete examples (stock IDs, endpoint paths, cron times) over vague summaries.
+
+### Services
+
+| Service | Dev command (from repo root) | Port | Notes |
+| --- | --- | --- | --- |
+| Backend API | `./venv/bin/uvicorn backend.main:app --host 0.0.0.0 --port 8000 --loop asyncio` | 8000 | Swagger UI at `/docs`. Serves the built SPA if `frontend/dist` exists. |
+| Frontend (Vite dev) | `npm run dev` in `frontend/` | 5173 | Proxies `/api` → `http://localhost:8000` (see `frontend/vite.config.js`). |
+
+The Python virtualenv lives at `./venv` (created by the startup update script). Activate with `source venv/bin/activate` or call binaries directly as `./venv/bin/...`.
+
+### Critical caveat: run uvicorn with `--loop asyncio`
+
+`uvicorn[standard]` defaults to **uvloop**, but `FinMind` calls `nest_asyncio.apply()`, which cannot patch a uvloop event loop. If you start the backend without `--loop asyncio`, every FinMind-backed endpoint (`/api/data/load-stock-list`, `/api/data/load-institutional`, `/api/data/load-kline`, etc.) returns HTTP 500 with `Can't patch loop of type <class 'uvloop.Loop'>`. Always start the backend with `--loop asyncio`.
+
+### Loading data (the DB starts empty)
+
+Screeners return empty results until data is loaded. Order that works without any API token:
+1. `curl -X POST http://localhost:8000/api/data/load-stock-list` (FinMind free tier; needs `--loop asyncio`).
+2. `curl -X POST "http://localhost:8000/api/data/load-public-twse?start=YYYY-MM-DD&end=YYYY-MM-DD"` — pulls whole-market K-line + institutional data from TWSE public API (no token, one request per date; load ~3–4 months so moving averages compute).
+3. Verify: `GET /api/dashboard`, `GET /api/screen/rising`, `GET /api/screen/high-risk`.
+
+External data source notes: TWSE public API and FinMind free tier are reachable. The Yahoo K-line endpoint (`/api/data/load-yahoo-kline`) is frequently rate-limited (HTTP 429); prefer `load-public-twse`. All API keys in `.env` (FinMind sponsor token, Gemini, OpenAI) are optional enhancements only.
+
+### Production static pipeline
+
+Production uses `.github/workflows/deploy-cloudflare-pages.yml` and `scripts/export_static_api.py`. The static site reads JSON from `frontend/public/static-api`; browser-side writes and long-running refresh buttons are disabled in `VITE_STATIC_API=true` mode, except the watchlist which is intentionally browser-local. The valuation page depends on `/api/valuation?sort=stock_id&direction=asc&limit=5000`, `/api/valuation/detail-index?quarters=8`, `/api/market/entry-signals?limit=5000`, and per-stock `/api/stocks/{stock_id}/analysis`; if a frontend URL changes, update the exporter too. The exporter deliberately includes all market K-line / chip / ETF reverse-lookup / integrated-analysis files (seven files per stock) so any valuation or ETF name can open the K-line page; stay below the Cloudflare Pages Free 20,000 asset limit.
+
+Per-stock `/api/stocks/{stock_id}/analysis` also includes `institutional`, `chip_conclusion`, `etf`, `derivatives`, `warrants`, and `supply_chain`. The `supply_chain` payload now includes `segments[]`, `primary_segment`, curated `upstream/peers/downstream` with `segments` + `stocks`, `global_leaders` with `trend/ret_20d/ret_60d`, `transmission[]`, and `chokepoint`. Keep the fallback in `scripts/export_static_api.py` in sync whenever this contract changes. Also export `/api/market/supply-chain-map` as a single market-wide asset (do not add per-stock supply-chain files).
+
+It also embeds up to 60 daily history points for each of the top 20 key branches plus `recent_battle`. Keep this inside the existing per-stock analysis asset; exporting one asset per stock/branch pair would exceed the Cloudflare Pages Free asset budget. The chart combines pattern and branch markers, so never call `setMarkers([])` for one overlay without preserving the other marker set.
+
+Pattern rankings use one canonical static master (`top_n=200`, `min_volume=0`); static-mode volume, timeframe, and direction filters run in the browser. Do not add one exported file per filter combination.
+
+Daily deploys fetch the latest broker flow for every four-digit stock. `.github/workflows/backfill-mainforce.yml` progressively adds 45-day history for 240 stocks each week. TWSE institutional data alone is incomplete: TPEx stocks rely on `_fetch_tpex_institutional()`.
+
+`kline_technical.volume` is always board lots. TWSE `MI_INDEX` and TPEx `TradingShares` are shares and must be divided by 1000 at ingestion; Sinotrade DJ and existing chart/API contracts are lots. `data_quality.audit_and_repair_kline_data()` runs in every market refresh and records `data_quality_audit`. Full/bootstrap scans 2,000 days; daily scans 60 days. Preserve the conservative x1000 detector and its tests in `tests/test_data_quality.py`.
+
+### Gotchas
+
+- `scripts/seed_sample_data.py` has a broken import (`from backend.models import Base` — `Base` lives in `backend.database`) and fails immediately. Load data via the API endpoints above instead.
+- There is no pytest/eslint config. Standard-library regression tests run with `python -m unittest discover -s tests -v`; frontend verification remains `npm run build` in `frontend/`.
+- The PowerShell scripts under `scripts/` are Windows-only operational automation and are not used in this Linux dev environment.

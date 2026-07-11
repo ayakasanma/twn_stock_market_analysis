@@ -1,0 +1,123 @@
+# 籌碼策略選股軟體
+
+依「權證小哥籌碼策略分析與選股軟體開發指南」實作，提供飆風向上股、高危險出貨股篩選及七因子模型（Phase 2）。
+
+## 環境
+
+- Python 3.10+
+- Node 18+（前端）
+
+## 後端
+
+```bash
+cd "籌碼軟體"
+python -m venv venv
+venv\Scripts\activate   # Windows
+pip install -r requirements.txt
+python -m backend.init_db
+uvicorn backend.main:app --host 0.0.0.0 --port 8000
+```
+
+可選：設定 `.env` 中的 `FINMIND_TOKEN`（FinMind 會員 token，用於分點資料與更多資料量）。  
+**免費分點**：正式排程以永豐公開主力頁抓全市場最新分點，並由每週 workflow 漸進回補歷史。TPEx 券商 CSV 手動匯入仍保留作為除錯與備援。詳見 `docs/免費分點資料來源說明.md`。
+
+## 前端
+
+```bash
+cd frontend
+npm install
+npm run dev
+```
+
+瀏覽 `http://localhost:5173`，API 會透過 Vite proxy 轉到 `http://localhost:8000`。
+
+## 雲端部署
+
+完全免費且最快的部署路徑是 Cloudflare Pages 靜態前端，加上 GitHub Actions 盤後產生靜態 JSON cache。使用者開頁時只讀 CDN 靜態檔，不等待後端抓資料。詳見 `docs/deployment.md`。
+
+雲端排程會在背景更新 K 線、上市／上櫃三大法人、TDCC 最新集保戶數、ETF 持股、最新月營收、全市場最新分點、權證活動與海外指標，再把結果匯出成 static API；網頁不會在使用者開頁時等待外部抓資料。正式站已預匯出全市場日／週／月 K 線，因此估值表與 ETF 頁的股票名稱可直接進入 K 線；自選股則保存在使用者目前的瀏覽器並使用每日預算好的建倉訊號。
+
+K 線成交量統一以「張」保存。每日更新會重抓最近區間並執行全市場品質稽核，自動修復高度確定的股／張 1000 倍混用列；稽核結果可在資料庫管理頁查看。個股 K 線可選關鍵分點，疊加最近 60 筆買賣歷史，並以量能占比、回測關鍵度、樣本信心與資料覆蓋率比較近 5 日買賣方強度。K 線分析頁亦顯示 curated 產業定位（多 segment 標籤）、上下游個股連結、海外龍頭趨勢、價格傳導結論卡與咽喉分數；全市場 segment 總表見 `/api/market/supply-chain-map`。
+
+資料庫管理頁：`/data-manager`。線上免費靜態版會顯示排程匯出的資料覆蓋率；本機或動態後端模式可從此頁觸發 K 線、TDCC 集保、ETF 持股更新並查看 job 進度。
+
+後台資料管線、估值表、主題標籤與正式部署維護請看 `docs/backend-maintenance.md`，後續 agent 接手時應先讀該文件與 `AGENTS.md`。
+
+## 資料載入
+
+1. 載入股票清單：`POST /api/data/load-stock-list`
+2. 載入法人進出：`POST /api/data/load-institutional?start=2024-01-01&end=2024-03-01`
+3. 載入 K 線（逐檔）：`POST /api/data/load-kline?stock_id=2330&start=2024-01-01`
+4. 載入集保：`POST /api/data/load-custodian?d=2024-03-01`
+
+雲端靜態部署不使用上述手動載入流程；它由 GitHub Actions workflow `Deploy static site to Cloudflare Pages` 自動排程抓資料。
+
+目前雲端資料儲存在 GitHub Actions cache 內的 SQLite，再輸出成 Cloudflare Pages 靜態 JSON；不是 Cloudflare D1。全市場多年 K 線與逐分點運算會超出 D1 Free 適合的每日讀寫範圍，目前最快且完全免費的讀取路徑是 CDN 靜態 JSON。技術型態會在排程中建立前 200 名母排行，瀏覽器再即時依成交量、週期與方向篩選。
+
+篩選結果：`GET /api/screen/rising`、`GET /api/screen/high-risk`、`GET /api/screen/seven-factors`、`GET /api/screen/signal/{stock_id}`。  
+儀表板：`GET /api/dashboard`。  
+分點：`GET /api/branch/list`、`GET /api/branch/explore/{id}`。  
+大戶搜密：`GET /api/screen/next-day-pressure`、`GET /api/screen/swing-main`。  
+籌碼強弱：`GET /api/chip-strength/{stock_id}`。  
+回測：`GET /api/backtest/strong-buy?start=...&end=...&hold_days=5`。  
+告警：`POST /api/alerts/check`、`GET /api/alerts/recent`。
+
+## 櫃買分點（免費）每日匯入自動化
+
+1. 先把每天下載的櫃買分點 CSV 放到同一資料夾（預設 `C:\tpex_csv`）。
+2. 手動執行匯入：
+
+```powershell
+powershell -ExecutionPolicy Bypass -File ".\scripts\import_tpex_daily.ps1" -CsvFolder "C:\tpex_csv"
+```
+
+3. 建立每日排程（預設 15:30）：
+
+```powershell
+powershell -ExecutionPolicy Bypass -File ".\scripts\register_tpex_import_task.ps1" -CsvFolder "C:\tpex_csv" -RunAt "15:30"
+```
+
+4. 手動觸發排程：
+
+```powershell
+Start-ScheduledTask -TaskName "ChipStrategy_TPEX_DailyImport"
+```
+
+## 永豐主力進出（可自動更新 + 歷史回補）
+
+### 1) 開啟軟體自動更新最新日
+
+在 `.env` 設定：
+
+```env
+AUTO_SYNC_SINOTRADE_ON_START=true
+# 可選：指定股票，逗號分隔；不填則用活躍股自動挑選
+AUTO_SYNC_SINOTRADE_STOCK_IDS=2330,2317,1303
+AUTO_SYNC_SINOTRADE_MIN_VOLUME=1000
+AUTO_SYNC_SINOTRADE_LIMIT=200
+```
+
+啟動 `uvicorn` 後會自動抓一次最新可得交易日的分點資料。
+
+### 2) 手動抓最新日
+
+```powershell
+Invoke-RestMethod -Method Post -Uri "http://127.0.0.1:8000/api/data/load-sinotrade-mainforce?stock_ids=1303,2330"
+```
+
+或用自動選股（活躍股）：
+
+```powershell
+Invoke-RestMethod -Method Post -Uri "http://127.0.0.1:8000/api/data/load-sinotrade-mainforce-latest?min_volume=1000&limit=200"
+```
+
+### 3) 回補前幾個月（逐日）
+
+```powershell
+Invoke-RestMethod -Method Post -Uri "http://127.0.0.1:8000/api/data/load-sinotrade-mainforce-history?stock_ids=1303,2330&start=2026-01-01&end=2026-04-22"
+```
+
+## 專案結構
+
+- `backend/`：FastAPI、資料表、FinMind 取得、籌碼篩選引擎
+- `frontend/`：Vue 3 篩選列表與首頁

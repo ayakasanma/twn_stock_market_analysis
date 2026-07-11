@@ -1,0 +1,2380 @@
+<template>
+  <div class="chart-page">
+    <div class="card controls analysis-header">
+      <div class="title-row">
+        <div>
+          <p class="eyebrow">STOCK WORKBENCH</p>
+          <h2>{{ name || "個股完整分析" }}<span v-if="stockId">（{{ stockId }}）</span></h2>
+        </div>
+        <span class="ai-lamp" :class="aiLampClass">
+          <i class="dot"></i>{{ aiLampText }}
+        </span>
+      </div>
+      <div class="row">
+        <label class="sr-only" for="chart-stock-id">股票代號</label>
+        <input id="chart-stock-id" v-model.trim="stockId" maxlength="10" placeholder="輸入股票代號，例如 2330" @keyup.enter="loadKline(false)" />
+        <div class="tf-group" role="group" aria-label="timeframe">
+          <button type="button" v-for="t in ['D','W','M']" :key="t" :class="['tf', tf===t && 'active']" @click="switchTf(t)">{{ tfLabel(t) }}</button>
+        </div>
+        <button type="button" :disabled="loading" @click="loadKline(false)">載入分析</button>
+        <button v-if="!isStaticApiMode" type="button" class="secondary" :disabled="loading" @click="loadKline(true)">強制重抓</button>
+        <button v-if="!isStaticApiMode" type="button" class="secondary" :disabled="loading || !bars.length" @click="runAi(false)">AI / 規則分析</button>
+        <button type="button" class="secondary" :disabled="loading || !bars.length" @click="detectPatterns(true)">{{ isStaticApiMode ? "重新載入型態" : "重新偵測型態" }}</button>
+      </div>
+      <div class="row overlays">
+        <span class="muted small">疊加型態線：</span>
+        <label class="chk"><input type="checkbox" v-model="showMA20" @change="redrawOverlays" />月線 MA20</label>
+        <label class="chk"><input type="checkbox" v-model="showBoll" @change="redrawOverlays" />布林上/下軌</label>
+        <label class="chk"><input type="checkbox" v-model="showSR" @change="redrawOverlays" />量價壓力/支撐</label>
+        <label class="chk"><input type="checkbox" v-model="showTrend" @change="redrawOverlays" />趨勢線</label>
+        <label class="chk"><input type="checkbox" v-model="showValuation" @change="redrawOverlays" />平均估值線</label>
+        <span class="muted small" style="margin-left:auto">SR 區間 <input v-model.number="srLookback" type="number" min="10" max="120" class="numin" @change="redrawOverlays" /> 日</span>
+      </div>
+      <div v-if="kbResult?.branches?.length" class="branch-overlay-toolbar">
+        <label>
+          關鍵分點疊圖
+          <select v-model="selectedBranchId">
+            <option value="">不顯示分點</option>
+            <option v-for="row in availableBranches" :key="row.securities_trader_id" :value="row.securities_trader_id">
+              {{ row.securities_trader || row.securities_trader_id }}｜近5日 {{ signedInteger(row.recent_5d_net) }}｜強度 {{ fmtNumber(row.strength_score, 0) }}
+            </option>
+          </select>
+        </label>
+        <label class="chk"><input v-model="showBranchTrades" type="checkbox" />顯示日別進出</label>
+        <span v-if="selectedBranch" class="branch-overlay-meta">
+          {{ branchNatureLabel(selectedBranch.nature_tag) }} · 近 5 日 {{ signedInteger(selectedBranch.recent_5d_net) }} 張
+          · 量能占比 {{ fmtNumber(selectedBranch.market_volume_pct, 2) }}% · 加權強度 {{ fmtNumber(selectedBranch.strength_score, 1) }}
+        </span>
+        <span v-if="tf !== 'D'" class="muted small">分點日別標記只顯示在日 K。</span>
+        <div v-if="recentBranchHistory.length" class="branch-history-strip" aria-label="最近分點進出">
+          <span v-for="item in recentBranchHistory" :key="item.date" :class="Number(item.net) >= 0 ? 'buy' : 'sell'">
+            {{ item.date.slice(5) }} <b>{{ signedInteger(item.net) }}</b>
+          </span>
+        </div>
+      </div>
+      <p v-if="error" class="error">{{ error }}</p>
+      <p v-else-if="loading" class="loading">載入中…</p>
+      <p v-else-if="metaLine" class="muted">{{ metaLine }}</p>
+      <div v-if="themeInfo" class="theme-box">
+        <p class="muted small">
+          精細族群：<b>{{ themeInfo.precise_group || themeInfo.industry || "—" }}</b>
+          <span v-if="themeInfo.industry">（原產業：{{ themeInfo.industry }}）</span>
+        </p>
+        <p class="muted small" v-if="themeInfo.hot_tags?.length">
+          熱門標籤：{{ themeInfo.hot_tags.join(" / ") }}
+        </p>
+      </div>
+    </div>
+
+    <section v-if="bars.length" class="analysis-strip">
+      <div>
+        <span>最新股價</span>
+        <strong>{{ fmtNumber(latestBar?.close, 2) }}</strong>
+        <em :class="metricTone(priceChangePct, true)">{{ fmtPct(priceChangePct) }}</em>
+      </div>
+      <div>
+        <span>技術結構</span>
+        <strong>{{ technicalSummary.label }}</strong>
+        <em>{{ technicalSummary.reason }}</em>
+      </div>
+      <div>
+        <span>籌碼判定</span>
+        <strong :class="'tone-' + chipSummary.level">{{ chipSummary.label }}</strong>
+        <em>{{ chipSummary.reason }}</em>
+      </div>
+      <div>
+        <span>目前估值</span>
+        <strong :class="valuationTierClass">{{ valuationSnapshot?.tier || "資料不足" }}</strong>
+        <em v-if="valuationSnapshot?.current_pe">PE {{ fmtNumber(valuationSnapshot.current_pe, 1) }}x</em>
+      </div>
+      <div>
+        <span>近期型態</span>
+        <strong>{{ bestPattern?.name_zh || "無明確型態" }}</strong>
+        <em v-if="bestPattern">信心 {{ Math.round((bestPattern.confidence || 0) * 100) }}%</em>
+      </div>
+    </section>
+
+    <div class="card chart-wrap analysis-chart-card">
+      <div class="chart-card-head">
+        <div>
+          <h3>價格、成交量與估值帶</h3>
+          <p class="muted small">紅漲綠跌；估值線依目前選用的前瞻 EPS 與近五年 PE 分位數計算。</p>
+        </div>
+        <div v-if="valuationBounds.length" class="valuation-legend">
+          <span v-for="(value, i) in valuationBounds" :key="i"><i :class="'vline-' + i"></i>{{ tierBoundaryNames[i] }} {{ fmtNumber(value, 0) }}</span>
+        </div>
+      </div>
+      <div ref="chartEl" class="chart-el"></div>
+    </div>
+
+    <div class="analysis-grid">
+    <div v-if="chip || chipLoading || chipError" class="card chip-block">
+      <div class="section-head"><div><p class="eyebrow">CHIP</p><h3>籌碼與集保</h3></div><router-link :to="`/key-branch?stock_id=${stockId}`">查看分點角力</router-link></div>
+      <p v-if="chipLoading" class="muted">籌碼資料讀取中…</p>
+      <p v-else-if="chipError" class="error">{{ chipError }}</p>
+      <template v-else-if="chip">
+        <p class="muted">
+          資料日：{{ chip.as_of || "—" }}
+          <span v-if="chipAsOfMismatch" class="chip-warn">（與 K 線最新日不同）</span>
+        </p>
+        <div class="chip-metrics">
+          <div class="chip-item">
+            <p class="k">主力買賣超比</p>
+            <p class="v" :class="metricTone(chip.main_force_ratio_pct, true)">
+              {{ fmtPct(chip.main_force_ratio_pct) }}
+            </p>
+            <p v-if="mainForceSub" class="chip-sub">{{ mainForceSub }}</p>
+            <p class="d">法人合計淨額佔當日成交量；若無法人則改以分點合計淨額。數值越高偏買盤、越低偏賣壓。</p>
+          </div>
+          <div class="chip-item">
+            <p class="k">集保戶數變化</p>
+            <p class="v" :class="metricTone(chip.custodian_change_rate_pct, false)">
+              {{ fmtPct(chip.custodian_change_rate_pct) }}
+            </p>
+            <p v-if="chip.custodian?.current_people != null" class="chip-sub">
+              {{ formatInteger(chip.custodian.current_people) }} 戶（{{ chip.custodian.current_date }}）
+              <template v-if="chip.custodian.previous_people != null">／前期 {{ formatInteger(chip.custodian.previous_people) }} 戶</template>
+            </p>
+            <p class="d">戶數下降常見於籌碼集中；若只有一期快照，會標示等待下週資料。</p>
+          </div>
+          <div class="chip-item">
+            <p class="k">主力成本獲利比</p>
+            <p class="v" :class="metricTone(chip.profit_ratio_pct, false)">
+              {{ fmtPct(chip.profit_ratio_pct) }}
+            </p>
+            <p class="d">股價相對近 20 日量加權成本。過高要留意獲利了結。</p>
+          </div>
+        </div>
+        <p v-if="chip.custodian?.snapshot_count < 2" class="data-note">TDCC 目前只有 {{ chip.custodian?.snapshot_count || 0 }} 期資料，累積第二期後才計算週變化。</p>
+        <div class="chip-conclusion">
+          <span class="tag-chip" :class="chipSummary.level">{{ chipSummary.label }}</span>
+          <span class="chip-reason">{{ chipSummary.reason }}</span>
+        </div>
+        <div v-if="institutional?.institutions?.length" class="institution-panel">
+          <div v-for="row in institutional.institutions" :key="row.id" class="institution-row">
+            <div><strong>{{ row.label }}</strong><span>{{ row.streak_days ? `${row.streak_side === 'buy' ? '連買' : '連賣'} ${row.streak_days} 日` : '近期無連續方向' }}</span></div>
+            <div><span>近 5 日</span><strong :class="metricTone(row.net_5d_lots, true)">{{ signedInteger(row.net_5d_lots) }} 張</strong></div>
+            <div><span>近 20 日</span><strong :class="metricTone(row.net_20d_lots, true)">{{ signedInteger(row.net_20d_lots) }} 張</strong></div>
+            <div><span>推估成本</span><strong>{{ fmtNumber(row.estimated_buy_cost, 2) }}</strong></div>
+          </div>
+          <div v-if="institutional.signals?.length" class="behavior-signals">
+            <div v-for="signal in institutional.signals" :key="signal.title" :class="['behavior-signal', signal.tone]">
+              <strong>{{ signal.title }}</strong><span>{{ signal.detail }}</span>
+            </div>
+          </div>
+          <p class="data-note">{{ institutional.method_note }}</p>
+        </div>
+        <div v-if="tf === 'D' && (chipSeries?.items?.length || chipSeriesLoading)" class="chip-series-block">
+          <h4>近 20 交易日籌碼走勢</h4>
+          <p v-if="chipSeriesLoading" class="muted">走勢圖載入中…</p>
+          <div v-else class="chip-mini-grid">
+            <div class="chip-mini">
+              <p class="chip-mini-t">主力佔比 %（法人或分點）</p>
+              <div ref="chipChartMainEl" class="chip-mini-el"></div>
+            </div>
+            <div class="chip-mini">
+              <p class="chip-mini-t">集保戶數變化 %</p>
+              <div ref="chipChartCustEl" class="chip-mini-el"></div>
+            </div>
+            <div class="chip-mini">
+              <p class="chip-mini-t">量加權成本獲利比 %</p>
+              <div ref="chipChartProfitEl" class="chip-mini-el"></div>
+            </div>
+          </div>
+        </div>
+      </template>
+    </div>
+
+    <div v-if="valuation" class="card fundamental-block">
+      <div class="section-head"><div><p class="eyebrow">FUNDAMENTAL</p><h3>基本面與估值</h3></div><router-link :to="`/valuation?stock_id=${stockId}`">完整估值卡</router-link></div>
+      <div class="fundamental-metrics">
+        <div><span>估值水位</span><strong :class="valuationTierClass">{{ valuationSnapshot?.tier || "-" }}</strong></div>
+        <div><span>前瞻 EPS</span><strong>{{ fmtNumber(valuationSnapshot?.forecast_eps, 2) }}</strong></div>
+        <div><span>TTM EPS</span><strong>{{ fmtNumber(valuation?.estimates?.ttm, 2) }}</strong></div>
+        <div><span>月營收 YoY</span><strong :class="metricTone(valuation?.estimates?.revenue_avg_yoy, true)">{{ fmtPct(valuation?.estimates?.revenue_avg_yoy) }}</strong></div>
+      </div>
+      <div class="valuation-mini-band" v-if="valuationBounds.length === 5">
+        <span v-for="(tier, i) in tierNames" :key="tier" :class="['mini-tier-' + i, { active: valuationSnapshot?.tier === tier }]">{{ tier }}</span>
+      </div>
+      <p class="data-note">{{ forecastMethodText }}；切換「平均估值線」可把五個估值邊界疊到 K 線。</p>
+    </div>
+
+    <div class="card etf-block">
+      <div class="section-head"><div><p class="eyebrow">ETF FLOW</p><h3>ETF 持倉與進出</h3></div><router-link to="/etf-flow">ETF 全市場</router-link></div>
+      <div v-if="etfExposure?.holder_count" class="etf-summary">
+        <div><span>持有 ETF</span><strong>{{ etfExposure.holder_count }} 檔</strong></div>
+        <div><span>合計權重</span><strong>{{ fmtNumber(etfExposure.total_weight_pct, 2) }}%</strong></div>
+        <div><span>最新淨增減</span><strong :class="metricTone(etfExposure.net_change_shares, true)">{{ signedInteger(etfExposure.net_change_shares) }} 股</strong></div>
+      </div>
+      <div v-if="etfExposure?.items?.length" class="etf-list">
+        <div v-for="row in etfExposure.items.slice(0, 6)" :key="row.etf_id">
+          <div><strong>{{ row.etf_id }}</strong><span>{{ row.etf_name }}</span></div>
+          <span>權重 {{ fmtNumber(row.weight_pct, 2) }}%</span>
+          <strong :class="metricTone(row.change_shares, true)">{{ signedInteger(row.change_shares) }}</strong>
+        </div>
+      </div>
+      <p v-else class="muted empty-state">目前追蹤 ETF 未持有此股，或持股快照尚未完成。</p>
+      <p v-if="etfExposure?.signal" class="data-note">{{ etfSignalLabel(etfExposure.signal) }}</p>
+    </div>
+
+    <div class="card derivatives-block">
+      <div class="section-head"><div><p class="eyebrow">DERIVATIVES</p><h3>可轉債、期貨與權證</h3></div><span class="source-badge">官方日資料</span></div>
+      <template v-if="derivatives?.convertible_bonds?.length">
+        <div v-for="cb in derivatives.convertible_bonds" :key="cb.bond_code" class="derivative-row">
+          <div><strong>{{ cb.short_name || cb.bond_code }}</strong><span>{{ cb.bond_code }} · 到期 {{ cb.maturity_date }}</span></div>
+          <div><span>發行轉換價</span><strong>{{ fmtNumber(cb.conversion_price, 2) }}</strong></div>
+          <div><span>未償比例</span><strong>{{ fmtNumber(cb.outstanding_pct, 1) }}%</strong></div>
+          <em :class="'derivative-signal ' + cb.signal">{{ cbSignalLabel(cb.signal) }}</em>
+        </div>
+      </template>
+      <p v-else class="muted empty-state">目前查無掛牌可轉債。</p>
+      <template v-if="derivatives?.stock_futures?.length">
+        <div v-for="future in derivatives.stock_futures.slice(0, 2)" :key="future.contract + future.contract_month" class="derivative-row future-row">
+          <div><strong>{{ future.contract }} {{ future.contract_month }}</strong><span>股票期貨</span></div>
+          <div><span>結算價</span><strong>{{ fmtNumber(future.settlement_price, 2) }}</strong></div>
+          <div><span>期現價差</span><strong :class="metricTone(future.basis_pct, true)">{{ fmtPct(future.basis_pct) }}</strong></div>
+          <div><span>未平倉</span><strong>{{ formatInteger(future.open_interest) }}</strong></div>
+        </div>
+      </template>
+      <p v-else class="muted empty-state">此股票目前沒有股票期貨契約。</p>
+      <p v-if="derivatives?.interpretation?.basis" class="derivative-note">
+        {{ derivatives.interpretation.basis.meaning }} {{ derivatives.interpretation.basis.thresholds }}
+      </p>
+      <div v-if="warrants?.as_of" class="warrant-box">
+        <div class="warrant-head"><strong>權證大額活動代理</strong><span>{{ warrants.as_of }}</span></div>
+        <div class="warrant-metrics">
+          <div><span>認購占比</span><strong>{{ fmtNumber(warrants.call_share_pct, 1) }}%</strong></div>
+          <div><span>認售占比</span><strong>{{ fmtNumber(warrants.put_share_pct, 1) }}%</strong></div>
+          <div><span>近期倍數</span><strong>{{ warrants.turnover_multiple == null ? '基準建立中' : `${fmtNumber(warrants.turnover_multiple, 2)}x` }}</strong></div>
+        </div>
+        <p :class="['warrant-signal', warrants.impact]">{{ warrantSignalLabel(warrants.signal) }}</p>
+        <p class="muted small">{{ warrants.proxy_note }}</p>
+      </div>
+    </div>
+
+    <div v-if="supplyChain" class="card supply-chain-block">
+      <div class="section-head"><div><p class="eyebrow">SUPPLY CHAIN</p><h3>產業定位與價格傳導</h3></div><span class="source-badge">curated + 市場快照</span></div>
+      <div class="position-line">
+        <div><span>產業環節</span><strong>{{ supplyChain.stage }} · {{ supplyChain.position || supplyChain.primary_segment?.name }}</strong></div>
+        <div><span>議價能力</span><strong>{{ supplyChain.pricing_power }}</strong></div>
+      </div>
+      <div class="supply-tags">
+        <span v-for="seg in supplyChain.segments || []" :key="seg.id" :class="['segment-tag', seg.is_primary ? 'primary' : 'secondary']">
+          {{ seg.name }}<em v-if="seg.is_primary">主</em>
+        </span>
+        <span v-for="tag in supplyChain.tags" :key="tag" class="topic-tag">{{ tag }}</span>
+      </div>
+      <div class="chain-flow">
+        <div class="chain-node">
+          <span>上游</span>
+          <strong>{{ (supplyChain.upstream?.segments || []).map(s => s.name).join(' / ') || '待補' }}</strong>
+          <div class="chain-links"><router-link v-for="row in supplyChain.upstream?.stocks || []" :key="row.stock_id" :to="`/chart?stock_id=${row.stock_id}`">{{ row.name }} {{ row.stock_id }}</router-link></div>
+        </div>
+        <div class="chain-arrow">→</div>
+        <div class="chain-node current">
+          <span>目前環節</span><strong>{{ supplyChain.primary_segment?.name || supplyChain.precise_group || supplyChain.industry }}</strong>
+          <div class="chain-links"><router-link v-for="row in supplyChain.peers?.stocks || []" :key="row.stock_id" :to="`/chart?stock_id=${row.stock_id}`">{{ row.name }} {{ row.stock_id }}</router-link></div>
+        </div>
+        <div class="chain-arrow">→</div>
+        <div class="chain-node">
+          <span>下游</span>
+          <strong>{{ (supplyChain.downstream?.segments || []).map(s => s.name).join(' / ') || '待補' }}</strong>
+          <div class="chain-links"><router-link v-for="row in supplyChain.downstream?.stocks || []" :key="row.stock_id" :to="`/chart?stock_id=${row.stock_id}`">{{ row.name }} {{ row.stock_id }}</router-link></div>
+        </div>
+      </div>
+      <div v-if="supplyChain.transmission?.length" class="transmission-cards">
+        <div v-for="(item, idx) in supplyChain.transmission" :key="idx" :class="['transmission-card', item.type]">
+          <div class="transmission-head">
+            <span>{{ transmissionTypeLabel(item.type) }}</span>
+            <em>{{ transmissionDirectionLabel(item.direction) }}</em>
+          </div>
+          <p>{{ item.impact }}</p>
+          <ul v-if="item.evidence?.length"><li v-for="(ev, eidx) in item.evidence" :key="eidx">{{ ev }}</li></ul>
+        </div>
+      </div>
+      <p v-else-if="supplyChain.pricing_logic" class="pricing-logic">{{ supplyChain.pricing_logic }}</p>
+      <div v-if="supplyChain.chokepoint" class="chokepoint-card">
+        <div class="chokepoint-head">
+          <strong>咽喉／漲價壓力</strong>
+          <span :class="chokepointTone(supplyChain.chokepoint.score)">{{ supplyChain.chokepoint.score }}/100</span>
+        </div>
+        <ul v-if="supplyChain.chokepoint.evidence?.length">
+          <li v-for="(ev, idx) in supplyChain.chokepoint.evidence" :key="idx">{{ ev }}</li>
+        </ul>
+        <p v-else class="muted small">尚無足夠證據計算咽喉分數。</p>
+      </div>
+      <div v-if="supplyChain.global_leaders?.length" class="global-leaders">
+        <div v-for="leader in supplyChain.global_leaders" :key="leader.symbol" class="leader-row">
+          <div>
+            <strong>{{ leader.name }}</strong>
+            <span>{{ leader.symbol }} · {{ leader.date || '等待更新' }}</span>
+            <em v-if="leader.trend" :class="['trend-badge', leader.trend]">{{ trendLabel(leader.trend) }}</em>
+            <em v-else-if="leader.status === 'pending_refresh'" class="trend-badge pending">待更新</em>
+          </div>
+          <strong>{{ leader.price == null ? '—' : `${leader.currency || ''} ${fmtNumber(leader.price, 2)}` }}</strong>
+          <div class="leader-changes">
+            <em :class="metricTone(leader.change_pct, true)">{{ fmtPct(leader.change_pct) }}</em>
+            <small v-if="leader.ret_20d != null">20日 {{ fmtPct(leader.ret_20d) }}</small>
+            <small v-if="leader.ret_60d != null">60日 {{ fmtPct(leader.ret_60d) }}</small>
+          </div>
+          <a v-if="leader.headlines?.[0]?.url" :href="leader.headlines[0].url" target="_blank" rel="noopener">{{ leader.headlines[0].title }}</a>
+          <span v-else-if="leader.status === 'pending_refresh'" class="muted small">海外指標待排程更新</span>
+        </div>
+      </div>
+      <p class="muted small supply-note">{{ supplyChain.method_note }}</p>
+    </div>
+    </div>
+
+    <div v-if="bars.length" class="card kb-block">
+      <div class="kb-head">
+        <h3>關鍵分點（回測驗證）</h3>
+        <div class="kb-actions">
+          <button v-if="!isStaticApiMode && !kbResult && !kbLoading" class="secondary" @click="loadKeyBranches(false)">分析分點</button>
+          <button v-if="!isStaticApiMode && kbResult && !kbLoading" class="secondary" @click="loadKeyBranches(true)">重新分析</button>
+          <router-link :to="`/key-branch?stock_id=${stockId}`" class="secondary kb-link" v-if="stockId">
+            深度頁面 →
+          </router-link>
+        </div>
+      </div>
+      <p class="muted small">
+        依分點歷史回測、樣本可靠度與最近買賣方向綜合評分。券商分點是交易通道，不等同實際帳戶身分。
+      </p>
+      <p v-if="kbLoading" class="loading">分點回測中…</p>
+      <p v-if="kbError" class="error">{{ kbError }}</p>
+      <template v-if="kbResult && !kbLoading">
+        <p class="muted small">
+          基準日 {{ kbResult.as_of }}
+          · 分點總數 {{ kbResult.branches_total }}
+          · 核心 {{ kbResult.key_branch_count }}
+          · 隔日沖 {{ kbResult.next_day_flip_count }}
+          · 資料涵蓋 {{ kbResult.coverage?.days || 0 }} 天
+          <span v-if="kbNeedBackfill" class="chip-warn">（樣本偏少，可到關鍵分點頁面按「補抓歷史」）</span>
+        </p>
+        <div v-if="kbResult.recent_battle" class="branch-battle">
+          <div class="battle-head">
+            <strong>近 5 日分點攻防</strong>
+            <span :class="battleWinnerClass(kbResult.recent_battle.winner)">{{ battleWinnerLabel(kbResult.recent_battle.winner) }}</span>
+          </div>
+          <div class="battle-sides">
+            <div class="battle-side buy">
+              <span>買方強度</span><strong>{{ fmtNumber(kbResult.recent_battle.buyers?.score, 1) }}</strong>
+              <i><b :style="{ width: `${kbResult.recent_battle.buyers?.score || 0}%` }"></b></i>
+              <small>{{ formatInteger(kbResult.recent_battle.buyers?.total_lots) }} 張 · 全股量能 {{ fmtNumber(kbResult.recent_battle.buyers?.market_volume_pct, 2) }}%</small>
+            </div>
+            <div class="battle-side sell">
+              <span>賣方強度</span><strong>{{ fmtNumber(kbResult.recent_battle.sellers?.score, 1) }}</strong>
+              <i><b :style="{ width: `${kbResult.recent_battle.sellers?.score || 0}%` }"></b></i>
+              <small>{{ formatInteger(kbResult.recent_battle.sellers?.total_lots) }} 張 · 全股量能 {{ fmtNumber(kbResult.recent_battle.sellers?.market_volume_pct, 2) }}%</small>
+            </div>
+          </div>
+          <p>{{ kbResult.recent_battle.conclusion }}</p>
+          <small>{{ kbResult.recent_battle.method }}</small>
+        </div>
+        <div v-if="kbResult.recent_buying?.length || kbResult.recent_selling?.length" class="recent-branch-flow">
+          <div><span>近 5 日主要買方</span><p><button v-for="row in kbResult.recent_buying || []" :key="row.securities_trader_id" type="button" @click="selectBranch(row.securities_trader_id)">{{ row.securities_trader }} {{ signedInteger(row.recent_5d_net) }} · 強 {{ fmtNumber(row.strength_score, 0) }}</button></p></div>
+          <div><span>近 5 日主要賣方</span><p><button v-for="row in kbResult.recent_selling || []" :key="row.securities_trader_id" type="button" @click="selectBranch(row.securities_trader_id)">{{ row.securities_trader }} {{ signedInteger(row.recent_5d_net) }} · 強 {{ fmtNumber(row.strength_score, 0) }}</button></p></div>
+        </div>
+        <table v-if="kbResult.branches?.length" class="kb-table">
+          <thead>
+            <tr>
+              <th>關鍵度</th>
+              <th>分點</th>
+              <th>通道性質</th>
+              <th>事件</th>
+              <th>信心</th>
+              <th>T+5</th>
+              <th>勝率</th>
+              <th>T+10</th>
+              <th>勝率</th>
+              <th>隔日沖</th>
+              <th>近5日</th>
+              <th>近20日</th>
+              <th>最後動作</th>
+              <th>評分</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr v-for="b in kbResult.branches.slice(0, 10)"
+                :key="b.securities_trader_id"
+                :class="{ keyRow: b.is_key, flipRow: (b.overnight_flip_rate || 0) >= 0.7 }">
+              <td><span class="kb-score">{{ b.key_score?.toFixed(0) }}</span>
+                <span v-if="b.is_key" class="kb-badge ok">關鍵</span>
+                <span v-else-if="(b.overnight_flip_rate || 0) >= 0.7" class="kb-badge bad">隔日沖</span>
+              </td>
+              <td class="kb-name"><button type="button" class="kb-branch-link" @click="selectBranch(b.securities_trader_id)">{{ b.securities_trader || "-" }}</button></td>
+              <td>{{ branchNatureLabel(b.nature_tag) }}</td>
+              <td>{{ b.events }}</td>
+              <td>{{ fmtNumber(b.confidence_score, 0) }}</td>
+              <td :class="kbClassRet(b.edge_t5)">{{ kbFmtPct(b.edge_t5) }}</td>
+              <td>{{ kbFmtRate(b.win_rate_t5) }}</td>
+              <td :class="kbClassRet(b.edge_t10)">{{ kbFmtPct(b.edge_t10) }}</td>
+              <td>{{ kbFmtRate(b.win_rate_t10) }}</td>
+              <td :class="kbClassFlip(b.overnight_flip_rate)">{{ kbFmtRate(b.overnight_flip_rate == null ? null : b.overnight_flip_rate * 100) }}</td>
+              <td :class="metricTone(b.recent_5d_net, true)">{{ signedInteger(b.recent_5d_net) }}</td>
+              <td :class="metricTone(b.recent_20d_net, true)">{{ signedInteger(b.recent_20d_net) }}</td>
+              <td>{{ branchActionLabel(b) }}</td>
+              <td class="kb-reason">{{ (b.reasons || []).join("；") || "-" }}</td>
+            </tr>
+          </tbody>
+        </table>
+        <p v-else class="muted">沒有足夠分點資料，請到「關鍵分點」頁面按「補抓歷史」。</p>
+      </template>
+    </div>
+
+    <div v-if="aiError" class="card"><p class="error">{{ aiError }}</p></div>
+
+    <div v-if="patternsTried || patterns.length || patternsLoading || patternsError" class="card">
+      <h3>技術型態偵測（{{ tf }}）</h3>
+      <p v-if="patternsLoading" class="muted">型態分析中…</p>
+      <p v-if="patternsError" class="error">{{ patternsError }}</p>
+      <div v-if="patterns.length" class="pattern-list">
+        <div
+          v-for="(p, idx) in patterns"
+          :key="idx"
+          :class="['pattern-item', activeIdx === idx && 'active', 'dir-' + (p.direction || 'both')]"
+          @click="selectPattern(idx)"
+        >
+          <div class="ph">
+            <span class="tag" :class="'cat-' + p.category">{{ catLabel(p.category) }}</span>
+            <span class="tag" :class="'dir-' + p.direction">{{ dirLabel(p.direction) }}</span>
+            <span class="src" v-if="p.source">· {{ p.source === 'ai' ? 'AI' : '規則' }}</span>
+            <strong class="pname">{{ p.name_zh || p.pattern_id }}</strong>
+            <span class="en">{{ p.name_en }}</span>
+            <span class="conf" :title="'信賴度'">{{ Math.round((p.confidence || 0) * 100) }}%</span>
+          </div>
+          <p class="desc" v-if="p.description">{{ p.description }}</p>
+          <div class="levels" v-if="p.entry_price != null || p.target_price != null || p.stop_loss != null">
+            <span v-if="p.entry_price != null" class="lvl lvl-entry"><b>進場</b>{{ p.entry_price }}</span>
+            <span v-if="p.target_price != null" class="lvl lvl-target" :class="{ up: p.direction==='bullish', dn: p.direction==='bearish' }">
+              <b>滿足點</b>{{ p.target_price }}
+              <em v-if="p.entry_price">({{ pct(p.target_price, p.entry_price) }})</em>
+            </span>
+            <span v-if="p.stop_loss != null" class="lvl lvl-stop"><b>停損</b>{{ p.stop_loss }}</span>
+            <span v-if="p.confirmed != null" class="lvl" :class="p.confirmed ? 'lvl-ok' : 'lvl-pending'">
+              {{ p.confirmed ? '已確認' : '待確認' }}
+            </span>
+          </div>
+          <div class="volbar" v-if="p.volume_ratio != null || p.volume_confirmed != null">
+            <span class="lvl" :class="p.volume_confirmed ? 'lvl-ok' : 'lvl-warn'">
+              <b>量能</b>
+              <span v-if="p.volume_ratio != null">{{ p.volume_ratio }}x</span>
+              <em>{{ p.volume_confirmed ? '✓ 符合' : '✗ 未符合' }}</em>
+            </span>
+            <span v-if="p.volume_note" class="vnote">{{ p.volume_note }}</span>
+          </div>
+          <p class="meta" v-if="p.confirmation"><b>確認條件：</b>{{ p.confirmation }}</p>
+          <p class="meta" v-if="p.typical_move"><b>典型後續：</b>{{ p.typical_move }}</p>
+          <p class="meta" v-if="p.target_rule"><b>目標估算：</b>{{ p.target_rule }}</p>
+          <p class="meta" v-if="p.success_rate"><b>統計成功率：</b>{{ p.success_rate }}</p>
+          <p class="meta ai-rat" v-if="p.rationale"><b>AI 判讀：</b>{{ p.rationale }}</p>
+        </div>
+      </div>
+      <p v-else-if="!patternsLoading && !patternsError" class="muted">尚無明確型態，嘗試切換週期或延長 K 線區間。</p>
+    </div>
+
+    <div v-if="aiResult" class="card ai-block">
+      <h3>型態與結論</h3>
+      <p class="engine">
+        引擎：<strong>{{ aiResult.engine === "gemini" ? "Gemini" : (aiResult.engine === "openai" ? "OpenAI" : "規則引擎") }}</strong>
+        <span v-if="aiResult.model">／模型 {{ aiResult.model }}</span>
+      </p>
+      <p v-if="aiResult.engine === 'rules' && aiResult.ai_trace" class="engine">
+        AI 診斷：Gemini={{ aiResult.ai_trace.gemini_error || '未啟用/成功' }}，
+        OpenAI={{ aiResult.ai_trace.openai_error || '未啟用/成功' }}
+      </p>
+      <ul class="patterns">
+        <li v-for="(p, i) in aiResult.patterns_observed" :key="'p' + i">{{ p }}</li>
+      </ul>
+      <p class="summary">{{ aiResult.pattern_summary }}</p>
+      <h4>風險因子</h4>
+      <ul class="risks">
+        <li v-for="(r, i) in aiResult.risk_factors" :key="'r' + i">{{ r }}</li>
+      </ul>
+      <div class="horizons">
+        <div class="hz">
+          <h4>短線（數日～數週）</h4>
+          <p class="stance" :class="stanceClass(aiResult.short_term?.stance)">{{ stanceLabel(aiResult.short_term?.stance) }}</p>
+          <p class="conf">信心度 {{ fmtConf(aiResult.short_term?.confidence) }}</p>
+          <p class="rat">{{ aiResult.short_term?.rationale }}</p>
+        </div>
+        <div class="hz">
+          <h4>中線（數週～數月）</h4>
+          <p class="stance" :class="stanceClass(aiResult.medium_term?.stance)">{{ stanceLabel(aiResult.medium_term?.stance) }}</p>
+          <p class="conf">信心度 {{ fmtConf(aiResult.medium_term?.confidence) }}</p>
+          <p class="rat">{{ aiResult.medium_term?.rationale }}</p>
+        </div>
+        <div class="hz">
+          <h4>長線（數月以上）</h4>
+          <p class="stance" :class="stanceClass(aiResult.long_term?.stance)">{{ stanceLabel(aiResult.long_term?.stance) }}</p>
+          <p class="conf">信心度 {{ fmtConf(aiResult.long_term?.confidence) }}</p>
+          <p class="rat">{{ aiResult.long_term?.rationale }}</p>
+        </div>
+      </div>
+      <p class="disc">{{ aiResult.disclaimer }}</p>
+    </div>
+  </div>
+</template>
+
+<script setup>
+import { ref, onMounted, onUnmounted, nextTick, watch, computed } from "vue";
+import { useRoute } from "vue-router";
+import { createChart, ColorType, LineStyle } from "lightweight-charts";
+import { cachedFetch, fetchJson, isStaticApiMode } from "../stores/apiCache";
+
+const route = useRoute();
+const stockId = ref("2330");
+const tf = ref("D");
+const chartEl = ref(null);
+const loading = ref(false);
+const error = ref("");
+const bars = ref([]);
+const name = ref("");
+const metaLine = ref("");
+const themeInfo = ref(null);
+const aiResult = ref(null);
+const aiError = ref("");
+const aiAvail = ref(null);
+const aiAvailLoading = ref(false);
+const chip = ref(null);
+const chipLoading = ref(false);
+const chipError = ref("");
+const chipSeries = ref(null);
+const chipSeriesLoading = ref(false);
+const chipChartMainEl = ref(null);
+const chipChartCustEl = ref(null);
+const chipChartProfitEl = ref(null);
+let chipMiniCharts = [];
+const analysis = ref(null);
+const valuation = ref(null);
+const derivatives = ref(null);
+const institutional = ref(null);
+const etfExposure = ref(null);
+const warrants = ref(null);
+const supplyChain = ref(null);
+const tierNames = ["特價", "便宜", "合理", "偏高", "昂貴", "瘋狂"];
+const tierBoundaryNames = ["特價≤", "便宜≤", "合理≤", "偏高≤", "昂貴≤"];
+
+// 型態偵測狀態
+const patterns = ref([]);
+const patternsLoading = ref(false);
+const patternsError = ref("");
+const patternsTried = ref(false);
+const activeIdx = ref(-1);
+
+// 疊加型態線選項
+const showMA20 = ref(true);
+const showBoll = ref(false);
+const showSR = ref(true);
+const showTrend = ref(false);
+const showValuation = ref(false);
+const srLookback = ref(60);
+
+let chart = null;
+let series = null;
+let volumeSeries = null;
+let ro = null;
+// overlay series list (便於切換時移除)
+let overlays = [];
+// 型態專用 overlay（可單獨清除）
+let patternOverlays = [];
+let patternMarkers = [];
+let branchMarkers = [];
+
+function tfLabel(t) { return t === "D" ? "日" : t === "W" ? "週" : "月"; }
+function catLabel(c) {
+  return { reversal: "反轉", continuation: "整理", bilateral: "雙向", candlestick: "K線組合" }[c] || c;
+}
+function dirLabel(d) { return d === "bullish" ? "看多" : d === "bearish" ? "看空" : "雙向"; }
+
+function stanceLabel(s) {
+  if (s === "buy") return "偏多／買進訊號";
+  if (s === "sell") return "偏空／賣出訊號";
+  return "觀望／持有";
+}
+
+function stanceClass(s) {
+  if (s === "buy") return "positive";
+  if (s === "sell") return "negative";
+  return "muted";
+}
+
+function fmtConf(c) {
+  if (c == null || Number.isNaN(Number(c))) return "—";
+  return `${Math.round(Number(c) * 100)}%`;
+}
+
+const aiLampClass = computed(() => {
+  if (aiAvailLoading.value) return "loading";
+  const eng = aiAvail.value?.selected_engine;
+  if (eng === "gemini" || eng === "openai") return "ok";
+  const hasAny = aiAvail.value?.gemini?.enabled || aiAvail.value?.openai_compatible?.enabled;
+  return hasAny ? "warn" : "bad";
+});
+
+const aiLampText = computed(() => {
+  if (aiAvailLoading.value) return "AI 檢測中";
+  if (!aiAvail.value) return "AI 未檢測";
+  const eng = aiAvail.value.selected_engine;
+  if (eng === "gemini") return `AI可用：Gemini（${aiAvail.value.gemini?.model || ""}）`;
+  if (eng === "openai") return `AI可用：OpenRouter/OpenAI（${aiAvail.value.openai_compatible?.model || ""}）`;
+  const freeCnt = aiAvail.value.openrouter?.free_models?.length || 0;
+  if (freeCnt > 0) return `AI不可用（可選免費模型 ${freeCnt} 個）`;
+  return "AI不可用（目前回退規則引擎）";
+});
+
+async function loadAiAvailability(force = false) {
+  aiAvailLoading.value = true;
+  try {
+    const key = "ai-availability";
+    const json = await cachedFetch(key, () => fetchJson("/api/ai/availability"), { force, ttlMs: 30000 });
+    aiAvail.value = json || null;
+  } catch (_) {
+    aiAvail.value = null;
+  } finally {
+    aiAvailLoading.value = false;
+  }
+}
+
+function pct(target, entry) {
+  if (!entry || !target) return "";
+  const d = ((Number(target) - Number(entry)) / Number(entry)) * 100;
+  const sign = d >= 0 ? "+" : "";
+  return `${sign}${d.toFixed(1)}%`;
+}
+
+function fmtPct(v) {
+  if (v == null || Number.isNaN(Number(v))) return "—";
+  const n = Number(v);
+  const sign = n > 0 ? "+" : "";
+  return `${sign}${n.toFixed(2)}%`;
+}
+
+function fmtNumber(v, digits = 2) {
+  if (v == null || Number.isNaN(Number(v))) return "—";
+  return Number(v).toLocaleString("zh-TW", { minimumFractionDigits: digits, maximumFractionDigits: digits });
+}
+
+function formatInteger(v) {
+  if (v == null || Number.isNaN(Number(v))) return "—";
+  return Math.round(Number(v)).toLocaleString("zh-TW");
+}
+
+function signedInteger(v) {
+  if (v == null || Number.isNaN(Number(v))) return "—";
+  const n = Math.round(Number(v));
+  return `${n > 0 ? "+" : ""}${n.toLocaleString("zh-TW")}`;
+}
+
+function etfSignalLabel(value) {
+  return {
+    net_inflow: "最新可比快照：持有此股的 ETF 合計加碼。",
+    net_outflow: "最新可比快照：持有此股的 ETF 合計減碼。",
+    mixed: "ETF 加減碼方向分歧。",
+    insufficient_history: "ETF 快照不足兩期，目前只顯示持倉，不判定進出。",
+  }[value] || "ETF 進出資料待更新。";
+}
+
+function warrantSignalLabel(value) {
+  return {
+    call_activity_anomaly: "認購權證活動顯著放大，偏多資金代理升溫",
+    put_activity_anomaly: "認售權證活動顯著放大，避險或偏空代理升溫",
+    two_way_activity_anomaly: "認購與認售雙向活動同時放大",
+    activity_watch: "權證成交活動高於近期一般水準",
+    normal: "權證活動在近期一般範圍",
+    baseline: "正在建立近期權證比較基準",
+  }[value] || "尚無權證活動判定";
+}
+
+function branchNatureLabel(value) {
+  return {
+    foreign: "外資券商通道",
+    swing: "波段型分點",
+    next_day: "隔日沖型",
+    retail: "零售通路型",
+    accumulate: "累積型",
+  }[value] || "一般分點";
+}
+
+function branchActionLabel(row) {
+  if (!row?.latest_activity_date) return "—";
+  const net = Number(row.latest_net || 0);
+  const amount = Math.abs(Math.round(net)).toLocaleString("zh-TW");
+  const action = net > 0 ? `買超 +${amount}` : net < 0 ? `賣超 ${amount}` : "持平";
+  return `${row.latest_activity_date} ${action}`;
+}
+
+function cbSignalLabel(value) {
+  return { potential_dilution: "轉換壓力偏高", watch: "接近轉換區", low: "轉換壓力低" }[value] || "觀察";
+}
+
+function metricTone(v, positiveGood = true) {
+  if (v == null || Number.isNaN(Number(v))) return "tone-na";
+  const n = Number(v);
+  if (n === 0) return "tone-na";
+  const isPos = n > 0;
+  if (positiveGood) return isPos ? "tone-good" : "tone-bad";
+  return isPos ? "tone-bad" : "tone-good";
+}
+
+function trendLabel(value) {
+  return {
+    strong_up: "強勢多頭",
+    up: "多頭",
+    neutral: "盤整",
+    down: "空頭",
+    strong_down: "強勢空頭",
+    pending: "待更新",
+  }[value] || value || "盤整";
+}
+
+function transmissionTypeLabel(value) {
+  return {
+    cost_pressure: "成本壓力",
+    pass_through: "轉嫁能力",
+    momentum_drag: "動能拖累",
+    neutral: "中性觀察",
+  }[value] || "傳導訊號";
+}
+
+function transmissionDirectionLabel(value) {
+  return {
+    upstream_rising: "上游偏強",
+    upstream_bearish: "上游偏弱",
+    insufficient_upstream: "上游訊號不足",
+  }[value] || value || "";
+}
+
+function chokepointTone(score) {
+  const n = Number(score || 0);
+  if (n >= 70) return "chokepoint-high";
+  if (n >= 40) return "chokepoint-mid";
+  return "chokepoint-low";
+}
+
+const chipAsOfMismatch = computed(() => {
+  const a = chip.value?.as_of;
+  const last = bars.value?.[bars.value.length - 1]?.date;
+  return !!a && !!last && a !== last;
+});
+
+const mainForceSub = computed(() => {
+  const c = chip.value;
+  if (!c) return "";
+  if (c.main_force_ratio_pct == null || Number.isNaN(Number(c.main_force_ratio_pct))) {
+    return "尚無法人／分點資料可計算此比例（請先匯入法人或分點日報）";
+  }
+  const d = c.main_force_ratio_date;
+  const src = c.main_force_ratio_source;
+  const s = src === "institutional" ? "法人" : src === "branch" ? "分點" : "";
+  if (d && s) return `數值基準日 ${d}（${s}淨額佔比）`;
+  if (d) return `數值基準日 ${d}`;
+  return "";
+});
+
+const chipSummary = computed(() => {
+  if (analysis.value?.chip_conclusion?.label) return analysis.value.chip_conclusion;
+  const c = chip.value;
+  if (!c) return { level: "neutral", label: "中性", reason: "尚無資料" };
+  let score = 0;
+  const reasons = [];
+  const main = Number(c.main_force_ratio_pct);
+  const cust = Number(c.custodian_change_rate_pct);
+  const prof = Number(c.profit_ratio_pct);
+  if (!Number.isNaN(main)) {
+    if (main >= 1.5) { score += 2; reasons.push("主力買盤偏強"); }
+    else if (main >= 0.3) { score += 1; reasons.push("主力略偏多"); }
+    else if (main <= -1.5) { score -= 2; reasons.push("主力賣壓偏重"); }
+    else if (main <= -0.3) { score -= 1; reasons.push("主力偏空"); }
+  }
+  if (!Number.isNaN(cust)) {
+    if (cust <= -0.5) { score += 1; reasons.push("戶數下降偏集中"); }
+    else if (cust >= 0.8) { score -= 1; reasons.push("戶數增加偏分散"); }
+  }
+  if (!Number.isNaN(prof)) {
+    if (prof >= 12) { score -= 1; reasons.push("短線獲利高，留意調節"); }
+    else if (prof <= -5) { score += 1; reasons.push("價格接近/低於成本區"); }
+  }
+  if (score >= 2) return { level: "good", label: "偏多籌碼", reason: reasons.join("、") || "籌碼結構偏正向" };
+  if (score <= -2) return { level: "bad", label: "偏空籌碼", reason: reasons.join("、") || "籌碼結構偏弱勢" };
+  return { level: "neutral", label: "中性籌碼", reason: reasons.join("、") || "多空訊號尚未一致" };
+});
+
+const latestBar = computed(() => bars.value?.[bars.value.length - 1] || null);
+const previousBar = computed(() => bars.value?.[bars.value.length - 2] || null);
+const priceChangePct = computed(() => {
+  const current = Number(latestBar.value?.close);
+  const previous = Number(previousBar.value?.close);
+  return current > 0 && previous > 0 ? ((current - previous) / previous) * 100 : null;
+});
+const technicalSummary = computed(() => {
+  const row = latestBar.value;
+  if (!row) return { label: "資料不足", reason: "尚未載入 K 線" };
+  const close = Number(row.close);
+  const ma20 = Number(row.ma20);
+  const kdK = Number(row.kd_k);
+  const slope = Number(row.ma20_slope_pct);
+  let score = 0;
+  const reasons = [];
+  if (Number.isFinite(ma20)) {
+    if (close >= ma20) { score += 1; reasons.push("站上月線"); }
+    else { score -= 1; reasons.push("低於月線"); }
+  }
+  if (Number.isFinite(slope)) {
+    if (slope > 0) { score += 1; reasons.push("月線上彎"); }
+    else if (slope < 0) { score -= 1; reasons.push("月線下彎"); }
+  }
+  if (Number.isFinite(kdK) && kdK >= 80) reasons.push("KD 高檔");
+  if (Number.isFinite(kdK) && kdK <= 20) reasons.push("KD 低檔");
+  return {
+    label: score >= 2 ? "偏多" : score <= -2 ? "偏空" : "震盪",
+    reason: reasons.slice(0, 2).join("、") || "訊號未一致",
+  };
+});
+const valuationSnapshot = computed(() => {
+  const snapshot = valuation.value?.snapshot;
+  if (!snapshot) return null;
+  const base = (valuation.value?.scenario_valuations || []).find((row) => row.id === "base");
+  if (!base) return snapshot;
+  const bounds = base.price_bounds || [];
+  return {
+    ...snapshot,
+    forecast_eps: base.eps,
+    forecast_method: base.method,
+    current_pe: base.current_pe,
+    tier: base.tier,
+    price_b1: bounds[0],
+    price_b2: bounds[1],
+    price_b3: bounds[2],
+    price_b4: bounds[3],
+    price_b5: bounds[4],
+  };
+});
+const valuationBounds = computed(() => {
+  const s = valuationSnapshot.value || {};
+  return [s.price_b1, s.price_b2, s.price_b3, s.price_b4, s.price_b5].map(Number).filter(Number.isFinite);
+});
+const valuationTierClass = computed(() => {
+  const tier = valuationSnapshot.value?.tier;
+  if (tier === "特價" || tier === "便宜") return "tone-good";
+  if (tier === "昂貴" || tier === "瘋狂") return "tone-bad";
+  return "tone-neutral";
+});
+const bestPattern = computed(() => patterns.value?.[0] || null);
+const forecastMethodText = computed(() => ({
+  ttm: "近四季 TTM",
+  ytd_annualized: "公告季度年化",
+  reported_run_rate: "公告單季 run-rate",
+  revenue_adjusted: "月營收動能校正",
+  revenue_run_rate: "營收與 EPS 聯合校正",
+  cyclical_revenue_run_rate: "景氣循環營收動能校正",
+}[valuationSnapshot.value?.forecast_method] || "前瞻 EPS 模型"));
+
+async function loadStockAnalysis(force = false) {
+  const id = stockId.value || "";
+  if (!id) return;
+  const url = `/api/stocks/${encodeURIComponent(id)}/analysis`;
+  try {
+    const payload = await cachedFetch(url, () => fetchJson(url), { force });
+    analysis.value = payload || null;
+    valuation.value = payload?.valuation || null;
+    derivatives.value = payload?.derivatives || null;
+    institutional.value = payload?.institutional || null;
+    etfExposure.value = payload?.etf || null;
+    warrants.value = payload?.warrants || null;
+    supplyChain.value = payload?.supply_chain || null;
+    chip.value = payload?.chip || null;
+    chipSeries.value = payload?.chip_series || null;
+    patterns.value = payload?.patterns?.patterns || [];
+    patternsTried.value = true;
+    kbResult.value = payload?.key_branches || null;
+    chooseDefaultBranch();
+    await nextTick();
+    buildChipMiniCharts();
+  } catch (e) {
+    analysis.value = null;
+    valuation.value = null;
+    derivatives.value = null;
+    institutional.value = null;
+    etfExposure.value = null;
+    warrants.value = null;
+    supplyChain.value = null;
+    kbResult.value = null;
+    selectedBranchId.value = "";
+    branchMarkers = [];
+    if (isStaticApiMode) throw e;
+    await Promise.all([loadChipStrength(force), loadChipSeries(force)]);
+  }
+}
+
+function destroyChipMiniCharts() {
+  for (const o of chipMiniCharts) {
+    try { o.ro?.disconnect(); } catch (_) {}
+    try { o.chart?.remove(); } catch (_) {}
+  }
+  chipMiniCharts = [];
+}
+
+function toLineData(items, key) {
+  if (!items?.length) return [];
+  const out = [];
+  for (const row of items) {
+    const t = row.date;
+    const v = row[key];
+    if (t == null || v == null || Number.isNaN(Number(v))) continue;
+    out.push({ time: t, value: Number(v) });
+  }
+  return out;
+}
+
+function buildChipMiniCharts() {
+  destroyChipMiniCharts();
+  if (tf.value !== "D" || !chipSeries.value?.items?.length) return;
+  const items = chipSeries.value.items;
+  const dMain = toLineData(items, "main_force_ratio_pct");
+  const dCust = toLineData(items, "custodian_change_rate_pct");
+  const dProf = toLineData(items, "profit_ratio_pct");
+
+  const baseOpts = (el) => ({
+    width: el.clientWidth || 300,
+    height: 120,
+    layout: {
+      background: { type: ColorType.Solid, color: "#ffffff" },
+      textColor: "#86868b",
+    },
+    grid: { vertLines: { color: "#f0f0f2" }, horzLines: { color: "#f0f0f2" } },
+    rightPriceScale: { borderColor: "#e2e2e6" },
+    timeScale: { borderColor: "#e2e2e6" },
+  });
+  const add = (el, data, color) => {
+    if (!el || !data.length) return;
+    const c = createChart(el, baseOpts(el));
+    const s = c.addLineSeries({
+      color,
+      lineWidth: 2,
+      priceLineVisible: true,
+      lastValueVisible: true,
+    });
+    s.setData(data);
+    c.timeScale().fitContent();
+    const ro = new ResizeObserver(() => c.applyOptions({ width: el.clientWidth }));
+    ro.observe(el);
+    chipMiniCharts.push({ chart: c, ro });
+  };
+  add(chipChartMainEl.value, dMain, "#0071e3");
+  add(chipChartCustEl.value, dCust, "#a45fdd");
+  add(chipChartProfitEl.value, dProf, "#e08700");
+}
+
+async function loadChipStrength(force = false) {
+  chipError.value = "";
+  chipLoading.value = true;
+  const id = stockId.value || "";
+  if (!id) {
+    chipLoading.value = false;
+    return;
+  }
+  const lastD = bars.value.length ? bars.value[bars.value.length - 1].date : "";
+  try {
+    const key = `chip:${id}:${lastD || "x"}`;
+    const q = lastD ? `?as_of=${encodeURIComponent(lastD)}` : "";
+    const url = `/api/chip-strength/${encodeURIComponent(id)}${q}`;
+    const json = await cachedFetch(key, () => fetchJson(url), { force });
+    chip.value = json || null;
+  } catch (e) {
+    chipError.value = e.message || "籌碼資料載入失敗";
+    chip.value = null;
+  } finally {
+    chipLoading.value = false;
+  }
+}
+
+async function loadChipSeries(force = false) {
+  chipSeries.value = null;
+  destroyChipMiniCharts();
+  if (tf.value !== "D") return;
+  const id = stockId.value || "";
+  const lastD = bars.value.length ? bars.value[bars.value.length - 1].date : "";
+  if (!id || !lastD) return;
+  chipSeriesLoading.value = true;
+  try {
+    const key = `chipSeries:${id}:${lastD}:20`;
+    const url = `/api/chip-strength/${encodeURIComponent(id)}/series?days=20&as_of=${encodeURIComponent(lastD)}`;
+    const json = await cachedFetch(key, () => fetchJson(url), { force });
+    chipSeries.value = json || null;
+  } catch (_) {
+    chipSeries.value = null;
+  } finally {
+    chipSeriesLoading.value = false;
+  }
+}
+
+// ---------- 關鍵分點（回測）區塊 ----------
+const kbResult = ref(null);
+const kbLoading = ref(false);
+const kbError = ref("");
+const kbLookback = ref(180);
+const selectedBranchId = ref("");
+const showBranchTrades = ref(true);
+const availableBranches = computed(() => {
+  const unique = new Map();
+  for (const row of [
+    ...(kbResult.value?.branches || []),
+    ...(kbResult.value?.recent_buying || []),
+    ...(kbResult.value?.recent_selling || []),
+  ]) {
+    if (row?.securities_trader_id) unique.set(String(row.securities_trader_id), row);
+  }
+  return [...unique.values()];
+});
+const selectedBranch = computed(() => (
+  availableBranches.value
+).find((row) => String(row.securities_trader_id) === String(selectedBranchId.value)) || null);
+const recentBranchHistory = computed(() => (
+  selectedBranch.value?.history || []
+).slice(-10).reverse());
+
+const kbNeedBackfill = computed(() => {
+  const d = kbResult.value?.coverage?.days || 0;
+  return d > 0 && d < 40;
+});
+
+async function loadKeyBranches(force = false) {
+  const id = stockId.value || "";
+  if (!id) return;
+  kbError.value = "";
+  kbLoading.value = true;
+  try {
+    const qs = new URLSearchParams({
+      lookback_days: kbLookback.value,
+      fwd_short: 5,
+      fwd_long: 10,
+      limit: 20,
+    }).toString();
+    const url = `/api/stocks/${encodeURIComponent(id)}/key-branches?${qs}`;
+    const key = `keyBranches:${id}:${kbLookback.value}`;
+    const json = await cachedFetch(key, () => fetchJson(url), { force });
+    kbResult.value = json;
+    chooseDefaultBranch();
+  } catch (e) {
+    kbResult.value = null;
+    kbError.value = e.message || "分點回測失敗";
+  } finally {
+    kbLoading.value = false;
+  }
+}
+
+function chooseDefaultBranch() {
+  const rows = availableBranches.value;
+  if (!rows.length) {
+    selectedBranchId.value = "";
+    return;
+  }
+  const requested = String(route.query.branch_id || "");
+  const current = String(selectedBranchId.value || "");
+  const wanted = rows.find((row) => String(row.securities_trader_id) === requested)
+    || rows.find((row) => String(row.securities_trader_id) === current)
+    || [...rows].sort((a, b) => Number(b.strength_score || 0) - Number(a.strength_score || 0))[0];
+  selectedBranchId.value = String(wanted?.securities_trader_id || "");
+}
+
+function selectBranch(branchId) {
+  selectedBranchId.value = String(branchId || "");
+  showBranchTrades.value = true;
+  nextTick(() => chartEl.value?.scrollIntoView({ behavior: "smooth", block: "center" }));
+}
+
+function battleWinnerLabel(winner) {
+  if (winner === "buyers") return "買方勝";
+  if (winner === "sellers") return "賣方勝";
+  if (winner === "insufficient") return "樣本不足";
+  return "多空均衡";
+}
+
+function battleWinnerClass(winner) {
+  return winner === "buyers" ? "positive" : winner === "sellers" ? "negative" : "muted";
+}
+
+function kbFmtPct(v) {
+  if (v == null) return "-";
+  const n = Number(v);
+  return `${n >= 0 ? "+" : ""}${n.toFixed(2)}%`;
+}
+function kbFmtRate(v) {
+  if (v == null) return "-";
+  return `${Number(v).toFixed(1)}%`;
+}
+function kbClassRet(v) {
+  if (v == null) return "muted";
+  return Number(v) >= 0 ? "positive" : "negative";
+}
+function kbClassFlip(v) {
+  if (v == null) return "muted";
+  if (Number(v) >= 0.7) return "negative";
+  if (Number(v) >= 0.5) return "chip-warn-text";
+  return "positive";
+}
+
+function clearOverlays() {
+  if (!chart) return;
+  for (const s of overlays) {
+    try { chart.removeSeries(s); } catch (_) {}
+  }
+  overlays = [];
+}
+
+function addLine(data, color, opts = {}) {
+  if (!chart || !data || !data.length) return;
+  // 排序 + 去除同一時間點的重複值，避免 lightweight-charts 的 ASC 斷言
+  const sorted = data
+    .filter((p) => p && p.time && p.value != null && !Number.isNaN(Number(p.value)))
+    .slice()
+    .sort((a, b) => (a.time < b.time ? -1 : a.time > b.time ? 1 : 0));
+  const dedup = [];
+  for (const p of sorted) {
+    if (!dedup.length || dedup[dedup.length - 1].time !== p.time) dedup.push(p);
+  }
+  if (!dedup.length) return;
+  const s = chart.addLineSeries({
+    color,
+    lineWidth: opts.width || 2,
+    lineStyle: opts.style || LineStyle.Solid,
+    priceLineVisible: false,
+    lastValueVisible: false,
+    crosshairMarkerVisible: false,
+  });
+  s.setData(dedup);
+  overlays.push(s);
+}
+
+function median(nums) {
+  const xs = nums.filter((v) => Number.isFinite(v)).slice().sort((a, b) => a - b);
+  if (!xs.length) return 0;
+  const mid = Math.floor(xs.length / 2);
+  return xs.length % 2 ? xs[mid] : (xs[mid - 1] + xs[mid]) / 2;
+}
+
+function avgVolume(data, idx, win = 20) {
+  const start = Math.max(0, idx - win);
+  const vols = data.slice(start, idx).map((b) => Number(b.volume || 0)).filter((v) => v > 0);
+  return vols.length ? vols.reduce((a, b) => a + b, 0) / vols.length : 0;
+}
+
+function volumeRatioAt(data, idx) {
+  const avg = avgVolume(data, idx, 20);
+  const cur = Number(data[idx]?.volume || 0);
+  return avg > 0 ? cur / avg : 0;
+}
+
+function pivotIndexes(data, side, win = 3) {
+  const out = [];
+  for (let i = win; i < data.length - win; i++) {
+    const v = Number(side === "high" ? data[i].high : data[i].low);
+    let ok = true;
+    for (let k = 1; k <= win; k++) {
+      const left = Number(side === "high" ? data[i - k].high : data[i - k].low);
+      const right = Number(side === "high" ? data[i + k].high : data[i + k].low);
+      if (side === "high" && (left > v || right > v)) { ok = false; break; }
+      if (side === "low" && (left < v || right < v)) { ok = false; break; }
+    }
+    if (ok) out.push(i);
+  }
+  return out;
+}
+
+function clusterLevels(levels, tolerancePct) {
+  const sorted = levels.filter((v) => Number.isFinite(v) && v > 0).slice().sort((a, b) => a - b);
+  const groups = [];
+  for (const lv of sorted) {
+    const last = groups[groups.length - 1];
+    if (!last || Math.abs(lv - last.avg) / last.avg > tolerancePct) {
+      groups.push({ values: [lv], avg: lv });
+    } else {
+      last.values.push(lv);
+      last.avg = last.values.reduce((a, b) => a + b, 0) / last.values.length;
+    }
+  }
+  return groups.map((g) => g.avg);
+}
+
+function scoreSRLevel(data, level, type, tolerancePct) {
+  const n = data.length;
+  let touches = 0;
+  let score = 0;
+  let lastTouchIdx = -1;
+  let failedBreaks = 0;
+  let realBreaks = 0;
+
+  for (let i = 0; i < n; i++) {
+    const b = data[i];
+    const open = Number(b.open);
+    const high = Number(b.high);
+    const low = Number(b.low);
+    const close = Number(b.close);
+    const range = Math.max(high - low, level * 0.001);
+    const body = Math.abs(close - open);
+    const upper = high - Math.max(open, close);
+    const lower = Math.min(open, close) - low;
+    const nearHigh = Math.abs(high - level) / level <= tolerancePct || (high >= level && close <= level);
+    const nearLow = Math.abs(low - level) / level <= tolerancePct || (low <= level && close >= level);
+    const recency = 0.55 + 0.45 * (i + 1) / n;
+    const volRatio = volumeRatioAt(data, i);
+    const volScore = Math.min(Math.max(volRatio - 0.8, 0), 1.8) * 0.18;
+
+    if (type === "resistance") {
+      const rejected = nearHigh && close <= level * (1 + tolerancePct * 0.25);
+      const wickReject = upper >= Math.max(body * 0.8, range * 0.25);
+      const failedBreak = high > level * (1 + tolerancePct * 0.35) && close < level;
+      if (rejected) {
+        touches += 1;
+        lastTouchIdx = i;
+        score += recency * (1 + volScore + (wickReject ? 0.45 : 0) + (failedBreak ? 0.65 : 0));
+        if (failedBreak) failedBreaks += 1;
+      }
+      if (close > level * (1 + tolerancePct * 1.25)) realBreaks += 1;
+    } else {
+      const bounced = nearLow && close >= level * (1 - tolerancePct * 0.25);
+      const wickBounce = lower >= Math.max(body * 0.8, range * 0.25);
+      const failedBreak = low < level * (1 - tolerancePct * 0.35) && close > level;
+      if (bounced) {
+        touches += 1;
+        lastTouchIdx = i;
+        score += recency * (1 + volScore + (wickBounce ? 0.45 : 0) + (failedBreak ? 0.65 : 0));
+        if (failedBreak) failedBreaks += 1;
+      }
+      if (close < level * (1 - tolerancePct * 1.25)) realBreaks += 1;
+    }
+  }
+
+  if (touches < 2) return null;
+  score += Math.min(touches, 6) * 0.35 + failedBreaks * 0.5;
+  score -= realBreaks * 0.7;
+  if (lastTouchIdx >= 0) score += ((lastTouchIdx + 1) / n) * 0.6;
+  if (score <= 0) return null;
+  return { level, type, touches, score, failedBreaks, realBreaks };
+}
+
+function detectSRZones(data, lookback) {
+  const recent = data.slice(-lookback);
+  if (recent.length < 20) return { supports: [], resistances: [], tolerancePct: 0.008 };
+  const ranges = recent
+    .map((b) => (Number(b.high) - Number(b.low)) / Math.max(Number(b.close), 1))
+    .filter((v) => Number.isFinite(v) && v > 0);
+  const tolerancePct = Math.min(0.025, Math.max(0.006, median(ranges) * 0.55));
+  const highIdx = pivotIndexes(recent, "high", 3);
+  const lowIdx = pivotIndexes(recent, "low", 3);
+  const resistanceCandidates = [];
+  const supportCandidates = [];
+
+  for (const i of highIdx) {
+    resistanceCandidates.push(Number(recent[i].high));
+    resistanceCandidates.push(Math.max(Number(recent[i].open), Number(recent[i].close)));
+  }
+  for (const i of lowIdx) {
+    supportCandidates.push(Number(recent[i].low));
+    supportCandidates.push(Math.min(Number(recent[i].open), Number(recent[i].close)));
+  }
+
+  // 收回/反彈本身也是有效價位來源：高過收回看壓力、低過收回看支撐。
+  for (let i = 1; i < recent.length; i++) {
+    const b = recent[i];
+    const high = Number(b.high), low = Number(b.low), close = Number(b.close), open = Number(b.open);
+    if (high > Math.max(open, close) * (1 + tolerancePct)) resistanceCandidates.push(high, Math.max(open, close));
+    if (low < Math.min(open, close) * (1 - tolerancePct)) supportCandidates.push(low, Math.min(open, close));
+  }
+
+  const resistanceLevels = clusterLevels(resistanceCandidates, tolerancePct);
+  const supportLevels = clusterLevels(supportCandidates, tolerancePct);
+  const resistances = resistanceLevels
+    .map((lv) => scoreSRLevel(recent, lv, "resistance", tolerancePct))
+    .filter(Boolean)
+    .sort((a, b) => b.score - a.score)
+    .slice(0, 2);
+  const supports = supportLevels
+    .map((lv) => scoreSRLevel(recent, lv, "support", tolerancePct))
+    .filter(Boolean)
+    .sort((a, b) => b.score - a.score)
+    .slice(0, 2);
+  return { supports, resistances, tolerancePct };
+}
+
+function drawSRZone(recent, zone, tolerancePct) {
+  const t0 = recent[0].date;
+  const t1 = recent[recent.length - 1].date;
+  if (t0 === t1) return;
+  const color = zone.type === "resistance" ? "#ff3b30" : "#34c759";
+  const lv = Number(zone.level);
+  const upper = lv * (1 + tolerancePct);
+  const lower = lv * (1 - tolerancePct);
+  addLine([{ time: t0, value: lv }, { time: t1, value: lv }], color, { style: LineStyle.Dashed, width: 2 });
+  addLine([{ time: t0, value: upper }, { time: t1, value: upper }], color, { style: LineStyle.Dotted, width: 1 });
+  addLine([{ time: t0, value: lower }, { time: t1, value: lower }], color, { style: LineStyle.Dotted, width: 1 });
+}
+
+function redrawOverlays() {
+  if (!chart || !bars.value.length) return;
+  clearOverlays();
+  const data = bars.value;
+
+  if (showMA20.value) {
+    const ma = data.map((b) => (b.ma20 != null ? { time: b.date, value: Number(b.ma20) } : null)).filter(Boolean);
+    addLine(ma, "#e08700");
+  }
+  if (showBoll.value) {
+    const up = data.map((b) => (b.boll_upper != null ? { time: b.date, value: Number(b.boll_upper) } : null)).filter(Boolean);
+    const lo = data.map((b) => (b.boll_lower != null ? { time: b.date, value: Number(b.boll_lower) } : null)).filter(Boolean);
+    addLine(up, "#a45fdd", { style: LineStyle.Dashed, width: 1 });
+    addLine(lo, "#a45fdd", { style: LineStyle.Dashed, width: 1 });
+  }
+  if (showSR.value && data.length >= 2) {
+    const win = Math.max(20, Math.min(srLookback.value || 60, data.length));
+    const recent = data.slice(-win);
+    const sr = detectSRZones(data, win);
+    for (const z of sr.resistances) drawSRZone(recent, z, sr.tolerancePct);
+    for (const z of sr.supports) drawSRZone(recent, z, sr.tolerancePct);
+  }
+  if (showTrend.value) {
+    // 連接最近兩個擺動高點 / 擺動低點，簡易趨勢線
+    const N = data.length;
+    const W = 3; // 左右幾根做為擺動判定
+    const highs = [], lows = [];
+    for (let i = W; i < N - W; i++) {
+      const h = Number(data[i].high);
+      let isHigh = true;
+      for (let k = 1; k <= W; k++) {
+        if (Number(data[i - k].high) > h || Number(data[i + k].high) > h) { isHigh = false; break; }
+      }
+      if (isHigh) highs.push(i);
+      const l = Number(data[i].low);
+      let isLow = true;
+      for (let k = 1; k <= W; k++) {
+        if (Number(data[i - k].low) < l || Number(data[i + k].low) < l) { isLow = false; break; }
+      }
+      if (isLow) lows.push(i);
+    }
+    if (highs.length >= 2) {
+      const a = highs[highs.length - 2], b = highs[highs.length - 1];
+      addLine([
+        { time: data[a].date, value: Number(data[a].high) },
+        { time: data[b].date, value: Number(data[b].high) },
+      ], "#ff3b30");
+    }
+    if (lows.length >= 2) {
+      const a = lows[lows.length - 2], b = lows[lows.length - 1];
+      addLine([
+        { time: data[a].date, value: Number(data[a].low) },
+        { time: data[b].date, value: Number(data[b].low) },
+      ], "#34c759");
+    }
+  }
+  if (showValuation.value && valuationBounds.value.length === 5 && data.length >= 2) {
+    const colors = ["#1f8a4c", "#55a95e", "#798b3d", "#b7791f", "#b4535a"];
+    const start = data[0].date;
+    const end = data[data.length - 1].date;
+    valuationBounds.value.forEach((value, index) => {
+      addLine(
+        [{ time: start, value }, { time: end, value }],
+        colors[index],
+        { style: LineStyle.Dashed, width: index === 2 ? 2 : 1 }
+      );
+    });
+  }
+}
+
+function destroyChart() {
+  if (ro && chartEl.value) {
+    try { ro.disconnect(); } catch (_) {}
+    ro = null;
+  }
+  if (chart) {
+    chart.remove();
+    chart = null;
+    series = null;
+    volumeSeries = null;
+    overlays = [];
+  }
+}
+
+function buildChart() {
+  destroyChart();
+  if (!chartEl.value || !bars.value.length) return;
+
+  chart = createChart(chartEl.value, {
+    layout: {
+      background: { type: ColorType.Solid, color: "#ffffff" },
+      textColor: "#48484d",
+    },
+    grid: {
+      vertLines: { color: "#f0f0f2" },
+      horzLines: { color: "#f0f0f2" },
+    },
+    rightPriceScale: { borderColor: "#e2e2e6" },
+    timeScale: { borderColor: "#e2e2e6" },
+    width: chartEl.value.clientWidth,
+    height: 440,
+  });
+
+  series = chart.addCandlestickSeries({
+    upColor: "#ff3b30",
+    downColor: "#34c759",
+    borderVisible: false,
+    wickUpColor: "#ff3b30",
+    wickDownColor: "#34c759",
+  });
+
+  const data = bars.value
+    .map((b) => ({
+      time: b.date,
+      open: Number(b.open),
+      high: Number(b.high),
+      low: Number(b.low),
+      close: Number(b.close),
+    }))
+    .sort((a, b) => (a.time < b.time ? -1 : a.time > b.time ? 1 : 0));
+  // 同一日期只保留第一筆
+  const uniq = [];
+  for (const b of data) {
+    if (!uniq.length || uniq[uniq.length - 1].time !== b.time) uniq.push(b);
+  }
+  series.setData(uniq);
+  volumeSeries = chart.addHistogramSeries({
+    priceFormat: { type: "volume" },
+    priceScaleId: "volume",
+    color: "rgba(0, 113, 227, 0.28)",
+  });
+  volumeSeries.priceScale().applyOptions({ scaleMargins: { top: 0.78, bottom: 0 } });
+  volumeSeries.setData(
+    bars.value.map((b) => ({
+      time: b.date,
+      value: Number(b.volume || 0),
+      color: Number(b.close) >= Number(b.open) ? "rgba(224, 39, 28, 0.30)" : "rgba(29, 154, 68, 0.30)",
+    }))
+  );
+  chart.timeScale().fitContent();
+
+  redrawOverlays();
+  refreshBranchMarkers();
+
+  ro = new ResizeObserver(() => {
+    if (!chart || !chartEl.value) return;
+    chart.applyOptions({ width: chartEl.value.clientWidth });
+  });
+  ro.observe(chartEl.value);
+}
+
+let loadedStockId = "";
+let loadedTf = "";
+const LAST_VIEW_KEY = "chartAnalysis:lastView";
+
+function saveLastView() {
+  const sid = (stockId.value || "").trim();
+  if (!sid) return;
+  const payload = { stock_id: sid, tf: tf.value || "D" };
+  try {
+    localStorage.setItem(LAST_VIEW_KEY, JSON.stringify(payload));
+  } catch (_) {}
+}
+
+function loadLastView() {
+  try {
+    const raw = localStorage.getItem(LAST_VIEW_KEY);
+    if (!raw) return null;
+    const obj = JSON.parse(raw);
+    const sid = String(obj?.stock_id || "").trim();
+    const t = String(obj?.tf || "D").toUpperCase();
+    if (!sid) return null;
+    return { stock_id: sid, tf: ["D", "W", "M"].includes(t) ? t : "D" };
+  } catch (_) {
+    return null;
+  }
+}
+async function loadKline(force = false) {
+  error.value = "";
+  aiError.value = "";
+  loading.value = true;
+  const id = stockId.value || "";
+  if (!id) {
+    error.value = "請輸入股票代號";
+    loading.value = false;
+    return;
+  }
+  if (id !== loadedStockId || tf.value !== loadedTf) {
+    bars.value = [];
+    metaLine.value = "";
+    themeInfo.value = null;
+    aiResult.value = null;
+    chip.value = null;
+    chipError.value = "";
+    chipSeries.value = null;
+    destroyChipMiniCharts();
+    patterns.value = [];
+    patternsTried.value = false;
+    patternsError.value = "";
+    clearPatternOverlays();
+    activeIdx.value = -1;
+    kbResult.value = null;
+    kbError.value = "";
+    selectedBranchId.value = "";
+    branchMarkers = [];
+    analysis.value = null;
+    valuation.value = null;
+    derivatives.value = null;
+    institutional.value = null;
+    etfExposure.value = null;
+    warrants.value = null;
+    supplyChain.value = null;
+    destroyChart();
+  }
+  try {
+    // 日線預設 360 根（約 18 個月）；週線 200 根（約 4 年）；月線 120 根（約 10 年）
+    const limit = tf.value === "M" ? 120 : (tf.value === "W" ? 200 : 360);
+    const url = `/api/stocks/${encodeURIComponent(id)}/kline?limit=${limit}&tf=${tf.value}`;
+    const json = await cachedFetch(`kline:${id}:${tf.value}:${limit}`, () => fetchJson(url), { force });
+    bars.value = json.bars || [];
+    name.value = json.name || "";
+    themeInfo.value = json.theme || null;
+    metaLine.value = `${json.stock_id} ${name.value ? "／" + name.value : ""}，${tfLabel(tf.value)}線，共 ${json.count} 根`;
+    loadedStockId = id;
+    loadedTf = tf.value;
+    saveLastView();
+    await loadStockAnalysis(force);
+    await loadAiAvailability(force);
+    await nextTick();
+    buildChart();
+    buildChipMiniCharts();
+  } catch (e) {
+    error.value = e.message || "載入失敗";
+  } finally {
+    loading.value = false;
+  }
+}
+
+async function switchTf(t) {
+  if (t === tf.value) return;
+  tf.value = t;
+  await loadKline(false);
+}
+
+async function runAi(force = false) {
+  aiError.value = "";
+  const id = stockId.value || "";
+  if (!id || !bars.value.length) return;
+  loading.value = true;
+  try {
+    const url = `/api/stocks/${encodeURIComponent(id)}/ai-chart-analysis?limit=200&tail_for_prompt=72`;
+    const json = await cachedFetch(`ai:${id}:200`, () => fetchJson(url), { force });
+    aiResult.value = json;
+    if (json?.theme) themeInfo.value = json.theme;
+  } catch (e) {
+    aiError.value = e.message || "分析失敗";
+  } finally {
+    loading.value = false;
+  }
+}
+
+// ==== 技術型態偵測 ====
+function clearPatternOverlays() {
+  patternMarkers = [];
+  if (!chart) return;
+  for (const s of patternOverlays) {
+    try { chart.removeSeries(s); } catch (_) {}
+  }
+  patternOverlays = [];
+  applyChartMarkers();
+}
+
+function applyChartMarkers() {
+  const markers = [...patternMarkers, ...branchMarkers].sort((a, b) => (
+    a.time < b.time ? -1 : a.time > b.time ? 1 : 0
+  ));
+  try { series?.setMarkers(markers); } catch (_) {}
+}
+
+function markerLots(value) {
+  const n = Math.abs(Number(value || 0));
+  if (n >= 10000) return `${(n / 1000).toFixed(0)}K`;
+  if (n >= 1000) return `${(n / 1000).toFixed(1)}K`;
+  return Math.round(n).toLocaleString("zh-TW");
+}
+
+function refreshBranchMarkers() {
+  const row = selectedBranch.value;
+  if (!showBranchTrades.value || !row || tf.value !== "D") {
+    branchMarkers = [];
+    applyChartMarkers();
+    return;
+  }
+  const history = (row.history || []).filter((item) => Number(item.net || 0) !== 0);
+  const strongestIndex = (side) => history.reduce((best, item, index) => {
+    const net = Number(item.net || 0);
+    if ((side === "buy" && net <= 0) || (side === "sell" && net >= 0)) return best;
+    return best < 0 || Math.abs(net) > Math.abs(Number(history[best]?.net || 0)) ? index : best;
+  }, -1);
+  const labeled = new Set([
+    strongestIndex("buy"),
+    strongestIndex("sell"),
+    history.length - 1,
+  ].filter((index) => index >= 0));
+  branchMarkers = history.map((item, index) => {
+      const isBuy = Number(item.net) > 0;
+      return {
+        time: item.date,
+        position: isBuy ? "belowBar" : "aboveBar",
+        color: isBuy ? "#e0271c" : "#1d9a44",
+        shape: isBuy ? "arrowUp" : "arrowDown",
+        text: labeled.has(index) ? `${isBuy ? "買" : "賣"} ${markerLots(item.net)}` : "",
+      };
+    });
+  applyChartMarkers();
+}
+
+function addPatternLine(points, color, opts = {}) {
+  if (!chart || !points || points.length < 2) return;
+  const sorted = points
+    .filter((p) => p && p.time && p.value != null && !Number.isNaN(Number(p.value)))
+    .slice()
+    .sort((a, b) => (a.time < b.time ? -1 : a.time > b.time ? 1 : 0));
+  // 依時間去重：同一日期只保留第一筆，避免 "data must be asc ordered" 斷言
+  const dedup = [];
+  for (const p of sorted) {
+    if (!dedup.length || dedup[dedup.length - 1].time !== p.time) dedup.push(p);
+  }
+  if (dedup.length < 2) return;
+  const s = chart.addLineSeries({
+    color,
+    lineWidth: opts.width || 2,
+    lineStyle: opts.style || LineStyle.Solid,
+    priceLineVisible: false,
+    lastValueVisible: false,
+    crosshairMarkerVisible: false,
+  });
+  s.setData(dedup);
+  patternOverlays.push(s);
+}
+
+const DIR_COLOR = { bullish: "#34c759", bearish: "#ff3b30", both: "#0071e3" };
+function colorOf(p) { return DIR_COLOR[p.direction || "both"]; }
+
+function drawPattern(p) {
+  if (!chart || !p || !p.anchors || !p.anchors.length) return;
+  clearPatternOverlays();
+  const color = colorOf(p);
+
+  // 若多個錨點落在同一天，依照 role 分配不同的 position，避免 markers 重疊
+  const seenDate = new Map();
+  patternMarkers = p.anchors.map((a) => {
+    const cnt = (seenDate.get(a.date) || 0);
+    seenDate.set(a.date, cnt + 1);
+    const isDown = a.role && /^(T|Trough|Bot|Flag_Bot|Pole_Start|LS|H|RS)/i.test(a.role);
+    return {
+      time: a.date,
+      position: isDown ? "belowBar" : "aboveBar",
+      color,
+      shape: "circle",
+      text: a.role || "",
+    };
+  });
+  applyChartMarkers();
+
+  const id = p.pattern_id;
+  // 依時間遞增排序，並依 (date, role) 去重
+  const points = p.anchors
+    .slice()
+    .sort((a, b) => (a.date < b.date ? -1 : a.date > b.date ? 1 : 0));
+  const first = points[0];
+  const last = points[points.length - 1];
+  // 取 bars 最後一根日期當延伸終點；若和 last.date 相同就退回用 last.date
+  const lastBarDate = bars.value[bars.value.length - 1]?.date || last.date;
+  const extendEnd = lastBarDate > last.date ? lastBarDate : last.date;
+
+  const drawNeckline = (value) => {
+    if (first.date === last.date) return; // 無法畫線
+    addPatternLine(
+      [
+        { time: first.date, value },
+        { time: last.date, value },
+      ],
+      color,
+      { style: LineStyle.Dashed, width: 2 }
+    );
+  };
+
+  if (
+    id === "double_top" ||
+    id === "double_bottom" ||
+    id === "head_and_shoulders_top" ||
+    id === "inverse_head_and_shoulders" ||
+    id === "triple_top" ||
+    id === "triple_bottom"
+  ) {
+    if (p.neckline != null) drawNeckline(p.neckline);
+    if (p.target != null && extendEnd !== last.date) {
+      addPatternLine(
+        [
+          { time: last.date, value: p.target },
+          { time: extendEnd, value: p.target },
+        ],
+        color,
+        { style: LineStyle.Dotted, width: 1 }
+      );
+    }
+  }
+  if (
+    id === "symmetric_triangle" ||
+    id === "ascending_triangle" ||
+    id === "descending_triangle" ||
+    id === "rising_wedge" ||
+    id === "falling_wedge" ||
+    id === "rectangle"
+  ) {
+    const getAnchor = (role) => points.find((x) => x.role === role);
+    const P1 = getAnchor("P1"),
+      P2 = getAnchor("P2"),
+      T1 = getAnchor("T1"),
+      T2 = getAnchor("T2");
+    if (P1 && P2 && P1.date !== P2.date) {
+      addPatternLine(
+        [
+          { time: P1.date, value: P1.price },
+          { time: P2.date, value: P2.price },
+        ],
+        color,
+        { style: LineStyle.Solid }
+      );
+    }
+    if (T1 && T2 && T1.date !== T2.date) {
+      addPatternLine(
+        [
+          { time: T1.date, value: T1.price },
+          { time: T2.date, value: T2.price },
+        ],
+        color,
+        { style: LineStyle.Solid }
+      );
+    }
+  }
+  if (id === "bull_flag" || id === "bear_flag" || id === "pennant") {
+    const PS = points.find((x) => x.role === "Pole_Start");
+    const PE = points.find((x) => x.role === "Pole_End");
+    if (PS && PE && PS.date !== PE.date) {
+      addPatternLine(
+        [
+          { time: PS.date, value: PS.price },
+          { time: PE.date, value: PE.price },
+        ],
+        color,
+        { style: LineStyle.Solid, width: 3 }
+      );
+    }
+    const FT = points.find((x) => x.role === "Flag_Top");
+    const FB = points.find((x) => x.role === "Flag_Bot");
+    if (FT && extendEnd !== FT.date) {
+      addPatternLine(
+        [
+          { time: FT.date, value: FT.price },
+          { time: extendEnd, value: FT.price },
+        ],
+        color,
+        { style: LineStyle.Dashed }
+      );
+    }
+    if (FB && extendEnd !== FB.date) {
+      addPatternLine(
+        [
+          { time: FB.date, value: FB.price },
+          { time: extendEnd, value: FB.price },
+        ],
+        color,
+        { style: LineStyle.Dashed }
+      );
+    }
+    if (p.target != null && extendEnd !== last.date) {
+      addPatternLine(
+        [
+          { time: last.date, value: p.target },
+          { time: extendEnd, value: p.target },
+        ],
+        color,
+        { style: LineStyle.Dotted }
+      );
+    }
+  }
+
+  // 通用：為所有型態畫出 進場 / 滿足點 / 停損 水平參考線（從最後錨點延伸到圖右）
+  const drawLevel = (value, col, style, widthLine = 2) => {
+    if (value == null) return;
+    if (first.date === last.date) return;
+    const startDate = last.date;
+    const endDate = extendEnd !== startDate ? extendEnd : last.date;
+    if (startDate === endDate) return;
+    addPatternLine(
+      [
+        { time: startDate, value },
+        { time: endDate, value },
+      ],
+      col,
+      { style, width: widthLine }
+    );
+  };
+  drawLevel(p.entry_price, "#eac54f", LineStyle.Solid, 2);        // 進場：金黃
+  drawLevel(p.target_price, p.direction === "bearish" ? "#ff3b30" : "#34c759", LineStyle.Dashed, 2);
+  drawLevel(p.stop_loss, "#86868b", LineStyle.Dotted, 1);         // 停損：灰虛線
+}
+
+function selectPattern(idx) {
+  activeIdx.value = idx;
+  const p = patterns.value[idx];
+  drawPattern(p);
+}
+
+async function detectPatterns(force = false) {
+  patternsError.value = "";
+  const id = stockId.value || "";
+  if (!id || !bars.value.length) return;
+  patternsTried.value = true;
+  patternsLoading.value = true;
+  patterns.value = [];
+  activeIdx.value = -1;
+  try {
+    if (isStaticApiMode) {
+      await loadStockAnalysis(force);
+      if (patterns.value.length > 0) selectPattern(0);
+      else clearPatternOverlays();
+      return;
+    }
+    const n = Math.min(bars.value.length, tf.value === "D" ? 240 : 200);
+    const url = `/api/stocks/${encodeURIComponent(id)}/patterns?tf=${tf.value}&bars=${n}&use_ai=true`;
+    const key = `patterns:${id}:${tf.value}:${n}`;
+    const json = await cachedFetch(key, () => fetchJson(url, { method: "POST" }), { force });
+    patterns.value = json.patterns || [];
+    if (patterns.value.length > 0) {
+      // 自動顯示第一個（信賴度最高）
+      selectPattern(0);
+    } else {
+      clearPatternOverlays();
+    }
+  } catch (e) {
+    patternsError.value = e.message || "型態分析失敗";
+  } finally {
+    patternsLoading.value = false;
+  }
+}
+
+async function applyQuery() {
+  const qid = route.query.stock_id;
+  const auto = route.query.auto;
+  if (qid && typeof qid === "string") {
+    stockId.value = qid;
+    if (route.query.tf && typeof route.query.tf === "string") {
+      const qtf = route.query.tf.toUpperCase();
+      if (["D", "W", "M"].includes(qtf)) tf.value = qtf;
+    }
+    await loadKline(false);
+    if (bars.value.length && patterns.value.length) selectPattern(0);
+    if (auto && bars.value.length && !isStaticApiMode) {
+      await runAi(false);
+    }
+    return;
+  }
+  const last = loadLastView();
+  if (last) {
+    stockId.value = last.stock_id;
+    tf.value = last.tf;
+    await loadKline(false);
+  }
+}
+
+onMounted(applyQuery);
+watch(() => route.query, applyQuery);
+watch([selectedBranchId, showBranchTrades], refreshBranchMarkers);
+onMounted(() => { loadAiAvailability(false); });
+
+onUnmounted(() => {
+  destroyChart();
+  destroyChipMiniCharts();
+});
+</script>
+
+<style scoped>
+.chart-page {
+  display: flex;
+  flex-direction: column;
+  gap: 1rem;
+}
+.controls .row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.75rem;
+  margin-top: 0.75rem;
+}
+.theme-box {
+  margin-top: 0.5rem;
+  padding: 0.5rem 0.6rem;
+  border-radius: var(--radius-sm);
+  background: var(--panel);
+}
+.title-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.6rem;
+}
+.ai-lamp {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.35rem;
+  font-size: 0.8rem;
+  color: var(--muted);
+  padding: 0.2rem 0.6rem;
+  border: 1px solid var(--border);
+  border-radius: 999px;
+}
+.ai-lamp .dot {
+  width: 8px;
+  height: 8px;
+  border-radius: 999px;
+  background: var(--muted);
+}
+.ai-lamp.ok .dot { background: var(--positive); }
+.ai-lamp.warn .dot { background: #e08700; }
+.ai-lamp.bad .dot { background: var(--negative); }
+.ai-lamp.loading .dot { background: var(--accent); }
+.controls .overlays { border-top: 1px dashed var(--border-strong); padding-top: 0.6rem; }
+.controls label {
+  color: var(--muted);
+  font-size: 0.9rem;
+}
+.controls input {
+  min-width: 8rem;
+}
+.chk { display: inline-flex; align-items: center; gap: 0.35rem; color: var(--text-2); }
+.chk input { min-width: unset; }
+.numin { min-width: unset !important; width: 4rem; padding: 0.2rem 0.4rem !important; }
+.small { font-size: 0.85rem; }
+.chart-wrap {
+  padding: 0.75rem;
+}
+.chart-el {
+  width: 100%;
+  min-height: 440px;
+}
+.ai-block h3 {
+  margin-top: 0;
+}
+.engine {
+  color: var(--muted);
+  font-size: 0.9rem;
+}
+.patterns,
+.risks {
+  margin: 0.5rem 0 0 1.1rem;
+  color: var(--text-2);
+}
+.summary {
+  margin: 0.75rem 0;
+  line-height: 1.5;
+}
+.horizons {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(200px, 1fr));
+  gap: 1rem;
+  margin-top: 1rem;
+}
+.hz {
+  background: var(--panel);
+  border-radius: var(--radius-sm);
+  padding: 0.75rem;
+}
+.hz h4 {
+  margin: 0 0 0.5rem 0;
+  font-size: 0.95rem;
+  color: var(--muted);
+}
+.stance {
+  font-weight: 700;
+  margin: 0.25rem 0;
+}
+.conf {
+  font-size: 0.85rem;
+  color: var(--muted);
+  margin: 0 0 0.5rem 0;
+}
+.rat {
+  font-size: 0.9rem;
+  line-height: 1.45;
+  margin: 0;
+}
+.disc {
+  margin-top: 1rem;
+  font-size: 0.8rem;
+  color: var(--muted);
+}
+.chip-block h3 { margin-top: 0; }
+.chip-metrics {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
+  gap: 0.75rem;
+  margin-top: 0.5rem;
+}
+.chip-item {
+  background: var(--panel);
+  border-radius: var(--radius-sm);
+  padding: 0.7rem;
+}
+.chip-item .k { margin: 0; color: var(--muted); font-size: 0.86rem; }
+.chip-item .v { margin: 0.25rem 0; font-weight: 700; font-size: 1.05rem; }
+.chip-item .d { margin: 0; color: var(--muted); font-size: 0.8rem; line-height: 1.4; }
+.tone-good { color: var(--positive); }
+.tone-bad { color: var(--negative); }
+.tone-na { color: var(--muted); }
+.chip-conclusion {
+  margin-top: 0.7rem;
+  display: flex;
+  align-items: center;
+  gap: 0.55rem;
+  flex-wrap: wrap;
+}
+.tag-chip {
+  display: inline-block;
+  padding: 0.15rem 0.6rem;
+  border-radius: 999px;
+  font-size: 0.8rem;
+  font-weight: 700;
+}
+.tag-chip.good { background: var(--positive-weak); color: var(--positive); }
+.tag-chip.bad { background: var(--negative-weak); color: var(--negative); }
+.tag-chip.neutral { background: var(--accent-weak); color: var(--accent); }
+.chip-reason { color: var(--text-2); font-size: 0.88rem; }
+.institution-panel { margin-top: 0.8rem; border-top: 1px solid var(--border); }
+.institution-row { display: grid; grid-template-columns: minmax(130px, 1.25fr) repeat(3, minmax(90px, 0.75fr)); gap: 0.65rem; align-items: center; padding: 0.55rem 0; border-bottom: 1px solid var(--border); }
+.institution-row > div > span { display: block; color: var(--muted); font-size: 0.68rem; }
+.institution-row > div > strong { display: block; margin-top: 0.12rem; font-size: 0.84rem; }
+.behavior-signals { display: grid; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); gap: 0.5rem; margin-top: 0.65rem; }
+.behavior-signal { padding: 0.5rem 0.6rem; border-left: 3px solid var(--accent); background: var(--accent-weak); }
+.behavior-signal.positive { border-color: var(--positive); background: var(--positive-weak); }
+.behavior-signal.negative { border-color: var(--negative); background: var(--negative-weak); }
+.behavior-signal strong, .behavior-signal span { display: block; font-size: 0.76rem; }
+.behavior-signal span { margin-top: 0.15rem; color: var(--text-2); line-height: 1.4; }
+.chip-warn { color: var(--warn); }
+.chip-sub { margin: 0.2rem 0 0.35rem; font-size: 0.8rem; color: var(--muted); line-height: 1.35; }
+.chip-series-block { margin-top: 1rem; padding-top: 0.75rem; border-top: 1px dashed var(--border-strong); }
+.chip-series-block h4 { margin: 0 0 0.5rem; font-size: 0.95rem; color: var(--text-2); }
+.chip-mini-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(240px, 1fr));
+  gap: 0.75rem;
+}
+.chip-mini { background: var(--panel); border-radius: var(--radius-sm); padding: 0.4rem; overflow: hidden; }
+.chip-mini-t { margin: 0 0 0.25rem; font-size: 0.75rem; color: var(--muted); }
+.chip-mini-el { width: 100%; min-height: 120px; }
+ code {
+  font-size: 0.85rem;
+  background: var(--panel);
+  padding: 0.1rem 0.35rem;
+  border-radius: 4px;
+}
+
+/* Timeframe 切換（分段控制器） */
+.tf-group {
+  display: inline-flex; background: var(--panel-2); border-radius: 999px; padding: 2px; overflow: hidden;
+}
+.tf-group .tf {
+  background: transparent; color: var(--muted); border: none; padding: 0.35rem 0.85rem;
+  cursor: pointer; border-radius: 999px; font-weight: 500;
+}
+.tf-group .tf.active { background: var(--card); color: var(--text); box-shadow: 0 1px 4px rgba(0,0,0,0.12); font-weight: 600; }
+.tf-group .tf:hover:not(.active) { color: var(--text); }
+
+/* 型態清單 */
+.pattern-list { display: grid; grid-template-columns: repeat(auto-fit, minmax(320px, 1fr)); gap: 0.75rem; margin-top: 0.5rem; }
+.pattern-item {
+  background: var(--panel); border: 1px solid transparent; border-radius: var(--radius-sm); padding: 0.75rem; cursor: pointer;
+  transition: border-color 0.15s, background 0.15s, box-shadow 0.15s;
+}
+.pattern-item:hover { border-color: var(--accent); box-shadow: var(--shadow); }
+.pattern-item.active { border-color: var(--accent); background: var(--accent-weak); }
+.pattern-item .ph { display: flex; align-items: center; flex-wrap: wrap; gap: 0.4rem; }
+.pattern-item .pname { font-size: 1rem; color: var(--text); font-weight: 600; }
+.pattern-item .en { color: var(--muted); font-size: 0.8rem; }
+.pattern-item .conf { margin-left: auto; font-weight: 700; color: var(--accent); }
+.pattern-item .src { color: var(--muted); font-size: 0.8rem; }
+.pattern-item .desc { margin: 0.45rem 0 0.3rem; color: var(--text-2); font-size: 0.88rem; line-height: 1.45; }
+.pattern-item .meta { margin: 0.2rem 0; color: var(--muted); font-size: 0.82rem; line-height: 1.4; }
+.pattern-item .meta b { color: var(--text-2); font-weight: 600; }
+.pattern-item .ai-rat { color: var(--warn); }
+.pattern-item .levels,
+.pattern-item .volbar {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.35rem;
+  margin: 0.45rem 0;
+  align-items: center;
+}
+.pattern-item .lvl {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.25rem;
+  padding: 0.15rem 0.55rem;
+  border-radius: 999px;
+  font-size: 0.82rem;
+  background: var(--card);
+  border: 1px solid var(--border-strong);
+  color: var(--text-2);
+}
+.pattern-item .lvl b { color: var(--muted); font-weight: 600; margin-right: 0.1rem; }
+.pattern-item .lvl em { font-style: normal; color: var(--muted); font-size: 0.75rem; }
+.pattern-item .lvl-entry { border-color: #e08700; color: #b25e00; }
+.pattern-item .lvl-target.up { border-color: var(--positive); color: var(--positive); }
+.pattern-item .lvl-target.dn { border-color: var(--negative); color: var(--negative); }
+.pattern-item .lvl-target { border-color: var(--accent); color: var(--accent); }
+.pattern-item .lvl-stop { border-color: var(--muted); color: var(--muted); }
+.pattern-item .lvl-ok { border-color: var(--positive); color: var(--positive); }
+.pattern-item .lvl-warn { border-color: var(--warn); color: var(--warn); }
+.pattern-item .lvl-pending { border-color: var(--muted); color: var(--muted); }
+.pattern-item .vnote { color: var(--muted); font-size: 0.78rem; flex: 1; }
+
+/* 標籤 */
+.tag { display: inline-block; padding: 0.12rem 0.55rem; border-radius: 999px; font-size: 0.7rem; font-weight: 700; }
+.tag.cat-reversal { background: var(--negative-weak); color: var(--negative); }
+.tag.cat-continuation { background: var(--positive-weak); color: var(--positive); }
+.tag.cat-bilateral { background: var(--accent-weak); color: var(--accent); }
+.tag.cat-candlestick { background: var(--warn-weak); color: var(--warn); }
+.tag.dir-bullish { background: var(--positive-weak); color: var(--positive); }
+.tag.dir-bearish { background: var(--negative-weak); color: var(--negative); }
+.tag.dir-both { background: var(--accent-weak); color: var(--accent); }
+
+/* 關鍵分點（回測）區塊 */
+.kb-block .kb-head {
+  display: flex; align-items: center; justify-content: space-between; gap: .5rem;
+  margin-bottom: .25rem;
+}
+.kb-block .kb-head h3 { margin: 0; }
+.kb-block .kb-actions { display: flex; gap: .5rem; align-items: center; }
+.kb-block .kb-link {
+  display: inline-block; padding: .4rem .95rem; border-radius: 999px;
+  text-decoration: none; background: var(--panel-2); color: var(--text); font-size: .85rem;
+}
+.kb-block .kb-link:hover { background: var(--panel-3); }
+.kb-block .small { font-size: .82rem; }
+.kb-block { overflow-x: auto; }
+.kb-block .kb-table { min-width: 1180px; font-size: .82rem; }
+.kb-block .kb-table th, .kb-block .kb-table td { padding: .35rem .5rem; white-space: nowrap; }
+.kb-block .kb-name { max-width: 180px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.kb-block .kb-reason { color: var(--muted); width: 240px; max-width: 240px; white-space: normal; line-height: 1.35; }
+.kb-block .kb-score { font-weight: 700; color: var(--warn); }
+.kb-block .kb-badge {
+  display: inline-block; padding: 1px 8px; margin-left: 4px;
+  border-radius: 999px; font-size: .7rem; color: #fff;
+}
+.kb-block .kb-badge.ok { background: var(--positive); }
+.kb-block .kb-badge.bad { background: var(--negative); }
+.kb-block tr.keyRow { background: var(--positive-weak); }
+.kb-block tr.flipRow { background: var(--negative-weak); }
+.recent-branch-flow { display: grid; grid-template-columns: 1fr 1fr; gap: 0.6rem; margin: 0.55rem 0; }
+.recent-branch-flow > div { padding: 0.5rem; background: var(--panel); }
+.recent-branch-flow span { color: var(--muted); font-size: 0.68rem; }
+.recent-branch-flow p { display: flex; flex-wrap: wrap; gap: 0.3rem 0.6rem; margin: 0.25rem 0 0; }
+.recent-branch-flow button, .kb-branch-link { padding: 0; border: 0; background: transparent; color: var(--accent); font: inherit; font-size: 0.72rem; text-decoration: underline; cursor: pointer; }
+.branch-overlay-toolbar { display: flex; flex-wrap: wrap; align-items: center; gap: 0.55rem 0.85rem; padding: 0.6rem 0; border-top: 1px solid var(--border); }
+.branch-overlay-toolbar > label:first-child { display: inline-flex; align-items: center; gap: 0.45rem; color: var(--muted); font-size: 0.75rem; }
+.branch-overlay-toolbar select { width: min(430px, 62vw); }
+.branch-overlay-meta { color: var(--text-2); font-size: 0.72rem; }
+.branch-history-strip { flex: 1 0 100%; display: flex; gap: 0.35rem; overflow-x: auto; padding: 0.1rem 0 0.2rem; scrollbar-width: thin; }
+.branch-history-strip span { flex: 0 0 auto; padding: 0.2rem 0.35rem; border-left: 2px solid var(--positive); background: var(--positive-weak); color: var(--text-2); font-size: 0.66rem; }
+.branch-history-strip span.sell { border-color: var(--negative); background: var(--negative-weak); }
+.branch-history-strip b { color: var(--positive); }
+.branch-history-strip .sell b { color: var(--negative); }
+.branch-battle { margin: 0.65rem 0; padding: 0.7rem; border: 1px solid var(--border); background: var(--panel); }
+.battle-head { display: flex; align-items: center; justify-content: space-between; gap: 0.75rem; }
+.battle-head > span { font-size: 0.8rem; font-weight: 800; }
+.battle-sides { display: grid; grid-template-columns: 1fr 1fr; gap: 0.75rem; margin-top: 0.55rem; }
+.battle-side { display: grid; grid-template-columns: 1fr auto; gap: 0.25rem 0.5rem; align-items: center; }
+.battle-side > span, .battle-side > small { color: var(--muted); font-size: 0.68rem; }
+.battle-side > strong { font-size: 1rem; }
+.battle-side > i { grid-column: 1 / -1; display: block; height: 6px; overflow: hidden; background: var(--panel-2); }
+.battle-side > i > b { display: block; height: 100%; max-width: 100%; background: var(--positive); }
+.battle-side.sell > i > b { background: var(--negative); }
+.branch-battle > p { margin: 0.6rem 0 0.2rem; color: var(--text-2); font-size: 0.78rem; }
+.branch-battle > small { color: var(--muted); font-size: 0.66rem; line-height: 1.4; }
+.chip-warn-text { color: var(--warn); }
+.sr-only {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  padding: 0;
+  margin: -1px;
+  overflow: hidden;
+  clip: rect(0, 0, 0, 0);
+  white-space: nowrap;
+  border: 0;
+}
+.eyebrow { margin: 0 0 0.15rem; color: var(--accent); font-size: 0.68rem; font-weight: 800; letter-spacing: 0; }
+.analysis-header .title-row > div h2 { margin: 0; font-size: 1.25rem; }
+.analysis-header .title-row > div h2 span { color: var(--muted); font-weight: 600; }
+.analysis-header .row > input { width: min(280px, 100%); }
+.analysis-strip {
+  display: grid;
+  grid-template-columns: repeat(5, minmax(0, 1fr));
+  overflow: hidden;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: var(--card);
+  box-shadow: var(--shadow);
+}
+.analysis-strip > div { min-width: 0; padding: 0.8rem; border-right: 1px solid var(--border); }
+.analysis-strip > div:last-child { border-right: 0; }
+.analysis-strip span { display: block; color: var(--muted); font-size: 0.7rem; }
+.analysis-strip strong { display: block; margin-top: 0.2rem; font-size: 1rem; overflow-wrap: anywhere; }
+.analysis-strip em { display: block; margin-top: 0.15rem; color: var(--muted); font-size: 0.7rem; font-style: normal; line-height: 1.3; }
+.tone-neutral { color: var(--text-2); }
+.analysis-chart-card { padding: 0; overflow: hidden; }
+.chart-card-head { display: flex; justify-content: space-between; gap: 1rem; align-items: flex-start; padding: 0.9rem 1rem 0; }
+.chart-card-head h3 { margin: 0; font-size: 0.98rem; }
+.chart-card-head p { margin: 0.2rem 0 0; }
+.valuation-legend { display: flex; justify-content: flex-end; gap: 0.4rem 0.7rem; flex-wrap: wrap; max-width: 60%; }
+.valuation-legend span { display: inline-flex; align-items: center; gap: 0.25rem; color: var(--muted); font-size: 0.68rem; }
+.valuation-legend i { width: 13px; height: 2px; background: var(--accent); }
+.valuation-legend .vline-0 { background: #1f8a4c; }
+.valuation-legend .vline-1 { background: #55a95e; }
+.valuation-legend .vline-2 { background: #798b3d; }
+.valuation-legend .vline-3 { background: #b7791f; }
+.valuation-legend .vline-4 { background: #b4535a; }
+.analysis-grid { display: grid; grid-template-columns: repeat(12, minmax(0, 1fr)); gap: 1rem; }
+.analysis-grid > .card { margin: 0; min-width: 0; border-radius: 8px; box-shadow: var(--shadow); }
+.analysis-grid .chip-block { grid-column: span 12; }
+.analysis-grid .fundamental-block,
+.analysis-grid .etf-block,
+.analysis-grid .derivatives-block { grid-column: span 4; }
+.analysis-grid .supply-chain-block { grid-column: span 12; }
+.section-head { display: flex; justify-content: space-between; align-items: flex-start; gap: 0.75rem; margin-bottom: 0.75rem; }
+.section-head h3 { margin: 0; font-size: 1rem; }
+.section-head a { color: var(--accent); font-size: 0.78rem; text-decoration: none; }
+.section-head a:hover { text-decoration: underline; }
+.source-badge { padding: 0.15rem 0.42rem; border-radius: 5px; background: var(--positive-weak); color: var(--positive); font-size: 0.7rem; font-weight: 700; }
+.data-note { margin: 0.65rem 0 0; padding: 0.48rem 0.6rem; border-left: 3px solid var(--warn); background: var(--warn-weak); color: var(--text-2); font-size: 0.74rem; line-height: 1.45; }
+.fundamental-metrics { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); border: 1px solid var(--border); }
+.fundamental-metrics > div { padding: 0.65rem; border-right: 1px solid var(--border); border-bottom: 1px solid var(--border); }
+.fundamental-metrics > div:nth-child(2n) { border-right: 0; }
+.fundamental-metrics > div:nth-last-child(-n+2) { border-bottom: 0; }
+.fundamental-metrics span,
+.derivative-row span { display: block; color: var(--muted); font-size: 0.68rem; }
+.fundamental-metrics strong { display: block; margin-top: 0.2rem; font-size: 1rem; }
+.valuation-mini-band { display: grid; grid-template-columns: repeat(6, 1fr); gap: 2px; margin-top: 0.65rem; }
+.valuation-mini-band span { padding: 0.35rem 0.15rem; color: #fff; text-align: center; font-size: 0.65rem; opacity: 0.6; }
+.valuation-mini-band span.active { opacity: 1; outline: 2px solid var(--text); outline-offset: 1px; }
+.mini-tier-0 { background: #1f8a4c; }
+.mini-tier-1 { background: #55a95e; }
+.mini-tier-2 { background: #798b3d; }
+.mini-tier-3 { background: #b7791f; }
+.mini-tier-4 { background: #b4535a; }
+.mini-tier-5 { background: #8f3a78; }
+.derivative-row { display: grid; grid-template-columns: minmax(110px, 1.2fr) minmax(80px, 1fr); gap: 0.7rem; align-items: center; padding: 0.65rem 0; border-top: 1px solid var(--border); }
+.derivative-row:first-of-type { border-top: 0; }
+.derivative-row > div > strong { display: block; margin-bottom: 0.1rem; font-size: 0.88rem; }
+.derivative-signal { padding: 0.18rem 0.45rem; border-radius: 5px; font-size: 0.68rem; font-style: normal; font-weight: 700; white-space: nowrap; }
+.derivative-signal.potential_dilution { background: var(--negative-weak); color: var(--negative); }
+.derivative-signal.watch { background: var(--warn-weak); color: var(--warn); }
+.derivative-signal.low { background: var(--positive-weak); color: var(--positive); }
+.derivative-note { margin: 0.5rem 0 0; color: var(--muted); font-size: 0.72rem; line-height: 1.45; }
+.warrant-box { margin-top: 0.7rem; padding-top: 0.7rem; border-top: 1px solid var(--border); }
+.warrant-head { display: flex; justify-content: space-between; gap: 0.5rem; }
+.warrant-head span { color: var(--muted); font-size: 0.7rem; }
+.warrant-metrics, .etf-summary { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); margin-top: 0.5rem; border: 1px solid var(--border); }
+.warrant-metrics > div, .etf-summary > div { padding: 0.5rem; border-right: 1px solid var(--border); }
+.warrant-metrics > div:last-child, .etf-summary > div:last-child { border-right: 0; }
+.warrant-metrics span, .etf-summary span { display: block; color: var(--muted); font-size: 0.66rem; }
+.warrant-metrics strong, .etf-summary strong { display: block; margin-top: 0.15rem; font-size: 0.82rem; overflow-wrap: anywhere; }
+.warrant-signal { margin: 0.5rem 0 0; padding: 0.4rem 0.5rem; background: var(--panel); color: var(--text-2); font-size: 0.74rem; }
+.warrant-signal.material { border-left: 3px solid var(--warn); }
+.warrant-signal.notable { border-left: 3px solid var(--accent); }
+.etf-list { margin-top: 0.55rem; }
+.etf-list > div { display: grid; grid-template-columns: minmax(110px, 1fr) auto minmax(80px, auto); gap: 0.45rem; align-items: center; padding: 0.42rem 0; border-bottom: 1px solid var(--border); font-size: 0.73rem; }
+.etf-list > div > div span { display: block; color: var(--muted); font-size: 0.64rem; }
+.position-line { display: grid; grid-template-columns: 2fr 1fr; border: 1px solid var(--border); }
+.position-line > div { padding: 0.65rem; border-right: 1px solid var(--border); }
+.position-line > div:last-child { border-right: 0; }
+.position-line span { display: block; color: var(--muted); font-size: 0.68rem; }
+.position-line strong { display: block; margin-top: 0.18rem; font-size: 0.9rem; }
+.supply-tags { display: flex; flex-wrap: wrap; gap: 0.35rem; margin-top: 0.65rem; }
+.supply-tags .segment-tag,
+.supply-tags .topic-tag { padding: 0.2rem 0.45rem; border-radius: 4px; font-size: 0.7rem; font-weight: 700; }
+.supply-tags .segment-tag { background: var(--accent-weak); color: var(--accent); }
+.supply-tags .segment-tag.primary { outline: 1px solid var(--accent); }
+.supply-tags .segment-tag.secondary { opacity: 0.85; }
+.supply-tags .segment-tag em { margin-left: 0.2rem; font-size: 0.62rem; font-style: normal; opacity: 0.8; }
+.supply-tags .topic-tag { background: var(--panel); color: var(--text-2); border: 1px solid var(--border); font-weight: 600; }
+.transmission-cards { display: grid; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); gap: 0.55rem; margin-top: 0.75rem; }
+.transmission-card { padding: 0.6rem; border: 1px solid var(--border); background: var(--panel); font-size: 0.76rem; line-height: 1.45; }
+.transmission-card.cost_pressure { border-left: 3px solid var(--negative); }
+.transmission-card.pass_through { border-left: 3px solid var(--positive); }
+.transmission-card.momentum_drag { border-left: 3px solid var(--warn); }
+.transmission-head { display: flex; justify-content: space-between; gap: 0.5rem; margin-bottom: 0.25rem; font-weight: 700; }
+.transmission-head em { font-style: normal; color: var(--muted); font-weight: 600; font-size: 0.68rem; }
+.transmission-card ul { margin: 0.35rem 0 0; padding-left: 1rem; color: var(--text-2); }
+.chokepoint-card { margin-top: 0.75rem; padding: 0.65rem; border: 1px solid var(--border); background: var(--warn-weak); }
+.chokepoint-head { display: flex; justify-content: space-between; align-items: center; gap: 0.5rem; margin-bottom: 0.35rem; }
+.chokepoint-head span { padding: 0.15rem 0.45rem; border-radius: 4px; font-size: 0.72rem; font-weight: 700; }
+.chokepoint-high { background: var(--negative-weak); color: var(--negative); }
+.chokepoint-mid { background: var(--warn-weak); color: var(--warn); }
+.chokepoint-low { background: var(--positive-weak); color: var(--positive); }
+.chokepoint-card ul { margin: 0; padding-left: 1rem; font-size: 0.74rem; line-height: 1.45; color: var(--text-2); }
+.trend-badge { display: inline-block; margin-left: 0.35rem; padding: 0.1rem 0.35rem; border-radius: 4px; font-size: 0.62rem; font-style: normal; font-weight: 700; }
+.trend-badge.strong_up, .trend-badge.up { background: var(--positive-weak); color: var(--positive); }
+.trend-badge.neutral, .trend-badge.pending { background: var(--panel); color: var(--muted); }
+.trend-badge.down, .trend-badge.strong_down { background: var(--negative-weak); color: var(--negative); }
+.leader-changes { display: flex; flex-direction: column; gap: 0.1rem; align-items: flex-end; }
+.leader-changes small { color: var(--muted); font-size: 0.62rem; }
+.chain-flow { display: grid; grid-template-columns: minmax(0, 1fr) 28px minmax(0, 1fr) 28px minmax(0, 1fr); align-items: stretch; margin-top: 0.75rem; }
+.chain-node { min-width: 0; padding: 0.65rem; border: 1px solid var(--border); background: var(--panel); }
+.chain-node.current { border-color: var(--accent); background: var(--accent-weak); }
+.chain-node > span { color: var(--muted); font-size: 0.65rem; }
+.chain-node > strong { display: block; margin-top: 0.18rem; font-size: 0.82rem; line-height: 1.4; }
+.chain-arrow { display: grid; place-items: center; color: var(--muted); }
+.chain-links { display: flex; flex-wrap: wrap; gap: 0.25rem; margin-top: 0.45rem; }
+.chain-links a { color: var(--accent); font-size: 0.66rem; text-decoration: none; }
+.pricing-logic { margin: 0.75rem 0 0; padding: 0.6rem; border-left: 3px solid var(--warn); background: var(--warn-weak); color: var(--text-2); font-size: 0.78rem; line-height: 1.5; }
+.global-leaders { margin-top: 0.7rem; border-top: 1px solid var(--border); }
+.leader-row { display: grid; grid-template-columns: minmax(150px, 1.4fr) auto auto minmax(180px, 2fr); gap: 0.7rem; align-items: center; padding: 0.55rem 0; border-bottom: 1px solid var(--border); }
+.leader-row > div span { display: block; color: var(--muted); font-size: 0.65rem; }
+.leader-row > strong, .leader-row > em { font-size: 0.78rem; font-style: normal; }
+.leader-row > a { min-width: 0; color: var(--accent); font-size: 0.7rem; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.supply-note { margin: 0.6rem 0 0; }
+.empty-state { margin: 0; padding: 0.55rem 0; font-size: 0.78rem; }
+
+@media (max-width: 980px) {
+  .analysis-strip { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .analysis-strip > div { border-bottom: 1px solid var(--border); }
+  .analysis-strip > div:nth-child(2n) { border-right: 0; }
+  .analysis-grid .fundamental-block,
+  .analysis-grid .etf-block,
+  .analysis-grid .derivatives-block { grid-column: span 12; }
+  .chart-card-head { flex-direction: column; }
+  .valuation-legend { max-width: 100%; justify-content: flex-start; }
+}
+
+@media (max-width: 640px) {
+  .analysis-header .row { align-items: stretch; }
+  .analysis-header .row > input { width: 100%; }
+  .analysis-strip { grid-template-columns: 1fr; }
+  .analysis-strip > div { border-right: 0; }
+  .chart-el { min-height: 360px; }
+  .valuation-legend { display: none; }
+  .derivative-row { grid-template-columns: 1fr 1fr; }
+  .institution-row { grid-template-columns: 1fr 1fr; }
+  .chain-flow { grid-template-columns: 1fr; gap: 0.4rem; }
+  .chain-arrow { transform: rotate(90deg); }
+  .leader-row { grid-template-columns: 1fr auto auto; }
+  .leader-row > a { grid-column: 1 / -1; }
+  .position-line { grid-template-columns: 1fr; }
+  .position-line > div { border-right: 0; border-bottom: 1px solid var(--border); }
+  .position-line > div:last-child { border-bottom: 0; }
+  .derivative-signal { justify-self: start; }
+  .kb-block { overflow-x: auto; }
+  .recent-branch-flow { grid-template-columns: 1fr; }
+  .battle-sides { grid-template-columns: 1fr; }
+  .branch-overlay-toolbar { align-items: stretch; }
+  .branch-overlay-toolbar > label:first-child { align-items: stretch; flex-direction: column; width: 100%; }
+  .branch-overlay-toolbar select { width: 100%; }
+  .pattern-list { grid-template-columns: 1fr; }
+}
+</style>

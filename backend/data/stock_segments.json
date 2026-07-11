@@ -1,0 +1,1635 @@
+{
+  "version": 2,
+  "updated_at": "2026-07-11",
+  "notes": "Curated electronics-only mappings. Every entry must be individually verifiable. Non-electronics companies must never be mapped; correctness over coverage. Unmapped stocks fall back to stock_theme_cache keywords.",
+  "stocks": {
+    "1303": {
+      "segments": [
+        {
+          "id": "ccl",
+          "is_primary": true
+        },
+        {
+          "id": "glass_fiber",
+          "is_primary": false
+        },
+        {
+          "id": "resin_materials",
+          "is_primary": false
+        }
+      ]
+    },
+    "1717": {
+      "segments": [
+        {
+          "id": "resin_materials",
+          "is_primary": true
+        }
+      ]
+    },
+    "1785": {
+      "segments": [
+        {
+          "id": "semiconductor_materials",
+          "is_primary": true
+        }
+      ]
+    },
+    "1802": {
+      "segments": [
+        {
+          "id": "glass_fiber",
+          "is_primary": true
+        }
+      ]
+    },
+    "1815": {
+      "segments": [
+        {
+          "id": "glass_fiber",
+          "is_primary": true
+        }
+      ]
+    },
+    "2059": {
+      "segments": [
+        {
+          "id": "connector",
+          "is_primary": true
+        }
+      ]
+    },
+    "2301": {
+      "segments": [
+        {
+          "id": "power_supply",
+          "is_primary": true
+        }
+      ]
+    },
+    "2302": {
+      "segments": [
+        {
+          "id": "semiconductor_fabless",
+          "is_primary": true
+        }
+      ]
+    },
+    "2303": {
+      "segments": [
+        {
+          "id": "semiconductor_foundry",
+          "is_primary": true
+        }
+      ]
+    },
+    "2308": {
+      "segments": [
+        {
+          "id": "power_supply",
+          "is_primary": true
+        }
+      ]
+    },
+    "2312": {
+      "segments": [
+        {
+          "id": "consumer_electronics",
+          "is_primary": true
+        }
+      ]
+    },
+    "2313": {
+      "segments": [
+        {
+          "id": "pcb",
+          "is_primary": true
+        },
+        {
+          "id": "hdi_pcb",
+          "is_primary": false
+        }
+      ]
+    },
+    "2316": {
+      "segments": [
+        {
+          "id": "pcb",
+          "is_primary": true
+        }
+      ]
+    },
+    "2317": {
+      "segments": [
+        {
+          "id": "server_odm",
+          "is_primary": true
+        }
+      ]
+    },
+    "2324": {
+      "segments": [
+        {
+          "id": "server_odm",
+          "is_primary": true
+        }
+      ]
+    },
+    "2327": {
+      "segments": [
+        {
+          "id": "mlcc",
+          "is_primary": true
+        },
+        {
+          "id": "chip_resistor",
+          "is_primary": false
+        }
+      ]
+    },
+    "2329": {
+      "segments": [
+        {
+          "id": "semiconductor_osat",
+          "is_primary": true
+        }
+      ]
+    },
+    "2330": {
+      "segments": [
+        {
+          "id": "semiconductor_foundry",
+          "is_primary": true
+        },
+        {
+          "id": "advanced_packaging",
+          "is_primary": false
+        }
+      ]
+    },
+    "2332": {
+      "segments": [
+        {
+          "id": "networking_equipment",
+          "is_primary": true
+        }
+      ]
+    },
+    "2337": {
+      "segments": [
+        {
+          "id": "nor_flash",
+          "is_primary": true
+        }
+      ]
+    },
+    "2340": {
+      "segments": [
+        {
+          "id": "led_epitaxy",
+          "is_primary": true
+        }
+      ]
+    },
+    "2342": {
+      "segments": [
+        {
+          "id": "semiconductor_fabless",
+          "is_primary": true
+        }
+      ]
+    },
+    "2344": {
+      "segments": [
+        {
+          "id": "dram",
+          "is_primary": true
+        },
+        {
+          "id": "nor_flash",
+          "is_primary": false
+        }
+      ]
+    },
+    "2345": {
+      "segments": [
+        {
+          "id": "networking_equipment",
+          "is_primary": true
+        }
+      ]
+    },
+    "2347": {
+      "segments": [
+        {
+          "id": "ic_distribution",
+          "is_primary": true
+        }
+      ]
+    },
+    "2352": {
+      "segments": [
+        {
+          "id": "server_odm",
+          "is_primary": true
+        }
+      ]
+    },
+    "2353": {
+      "segments": [
+        {
+          "id": "consumer_electronics",
+          "is_primary": true
+        }
+      ]
+    },
+    "2354": {
+      "segments": [
+        {
+          "id": "cooling_thermal",
+          "is_primary": true
+        }
+      ]
+    },
+    "2355": {
+      "segments": [
+        {
+          "id": "pcb",
+          "is_primary": true
+        }
+      ]
+    },
+    "2356": {
+      "segments": [
+        {
+          "id": "server_odm",
+          "is_primary": true
+        }
+      ]
+    },
+    "2357": {
+      "segments": [
+        {
+          "id": "consumer_electronics",
+          "is_primary": true
+        }
+      ]
+    },
+    "2360": {
+      "segments": [
+        {
+          "id": "semiconductor_equipment",
+          "is_primary": true
+        }
+      ]
+    },
+    "2363": {
+      "segments": [
+        {
+          "id": "semiconductor_fabless",
+          "is_primary": true
+        }
+      ]
+    },
+    "2367": {
+      "segments": [
+        {
+          "id": "pcb",
+          "is_primary": true
+        }
+      ]
+    },
+    "2368": {
+      "segments": [
+        {
+          "id": "pcb",
+          "is_primary": true
+        },
+        {
+          "id": "hdi_pcb",
+          "is_primary": false
+        }
+      ]
+    },
+    "2369": {
+      "segments": [
+        {
+          "id": "semiconductor_osat",
+          "is_primary": true
+        }
+      ]
+    },
+    "2376": {
+      "segments": [
+        {
+          "id": "server_odm",
+          "is_primary": true
+        }
+      ]
+    },
+    "2379": {
+      "segments": [
+        {
+          "id": "networking_ic",
+          "is_primary": true
+        },
+        {
+          "id": "semiconductor_fabless",
+          "is_primary": false
+        }
+      ]
+    },
+    "2382": {
+      "segments": [
+        {
+          "id": "server_odm",
+          "is_primary": true
+        }
+      ]
+    },
+    "2383": {
+      "segments": [
+        {
+          "id": "ccl",
+          "is_primary": true
+        }
+      ]
+    },
+    "2392": {
+      "segments": [
+        {
+          "id": "cooling_thermal",
+          "is_primary": true
+        }
+      ]
+    },
+    "2393": {
+      "segments": [
+        {
+          "id": "led_epitaxy",
+          "is_primary": true
+        }
+      ]
+    },
+    "2395": {
+      "segments": [
+        {
+          "id": "industrial_pc",
+          "is_primary": true
+        }
+      ]
+    },
+    "2397": {
+      "segments": [
+        {
+          "id": "connector",
+          "is_primary": true
+        }
+      ]
+    },
+    "2401": {
+      "segments": [
+        {
+          "id": "semiconductor_fabless",
+          "is_primary": true
+        }
+      ]
+    },
+    "2406": {
+      "segments": [
+        {
+          "id": "storage_ssd",
+          "is_primary": true
+        }
+      ]
+    },
+    "2408": {
+      "segments": [
+        {
+          "id": "dram",
+          "is_primary": true
+        }
+      ]
+    },
+    "2409": {
+      "segments": [
+        {
+          "id": "display_panel",
+          "is_primary": true
+        }
+      ]
+    },
+    "2413": {
+      "segments": [
+        {
+          "id": "connector",
+          "is_primary": true
+        }
+      ]
+    },
+    "2419": {
+      "segments": [
+        {
+          "id": "networking_equipment",
+          "is_primary": true
+        }
+      ]
+    },
+    "2421": {
+      "segments": [
+        {
+          "id": "cooling_thermal",
+          "is_primary": true
+        }
+      ]
+    },
+    "2426": {
+      "segments": [
+        {
+          "id": "led_epitaxy",
+          "is_primary": true
+        }
+      ]
+    },
+    "2428": {
+      "segments": [
+        {
+          "id": "aluminum_cap",
+          "is_primary": true
+        }
+      ]
+    },
+    "2436": {
+      "segments": [
+        {
+          "id": "power_supply",
+          "is_primary": true
+        }
+      ]
+    },
+    "2441": {
+      "segments": [
+        {
+          "id": "wire_bonding",
+          "is_primary": true
+        }
+      ]
+    },
+    "2449": {
+      "segments": [
+        {
+          "id": "semiconductor_osat",
+          "is_primary": true
+        }
+      ]
+    },
+    "2451": {
+      "segments": [
+        {
+          "id": "memory_module",
+          "is_primary": true
+        }
+      ]
+    },
+    "2454": {
+      "segments": [
+        {
+          "id": "semiconductor_fabless",
+          "is_primary": true
+        }
+      ]
+    },
+    "2455": {
+      "segments": [
+        {
+          "id": "networking_equipment",
+          "is_primary": true
+        }
+      ]
+    },
+    "2458": {
+      "segments": [
+        {
+          "id": "semiconductor_fabless",
+          "is_primary": true
+        }
+      ]
+    },
+    "2465": {
+      "segments": [
+        {
+          "id": "cooling_thermal",
+          "is_primary": true
+        }
+      ]
+    },
+    "2467": {
+      "segments": [
+        {
+          "id": "pcb_equipment",
+          "is_primary": true
+        }
+      ]
+    },
+    "2478": {
+      "segments": [
+        {
+          "id": "chip_resistor",
+          "is_primary": true
+        }
+      ]
+    },
+    "2481": {
+      "segments": [
+        {
+          "id": "quartz_crystal",
+          "is_primary": true
+        }
+      ]
+    },
+    "2485": {
+      "segments": [
+        {
+          "id": "networking_equipment",
+          "is_primary": true
+        }
+      ]
+    },
+    "2486": {
+      "segments": [
+        {
+          "id": "wire_bonding",
+          "is_primary": true
+        }
+      ]
+    },
+    "2492": {
+      "segments": [
+        {
+          "id": "mlcc",
+          "is_primary": true
+        },
+        {
+          "id": "chip_resistor",
+          "is_primary": false
+        }
+      ]
+    },
+    "2498": {
+      "segments": [
+        {
+          "id": "automotive_electronics",
+          "is_primary": true
+        }
+      ]
+    },
+    "3006": {
+      "segments": [
+        {
+          "id": "memory_ic_design",
+          "is_primary": true
+        }
+      ]
+    },
+    "3008": {
+      "segments": [
+        {
+          "id": "camera_optics",
+          "is_primary": true
+        }
+      ]
+    },
+    "3010": {
+      "segments": [
+        {
+          "id": "ic_distribution",
+          "is_primary": true
+        }
+      ]
+    },
+    "3014": {
+      "segments": [
+        {
+          "id": "semiconductor_fabless",
+          "is_primary": true
+        }
+      ]
+    },
+    "3017": {
+      "segments": [
+        {
+          "id": "cooling_thermal",
+          "is_primary": true
+        }
+      ]
+    },
+    "3023": {
+      "segments": [
+        {
+          "id": "connector",
+          "is_primary": true
+        }
+      ]
+    },
+    "3026": {
+      "segments": [
+        {
+          "id": "mlcc",
+          "is_primary": true
+        }
+      ]
+    },
+    "3028": {
+      "segments": [
+        {
+          "id": "ic_distribution",
+          "is_primary": true
+        }
+      ]
+    },
+    "3031": {
+      "segments": [
+        {
+          "id": "led_epitaxy",
+          "is_primary": true
+        }
+      ]
+    },
+    "3033": {
+      "segments": [
+        {
+          "id": "ic_distribution",
+          "is_primary": true
+        }
+      ]
+    },
+    "3034": {
+      "segments": [
+        {
+          "id": "display_driver_ic",
+          "is_primary": true
+        },
+        {
+          "id": "semiconductor_fabless",
+          "is_primary": false
+        }
+      ]
+    },
+    "3035": {
+      "segments": [
+        {
+          "id": "semiconductor_fabless",
+          "is_primary": true
+        }
+      ]
+    },
+    "3036": {
+      "segments": [
+        {
+          "id": "ic_distribution",
+          "is_primary": true
+        }
+      ]
+    },
+    "3037": {
+      "segments": [
+        {
+          "id": "abf_substrate",
+          "is_primary": true
+        },
+        {
+          "id": "hdi_pcb",
+          "is_primary": false
+        },
+        {
+          "id": "pcb",
+          "is_primary": false
+        }
+      ]
+    },
+    "3042": {
+      "segments": [
+        {
+          "id": "quartz_crystal",
+          "is_primary": true
+        }
+      ]
+    },
+    "3044": {
+      "segments": [
+        {
+          "id": "emi_shielding",
+          "is_primary": true
+        }
+      ]
+    },
+    "3048": {
+      "segments": [
+        {
+          "id": "ic_distribution",
+          "is_primary": true
+        }
+      ]
+    },
+    "3081": {
+      "segments": [
+        {
+          "id": "cpo_optical",
+          "is_primary": true
+        },
+        {
+          "id": "optical_transceiver",
+          "is_primary": false
+        }
+      ]
+    },
+    "3105": {
+      "segments": [
+        {
+          "id": "semiconductor_fabless",
+          "is_primary": true
+        }
+      ]
+    },
+    "3131": {
+      "segments": [
+        {
+          "id": "semiconductor_equipment",
+          "is_primary": true
+        }
+      ]
+    },
+    "3163": {
+      "segments": [
+        {
+          "id": "networking_ic",
+          "is_primary": true
+        }
+      ]
+    },
+    "3189": {
+      "segments": [
+        {
+          "id": "abf_substrate",
+          "is_primary": true
+        },
+        {
+          "id": "bt_substrate",
+          "is_primary": false
+        }
+      ]
+    },
+    "3227": {
+      "segments": [
+        {
+          "id": "semiconductor_fabless",
+          "is_primary": true
+        }
+      ]
+    },
+    "3228": {
+      "segments": [
+        {
+          "id": "networking_ic",
+          "is_primary": true
+        }
+      ]
+    },
+    "3231": {
+      "segments": [
+        {
+          "id": "server_odm",
+          "is_primary": true
+        }
+      ]
+    },
+    "3260": {
+      "segments": [
+        {
+          "id": "memory_module",
+          "is_primary": true
+        },
+        {
+          "id": "storage_ssd",
+          "is_primary": false
+        }
+      ]
+    },
+    "3264": {
+      "segments": [
+        {
+          "id": "semiconductor_osat",
+          "is_primary": true
+        }
+      ]
+    },
+    "3324": {
+      "segments": [
+        {
+          "id": "cooling_thermal",
+          "is_primary": true
+        }
+      ]
+    },
+    "3338": {
+      "segments": [
+        {
+          "id": "cooling_thermal",
+          "is_primary": true
+        }
+      ]
+    },
+    "3363": {
+      "segments": [
+        {
+          "id": "optical_transceiver",
+          "is_primary": true
+        }
+      ]
+    },
+    "3372": {
+      "segments": [
+        {
+          "id": "wire_bonding",
+          "is_primary": true
+        }
+      ]
+    },
+    "3374": {
+      "segments": [
+        {
+          "id": "camera_optics",
+          "is_primary": true
+        }
+      ]
+    },
+    "3376": {
+      "segments": [
+        {
+          "id": "semiconductor_osat",
+          "is_primary": true
+        }
+      ]
+    },
+    "3380": {
+      "segments": [
+        {
+          "id": "optical_transceiver",
+          "is_primary": true
+        }
+      ]
+    },
+    "3406": {
+      "segments": [
+        {
+          "id": "camera_optics",
+          "is_primary": true
+        }
+      ]
+    },
+    "3443": {
+      "segments": [
+        {
+          "id": "semiconductor_fabless",
+          "is_primary": true
+        }
+      ]
+    },
+    "3450": {
+      "segments": [
+        {
+          "id": "optical_transceiver",
+          "is_primary": true
+        }
+      ]
+    },
+    "3481": {
+      "segments": [
+        {
+          "id": "display_panel",
+          "is_primary": true
+        }
+      ]
+    },
+    "3491": {
+      "segments": [
+        {
+          "id": "industrial_pc",
+          "is_primary": true
+        }
+      ]
+    },
+    "3529": {
+      "segments": [
+        {
+          "id": "semiconductor_fabless",
+          "is_primary": true
+        }
+      ]
+    },
+    "3532": {
+      "segments": [
+        {
+          "id": "silicon_wafer",
+          "is_primary": true
+        }
+      ]
+    },
+    "3535": {
+      "segments": [
+        {
+          "id": "camera_optics",
+          "is_primary": true
+        }
+      ]
+    },
+    "3558": {
+      "segments": [
+        {
+          "id": "networking_ic",
+          "is_primary": true
+        }
+      ]
+    },
+    "3583": {
+      "segments": [
+        {
+          "id": "semiconductor_equipment",
+          "is_primary": true
+        }
+      ]
+    },
+    "3592": {
+      "segments": [
+        {
+          "id": "semiconductor_fabless",
+          "is_primary": true
+        }
+      ]
+    },
+    "3596": {
+      "segments": [
+        {
+          "id": "networking_equipment",
+          "is_primary": true
+        }
+      ]
+    },
+    "3652": {
+      "segments": [
+        {
+          "id": "pcb_equipment",
+          "is_primary": true
+        }
+      ]
+    },
+    "3653": {
+      "segments": [
+        {
+          "id": "cooling_thermal",
+          "is_primary": true
+        }
+      ]
+    },
+    "3661": {
+      "segments": [
+        {
+          "id": "semiconductor_fabless",
+          "is_primary": true
+        },
+        {
+          "id": "ai_accelerator",
+          "is_primary": false
+        }
+      ]
+    },
+    "3680": {
+      "segments": [
+        {
+          "id": "semiconductor_equipment",
+          "is_primary": true
+        }
+      ]
+    },
+    "3694": {
+      "segments": [
+        {
+          "id": "optical_transceiver",
+          "is_primary": true
+        }
+      ]
+    },
+    "3702": {
+      "segments": [
+        {
+          "id": "ic_distribution",
+          "is_primary": true
+        }
+      ]
+    },
+    "3704": {
+      "segments": [
+        {
+          "id": "networking_equipment",
+          "is_primary": true
+        }
+      ]
+    },
+    "3706": {
+      "segments": [
+        {
+          "id": "memory_module",
+          "is_primary": true
+        }
+      ]
+    },
+    "3711": {
+      "segments": [
+        {
+          "id": "semiconductor_osat",
+          "is_primary": true
+        },
+        {
+          "id": "advanced_packaging",
+          "is_primary": false
+        }
+      ]
+    },
+    "4904": {
+      "segments": [
+        {
+          "id": "networking_equipment",
+          "is_primary": true
+        }
+      ]
+    },
+    "4906": {
+      "segments": [
+        {
+          "id": "networking_equipment",
+          "is_primary": true
+        }
+      ]
+    },
+    "4919": {
+      "segments": [
+        {
+          "id": "semiconductor_fabless",
+          "is_primary": true
+        }
+      ]
+    },
+    "4938": {
+      "segments": [
+        {
+          "id": "smartphone_odm",
+          "is_primary": true
+        }
+      ]
+    },
+    "4958": {
+      "segments": [
+        {
+          "id": "pcb",
+          "is_primary": true
+        },
+        {
+          "id": "hdi_pcb",
+          "is_primary": false
+        }
+      ]
+    },
+    "4966": {
+      "segments": [
+        {
+          "id": "semiconductor_fabless",
+          "is_primary": true
+        }
+      ]
+    },
+    "4968": {
+      "segments": [
+        {
+          "id": "semiconductor_fabless",
+          "is_primary": true
+        }
+      ]
+    },
+    "4977": {
+      "segments": [
+        {
+          "id": "optical_transceiver",
+          "is_primary": true
+        }
+      ]
+    },
+    "4979": {
+      "segments": [
+        {
+          "id": "optical_transceiver",
+          "is_primary": true
+        }
+      ]
+    },
+    "4989": {
+      "segments": [
+        {
+          "id": "copper_foil",
+          "is_primary": true
+        }
+      ]
+    },
+    "5269": {
+      "segments": [
+        {
+          "id": "semiconductor_fabless",
+          "is_primary": true
+        }
+      ]
+    },
+    "5274": {
+      "segments": [
+        {
+          "id": "bmc_management",
+          "is_primary": true
+        },
+        {
+          "id": "semiconductor_fabless",
+          "is_primary": false
+        }
+      ]
+    },
+    "5347": {
+      "segments": [
+        {
+          "id": "semiconductor_foundry",
+          "is_primary": true
+        }
+      ]
+    },
+    "5388": {
+      "segments": [
+        {
+          "id": "networking_equipment",
+          "is_primary": true
+        }
+      ]
+    },
+    "5434": {
+      "segments": [
+        {
+          "id": "semiconductor_materials",
+          "is_primary": true
+        }
+      ]
+    },
+    "5471": {
+      "segments": [
+        {
+          "id": "semiconductor_fabless",
+          "is_primary": true
+        }
+      ]
+    },
+    "5475": {
+      "segments": [
+        {
+          "id": "glass_fiber",
+          "is_primary": true
+        }
+      ]
+    },
+    "5483": {
+      "segments": [
+        {
+          "id": "silicon_wafer",
+          "is_primary": true
+        }
+      ]
+    },
+    "6116": {
+      "segments": [
+        {
+          "id": "display_panel",
+          "is_primary": true
+        }
+      ]
+    },
+    "6139": {
+      "segments": [
+        {
+          "id": "connector",
+          "is_primary": true
+        }
+      ]
+    },
+    "6147": {
+      "segments": [
+        {
+          "id": "semiconductor_osat",
+          "is_primary": true
+        }
+      ]
+    },
+    "6153": {
+      "segments": [
+        {
+          "id": "pcb",
+          "is_primary": true
+        }
+      ]
+    },
+    "6155": {
+      "segments": [
+        {
+          "id": "inductor",
+          "is_primary": true
+        }
+      ]
+    },
+    "6166": {
+      "segments": [
+        {
+          "id": "industrial_pc",
+          "is_primary": true
+        }
+      ]
+    },
+    "6173": {
+      "segments": [
+        {
+          "id": "mlcc",
+          "is_primary": true
+        }
+      ]
+    },
+    "6182": {
+      "segments": [
+        {
+          "id": "silicon_wafer",
+          "is_primary": true
+        }
+      ]
+    },
+    "6187": {
+      "segments": [
+        {
+          "id": "semiconductor_equipment",
+          "is_primary": true
+        }
+      ]
+    },
+    "6191": {
+      "segments": [
+        {
+          "id": "pcb",
+          "is_primary": true
+        }
+      ]
+    },
+    "6196": {
+      "segments": [
+        {
+          "id": "pcb_equipment",
+          "is_primary": true
+        }
+      ]
+    },
+    "6213": {
+      "segments": [
+        {
+          "id": "ccl",
+          "is_primary": true
+        }
+      ]
+    },
+    "6217": {
+      "segments": [
+        {
+          "id": "pcb",
+          "is_primary": true
+        }
+      ]
+    },
+    "6223": {
+      "segments": [
+        {
+          "id": "semiconductor_equipment",
+          "is_primary": true
+        }
+      ]
+    },
+    "6230": {
+      "segments": [
+        {
+          "id": "cooling_thermal",
+          "is_primary": true
+        }
+      ]
+    },
+    "6237": {
+      "segments": [
+        {
+          "id": "semiconductor_fabless",
+          "is_primary": true
+        }
+      ]
+    },
+    "6239": {
+      "segments": [
+        {
+          "id": "semiconductor_osat",
+          "is_primary": true
+        }
+      ]
+    },
+    "6271": {
+      "segments": [
+        {
+          "id": "bt_substrate",
+          "is_primary": true
+        }
+      ]
+    },
+    "6274": {
+      "segments": [
+        {
+          "id": "ccl",
+          "is_primary": true
+        }
+      ]
+    },
+    "6277": {
+      "segments": [
+        {
+          "id": "connector",
+          "is_primary": true
+        }
+      ]
+    },
+    "6278": {
+      "segments": [
+        {
+          "id": "automotive_electronics",
+          "is_primary": true
+        }
+      ]
+    },
+    "6281": {
+      "segments": [
+        {
+          "id": "led_epitaxy",
+          "is_primary": true
+        }
+      ]
+    },
+    "6282": {
+      "segments": [
+        {
+          "id": "power_supply",
+          "is_primary": true
+        }
+      ]
+    },
+    "6284": {
+      "segments": [
+        {
+          "id": "mlcc",
+          "is_primary": true
+        }
+      ]
+    },
+    "6285": {
+      "segments": [
+        {
+          "id": "networking_equipment",
+          "is_primary": true
+        }
+      ]
+    },
+    "6409": {
+      "segments": [
+        {
+          "id": "power_supply",
+          "is_primary": true
+        }
+      ]
+    },
+    "6414": {
+      "segments": [
+        {
+          "id": "industrial_pc",
+          "is_primary": true
+        }
+      ]
+    },
+    "6415": {
+      "segments": [
+        {
+          "id": "semiconductor_fabless",
+          "is_primary": true
+        }
+      ]
+    },
+    "6442": {
+      "segments": [
+        {
+          "id": "networking_equipment",
+          "is_primary": true
+        }
+      ]
+    },
+    "6449": {
+      "segments": [
+        {
+          "id": "aluminum_cap",
+          "is_primary": true
+        }
+      ]
+    },
+    "6451": {
+      "segments": [
+        {
+          "id": "optical_transceiver",
+          "is_primary": true
+        }
+      ]
+    },
+    "6488": {
+      "segments": [
+        {
+          "id": "silicon_wafer",
+          "is_primary": true
+        }
+      ]
+    },
+    "6510": {
+      "segments": [
+        {
+          "id": "semiconductor_equipment",
+          "is_primary": true
+        }
+      ]
+    },
+    "6531": {
+      "segments": [
+        {
+          "id": "memory_ic_design",
+          "is_primary": true
+        }
+      ]
+    },
+    "6579": {
+      "segments": [
+        {
+          "id": "industrial_pc",
+          "is_primary": true
+        }
+      ]
+    },
+    "6669": {
+      "segments": [
+        {
+          "id": "server_odm",
+          "is_primary": true
+        }
+      ]
+    },
+    "6756": {
+      "segments": [
+        {
+          "id": "semiconductor_fabless",
+          "is_primary": true
+        }
+      ]
+    },
+    "6770": {
+      "segments": [
+        {
+          "id": "semiconductor_foundry",
+          "is_primary": true
+        }
+      ]
+    },
+    "6789": {
+      "segments": [
+        {
+          "id": "semiconductor_fabless",
+          "is_primary": true
+        }
+      ]
+    },
+    "6937": {
+      "segments": [
+        {
+          "id": "semiconductor_fabless",
+          "is_primary": true
+        }
+      ]
+    },
+    "8016": {
+      "segments": [
+        {
+          "id": "semiconductor_fabless",
+          "is_primary": true
+        }
+      ]
+    },
+    "8028": {
+      "segments": [
+        {
+          "id": "semiconductor_materials",
+          "is_primary": true
+        }
+      ]
+    },
+    "8042": {
+      "segments": [
+        {
+          "id": "aluminum_cap",
+          "is_primary": true
+        }
+      ]
+    },
+    "8046": {
+      "segments": [
+        {
+          "id": "abf_substrate",
+          "is_primary": true
+        },
+        {
+          "id": "bt_substrate",
+          "is_primary": false
+        }
+      ]
+    },
+    "8081": {
+      "segments": [
+        {
+          "id": "semiconductor_fabless",
+          "is_primary": true
+        }
+      ]
+    },
+    "8086": {
+      "segments": [
+        {
+          "id": "networking_ic",
+          "is_primary": true
+        }
+      ]
+    },
+    "8096": {
+      "segments": [
+        {
+          "id": "ic_distribution",
+          "is_primary": true
+        }
+      ]
+    },
+    "8112": {
+      "segments": [
+        {
+          "id": "ic_distribution",
+          "is_primary": true
+        }
+      ]
+    },
+    "8150": {
+      "segments": [
+        {
+          "id": "semiconductor_osat",
+          "is_primary": true
+        }
+      ]
+    },
+    "8210": {
+      "segments": [
+        {
+          "id": "pcb",
+          "is_primary": true
+        }
+      ]
+    },
+    "8299": {
+      "segments": [
+        {
+          "id": "memory_ic_design",
+          "is_primary": true
+        },
+        {
+          "id": "storage_ssd",
+          "is_primary": false
+        }
+      ]
+    },
+    "8358": {
+      "segments": [
+        {
+          "id": "copper_foil",
+          "is_primary": true
+        }
+      ]
+    }
+  }
+}

@@ -1,0 +1,507 @@
+from __future__ import annotations
+
+import json
+import statistics
+import time
+import xml.etree.ElementTree as ET
+from concurrent.futures import ThreadPoolExecutor, as_completed
+from datetime import datetime, timezone
+from typing import Any
+from urllib.parse import quote_plus
+
+import requests
+from sqlalchemy import text
+from sqlalchemy.orm import Session
+
+from backend.services.bulk_write import upsert_many
+from backend.services.industry_taxonomy import (
+    get_segment_stocks,
+    get_stock_segments,
+    load_industry_chain,
+    segment_by_id,
+)
+from backend.services.price_transmission import transmission_for_stock
+
+
+_HEADERS = {"User-Agent": "Mozilla/5.0 stock-analysis-data-loader"}
+
+_SNAPSHOT_UPSERT = """
+INSERT INTO global_indicator_snapshot(
+  date, symbol, name, price, change_pct, currency, market_time,
+  headlines_json, updated_at
+)
+VALUES(
+  :date, :symbol, :name, :price, :change_pct, :currency, :market_time,
+  :headlines_json, :updated_at
+)
+ON CONFLICT(date, symbol) DO UPDATE SET
+  name=excluded.name, price=excluded.price, change_pct=excluded.change_pct,
+  currency=excluded.currency, market_time=excluded.market_time,
+  headlines_json=excluded.headlines_json, updated_at=excluded.updated_at
+"""
+
+_KLINE_UPSERT = """
+INSERT INTO global_indicator_kline(
+  symbol, date, close, volume, ret_5d, ret_20d, ret_60d,
+  ma20, ma60, drawdown_60d, consecutive_down_weeks, trend, updated_at
+)
+VALUES(
+  :symbol, :date, :close, :volume, :ret_5d, :ret_20d, :ret_60d,
+  :ma20, :ma60, :drawdown_60d, :consecutive_down_weeks, :trend, :updated_at
+)
+ON CONFLICT(symbol, date) DO UPDATE SET
+  close=excluded.close, volume=excluded.volume,
+  ret_5d=excluded.ret_5d, ret_20d=excluded.ret_20d, ret_60d=excluded.ret_60d,
+  ma20=excluded.ma20, ma60=excluded.ma60, drawdown_60d=excluded.drawdown_60d,
+  consecutive_down_weeks=excluded.consecutive_down_weeks,
+  trend=excluded.trend, updated_at=excluded.updated_at
+"""
+
+
+def ensure_global_indicator_kline_table(db: Session) -> None:
+    db.execute(
+        text(
+            """
+            CREATE TABLE IF NOT EXISTS global_indicator_kline (
+              symbol TEXT NOT NULL,
+              date TEXT NOT NULL,
+              close REAL,
+              volume REAL,
+              ret_5d REAL,
+              ret_20d REAL,
+              ret_60d REAL,
+              ma20 REAL,
+              ma60 REAL,
+              drawdown_60d REAL,
+              consecutive_down_weeks INTEGER,
+              trend TEXT,
+              updated_at TEXT,
+              PRIMARY KEY (symbol, date)
+            )
+            """
+        )
+    )
+
+
+def _normalize_symbol(symbol: str) -> str:
+    return str(symbol or "").strip().lower()
+
+
+def _all_leaders() -> list[tuple[str, str, str]]:
+    """Return (symbol, display_name, news_query) for each unique leader."""
+    leaders: list[tuple[str, str, str]] = []
+    seen: set[str] = set()
+    for seg in load_industry_chain().get("segments") or []:
+        for leader in seg.get("leaders") or []:
+            symbol = _normalize_symbol(str(leader.get("symbol") or ""))
+            name = str(leader.get("name") or symbol).strip()
+            news_query = str(leader.get("news_query") or name).strip() or name
+            if symbol and symbol not in seen:
+                leaders.append((symbol, name, news_query))
+                seen.add(symbol)
+    return leaders
+
+
+def _pct_return(closes: list[float], days: int) -> float | None:
+    if len(closes) <= days or days <= 0:
+        return None
+    base = closes[-days - 1]
+    latest = closes[-1]
+    if base <= 0:
+        return None
+    return (latest - base) / base * 100.0
+
+
+def _moving_average(values: list[float], window: int) -> float | None:
+    if len(values) < window:
+        return None
+    return statistics.mean(values[-window:])
+
+
+def _weekly_closes(timestamps: list[int], closes: list[float]) -> list[float]:
+    if not timestamps or not closes:
+        return []
+    weekly: dict[str, float] = {}
+    for ts, close in zip(timestamps, closes):
+        dt = datetime.fromtimestamp(int(ts), tz=timezone.utc)
+        key = f"{dt.isocalendar().year}-W{dt.isocalendar().week:02d}"
+        weekly[key] = float(close)
+    return [weekly[k] for k in sorted(weekly.keys())]
+
+
+def _consecutive_down_weeks(weekly: list[float]) -> int:
+    if len(weekly) < 2:
+        return 0
+    count = 0
+    for i in range(len(weekly) - 1, 0, -1):
+        if weekly[i] < weekly[i - 1]:
+            count += 1
+        else:
+            break
+    return count
+
+
+def classify_trend(
+    closes: list[float],
+    *,
+    timestamps: list[int] | None = None,
+) -> dict[str, Any]:
+    if len(closes) < 5:
+        return {
+            "trend": "neutral",
+            "ret_5d": None,
+            "ret_20d": None,
+            "ret_60d": None,
+            "ma20": None,
+            "ma60": None,
+            "drawdown_60d": None,
+            "consecutive_down_weeks": 0,
+        }
+    ret_5 = _pct_return(closes, 5)
+    ret_20 = _pct_return(closes, 20) if len(closes) > 20 else None
+    ret_60 = _pct_return(closes, 60) if len(closes) > 60 else None
+    ma20 = _moving_average(closes, 20)
+    ma60 = _moving_average(closes, 60)
+    latest = closes[-1]
+    window = closes[-60:] if len(closes) >= 60 else closes
+    peak = max(window) if window else latest
+    drawdown = (latest - peak) / peak * 100.0 if peak > 0 else None
+    weekly = _weekly_closes(timestamps or [], closes) if timestamps else []
+    down_weeks = _consecutive_down_weeks(weekly)
+
+    trend = "neutral"
+    if ret_20 is not None and ret_60 is not None and ma20 and ma60:
+        if ret_20 >= 10 and ret_60 >= 15 and latest >= ma20 >= ma60:
+            trend = "strong_up"
+        elif ret_20 >= 3 and latest >= ma20:
+            trend = "up"
+        elif ret_20 <= -10 and ret_60 <= -15 and latest <= ma20 <= ma60:
+            trend = "strong_down"
+        elif ret_20 <= -3 and latest <= ma20:
+            trend = "down"
+        elif down_weeks >= 3 and (ret_20 or 0) <= 0:
+            trend = "down"
+    elif ret_5 is not None:
+        if ret_5 >= 5:
+            trend = "up"
+        elif ret_5 <= -5:
+            trend = "down"
+
+    return {
+        "trend": trend,
+        "ret_5d": ret_5,
+        "ret_20d": ret_20,
+        "ret_60d": ret_60,
+        "ma20": ma20,
+        "ma60": ma60,
+        "drawdown_60d": drawdown,
+        "consecutive_down_weeks": down_weeks,
+    }
+
+
+def _yahoo_history(symbol: str) -> tuple[list[int], list[float], list[float | None], str]:
+    yahoo_symbol = str(symbol).upper()
+    last_error: Exception | None = None
+    for attempt in range(3):
+        host = "query2.finance.yahoo.com" if attempt % 2 == 0 else "query1.finance.yahoo.com"
+        try:
+            response = requests.get(
+                f"https://{host}/v8/finance/chart/{quote_plus(yahoo_symbol)}?range=6mo&interval=1d",
+                headers=_HEADERS,
+                timeout=30,
+            )
+            response.raise_for_status()
+            result = (response.json().get("chart", {}).get("result") or [None])[0] or {}
+            timestamps = [int(ts) for ts in (result.get("timestamp") or [])]
+            quote = (result.get("indicators", {}).get("quote") or [{}])[0]
+            closes = [float(c) for c in (quote.get("close") or []) if c is not None]
+            volumes = quote.get("volume") or []
+            if not closes:
+                raise ValueError(f"no price history for {yahoo_symbol}")
+            currency = str(result.get("meta", {}).get("currency") or "USD")
+            # align timestamps to closes length
+            if len(timestamps) > len(closes):
+                timestamps = timestamps[-len(closes) :]
+            return timestamps, closes, volumes, currency
+        except Exception as exc:
+            last_error = exc
+            time.sleep(0.4 * (attempt + 1))
+    raise ValueError(str(last_error or f"no price history for {yahoo_symbol}"))
+
+
+def _news(symbol: str, name: str) -> list[dict[str, str]]:
+    query = quote_plus(f'"{name}" stock when:7d')
+    response = requests.get(
+        f"https://news.google.com/rss/search?q={query}&hl=en-US&gl=US&ceid=US:en",
+        headers=_HEADERS,
+        timeout=30,
+    )
+    response.raise_for_status()
+    root = ET.fromstring(response.content)
+    items: list[dict[str, str]] = []
+    for node in root.findall(".//item")[:3]:
+        items.append(
+            {
+                "title": str(node.findtext("title") or "").strip(),
+                "url": str(node.findtext("link") or "").strip(),
+                "published_at": str(node.findtext("pubDate") or "").strip(),
+            }
+        )
+    return items
+
+
+def refresh_global_indicators(db: Session, max_workers: int = 6) -> dict[str, Any]:
+    now = datetime.now(timezone.utc).isoformat(timespec="seconds")
+    ensure_global_indicator_kline_table(db)
+    results: list[dict[str, Any]] = []
+    kline_rows: list[dict[str, Any]] = []
+    failures: list[dict[str, str]] = []
+
+    def _one(symbol: str, name: str, news_query: str) -> tuple[dict[str, Any], dict[str, Any]]:
+        timestamps, closes, volumes, currency = _yahoo_history(symbol)
+        trend_data = classify_trend(closes, timestamps=timestamps)
+        latest_ts = timestamps[-1] if timestamps else int(datetime.now(timezone.utc).timestamp())
+        snapshot_date = datetime.fromtimestamp(latest_ts, tz=timezone.utc).date().isoformat()
+        price = closes[-1]
+        previous = closes[-2] if len(closes) >= 2 else None
+        change_pct = (price - previous) / previous * 100.0 if previous else None
+        try:
+            headlines = _news(symbol, news_query or name)
+        except Exception:
+            headlines = []
+        snapshot = {
+            "date": snapshot_date,
+            "symbol": _normalize_symbol(symbol),
+            "name": name,
+            "price": price,
+            "change_pct": change_pct,
+            "currency": currency,
+            "market_time": snapshot_date,
+            "headlines_json": json.dumps(headlines, ensure_ascii=False),
+            "updated_at": now,
+        }
+        kline = {
+            "symbol": _normalize_symbol(symbol),
+            "date": snapshot_date,
+            "close": price,
+            "volume": float(volumes[-1]) if volumes and volumes[-1] is not None else None,
+            "ret_5d": trend_data.get("ret_5d"),
+            "ret_20d": trend_data.get("ret_20d"),
+            "ret_60d": trend_data.get("ret_60d"),
+            "ma20": trend_data.get("ma20"),
+            "ma60": trend_data.get("ma60"),
+            "drawdown_60d": trend_data.get("drawdown_60d"),
+            "consecutive_down_weeks": trend_data.get("consecutive_down_weeks"),
+            "trend": trend_data.get("trend"),
+            "updated_at": now,
+        }
+        return snapshot, kline
+
+    with ThreadPoolExecutor(max_workers=max(1, min(max_workers, 8))) as pool:
+        futures = {
+            pool.submit(_one, symbol, name, news_query): (symbol, name)
+            for symbol, name, news_query in _all_leaders()
+        }
+        for future in as_completed(futures):
+            symbol, _ = futures[future]
+            try:
+                snapshot, kline = future.result()
+                results.append(snapshot)
+                kline_rows.append(kline)
+            except Exception as exc:
+                failures.append({"symbol": symbol, "error": str(exc)[:200]})
+    if results:
+        upsert_many(db, _SNAPSHOT_UPSERT, results)
+    if kline_rows:
+        upsert_many(db, _KLINE_UPSERT, kline_rows)
+    if results or kline_rows:
+        db.commit()
+    return {
+        "rows_upserted": len(results),
+        "kline_upserted": len(kline_rows),
+        "failed_count": len(failures),
+        "failed": failures,
+    }
+
+
+def _theme_row(db: Session, stock_id: str) -> dict[str, Any]:
+    row = db.execute(
+        text(
+            """
+            SELECT c.name, c.industry, c.precise_group, c.hot_tags
+            FROM stock_theme_cache c WHERE c.stock_id=:sid
+            """
+        ),
+        {"sid": stock_id},
+    ).fetchone()
+    if not row:
+        row = db.execute(
+            text("SELECT name, industry, industry, '[]' FROM stock_basic WHERE stock_id=:sid"),
+            {"sid": stock_id},
+        ).fetchone()
+    if not row:
+        return {"name": "", "industry": "", "precise_group": "", "tags": []}
+    try:
+        tags = json.loads(row[3] or "[]")
+    except Exception:
+        tags = []
+    return {
+        "name": str(row[0] or ""),
+        "industry": str(row[1] or ""),
+        "precise_group": str(row[2] or ""),
+        "tags": tags if isinstance(tags, list) else [],
+    }
+
+
+def _latest_leaders(db: Session, segment_ids: list[str]) -> list[dict[str, Any]]:
+    ensure_global_indicator_kline_table(db)
+    seg_map = segment_by_id()
+    leaders: list[tuple[str, str]] = []
+    seen: set[str] = set()
+    for seg_id in segment_ids:
+        for leader in seg_map.get(seg_id, {}).get("leaders") or []:
+            symbol = _normalize_symbol(str(leader.get("symbol") or ""))
+            name = str(leader.get("name") or symbol)
+            if symbol and symbol not in seen:
+                leaders.append((symbol, name))
+                seen.add(symbol)
+    out: list[dict[str, Any]] = []
+    for symbol, fallback_name in leaders:
+        row = db.execute(
+            text(
+                """
+                SELECT g.date, g.symbol, s.name, g.close, s.change_pct, s.currency,
+                       s.market_time, s.headlines_json,
+                       g.ret_20d, g.ret_60d, g.trend, g.drawdown_60d, g.consecutive_down_weeks
+                FROM global_indicator_kline g
+                LEFT JOIN global_indicator_snapshot s
+                  ON s.symbol=g.symbol AND s.date=g.date
+                WHERE g.symbol=:symbol
+                ORDER BY g.date DESC LIMIT 1
+                """
+            ),
+            {"symbol": symbol},
+        ).fetchone()
+        if not row:
+            out.append(
+                {
+                    "symbol": symbol.upper(),
+                    "name": fallback_name,
+                    "status": "pending_refresh",
+                    "headlines": [],
+                }
+            )
+            continue
+        try:
+            headlines = json.loads(row[7] or "[]")
+        except Exception:
+            headlines = []
+        out.append(
+            {
+                "date": str(row[0]),
+                "symbol": str(row[1]).upper(),
+                "name": str(row[2] or fallback_name),
+                "price": float(row[3]) if row[3] is not None else None,
+                "change_pct": float(row[4]) if row[4] is not None else None,
+                "currency": str(row[5] or ""),
+                "market_time": str(row[6] or row[0]),
+                "ret_20d": float(row[8]) if row[8] is not None else None,
+                "ret_60d": float(row[9]) if row[9] is not None else None,
+                "trend": str(row[10] or "neutral"),
+                "drawdown_60d": float(row[11]) if row[11] is not None else None,
+                "consecutive_down_weeks": int(row[12] or 0),
+                "headlines": headlines if isinstance(headlines, list) else [],
+            }
+        )
+    return out
+
+
+def _segment_groups(segment_ids: list[str]) -> list[dict[str, str]]:
+    seg_map = segment_by_id()
+    return [
+        {
+            "id": sid,
+            "name": str(seg_map.get(sid, {}).get("name") or sid),
+        }
+        for sid in segment_ids
+    ]
+
+
+def supply_chain_snapshot(db: Session, stock_id: str) -> dict[str, Any]:
+    theme = _theme_row(db, stock_id)
+    segments = get_stock_segments(db, stock_id)
+    seg_map = segment_by_id()
+
+    if not segments:
+        fallback_group = theme.get("precise_group") or theme.get("industry") or "未知"
+        segments = [
+            {
+                "id": "unknown",
+                "name": fallback_group,
+                "is_primary": True,
+                "stage": "待觀察",
+                "pricing_power": "待觀察",
+                "pricing_logic": "尚無 curated 產業標籤，待排程重建主題後再比對。",
+                "source": "fallback",
+            }
+        ]
+
+    primary = next((s for s in segments if s.get("is_primary")), segments[0])
+    primary_id = str(primary.get("id") or "")
+    primary_seg = seg_map.get(primary_id, {})
+
+    upstream_ids: list[str] = []
+    downstream_ids: list[str] = []
+    peer_ids: list[str] = []
+    for seg in segments:
+        sid = str(seg.get("id") or "")
+        meta = seg_map.get(sid, {})
+        upstream_ids.extend(meta.get("upstream") or [])
+        downstream_ids.extend(meta.get("downstream") or [])
+        if sid:
+            peer_ids.append(sid)
+    upstream_ids = list(dict.fromkeys(upstream_ids))
+    downstream_ids = list(dict.fromkeys(downstream_ids))
+    peer_ids = list(dict.fromkeys(peer_ids))
+
+    tags = list(
+        dict.fromkeys(
+            [
+                *(theme.get("tags") or []),
+                *[str(s.get("name") or "") for s in segments],
+            ]
+        )
+    )[:12]
+
+    transmission, chokepoint = transmission_for_stock(db, stock_id)
+    leader_segment_ids = list(dict.fromkeys([*(s.get("id") for s in segments if s.get("id")), *upstream_ids, *downstream_ids]))
+
+    return {
+        "stock_id": stock_id,
+        "name": theme["name"],
+        "industry": theme["industry"],
+        "precise_group": primary.get("name") or theme.get("precise_group") or "",
+        "segments": segments,
+        "primary_segment": primary,
+        "stage": primary.get("stage") or primary_seg.get("stage") or "待觀察",
+        "position": primary.get("name") or theme.get("precise_group") or "",
+        "tags": tags,
+        "pricing_power": primary.get("pricing_power") or primary_seg.get("pricing_power") or "待觀察",
+        "pricing_logic": primary.get("pricing_logic") or primary_seg.get("pricing_logic") or "",
+        "upstream": {
+            "segments": _segment_groups(upstream_ids),
+            "stocks": get_segment_stocks(db, upstream_ids, exclude_stock_id=stock_id, curated_only=True),
+        },
+        "peers": {
+            "segments": _segment_groups(peer_ids),
+            "stocks": get_segment_stocks(db, peer_ids, exclude_stock_id=stock_id, curated_only=True),
+        },
+        "downstream": {
+            "segments": _segment_groups(downstream_ids),
+            "stocks": get_segment_stocks(db, downstream_ids, exclude_stock_id=stock_id, curated_only=True),
+        },
+        "global_leaders": _latest_leaders(db, leader_segment_ids),
+        "transmission": transmission,
+        "chokepoint": chokepoint,
+        "method_note": "產業鏈由 curated 標籤與 stock_segment_map 精確 join；價格傳導與咽喉分數附證據，需搭配公司公告與法說驗證。",
+    }
