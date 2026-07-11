@@ -92,8 +92,8 @@
 
 `backend/services/supply_chain_intelligence.py` 與 `backend/services/price_transmission.py` 提供產業定位、上下游、海外龍頭趨勢、價格傳導與咽喉分數。資料來源：
 
-- `backend/data/industry_chain.json`：約 50 個電子業 segment（上下游 segment id、議價力、龍頭 symbol）。
-- `backend/data/stock_segments.json`：個股多標籤歸屬（含 primary）。
+- `backend/data/industry_chain.json`：約 50 個電子業 segment（上下游 segment id、議價力、龍頭 symbol；龍頭可加 `news_query` 避免公司名歧義）。
+- `backend/data/stock_segments.json`：個股多標籤歸屬（含 primary）。**curation 規則**：每筆必須可個別驗證；水泥／鋼鐵／紡織／電信營運商等非電子業公司不得映射；正確性優先於覆蓋率，未映射者交由 `stock_theme_cache` keyword 兜底。
 - `backend/services/industry_taxonomy.py`：建 `stock_segment_map`（curated 優先，keyword 兜底），並由 primary segment 回填 `precise_group`。
 - `global_indicator_kline`：Yahoo `range=6mo` 日線 + 趨勢分類（`strong_up/up/neutral/down/strong_down`）。
 - `segment_metrics` / `segment_news_signal`：族群營收 YoY 聚合、台股 20 日動能、龍頭趨勢彙總、zh-TW 漲價/缺貨新聞。

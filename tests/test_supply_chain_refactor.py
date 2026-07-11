@@ -39,7 +39,7 @@ class TaxonomyLoadingTests(unittest.TestCase):
         path = Path(__file__).resolve().parents[1] / "backend" / "data" / "stock_segments.json"
         self.assertTrue(path.exists())
         payload = json.loads(path.read_text(encoding="utf-8"))
-        self.assertGreaterEqual(len(payload.get("stocks") or {}), 300)
+        self.assertGreaterEqual(len(payload.get("stocks") or {}), 150)
 
 
 class TrendClassificationTests(unittest.TestCase):

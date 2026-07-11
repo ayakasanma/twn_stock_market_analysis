@@ -239,6 +239,7 @@ def get_segment_stocks(
     *,
     exclude_stock_id: str = "",
     limit: int = 12,
+    curated_only: bool = False,
 ) -> list[dict[str, Any]]:
     if not segment_ids:
         return []
@@ -246,14 +247,15 @@ def get_segment_stocks(
     placeholders = ",".join(f":s{i}" for i in range(len(segment_ids)))
     params: dict[str, Any] = {
         "exclude": exclude_stock_id,
-        "limit": limit,
+        "limit": max(limit * 4, 48),
         **{f"s{i}": sid for i, sid in enumerate(segment_ids)},
     }
+    source_filter = "AND m.source='curated'" if curated_only else ""
     rows = db.execute(
         text(
             f"""
             SELECT m.stock_id, COALESCE(c.name, b.name, '') AS name,
-                   m.segment_id, COALESCE(k.volume, 0) AS volume
+                   m.segment_id, COALESCE(k.volume, 0) AS volume, m.source
             FROM stock_segment_map m
             LEFT JOIN stock_theme_cache c ON c.stock_id=m.stock_id
             LEFT JOIN stock_basic b ON b.stock_id=m.stock_id
@@ -262,22 +264,33 @@ def get_segment_stocks(
              AND k.date=(SELECT MAX(date) FROM kline_technical WHERE stock_id=m.stock_id)
             WHERE m.segment_id IN ({placeholders})
               AND m.stock_id<>:exclude
-            ORDER BY volume DESC, m.stock_id
+              {source_filter}
+            ORDER BY CASE WHEN m.source='curated' THEN 0 ELSE 1 END, volume DESC, m.stock_id
             LIMIT :limit
             """
         ),
         params,
     ).fetchall()
     seg_map = segment_by_id()
-    return [
-        {
-            "stock_id": str(row[0]),
-            "name": str(row[1] or ""),
-            "segment_id": str(row[2]),
-            "segment_name": str(seg_map.get(str(row[2]), {}).get("name") or row[2]),
-        }
-        for row in rows
-    ]
+    out: list[dict[str, Any]] = []
+    seen: set[str] = set()
+    for row in rows:
+        stock_id = str(row[0])
+        if stock_id in seen:
+            continue
+        seen.add(stock_id)
+        out.append(
+            {
+                "stock_id": stock_id,
+                "name": str(row[1] or ""),
+                "segment_id": str(row[2]),
+                "segment_name": str(seg_map.get(str(row[2]), {}).get("name") or row[2]),
+                "source": str(row[4] or ""),
+            }
+        )
+        if len(out) >= limit:
+            break
+    return out
 
 
 def supply_chain_map_payload(db: Session) -> dict[str, Any]:

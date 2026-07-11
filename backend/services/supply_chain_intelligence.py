@@ -87,15 +87,17 @@ def _normalize_symbol(symbol: str) -> str:
     return str(symbol or "").strip().lower()
 
 
-def _all_leaders() -> list[tuple[str, str]]:
-    leaders: list[tuple[str, str]] = []
+def _all_leaders() -> list[tuple[str, str, str]]:
+    """Return (symbol, display_name, news_query) for each unique leader."""
+    leaders: list[tuple[str, str, str]] = []
     seen: set[str] = set()
     for seg in load_industry_chain().get("segments") or []:
         for leader in seg.get("leaders") or []:
             symbol = _normalize_symbol(str(leader.get("symbol") or ""))
             name = str(leader.get("name") or symbol).strip()
+            news_query = str(leader.get("news_query") or name).strip() or name
             if symbol and symbol not in seen:
-                leaders.append((symbol, name))
+                leaders.append((symbol, name, news_query))
                 seen.add(symbol)
     return leaders
 
@@ -255,7 +257,7 @@ def refresh_global_indicators(db: Session, max_workers: int = 6) -> dict[str, An
     kline_rows: list[dict[str, Any]] = []
     failures: list[dict[str, str]] = []
 
-    def _one(symbol: str, name: str) -> tuple[dict[str, Any], dict[str, Any]]:
+    def _one(symbol: str, name: str, news_query: str) -> tuple[dict[str, Any], dict[str, Any]]:
         timestamps, closes, volumes, currency = _yahoo_history(symbol)
         trend_data = classify_trend(closes, timestamps=timestamps)
         latest_ts = timestamps[-1] if timestamps else int(datetime.now(timezone.utc).timestamp())
@@ -264,7 +266,7 @@ def refresh_global_indicators(db: Session, max_workers: int = 6) -> dict[str, An
         previous = closes[-2] if len(closes) >= 2 else None
         change_pct = (price - previous) / previous * 100.0 if previous else None
         try:
-            headlines = _news(symbol, name)
+            headlines = _news(symbol, news_query or name)
         except Exception:
             headlines = []
         snapshot = {
@@ -296,7 +298,10 @@ def refresh_global_indicators(db: Session, max_workers: int = 6) -> dict[str, An
         return snapshot, kline
 
     with ThreadPoolExecutor(max_workers=max(1, min(max_workers, 8))) as pool:
-        futures = {pool.submit(_one, symbol, name): (symbol, name) for symbol, name in _all_leaders()}
+        futures = {
+            pool.submit(_one, symbol, name, news_query): (symbol, name)
+            for symbol, name, news_query in _all_leaders()
+        }
         for future in as_completed(futures):
             symbol, _ = futures[future]
             try:
@@ -485,15 +490,15 @@ def supply_chain_snapshot(db: Session, stock_id: str) -> dict[str, Any]:
         "pricing_logic": primary.get("pricing_logic") or primary_seg.get("pricing_logic") or "",
         "upstream": {
             "segments": _segment_groups(upstream_ids),
-            "stocks": get_segment_stocks(db, upstream_ids, exclude_stock_id=stock_id),
+            "stocks": get_segment_stocks(db, upstream_ids, exclude_stock_id=stock_id, curated_only=True),
         },
         "peers": {
             "segments": _segment_groups(peer_ids),
-            "stocks": get_segment_stocks(db, peer_ids, exclude_stock_id=stock_id),
+            "stocks": get_segment_stocks(db, peer_ids, exclude_stock_id=stock_id, curated_only=True),
         },
         "downstream": {
             "segments": _segment_groups(downstream_ids),
-            "stocks": get_segment_stocks(db, downstream_ids, exclude_stock_id=stock_id),
+            "stocks": get_segment_stocks(db, downstream_ids, exclude_stock_id=stock_id, curated_only=True),
         },
         "global_leaders": _latest_leaders(db, leader_segment_ids),
         "transmission": transmission,
