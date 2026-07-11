@@ -18,7 +18,7 @@ from backend.services.derivatives_loader import refresh_derivatives
 from backend.services.data_quality import audit_and_repair_kline_data
 from backend.services.warrant_flow import refresh_warrant_flows
 from backend.services.supply_chain_intelligence import refresh_global_indicators
-from backend.services.industry_taxonomy import build_stock_segment_map
+from backend.services.industry_taxonomy import audit_industry_taxonomy, build_stock_segment_map
 from backend.services.price_transmission import refresh_segment_metrics
 from backend.services.pattern_ranker import get_pattern_rankings
 from backend.services.public_data_loader import (
@@ -331,7 +331,12 @@ def refresh_stock_themes(db: Session, progress_cb: Progress | None = None) -> di
         rebuilt = rebuild_stock_theme_cache(db)
         refined = secondary_refine_theme_cache(db)
         taxonomy = build_stock_segment_map(db)
-        return {"rebuilt": rebuilt, "refined": refined, "taxonomy": taxonomy}
+        return {
+            "rebuilt": rebuilt,
+            "refined": refined,
+            "taxonomy": taxonomy,
+            "taxonomy_audit": audit_industry_taxonomy(db),
+        }
     except Exception as exc:
         return {"status": "failed", "error": str(exc)[:300]}
 

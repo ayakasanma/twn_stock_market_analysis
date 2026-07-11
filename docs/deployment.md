@@ -63,6 +63,8 @@ workflow 會自動：
 - 集保戶數：排程從 TDCC/政府開放資料的「集保戶股權分散表」抓最新全市場 CSV，寫入 SQLite cache 後再匯出 static API。
 - ETF 進出：排程抓 TWSE ETF 清單、MoneyDJ ETF 最新持股；主動式 ETF 可搭配公開 GitHub CSV 歷史快照計算進出。
 - 關鍵分點：排程用永豐主力免費頁更新成交活躍股票，再分批回補歷史；不讓前端開頁時對外抓取。
+- 產業地圖：排程重建電子／AI taxonomy、海外指標、族群動能與價格／供需事件，再匯出單一 v2 地圖 JSON。自動化來源限開放資料；財報狗、櫃買產業價值鏈頁與 AI Stock Map 不得由排程爬取。
+- 股票搜尋：全市場代號與名稱預先匯出成單一 `/api/market/stock-index`，K 線、分點、自選、估值與 ETF 查詢都在瀏覽器本地比對，不增加即時後端負擔。
 
 使用者開頁時不會觸發資料抓取；資料抓取只在 GitHub Actions 背景執行。集保「最新總戶數」在每次成功排程後可顯示；「週變化」需要 SQLite cache 至少累積兩期 TDCC 資料。
 
@@ -93,6 +95,7 @@ workflow 會自動：
 - 資料庫狀態與逐股覆蓋率
 - 全市場日／週／月 K 線、集保戶數、籌碼強弱與 ETF 個股反查
 - 自選股（本機瀏覽器保存）與預先計算的快速建倉評估
+- 電子／AI 互動產業地圖、價格傳導事件與全站股票名稱搜尋
 
 靜態版不支援即時寫入或長任務：
 
@@ -110,6 +113,7 @@ workflow 會自動：
 python -m backend.init_db
 python scripts/export_static_api.py --refresh-mode warm --out frontend/public/static-api
 cd frontend
+npm test
 VITE_STATIC_API=true npm run build
 npm run preview
 ```

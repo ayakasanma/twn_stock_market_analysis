@@ -79,6 +79,7 @@ const groups = [
     items: [
       { to: "/valuation", name: "估值表", icon: "💰" },
       { to: "/chart", name: "K 線 AI", icon: "🤖" },
+      { to: "/industry-map", name: "產業地圖", icon: "🧭" },
       { to: "/watchlist", name: "自選股", icon: "⭐" },
       { to: "/theme-manager", name: "主題標籤", icon: "🏷️" },
     ],

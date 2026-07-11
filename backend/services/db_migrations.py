@@ -44,6 +44,8 @@ INDEXES = [
     "CREATE INDEX IF NOT EXISTS idx_stock_segment_map_segment ON stock_segment_map(segment_id, stock_id)",
     "CREATE INDEX IF NOT EXISTS idx_segment_metrics_segment_date ON segment_metrics(segment_id, date)",
     "CREATE INDEX IF NOT EXISTS idx_segment_news_segment_date ON segment_news_signal(segment_id, date)",
+    "CREATE INDEX IF NOT EXISTS idx_industry_event_segment_date ON industry_event(segment_id, published_at)",
+    "CREATE INDEX IF NOT EXISTS idx_industry_event_type_date ON industry_event(event_type, published_at)",
     "CREATE INDEX IF NOT EXISTS idx_data_quality_type_run ON data_quality_audit(check_type, run_at)",
 ]
 
@@ -349,12 +351,24 @@ def ensure_market_intelligence_tables(conn) -> None:
               segment_id TEXT NOT NULL,
               is_primary INTEGER NOT NULL DEFAULT 0,
               source TEXT,
+              product_role TEXT,
+              confidence REAL,
+              review_status TEXT,
+              sources_json TEXT,
               updated_at TEXT,
               PRIMARY KEY (stock_id, segment_id)
             )
             """
         )
     )
+    for name, typ in [
+        ("product_role", "TEXT"),
+        ("confidence", "REAL"),
+        ("review_status", "TEXT"),
+        ("sources_json", "TEXT"),
+    ]:
+        if not _column_exists(conn, "stock_segment_map", name):
+            conn.execute(text(f"ALTER TABLE stock_segment_map ADD COLUMN {name} {typ}"))
     conn.execute(
         text(
             """
@@ -381,6 +395,26 @@ def ensure_market_intelligence_tables(conn) -> None:
               headlines_json TEXT,
               updated_at TEXT,
               PRIMARY KEY (segment_id, date)
+            )
+            """
+        )
+    )
+    conn.execute(
+        text(
+            """
+            CREATE TABLE IF NOT EXISTS industry_event (
+              event_id TEXT PRIMARY KEY,
+              segment_id TEXT NOT NULL,
+              event_type TEXT NOT NULL,
+              direction TEXT NOT NULL,
+              title TEXT NOT NULL,
+              source_name TEXT,
+              source_url TEXT,
+              published_at TEXT,
+              effective_date TEXT,
+              confidence REAL NOT NULL DEFAULT 0,
+              magnitude_text TEXT,
+              updated_at TEXT
             )
             """
         )

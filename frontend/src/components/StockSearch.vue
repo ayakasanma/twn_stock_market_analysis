@@ -1,0 +1,175 @@
+<template>
+  <div ref="root" class="stock-search">
+    <input
+      :id="inputId"
+      v-model="query"
+      type="search"
+      autocomplete="off"
+      role="combobox"
+      aria-autocomplete="list"
+      :aria-expanded="open ? 'true' : 'false'"
+      :aria-controls="listId"
+      :aria-activedescendant="activeIndex >= 0 ? `${listId}-${activeIndex}` : undefined"
+      :placeholder="placeholder"
+      @focus="openResults"
+      @input="onInput"
+      @keydown="onKeydown"
+      @blur="onBlur"
+    />
+    <button v-if="query" type="button" class="clear-search" title="清除" aria-label="清除股票搜尋" @mousedown.prevent @click="clear">×</button>
+    <div v-if="open" :id="listId" class="stock-options" role="listbox">
+      <button
+        v-for="(item, index) in matches"
+        :id="`${listId}-${index}`"
+        :key="item.stock_id"
+        type="button"
+        role="option"
+        :aria-selected="index === activeIndex ? 'true' : 'false'"
+        :class="{ active: index === activeIndex }"
+        @mousedown.prevent="choose(item, true)"
+      >
+        <strong>{{ item.stock_id }} {{ item.name }}</strong>
+        <span>{{ item.precise_group || item.industry || marketLabel(item.market) }}</span>
+      </button>
+      <p v-if="loaded && !matches.length">查無相符股票</p>
+      <p v-else-if="!loaded">載入股票索引中...</p>
+    </div>
+  </div>
+</template>
+
+<script setup>
+import { computed, onMounted, ref, watch } from "vue";
+import { cachedFetch, fetchJson } from "../stores/apiCache";
+import { resolveStock, searchStocks } from "../utils/stockSearch";
+
+const props = defineProps({
+  modelValue: { type: String, default: "" },
+  placeholder: { type: String, default: "輸入股票代號或名稱" },
+  inputId: { type: String, default: "" },
+});
+const emit = defineEmits(["update:modelValue", "select", "submit"]);
+
+const root = ref(null);
+const query = ref("");
+const items = ref([]);
+const loaded = ref(false);
+const open = ref(false);
+const activeIndex = ref(-1);
+const listId = `stock-search-${Math.random().toString(36).slice(2, 9)}`;
+const matches = computed(() => searchStocks(items.value, query.value, 8));
+
+function marketLabel(value) {
+  return value === "twse" ? "上市" : value === "tpex" ? "上櫃" : "";
+}
+
+function displayValue(item) {
+  return item ? `${item.stock_id} ${item.name}`.trim() : String(props.modelValue || "");
+}
+
+function syncFromValue() {
+  if (root.value?.contains(document.activeElement)) return;
+  query.value = displayValue(items.value.find((item) => String(item.stock_id) === String(props.modelValue)));
+}
+
+function choose(item, submit = false) {
+  query.value = displayValue(item);
+  emit("update:modelValue", String(item.stock_id));
+  emit("select", item);
+  open.value = false;
+  activeIndex.value = -1;
+  if (submit) emit("submit", item);
+}
+
+function resolveAndSubmit() {
+  const result = resolveStock(items.value, query.value);
+  if (result.item) {
+    choose(result.item, true);
+    return;
+  }
+  if (matches.value.length === 1) {
+    choose(matches.value[0], true);
+    return;
+  }
+  open.value = true;
+  activeIndex.value = matches.value.length ? 0 : -1;
+}
+
+function onInput() {
+  open.value = true;
+  activeIndex.value = -1;
+  if (/^\d{4}$/.test(query.value.trim())) emit("update:modelValue", query.value.trim());
+}
+
+function onKeydown(event) {
+  if (event.key === "ArrowDown") {
+    event.preventDefault();
+    open.value = true;
+    activeIndex.value = Math.min(activeIndex.value + 1, matches.value.length - 1);
+  } else if (event.key === "ArrowUp") {
+    event.preventDefault();
+    activeIndex.value = Math.max(activeIndex.value - 1, 0);
+  } else if (event.key === "Enter") {
+    event.preventDefault();
+    if (open.value && activeIndex.value >= 0 && matches.value[activeIndex.value]) {
+      choose(matches.value[activeIndex.value], true);
+    } else {
+      resolveAndSubmit();
+    }
+  } else if (event.key === "Escape") {
+    open.value = false;
+    activeIndex.value = -1;
+  }
+}
+
+function onBlur() {
+  window.setTimeout(() => { open.value = false; }, 100);
+}
+
+function openResults() {
+  open.value = true;
+}
+
+function clear() {
+  query.value = "";
+  emit("update:modelValue", "");
+  open.value = true;
+  activeIndex.value = -1;
+}
+
+watch(() => props.modelValue, syncFromValue);
+
+onMounted(async () => {
+  try {
+    const payload = await cachedFetch("/api/market/stock-index", () => fetchJson("/api/market/stock-index"));
+    items.value = payload.items || [];
+  } finally {
+    loaded.value = true;
+    syncFromValue();
+  }
+});
+</script>
+
+<style scoped>
+.stock-search { position: relative; min-width: min(280px, 100%); }
+.stock-search input { width: 100%; padding-right: 2rem; }
+.clear-search {
+  position: absolute; top: 50%; right: 0.35rem; z-index: 3; transform: translateY(-50%);
+  width: 1.55rem; height: 1.55rem; padding: 0; border-radius: 4px; background: transparent;
+  color: var(--muted); font-size: 1.05rem;
+}
+.clear-search:hover { background: var(--panel); color: var(--text); }
+.stock-options {
+  position: absolute; z-index: 120; inset: calc(100% + 0.3rem) 0 auto; max-height: 320px;
+  overflow: auto; padding: 0.3rem; background: var(--card); border: 1px solid var(--border-strong);
+  border-radius: 8px; box-shadow: var(--shadow-lg);
+}
+.stock-options button {
+  display: flex; align-items: center; justify-content: space-between; gap: 0.75rem;
+  width: 100%; padding: 0.55rem 0.65rem; border-radius: 5px; background: transparent;
+  color: var(--text); text-align: left;
+}
+.stock-options button:hover, .stock-options button.active { background: var(--accent-weak); }
+.stock-options strong { font-size: 0.86rem; }
+.stock-options span { color: var(--muted); font-size: 0.72rem; white-space: nowrap; }
+.stock-options p { margin: 0; padding: 0.65rem; color: var(--muted); font-size: 0.82rem; }
+</style>

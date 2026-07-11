@@ -130,7 +130,7 @@
     <div class="card">
       <h2>用個股反查 ETF</h2>
       <div class="toolbar">
-        <input v-model="lookupInput" placeholder="輸入股票代號，如 2330" @keyup.enter="lookupStock(lookupInput)" />
+        <StockSearch v-model="lookupInput" placeholder="輸入股票代號或名稱" @submit="lookupStock(lookupInput)" />
         <button @click="lookupStock(lookupInput)">查詢</button>
       </div>
       <div v-if="lookup && lookup.stock_id">
@@ -275,6 +275,7 @@
 <script setup>
 import { ref, computed, onMounted } from "vue";
 import { cachedFetch, fetchJson, invalidatePrefix, isStaticApiMode } from "../stores/apiCache";
+import StockSearch from "../components/StockSearch.vue";
 
 const loading = ref(false);
 const error = ref("");

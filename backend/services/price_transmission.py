@@ -1,9 +1,11 @@
 from __future__ import annotations
 
 import json
+import hashlib
 import xml.etree.ElementTree as ET
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime, timezone
+from email.utils import parsedate_to_datetime
 from typing import Any
 from urllib.parse import quote_plus
 
@@ -12,11 +14,19 @@ from sqlalchemy import text
 from sqlalchemy.orm import Session
 
 from backend.services.bulk_write import upsert_many
-from backend.services.industry_taxonomy import get_stock_segments, load_industry_chain, segment_by_id
+from backend.services.industry_taxonomy import (
+    get_stock_segments,
+    load_industry_chain,
+    relation_paths_to,
+    segment_by_id,
+)
 
 
 _HEADERS = {"User-Agent": "Mozilla/5.0 stock-analysis-data-loader"}
-_NEWS_KEYWORDS = ("漲價", "缺貨", "交期", "供不應求", "調漲")
+_NEWS_KEYWORDS = (
+    "漲價", "缺貨", "交期", "供不應求", "調漲", "降價", "跌價",
+    "擴產", "增產", "去庫存", "庫存調整", "需求成長", "需求下滑",
+)
 
 _SEGMENT_METRICS_UPSERT = """
 INSERT INTO segment_metrics(
@@ -45,6 +55,22 @@ VALUES(
 ON CONFLICT(segment_id, date) DO UPDATE SET
   hit_count=excluded.hit_count,
   headlines_json=excluded.headlines_json,
+  updated_at=excluded.updated_at
+"""
+
+_INDUSTRY_EVENT_UPSERT = """
+INSERT INTO industry_event(
+  event_id, segment_id, event_type, direction, title, source_name, source_url,
+  published_at, effective_date, confidence, magnitude_text, updated_at
+)
+VALUES(
+  :event_id, :segment_id, :event_type, :direction, :title, :source_name, :source_url,
+  :published_at, :effective_date, :confidence, :magnitude_text, :updated_at
+)
+ON CONFLICT(event_id) DO UPDATE SET
+  title=excluded.title, source_name=excluded.source_name, source_url=excluded.source_url,
+  published_at=excluded.published_at, effective_date=excluded.effective_date,
+  confidence=excluded.confidence, magnitude_text=excluded.magnitude_text,
   updated_at=excluded.updated_at
 """
 
@@ -80,6 +106,48 @@ def ensure_transmission_tables(db: Session) -> None:
             """
         )
     )
+    db.execute(
+        text(
+            """
+            CREATE TABLE IF NOT EXISTS industry_event (
+              event_id TEXT PRIMARY KEY,
+              segment_id TEXT NOT NULL,
+              event_type TEXT NOT NULL,
+              direction TEXT NOT NULL,
+              title TEXT NOT NULL,
+              source_name TEXT,
+              source_url TEXT,
+              published_at TEXT,
+              effective_date TEXT,
+              confidence REAL NOT NULL DEFAULT 0,
+              magnitude_text TEXT,
+              updated_at TEXT
+            )
+            """
+        )
+    )
+
+
+def _event_kind(title: str) -> tuple[str, str]:
+    value = str(title or "")
+    if "漲價" in value or "調漲" in value:
+        return "price_increase", "up"
+    if "降價" in value or "跌價" in value:
+        return "price_decrease", "down"
+    if "缺貨" in value or "供不應求" in value or "交期" in value:
+        return "shortage", "up"
+    if "擴產" in value or "增產" in value:
+        return "capacity_expansion", "down"
+    if "去庫存" in value or "庫存調整" in value:
+        return "inventory_adjustment", "down"
+    return "demand_signal", "up"
+
+
+def _iso_published(value: str) -> str:
+    try:
+        return parsedate_to_datetime(str(value or "")).astimezone(timezone.utc).isoformat(timespec="seconds")
+    except Exception:
+        return datetime.now(timezone.utc).isoformat(timespec="seconds")
 
 
 def _segment_stock_ids(db: Session, segment_id: str) -> list[str]:
@@ -240,6 +308,7 @@ def refresh_segment_metrics(db: Session, max_workers: int = 4) -> dict[str, Any]
     segments = load_industry_chain().get("segments") or []
     metric_rows: list[dict[str, Any]] = []
     news_rows: list[dict[str, Any]] = []
+    event_rows: list[dict[str, Any]] = []
     news_failures = 0
 
     for seg in segments:
@@ -287,10 +356,41 @@ def refresh_segment_metrics(db: Session, max_workers: int = 4) -> dict[str, Any]
         upsert_many(db, _SEGMENT_METRICS_UPSERT, metric_rows)
     if news_rows:
         upsert_many(db, _SEGMENT_NEWS_UPSERT, [{k: v for k, v in r.items() if not k.startswith("_")} for r in news_rows])
+        for row in news_rows:
+            try:
+                headlines = json.loads(row.get("headlines_json") or "[]")
+            except Exception:
+                headlines = []
+            for headline in headlines if isinstance(headlines, list) else []:
+                title = str(headline.get("title") or "").strip()
+                source_url = str(headline.get("url") or "").strip()
+                published_at = _iso_published(str(headline.get("published_at") or ""))
+                event_type, direction = _event_kind(title)
+                event_rows.append(
+                    {
+                        "event_id": hashlib.sha256(
+                            f"{row['segment_id']}|{title}|{published_at[:10]}".encode("utf-8")
+                        ).hexdigest()[:32],
+                        "segment_id": row["segment_id"],
+                        "event_type": event_type,
+                        "direction": direction,
+                        "title": title,
+                        "source_name": "Google News RSS",
+                        "source_url": source_url,
+                        "published_at": published_at,
+                        "effective_date": published_at[:10],
+                        "confidence": 0.55,
+                        "magnitude_text": "",
+                        "updated_at": updated_at,
+                    }
+                )
+        if event_rows:
+            upsert_many(db, _INDUSTRY_EVENT_UPSERT, event_rows)
     db.commit()
     return {
         "metrics_upserted": len(metric_rows),
         "news_upserted": len(news_rows),
+        "events_upserted": len(event_rows),
         "news_failures": news_failures,
         "date": snapshot_date,
     }
@@ -316,6 +416,55 @@ def _latest_segment_metric(db: Session, segment_id: str) -> dict[str, Any]:
         "tw_momentum_20d": float(row[3]) if row[3] is not None else None,
         "leader_trend_summary": str(row[4] or ""),
     }
+
+
+def latest_segment_observation(db: Session, segment_id: str) -> dict[str, Any]:
+    ensure_transmission_tables(db)
+    metric = _latest_segment_metric(db, segment_id)
+    news = _latest_segment_news(db, segment_id)
+    return {**metric, "news_hit_count": int(news.get("hit_count") or 0)}
+
+
+def latest_industry_events(db: Session, segment_id: str, limit: int = 5) -> list[dict[str, Any]]:
+    ensure_transmission_tables(db)
+    rows = db.execute(
+        text(
+            """
+            SELECT event_id, event_type, direction, title, source_name, source_url,
+                   published_at, effective_date, confidence, magnitude_text
+            FROM industry_event
+            WHERE segment_id=:sid
+            ORDER BY published_at DESC
+            LIMIT :lim
+            """
+        ),
+        {"sid": segment_id, "lim": max(1, min(int(limit), 20))},
+    ).fetchall()
+    now = datetime.now(timezone.utc)
+    out: list[dict[str, Any]] = []
+    for row in rows:
+        published = str(row[6] or "")
+        try:
+            age_days = max(0, (now - datetime.fromisoformat(published.replace("Z", "+00:00"))).days)
+        except Exception:
+            age_days = None
+        out.append(
+            {
+                "event_id": str(row[0]),
+                "event_type": str(row[1]),
+                "direction": str(row[2]),
+                "title": str(row[3]),
+                "source_name": str(row[4] or ""),
+                "source_url": str(row[5] or ""),
+                "published_at": published,
+                "effective_date": str(row[7] or ""),
+                "confidence": float(row[8] or 0),
+                "magnitude_text": str(row[9] or ""),
+                "age_days": age_days,
+                "is_stale": age_days is None or age_days > 30,
+            }
+        )
+    return out
 
 
 def _latest_segment_news(db: Session, segment_id: str) -> dict[str, Any]:
@@ -381,16 +530,6 @@ def compute_chokepoint_score(db: Session, segment_ids: list[str]) -> dict[str, A
     return {"score": min(100, int(round(score))), "evidence": evidence[:8]}
 
 
-def _weak_pricing(power: str) -> bool:
-    weak_tokens = ("弱", "受限", "薄", "周期", "競爭", "規模但", "原廠", "庫存")
-    return any(t in power for t in weak_tokens)
-
-
-def _strong_pricing(power: str) -> bool:
-    strong_tokens = ("壟斷", "認證", "差異化", "稀缺", "高階", "技術", "平台")
-    return any(t in power for t in strong_tokens)
-
-
 def compute_transmission(db: Session, stock_id: str, segments: list[dict[str, Any]]) -> list[dict[str, Any]]:
     if not segments:
         return []
@@ -399,22 +538,33 @@ def compute_transmission(db: Session, stock_id: str, segments: list[dict[str, An
     primary_id = str(primary.get("id") or "")
     primary_seg = seg_map.get(primary_id, {})
     pricing_power = str(primary_seg.get("pricing_power") or primary.get("pricing_power") or "")
+    pricing_level = str(
+        primary_seg.get("pricing_power_level") or primary.get("pricing_power_level") or "medium"
+    ).lower()
     conclusions: list[dict[str, Any]] = []
     seen_types: set[str] = set()
 
-    upstream_ids: list[str] = []
-    for seg in segments:
-        upstream_ids.extend(seg_map.get(str(seg.get("id") or ""), {}).get("upstream") or [])
-    upstream_ids = list(dict.fromkeys(upstream_ids))
-
-    for up_id in upstream_ids[:6]:
+    paths = relation_paths_to(primary_id, max_hops=2)
+    for path in paths[:12]:
+        up_id = path[0]
         up_seg = seg_map.get(up_id, {})
         up_name = str(up_seg.get("name") or up_id)
         metric = _latest_segment_metric(db, up_id)
         news = _latest_segment_news(db, up_id)
+        events = [event for event in latest_industry_events(db, up_id, limit=5) if not event.get("is_stale")]
         leader = str(metric.get("leader_trend_summary") or "")
         yoy = metric.get("revenue_yoy_median")
         momentum = metric.get("tw_momentum_20d")
+        path_names = [str(seg_map.get(seg_id, {}).get("name") or seg_id) for seg_id in path]
+        path_label = " → ".join(path_names)
+        sources = [
+            {
+                "title": event.get("title"),
+                "url": event.get("source_url"),
+                "published_at": event.get("published_at"),
+            }
+            for event in events[:3]
+        ]
 
         if leader in {"bearish", "down", "strong_down"} or (momentum is not None and momentum <= -8):
             ctype = "momentum_drag"
@@ -431,13 +581,26 @@ def compute_transmission(db: Session, stock_id: str, segments: list[dict[str, An
                             "direction": "upstream_bearish",
                             "impact": "上游動能偏弱，可能壓抑同鏈毛利與接單能見度",
                             "evidence": evidence,
+                            "path": path,
+                            "path_label": path_label,
+                            "confidence": 0.6,
+                            "as_of": metric.get("date"),
+                            "sources": sources,
                         }
                     )
                     seen_types.add(ctype)
 
         pressure_signals = 0
         pressure_evidence: list[str] = []
-        if news.get("hit_count", 0) >= 1:
+        pressure_events = [
+            event for event in events if event.get("event_type") in {"price_increase", "shortage"}
+        ]
+        if pressure_events:
+            pressure_signals += 2
+            pressure_evidence.extend(
+                f"{up_name}：{event.get('title')}" for event in pressure_events[:2]
+            )
+        elif news.get("hit_count", 0) >= 1:
             pressure_signals += 1
             pressure_evidence.append(f"上游 {up_name} 近 14 日漲價/缺貨新聞 {news['hit_count']} 則")
         if yoy is not None and yoy >= 15:
@@ -448,30 +611,72 @@ def compute_transmission(db: Session, stock_id: str, segments: list[dict[str, An
             pressure_evidence.append(f"上游 {up_name} 海外龍頭趨勢偏多")
 
         if pressure_signals >= 2:
-            if _weak_pricing(pricing_power) and "cost_pressure" not in seen_types:
+            common = {
+                "direction": "upstream_rising",
+                "evidence": pressure_evidence,
+                "path": path,
+                "path_label": path_label,
+                "confidence": min(0.95, 0.35 + pressure_signals * 0.12),
+                "as_of": (pressure_events[0].get("published_at") if pressure_events else metric.get("date")),
+                "sources": sources,
+                "pricing_power_level": pricing_level,
+            }
+            if pricing_level in {"weak", "low"} and "cost_pressure" not in seen_types:
                 conclusions.append(
                     {
+                        **common,
                         "type": "cost_pressure",
-                        "direction": "upstream_rising",
                         "impact": "上游成本/供給壓力偏高，議價力偏弱時毛利可能承壓",
-                        "evidence": pressure_evidence,
                     }
                 )
                 seen_types.add("cost_pressure")
-            elif _strong_pricing(pricing_power) and "pass_through" not in seen_types:
+            elif pricing_level in {"strong", "high"} and "pass_through" not in seen_types:
                 conclusions.append(
                     {
+                        **common,
                         "type": "pass_through",
-                        "direction": "upstream_rising",
                         "impact": "上游漲價環境下，較高議價力有助部分轉嫁成本",
                         "evidence": pressure_evidence + [f"自身議價力：{pricing_power}"],
                     }
                 )
                 seen_types.add("pass_through")
+            elif "cost_pressure" not in seen_types:
+                conclusions.append(
+                    {
+                        **common,
+                        "type": "cost_pressure",
+                        "impact": "上游成本升溫；中等議價力能否轉嫁仍需觀察毛利率與報價",
+                    }
+                )
+                seen_types.add("cost_pressure")
+
+    primary_metric = _latest_segment_metric(db, primary_id)
+    primary_events = [
+        event for event in latest_industry_events(db, primary_id, limit=5) if not event.get("is_stale")
+    ]
+    demand_events = [
+        event for event in primary_events if event.get("event_type") == "demand_signal" and event.get("direction") == "up"
+    ]
+    if demand_events and "demand_pull" not in seen_types:
+        event = demand_events[0]
+        conclusions.append(
+            {
+                "type": "demand_pull",
+                "direction": "demand_rising",
+                "impact": "需求訊號轉強，若供給調整較慢，可能改善接單與報價能見度",
+                "evidence": [str(event.get("title") or "需求成長訊號")],
+                "path": [primary_id],
+                "path_label": str(primary_seg.get("name") or primary_id),
+                "confidence": float(event.get("confidence") or 0.5),
+                "as_of": event.get("published_at"),
+                "sources": [{"title": event.get("title"), "url": event.get("source_url"), "published_at": event.get("published_at")}],
+                "pricing_power_level": pricing_level,
+            }
+        )
+        seen_types.add("demand_pull")
 
     if not conclusions and primary_id:
-        metric = _latest_segment_metric(db, primary_id)
-        momentum = metric.get("tw_momentum_20d")
+        momentum = primary_metric.get("tw_momentum_20d")
         if momentum is not None:
             conclusions.append(
                 {
@@ -479,6 +684,27 @@ def compute_transmission(db: Session, stock_id: str, segments: list[dict[str, An
                     "direction": "insufficient_upstream",
                     "impact": "暫無足夠上游傳導訊號，僅觀察自身族群動能",
                     "evidence": [f"{primary_seg.get('name', primary_id)} 台股 20 日動能 {momentum:.1f}%"],
+                    "path": [primary_id],
+                    "path_label": str(primary_seg.get("name") or primary_id),
+                    "confidence": 0.35,
+                    "as_of": primary_metric.get("date"),
+                    "sources": [],
+                    "pricing_power_level": pricing_level,
+                }
+            )
+        else:
+            conclusions.append(
+                {
+                    "type": "insufficient",
+                    "direction": "unknown",
+                    "impact": "尚無足夠且新鮮的公開事件可判定價格傳導",
+                    "evidence": [],
+                    "path": [primary_id],
+                    "path_label": str(primary_seg.get("name") or primary_id),
+                    "confidence": 0.0,
+                    "as_of": None,
+                    "sources": [],
+                    "pricing_power_level": pricing_level,
                 }
             )
     return conclusions[:4]

@@ -15,6 +15,7 @@ const routes = [
   { path: "/etf-flow", name: "EtfFlow", component: () => import("../views/EtfFlow.vue") },
   { path: "/dashboard", name: "Dashboard", component: () => import("../views/Dashboard.vue") },
   { path: "/chart", name: "ChartAnalysis", component: () => import("../views/ChartAnalysis.vue") },
+  { path: "/industry-map", name: "IndustryMap", component: () => import("../views/IndustryMap.vue") },
 ];
 
 const router = createRouter({

@@ -108,6 +108,7 @@ def database_status(db: Session) -> dict[str, Any]:
     stock_futures = _coverage_counts(db, "stock_futures_snapshot", "stock_id", "date")
     warrants = _coverage_counts(db, "warrant_flow_snapshot", "stock_id", "date")
     global_indicators = _coverage_counts(db, "global_indicator_snapshot", "symbol", "date")
+    industry_events = _coverage_counts(db, "industry_event", "segment_id", "published_at")
     etf_basic = _table_summary(db, "etf_basic")
     quality = latest_kline_quality_audit(db)
 
@@ -193,6 +194,7 @@ def database_status(db: Session) -> dict[str, Any]:
         {"key": "stock_futures", "label": "股票期貨", "group": "derivatives", **stock_futures},
         {"key": "warrant_flows", "label": "權證活動代理", "group": "derivatives", **warrants},
         {"key": "global_indicators", "label": "海外指標股", "group": "supply_chain", **global_indicators},
+        {"key": "industry_events", "label": "產業傳導事件", "group": "supply_chain", **industry_events},
         {"key": "valuation_snapshot", "label": "估值快照", "group": "analysis", **_table_summary(db, "valuation_snapshot")},
         {"key": "screen_result_cache", "label": "篩選快取", "group": "analysis", **_table_summary(db, "screen_result_cache")},
         {
