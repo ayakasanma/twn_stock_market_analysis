@@ -244,52 +244,62 @@ def get_segment_stocks(
     if not segment_ids:
         return []
     ensure_stock_segment_map_table(db)
-    placeholders = ",".join(f":s{i}" for i in range(len(segment_ids)))
-    params: dict[str, Any] = {
-        "exclude": exclude_stock_id,
-        "limit": max(limit * 4, 48),
-        **{f"s{i}": sid for i, sid in enumerate(segment_ids)},
-    }
+    # Round-robin across segments so one dense segment (e.g. PCB) cannot
+    # crowd out thinner but more relevant upstream/downstream peers (e.g. CCL).
+    per_seg = max(3, (limit + len(segment_ids) - 1) // len(segment_ids))
     source_filter = "AND m.source='curated'" if curated_only else ""
-    rows = db.execute(
-        text(
-            f"""
-            SELECT m.stock_id, COALESCE(c.name, b.name, '') AS name,
-                   m.segment_id, COALESCE(k.volume, 0) AS volume, m.source
-            FROM stock_segment_map m
-            LEFT JOIN stock_theme_cache c ON c.stock_id=m.stock_id
-            LEFT JOIN stock_basic b ON b.stock_id=m.stock_id
-            LEFT JOIN kline_technical k
-              ON k.stock_id=m.stock_id
-             AND k.date=(SELECT MAX(date) FROM kline_technical WHERE stock_id=m.stock_id)
-            WHERE m.segment_id IN ({placeholders})
-              AND m.stock_id<>:exclude
-              {source_filter}
-            ORDER BY CASE WHEN m.source='curated' THEN 0 ELSE 1 END, volume DESC, m.stock_id
-            LIMIT :limit
-            """
-        ),
-        params,
-    ).fetchall()
     seg_map = segment_by_id()
+    buckets: list[list[dict[str, Any]]] = []
+    for seg_id in segment_ids:
+        rows = db.execute(
+            text(
+                f"""
+                SELECT m.stock_id, COALESCE(c.name, b.name, '') AS name,
+                       m.segment_id, COALESCE(k.volume, 0) AS volume, m.source
+                FROM stock_segment_map m
+                LEFT JOIN stock_theme_cache c ON c.stock_id=m.stock_id
+                LEFT JOIN stock_basic b ON b.stock_id=m.stock_id
+                LEFT JOIN kline_technical k
+                  ON k.stock_id=m.stock_id
+                 AND k.date=(SELECT MAX(date) FROM kline_technical WHERE stock_id=m.stock_id)
+                WHERE m.segment_id=:sid
+                  AND m.stock_id<>:exclude
+                  {source_filter}
+                ORDER BY CASE WHEN m.source='curated' THEN 0 ELSE 1 END, volume DESC, m.stock_id
+                LIMIT :lim
+                """
+            ),
+            {"sid": seg_id, "exclude": exclude_stock_id, "lim": per_seg},
+        ).fetchall()
+        buckets.append(
+            [
+                {
+                    "stock_id": str(row[0]),
+                    "name": str(row[1] or ""),
+                    "segment_id": str(row[2]),
+                    "segment_name": str(seg_map.get(str(row[2]), {}).get("name") or row[2]),
+                    "source": str(row[4] or ""),
+                }
+                for row in rows
+            ]
+        )
     out: list[dict[str, Any]] = []
     seen: set[str] = set()
-    for row in rows:
-        stock_id = str(row[0])
-        if stock_id in seen:
-            continue
-        seen.add(stock_id)
-        out.append(
-            {
-                "stock_id": stock_id,
-                "name": str(row[1] or ""),
-                "segment_id": str(row[2]),
-                "segment_name": str(seg_map.get(str(row[2]), {}).get("name") or row[2]),
-                "source": str(row[4] or ""),
-            }
-        )
-        if len(out) >= limit:
+    idx = 0
+    while len(out) < limit and any(buckets):
+        progressed = False
+        for bucket in buckets:
+            if idx < len(bucket):
+                item = bucket[idx]
+                if item["stock_id"] not in seen:
+                    seen.add(item["stock_id"])
+                    out.append(item)
+                    progressed = True
+                    if len(out) >= limit:
+                        break
+        if not progressed:
             break
+        idx += 1
     return out
 
 
