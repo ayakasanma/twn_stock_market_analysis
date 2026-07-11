@@ -161,6 +161,14 @@ def _scenario_guidance(method: str) -> dict[str, str]:
     )
 
 
+def valid_price_anchors(values: list[float] | None) -> bool:
+    if not values or len(values) != 6:
+        return False
+    return all(float(value) > 0 for value in values) and all(
+        float(values[idx]) < float(values[idx + 1]) for idx in range(5)
+    )
+
+
 def _next_quarters(recent: list[dict[str, Any]], annual_eps: float | None) -> list[dict[str, Any]]:
     """Split an annual estimate into four explicit future-quarter guide bars."""
     if annual_eps is None or annual_eps <= 0 or not recent:
@@ -813,7 +821,19 @@ def rebuild_valuation_snapshot(db: Session, as_of: date | None = None) -> dict[s
                     status = "insufficient_peers"
                     status_reason = "EPS非正且同業P/S樣本不足"
 
-        if price_anchors and len(price_b) == 5:
+        if price_anchors and not valid_price_anchors(price_anchors):
+            status = "no_eps" if band_metric == "ps" else "insufficient_peers"
+            status_reason = "估值基礎過小，價格錨點無法形成有效遞增區間"
+            anchors = None
+            price_anchors = None
+            pe_q = [None] * 5
+            price_b = [None] * 5
+            valuation_method = ""
+            band_metric = ""
+            band_source = ""
+            peer_count = 0
+
+        if valid_price_anchors(price_anchors) and len(price_b) == 5:
             tier = _tier_from_price(float(current_close), price_b)
             if band_metric == "pe" and forecast_high_eps is not None and float(forecast_high_eps) > 0:
                 cycle_bounds = [float(q) * float(forecast_high_eps) for q in pe_q]

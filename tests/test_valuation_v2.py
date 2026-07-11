@@ -12,6 +12,7 @@ from backend.services.valuation_engine import (
     get_valuation,
     rebuild_valuation_snapshot,
     robust_six_anchors,
+    valid_price_anchors,
 )
 from backend.services.valuation_inputs import approved_consensus, sync_curated_valuation_inputs
 
@@ -25,6 +26,10 @@ class ValuationMathTests(unittest.TestCase):
 
     def test_missing_values_never_become_zero_anchors(self):
         self.assertIsNone(robust_six_anchors([None, 0, -3, 10]))
+
+    def test_rounded_zero_or_duplicate_price_anchors_are_rejected(self):
+        self.assertFalse(valid_price_anchors([0.0, 0.0, 0.01, 0.01, 0.01, 0.01]))
+        self.assertTrue(valid_price_anchors([10, 20, 30, 40, 50, 60]))
 
 
 class ValuationEngineV2Tests(unittest.TestCase):
