@@ -12,7 +12,7 @@
       </div>
       <div class="row">
         <label class="sr-only" for="chart-stock-id">股票代號</label>
-        <input id="chart-stock-id" v-model.trim="stockId" maxlength="10" placeholder="輸入股票代號，例如 2330" @keyup.enter="loadKline(false)" />
+        <StockSearch v-model="stockId" input-id="chart-stock-id" placeholder="輸入代號或名稱，例如台積電" @submit="loadKline(false)" />
         <div class="tf-group" role="group" aria-label="timeframe">
           <button type="button" v-for="t in ['D','W','M']" :key="t" :class="['tf', tf===t && 'active']" @click="switchTf(t)">{{ tfLabel(t) }}</button>
         </div>
@@ -253,7 +253,10 @@
     </div>
 
     <div v-if="supplyChain" class="card supply-chain-block">
-      <div class="section-head"><div><p class="eyebrow">SUPPLY CHAIN</p><h3>產業定位與價格傳導</h3></div><span class="source-badge">curated + 市場快照</span></div>
+      <div class="section-head">
+        <div><p class="eyebrow">SUPPLY CHAIN</p><h3>產業定位與價格傳導</h3></div>
+        <router-link :to="supplyChain.map_link || `/industry-map?segment=${selectedSegmentId}&stock_id=${stockId}`">開啟產業地圖</router-link>
+      </div>
       <div class="position-line">
         <div><span>產業環節</span><strong>{{ activeSupplyView.stage }} · {{ activeSupplyView.position }}</strong></div>
         <div><span>議價能力</span><strong>{{ activeSupplyView.pricing_power }}</strong></div>
@@ -269,6 +272,11 @@
           {{ seg.name }}<em v-if="seg.is_primary">主</em>
         </button>
         <span v-for="tag in supplyChain.tags" :key="tag" class="topic-tag">{{ tag }}</span>
+      </div>
+      <div v-if="supplyChain.active_path?.length" class="active-path">
+        <template v-for="(node, index) in supplyChain.active_path" :key="node.id">
+          <span>{{ node.name }}</span><b v-if="index < supplyChain.active_path.length - 1">→</b>
+        </template>
       </div>
       <div class="chain-flow">
         <div class="chain-node">
@@ -300,10 +308,14 @@
         <div v-for="(item, idx) in supplyChain.transmission" :key="idx" :class="['transmission-card', item.type]">
           <div class="transmission-head">
             <span>{{ transmissionTypeLabel(item.type) }}</span>
-            <em>{{ transmissionDirectionLabel(item.direction) }}</em>
+            <em>{{ transmissionDirectionLabel(item.direction) }} · 信心 {{ Math.round(Number(item.confidence || 0) * 100) }}%</em>
           </div>
           <p>{{ item.impact }}</p>
+          <p v-if="item.path_label" class="transmission-path">{{ item.path_label }}<span v-if="item.as_of"> · {{ String(item.as_of).slice(0, 10) }}</span></p>
           <ul v-if="item.evidence?.length"><li v-for="(ev, eidx) in item.evidence" :key="eidx">{{ ev }}</li></ul>
+          <div v-if="item.sources?.length" class="transmission-sources">
+            <a v-for="(source, sourceIdx) in item.sources" :key="sourceIdx" :href="source.url" target="_blank" rel="noopener noreferrer">來源 {{ sourceIdx + 1 }}</a>
+          </div>
         </div>
       </div>
       <p v-else-if="activeSupplyView.pricing_logic" class="pricing-logic">{{ activeSupplyView.pricing_logic }}</p>
@@ -316,6 +328,13 @@
           <li v-for="(ev, idx) in supplyChain.chokepoint.evidence" :key="idx">{{ ev }}</li>
         </ul>
         <p v-else class="muted small">尚無足夠證據計算咽喉分數。</p>
+      </div>
+      <div v-if="activeSupplyView.events?.length" class="supply-events">
+        <strong>近期環節事件</strong>
+        <a v-for="event in activeSupplyView.events" :key="event.event_id" :href="event.source_url" target="_blank" rel="noopener noreferrer">
+          <span>{{ supplyEventLabel(event.event_type) }}</span>{{ event.title }}
+          <em>{{ event.effective_date || String(event.published_at || '').slice(0, 10) }}<template v-if="event.is_stale"> · 已過期</template></em>
+        </a>
       </div>
       <div v-if="(activeSupplyView.global_leaders || []).length" class="global-leaders">
         <div v-for="leader in activeSupplyView.global_leaders" :key="leader.symbol" class="leader-row">
@@ -535,6 +554,7 @@ import { ref, onMounted, onUnmounted, nextTick, watch, computed } from "vue";
 import { useRoute } from "vue-router";
 import { createChart, ColorType, LineStyle } from "lightweight-charts";
 import { cachedFetch, fetchJson, isStaticApiMode } from "../stores/apiCache";
+import StockSearch from "../components/StockSearch.vue";
 
 const route = useRoute();
 const stockId = ref("2330");
@@ -579,6 +599,8 @@ const activeSupplyView = computed(() => {
       peers: { segments: [], stocks: [] },
       downstream: { segments: [], stocks: [] },
       global_leaders: [],
+      events: [],
+      metrics: {},
     };
   }
   const sid = selectedSegmentId.value || sc.active_segment_id || sc.primary_segment?.id;
@@ -593,6 +615,8 @@ const activeSupplyView = computed(() => {
     peers: sc.peers || { segments: [], stocks: [] },
     downstream: sc.downstream || { segments: [], stocks: [] },
     global_leaders: sc.global_leaders || [],
+    events: sc.events || [],
+    metrics: sc.metrics || {},
   };
 });
 const tierNames = ["特價", "便宜", "合理", "偏高", "昂貴", "瘋狂"];
@@ -776,6 +800,8 @@ function transmissionTypeLabel(value) {
     cost_pressure: "成本壓力",
     pass_through: "轉嫁能力",
     momentum_drag: "動能拖累",
+    demand_pull: "需求拉動",
+    insufficient: "證據不足",
     neutral: "中性觀察",
   }[value] || "傳導訊號";
 }
@@ -784,8 +810,21 @@ function transmissionDirectionLabel(value) {
   return {
     upstream_rising: "上游偏強",
     upstream_bearish: "上游偏弱",
+    demand_rising: "需求偏強",
+    unknown: "方向待確認",
     insufficient_upstream: "上游訊號不足",
   }[value] || value || "";
+}
+
+function supplyEventLabel(value) {
+  return {
+    price_increase: "漲價",
+    price_decrease: "降價",
+    shortage: "缺貨",
+    capacity_expansion: "擴產",
+    inventory_adjustment: "庫存",
+    demand_signal: "需求",
+  }[value] || "事件";
 }
 
 function chokepointTone(score) {
@@ -2355,6 +2394,9 @@ onUnmounted(() => {
 .supply-tags .segment-tag.active { background: var(--accent); color: #fff; outline: none; }
 .supply-tags .segment-tag em { margin-left: 0.2rem; font-size: 0.62rem; font-style: normal; opacity: 0.8; }
 .supply-tags .topic-tag { background: var(--panel); color: var(--text-2); border: 1px solid var(--border); font-weight: 600; }
+.active-path { display: flex; align-items: center; gap: 0.35rem; margin-top: 0.55rem; color: var(--muted); font-size: 0.7rem; }
+.active-path span { padding: 0.18rem 0.38rem; border: 1px solid var(--border); background: var(--card); color: var(--text-2); }
+.active-path b { color: var(--accent); }
 .chain-hint { margin: 0.35rem 0 0; color: var(--muted); font-size: 0.68rem; line-height: 1.35; }
 .role-badge { display: inline-block; margin-left: 0.35rem; padding: 0.08rem 0.35rem; border-radius: 4px; background: var(--panel); color: var(--text-2); font-size: 0.66rem; font-style: normal; font-weight: 600; }
 .transmission-cards { display: grid; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); gap: 0.55rem; margin-top: 0.75rem; }
@@ -2365,6 +2407,9 @@ onUnmounted(() => {
 .transmission-head { display: flex; justify-content: space-between; gap: 0.5rem; margin-bottom: 0.25rem; font-weight: 700; }
 .transmission-head em { font-style: normal; color: var(--muted); font-weight: 600; font-size: 0.68rem; }
 .transmission-card ul { margin: 0.35rem 0 0; padding-left: 1rem; color: var(--text-2); }
+.transmission-path { color: var(--muted); font-size: 0.68rem; }
+.transmission-sources { display: flex; gap: 0.4rem; margin-top: 0.4rem; }
+.transmission-sources a { color: var(--accent); font-size: 0.66rem; text-decoration: none; }
 .chokepoint-card { margin-top: 0.75rem; padding: 0.65rem; border: 1px solid var(--border); background: var(--warn-weak); }
 .chokepoint-head { display: flex; justify-content: space-between; align-items: center; gap: 0.5rem; margin-bottom: 0.35rem; }
 .chokepoint-head span { padding: 0.15rem 0.45rem; border-radius: 4px; font-size: 0.72rem; font-weight: 700; }
@@ -2372,6 +2417,11 @@ onUnmounted(() => {
 .chokepoint-mid { background: var(--warn-weak); color: var(--warn); }
 .chokepoint-low { background: var(--positive-weak); color: var(--positive); }
 .chokepoint-card ul { margin: 0; padding-left: 1rem; font-size: 0.74rem; line-height: 1.45; color: var(--text-2); }
+.supply-events { display: grid; gap: 0.35rem; margin-top: 0.75rem; padding-top: 0.65rem; border-top: 1px solid var(--border); }
+.supply-events > strong { font-size: 0.78rem; }
+.supply-events a { display: grid; grid-template-columns: auto 1fr auto; gap: 0.4rem; align-items: center; color: var(--text-2); font-size: 0.7rem; text-decoration: none; }
+.supply-events a span { padding: 0.12rem 0.3rem; border-radius: 3px; background: var(--warn-weak); color: var(--warn); font-weight: 700; }
+.supply-events a em { color: var(--muted); font-size: 0.62rem; font-style: normal; }
 .trend-badge { display: inline-block; margin-left: 0.35rem; padding: 0.1rem 0.35rem; border-radius: 4px; font-size: 0.62rem; font-style: normal; font-weight: 700; }
 .trend-badge.strong_up, .trend-badge.up { background: var(--positive-weak); color: var(--positive); }
 .trend-badge.neutral, .trend-badge.pending { background: var(--panel); color: var(--muted); }
@@ -2409,6 +2459,7 @@ onUnmounted(() => {
 @media (max-width: 640px) {
   .analysis-header .row { align-items: stretch; }
   .analysis-header .row > input { width: 100%; }
+  .analysis-header .stock-search { width: 100%; }
   .analysis-strip { grid-template-columns: 1fr; }
   .analysis-strip > div { border-right: 0; }
   .chart-el { min-height: 360px; }
@@ -2423,6 +2474,8 @@ onUnmounted(() => {
   .position-line > div { border-right: 0; border-bottom: 1px solid var(--border); }
   .position-line > div:last-child { border-bottom: 0; }
   .derivative-signal { justify-self: start; }
+  .supply-events a { grid-template-columns: auto 1fr; }
+  .supply-events a em { grid-column: 2; }
   .kb-block { overflow-x: auto; }
   .recent-branch-flow { grid-template-columns: 1fr; }
   .battle-sides { grid-template-columns: 1fr; }

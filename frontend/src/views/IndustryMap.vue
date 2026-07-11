@@ -1,0 +1,345 @@
+<template>
+  <div class="industry-map-page">
+    <header class="map-header">
+      <div>
+        <p class="eyebrow">INDUSTRY INTELLIGENCE</p>
+        <h2>電子與 AI 產業地圖</h2>
+        <p class="muted">沿供應關係追蹤環節、台股角色、海外指標與價格傳導事件。</p>
+      </div>
+      <span class="freshness"><Clock :size="16" />{{ mapData?.generated_at ? formatDate(mapData.generated_at) : "載入中" }}</span>
+    </header>
+
+    <section class="map-toolbar" aria-label="產業地圖篩選">
+      <label>
+        題材
+        <select v-model="topicId" @change="applyTopic">
+          <option v-for="topic in topics" :key="topic.id" :value="topic.id">{{ topic.name }}</option>
+        </select>
+      </label>
+      <label class="map-search">
+        <Search :size="17" />
+        <input v-model.trim="query" placeholder="搜尋公司、代號或產業環節" />
+      </label>
+      <label>
+        階段
+        <select v-model="stageFilter">
+          <option value="all">全部</option>
+          <option value="上游">上游</option>
+          <option value="中游">中游</option>
+          <option value="下游">下游</option>
+        </select>
+      </label>
+      <label>
+        訊號
+        <select v-model="signalFilter">
+          <option value="all">全部</option>
+          <option value="event">有近期事件</option>
+          <option value="bullish">海外趨勢偏多</option>
+          <option value="bearish">海外趨勢偏空</option>
+        </select>
+      </label>
+      <label class="check-filter"><input v-model="freshOnly" type="checkbox" />只看 30 日內事件</label>
+    </section>
+
+    <p v-if="error" class="error">{{ error }}</p>
+    <p v-else-if="loading" class="loading">產業地圖載入中...</p>
+
+    <section v-if="!loading" class="mobile-stage-list">
+      <div v-for="stage in ['上游', '中游', '下游']" :key="stage" class="stage-band">
+        <h3>{{ stage }}</h3>
+        <button v-for="segment in visibleSegments.filter((row) => row.stage === stage)" :key="segment.id" type="button" @click="selectSegment(segment.id)">
+          <strong>{{ segment.name }}</strong><span>{{ segment.stock_count || 0 }} 檔</span>
+        </button>
+      </div>
+    </section>
+
+    <section v-if="!loading && !error" class="map-shell">
+      <div class="graph-pane">
+        <div class="graph-legend">
+          <span><i class="up"></i>上游</span><span><i class="mid"></i>中游</span><span><i class="down"></i>下游</span>
+          <span class="muted">節點 {{ visibleSegments.length }} · 關係 {{ graphEdges.length }}</span>
+        </div>
+        <VueFlow
+          v-if="graphNodes.length"
+          class="industry-flow"
+          :nodes="graphNodes"
+          :edges="graphEdges"
+          :fit-view-on-init="true"
+          :min-zoom="0.25"
+          :max-zoom="1.6"
+          @node-click="onNodeClick"
+          @edge-click="onEdgeClick"
+        >
+          <Background pattern-color="#d8d8de" :gap="24" />
+          <Controls position="bottom-left" />
+          <template #node-default="{ data }">
+            <div :class="['segment-node', stageClass(data.segment.stage), { selected: data.segment.id === selectedSegmentId }]">
+              <span>{{ data.segment.stage }}</span>
+              <strong>{{ data.segment.name }}</strong>
+              <small>{{ data.segment.stock_count || 0 }} 檔 · {{ pricingLabel(data.segment.pricing_power_level) }}</small>
+              <em v-if="freshEvents(data.segment).length">{{ freshEvents(data.segment).length }} 則事件</em>
+            </div>
+          </template>
+        </VueFlow>
+        <div v-else class="empty-graph">目前篩選沒有相符環節。</div>
+      </div>
+
+      <aside class="detail-pane">
+        <template v-if="selectedEdge">
+          <button type="button" class="close-detail" title="關閉關係詳情" @click="selectedEdge = null">×</button>
+          <p class="eyebrow">TRANSMISSION PATH</p>
+          <h3>{{ segmentName(selectedEdge.source) }} → {{ segmentName(selectedEdge.target) }}</h3>
+          <p class="relation-type">{{ relationTypeLabel(selectedEdge.data?.relation?.type) }}</p>
+          <div class="confidence-row"><span>關係信心</span><strong>{{ pct(selectedEdge.data?.relation?.confidence) }}</strong></div>
+          <a v-if="selectedEdge.data?.event" class="edge-event" :href="selectedEdge.data.event.source_url" target="_blank" rel="noopener noreferrer">
+            <strong>{{ eventLabel(selectedEdge.data.event.event_type) }}：{{ selectedEdge.data.event.title }}</strong>
+            <span>{{ selectedEdge.data.event.effective_date }} · 觀察訊號</span>
+          </a>
+          <p class="muted small">這條邊代表供應投入方向，不等同價格必然同步。事件與議價力需共同判讀。</p>
+        </template>
+
+        <template v-else-if="selectedSegment">
+          <p class="eyebrow">{{ selectedSegment.stage }} · {{ activeTopic?.name }}</p>
+          <h3>{{ selectedSegment.name }}</h3>
+          <div class="segment-meta">
+            <span>{{ pricingLabel(selectedSegment.pricing_power_level) }}</span>
+            <span>瓶頸：{{ selectedSegment.chokepoint_notes ? "有" : "待觀察" }}</span>
+          </div>
+          <p class="pricing-copy">{{ selectedSegment.pricing_logic || "尚無價格傳導說明。" }}</p>
+
+          <div class="metric-grid">
+            <div><span>營收 YoY 中位數</span><strong :class="tone(selectedSegment.metrics?.revenue_yoy_median)">{{ fmtPct(selectedSegment.metrics?.revenue_yoy_median) }}</strong></div>
+            <div><span>台股 20 日動能</span><strong :class="tone(selectedSegment.metrics?.tw_momentum_20d)">{{ fmtPct(selectedSegment.metrics?.tw_momentum_20d) }}</strong></div>
+            <div><span>海外趨勢</span><strong>{{ trendLabel(selectedSegment.metrics?.leader_trend_summary) }}</strong></div>
+            <div><span>資料日</span><strong>{{ selectedSegment.metrics?.date || "-" }}</strong></div>
+          </div>
+
+          <section class="detail-section">
+            <h4>台股公司與角色</h4>
+            <div v-if="selectedSegment.stocks?.length" class="company-list">
+              <router-link v-for="stock in selectedSegment.stocks" :key="stock.stock_id" :to="`/chart?stock_id=${stock.stock_id}&auto=1`">
+                <strong>{{ stock.stock_id }} {{ stock.name }}</strong>
+                <span>{{ stock.product_role || (stock.is_primary ? "主要環節" : "相關環節") }}</span>
+                <em :class="stock.confidence >= 0.7 ? 'verified' : 'review'">{{ stock.confidence >= 0.7 ? "已覆核" : "待補證據" }}</em>
+              </router-link>
+            </div>
+            <p v-else class="muted small">目前沒有已映射的台股。</p>
+          </section>
+
+          <section class="detail-section">
+            <h4>近期價格與供需事件</h4>
+            <div v-if="selectedSegment.events?.length" class="event-list">
+              <a v-for="event in selectedSegment.events" :key="event.event_id" :href="event.source_url" target="_blank" rel="noopener noreferrer">
+                <span :class="['event-direction', event.direction]">{{ eventLabel(event.event_type) }}</span>
+                <strong>{{ event.title }}</strong>
+                <small>{{ event.effective_date || formatDate(event.published_at) }} · 信心 {{ pct(event.confidence) }}<template v-if="event.is_stale"> · 已過期</template></small>
+              </a>
+            </div>
+            <p v-else class="muted small">近 30 日沒有可稽核事件，不以「中性」代替資料不足。</p>
+          </section>
+
+          <section class="detail-section">
+            <h4>海外指標</h4>
+            <div class="leader-list">
+              <span v-for="leader in selectedSegment.leaders || []" :key="leader.symbol"><strong>{{ leader.name }}</strong>{{ leader.symbol }} · {{ leader.role }}</span>
+            </div>
+          </section>
+        </template>
+      </aside>
+    </section>
+
+  </div>
+</template>
+
+<script setup>
+import { computed, onMounted, ref, watch } from "vue";
+import { useRoute, useRouter } from "vue-router";
+import dagre from "@dagrejs/dagre";
+import { MarkerType, VueFlow } from "@vue-flow/core";
+import { Background } from "@vue-flow/background";
+import { Controls } from "@vue-flow/controls";
+import { Clock, Search } from "@lucide/vue";
+import "@vue-flow/core/dist/style.css";
+import "@vue-flow/core/dist/theme-default.css";
+import "@vue-flow/controls/dist/style.css";
+import { cachedFetch, fetchJson } from "../stores/apiCache";
+
+const route = useRoute();
+const router = useRouter();
+const loading = ref(true);
+const error = ref("");
+const mapData = ref(null);
+const topicId = ref(String(route.query.topic || "networking-equipment"));
+const query = ref("");
+const stageFilter = ref("all");
+const signalFilter = ref("all");
+const freshOnly = ref(false);
+const selectedSegmentId = ref(String(route.query.segment || ""));
+const selectedEdge = ref(null);
+
+const topics = computed(() => mapData.value?.topics || []);
+const activeTopic = computed(() => topics.value.find((item) => item.id === topicId.value) || topics.value[0] || null);
+const segments = computed(() => mapData.value?.segments || []);
+const segmentIndex = computed(() => Object.fromEntries(segments.value.map((item) => [item.id, item])));
+const selectedSegment = computed(() => segmentIndex.value[selectedSegmentId.value] || visibleSegments.value[0] || null);
+
+function freshEvents(segment) {
+  return (segment?.events || []).filter((event) => !event.is_stale);
+}
+
+const visibleSegments = computed(() => {
+  const topic = activeTopic.value;
+  const q = query.value.toLowerCase();
+  return segments.value.filter((segment) => {
+    if (!q && topic && !(segment.topic_ids || []).includes(topic.id)) return false;
+    if (stageFilter.value !== "all" && segment.stage !== stageFilter.value) return false;
+    if (freshOnly.value && !freshEvents(segment).length) return false;
+    if (signalFilter.value === "event" && !freshEvents(segment).length) return false;
+    if (signalFilter.value === "bullish" && segment.metrics?.leader_trend_summary !== "bullish") return false;
+    if (signalFilter.value === "bearish" && segment.metrics?.leader_trend_summary !== "bearish") return false;
+    if (!q) return true;
+    const hay = [segment.id, segment.name, ...(segment.stocks || []).flatMap((stock) => [stock.stock_id, stock.name])].join(" ").toLowerCase();
+    return hay.includes(q);
+  });
+});
+
+function layoutGraph(nodes, edges) {
+  const graph = new dagre.graphlib.Graph().setDefaultEdgeLabel(() => ({}));
+  graph.setGraph({ rankdir: "LR", ranksep: 105, nodesep: 38, marginx: 30, marginy: 30 });
+  nodes.forEach((node) => graph.setNode(node.id, { width: 190, height: 92 }));
+  edges.forEach((edge) => graph.setEdge(edge.source, edge.target));
+  dagre.layout(graph);
+  return nodes.map((node) => {
+    const position = graph.node(node.id);
+    return { ...node, position: { x: position.x - 95, y: position.y - 46 } };
+  });
+}
+
+const graphEdges = computed(() => {
+  const allowed = new Set(visibleSegments.value.map((item) => item.id));
+  return (mapData.value?.relations || [])
+    .filter((relation) => allowed.has(relation.source) && allowed.has(relation.target))
+    .map((relation) => {
+      const event = freshEvents(segmentIndex.value[relation.source])[0];
+      const stroke = event?.direction === "up" ? "#c86b18" : event?.direction === "down" ? "#268b55" : "#9a9aa1";
+      return {
+        id: relation.id || `${relation.source}-${relation.target}`,
+        source: relation.source,
+        target: relation.target,
+        data: { relation, event },
+        markerEnd: { type: MarkerType.ArrowClosed, color: stroke },
+        animated: Boolean(event),
+        style: { stroke, strokeWidth: event ? 2.2 : 1.5 },
+      };
+    });
+});
+const graphNodes = computed(() => layoutGraph(
+  visibleSegments.value.map((segment) => ({ id: segment.id, data: { segment }, position: { x: 0, y: 0 } })),
+  graphEdges.value
+));
+
+function selectSegment(id) {
+  selectedSegmentId.value = String(id || "");
+  selectedEdge.value = null;
+  router.replace({ query: { ...route.query, topic: topicId.value, segment: selectedSegmentId.value || undefined } });
+}
+function onNodeClick({ node }) { selectSegment(node.id); }
+function onEdgeClick({ edge }) { selectedEdge.value = edge; }
+function applyTopic() {
+  const roots = activeTopic.value?.root_segment_ids || [];
+  selectedSegmentId.value = roots.find((id) => segmentIndex.value[id]) || "";
+  selectedEdge.value = null;
+  router.replace({ query: { topic: topicId.value, segment: selectedSegmentId.value || undefined } });
+}
+
+function stageClass(stage) { return stage === "上游" ? "upstream" : stage === "下游" ? "downstream" : "midstream"; }
+function pricingLabel(value) { return ({ strong: "議價力強", medium: "議價力中", weak: "議價力弱" }[value] || "議價力待觀察"); }
+function relationTypeLabel(value) { return ({ input_to: "供應投入", demand_to: "需求傳導", substitute: "替代關係" }[value] || "產業關係"); }
+function eventLabel(value) { return ({ price_increase: "漲價", price_decrease: "降價", shortage: "缺貨", capacity_expansion: "擴產", inventory_adjustment: "庫存", demand_signal: "需求" }[value] || "事件"); }
+function trendLabel(value) { return ({ bullish: "偏多", bearish: "偏空", neutral: "中性", pending: "待更新" }[value] || "資料不足"); }
+function segmentName(id) { return segmentIndex.value[id]?.name || id || ""; }
+function tone(value) { return Number(value) > 0 ? "positive" : Number(value) < 0 ? "negative" : ""; }
+function fmtPct(value) { return value == null ? "-" : `${Number(value) >= 0 ? "+" : ""}${Number(value).toFixed(1)}%`; }
+function pct(value) { return `${Math.round(Number(value || 0) * 100)}%`; }
+function formatDate(value) { return String(value || "").slice(0, 10) || "-"; }
+
+watch(visibleSegments, (rows) => {
+  if (!rows.some((row) => row.id === selectedSegmentId.value)) selectedSegmentId.value = rows[0]?.id || "";
+});
+
+onMounted(async () => {
+  try {
+    mapData.value = await cachedFetch("/api/market/supply-chain-map", () => fetchJson("/api/market/supply-chain-map"));
+    if (!topics.value.some((topic) => topic.id === topicId.value)) topicId.value = topics.value[0]?.id || "";
+    if (!selectedSegmentId.value && route.query.stock_id) {
+      selectedSegmentId.value = segments.value.find((segment) =>
+        (segment.stocks || []).some((stock) => String(stock.stock_id) === String(route.query.stock_id))
+      )?.id || "";
+    }
+    const requestedSegment = segmentIndex.value[selectedSegmentId.value];
+    if (requestedSegment && !(requestedSegment.topic_ids || []).includes(topicId.value)) {
+      topicId.value = requestedSegment.topic_ids?.[0] || topicId.value;
+    }
+    if (!selectedSegmentId.value) applyTopic();
+  } catch (event) {
+    error.value = event?.message || "產業地圖載入失敗";
+  } finally {
+    loading.value = false;
+  }
+});
+</script>
+
+<style scoped>
+.industry-map-page { min-width: 0; }
+.map-header { display: flex; justify-content: space-between; align-items: flex-end; gap: 1rem; margin-bottom: 1rem; }
+.map-header h2 { margin: 0.1rem 0 0.3rem; font-size: 1.65rem; letter-spacing: 0; }
+.freshness { display: flex; align-items: center; gap: 0.35rem; color: var(--muted); font-size: 0.78rem; }
+.map-toolbar { display: flex; align-items: end; gap: 0.75rem; flex-wrap: wrap; margin-bottom: 1rem; padding: 0.8rem 0; border-block: 1px solid var(--border); }
+.map-toolbar label { display: grid; gap: 0.3rem; color: var(--muted); font-size: 0.72rem; font-weight: 700; }
+.map-toolbar select { min-width: 130px; }
+.map-search { position: relative; flex: 1; min-width: 220px; }
+.map-search svg { position: absolute; left: 0.65rem; bottom: 0.58rem; color: var(--muted); }
+.map-search input { width: 100%; padding-left: 2rem; }
+.check-filter { display: flex !important; grid-auto-flow: column; align-items: center; padding-bottom: 0.55rem; }
+.check-filter input { width: auto; }
+.map-shell { display: grid; grid-template-columns: minmax(0, 1fr) 350px; min-height: 680px; border: 1px solid var(--border); background: var(--card); }
+.graph-pane { min-width: 0; position: relative; border-right: 1px solid var(--border); }
+.graph-legend { position: absolute; z-index: 5; top: 0.7rem; left: 0.8rem; right: 0.8rem; display: flex; gap: 0.8rem; align-items: center; padding: 0.35rem 0.5rem; background: rgba(255,255,255,0.9); font-size: 0.72rem; }
+.graph-legend span { display: flex; align-items: center; gap: 0.3rem; }
+.graph-legend .muted { margin-left: auto; }
+.graph-legend i { width: 9px; height: 9px; border-radius: 2px; }
+.graph-legend .up { background: #168a4a; }.graph-legend .mid { background: #2875c7; }.graph-legend .down { background: #b96818; }
+.industry-flow { height: 680px; background: #fbfbfc; }
+.segment-node { width: 190px; min-height: 88px; display: grid; gap: 0.24rem; padding: 0.65rem; border: 1px solid; border-radius: 6px; background: #fff; box-shadow: 0 2px 9px rgba(0,0,0,0.06); }
+.segment-node span { font-size: 0.62rem; font-weight: 800; }.segment-node strong { font-size: 0.86rem; }.segment-node small { color: var(--muted); font-size: 0.66rem; }
+.segment-node em { justify-self: start; padding: 0.1rem 0.3rem; border-radius: 3px; background: var(--warn-weak); color: var(--warn); font-size: 0.6rem; font-style: normal; }
+.segment-node.upstream { border-color: #52a875; }.segment-node.midstream { border-color: #669bd2; }.segment-node.downstream { border-color: #ce985f; }
+.segment-node.selected { outline: 3px solid var(--accent-weak); border-color: var(--accent); }
+.detail-pane { position: relative; overflow: auto; max-height: 680px; padding: 1.1rem; }
+.detail-pane h3 { margin: 0.15rem 0 0.55rem; font-size: 1.25rem; letter-spacing: 0; }
+.close-detail { position: absolute; right: 0.7rem; top: 0.7rem; width: 1.7rem; height: 1.7rem; padding: 0; border-radius: 4px; background: var(--panel); color: var(--text); }
+.segment-meta { display: flex; gap: 0.35rem; flex-wrap: wrap; }.segment-meta span, .relation-type { padding: 0.2rem 0.4rem; border-radius: 4px; background: var(--panel); color: var(--text-2); font-size: 0.7rem; }
+.pricing-copy { margin: 0.75rem 0; color: var(--text-2); font-size: 0.8rem; line-height: 1.55; }
+.metric-grid { display: grid; grid-template-columns: 1fr 1fr; border-block: 1px solid var(--border); }
+.metric-grid div { display: grid; gap: 0.2rem; padding: 0.65rem 0.35rem; }.metric-grid span { color: var(--muted); font-size: 0.64rem; }.metric-grid strong { font-size: 0.82rem; }
+.detail-section { padding-top: 0.9rem; }.detail-section h4 { margin: 0 0 0.5rem; font-size: 0.82rem; }
+.company-list, .event-list, .leader-list { display: grid; gap: 0.4rem; }
+.company-list a, .event-list a { display: grid; grid-template-columns: 1fr auto; gap: 0.18rem 0.4rem; padding: 0.5rem; border: 1px solid var(--border); border-radius: 5px; color: var(--text); text-decoration: none; }
+.company-list a:hover, .event-list a:hover { border-color: var(--accent); }.company-list strong, .event-list strong { font-size: 0.75rem; }.company-list span, .event-list small { color: var(--muted); font-size: 0.64rem; }
+.company-list em { grid-column: 2; grid-row: 1 / span 2; align-self: center; font-size: 0.58rem; font-style: normal; }.company-list em.verified { color: var(--positive); }.company-list em.review { color: var(--warn); }
+.event-list a { grid-template-columns: auto 1fr; }.event-list small { grid-column: 2; }.event-direction { align-self: start; padding: 0.12rem 0.3rem; border-radius: 3px; background: var(--warn-weak); color: var(--warn); font-size: 0.58rem; }
+.event-direction.down { background: var(--positive-weak); color: var(--positive); }
+.leader-list span { display: grid; padding-bottom: 0.4rem; border-bottom: 1px solid var(--border); color: var(--muted); font-size: 0.65rem; }.leader-list strong { color: var(--text); font-size: 0.75rem; }
+.confidence-row { display: flex; justify-content: space-between; padding: 0.7rem 0; border-bottom: 1px solid var(--border); font-size: 0.8rem; }
+.edge-event { display: grid; gap: 0.2rem; margin-top: 0.7rem; padding: 0.6rem; border-left: 3px solid var(--warn); background: var(--warn-weak); color: var(--text); text-decoration: none; }
+.edge-event strong { font-size: 0.75rem; }.edge-event span { color: var(--muted); font-size: 0.65rem; }
+.empty-graph { display: grid; place-items: center; height: 680px; color: var(--muted); }
+.mobile-stage-list { display: none; }
+
+@media (max-width: 760px) {
+  .map-header { align-items: flex-start; flex-direction: column; }.map-toolbar { align-items: stretch; }.map-toolbar label { flex: 1 1 140px; }.check-filter { padding: 0; }
+  .map-shell { display: block; min-height: 0; }.graph-pane { display: none; }.detail-pane { max-height: none; border: 1px solid var(--border); }
+  .mobile-stage-list { display: grid; gap: 0.8rem; margin-bottom: 0.8rem; }.stage-band { border-top: 2px solid var(--border-strong); }.stage-band h3 { font-size: 0.86rem; }
+  .stage-band button { display: flex; justify-content: space-between; width: 100%; margin-bottom: 0.35rem; padding: 0.55rem; border-radius: 5px; background: var(--card); color: var(--text); border: 1px solid var(--border); }.stage-band span { color: var(--muted); }
+}
+</style>

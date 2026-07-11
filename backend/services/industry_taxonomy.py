@@ -1,18 +1,21 @@
 from __future__ import annotations
 
 import json
+from datetime import datetime, timezone
 from functools import lru_cache
 from pathlib import Path
 from typing import Any
 
-from sqlalchemy import text
+from sqlalchemy import inspect, text
 from sqlalchemy.orm import Session
 
 from backend.services.stock_theme import _GROUP_KEYWORDS, _keyword_group_from_text
+from backend.services.industry_sources import is_forbidden_automation_source, source_policy_summary
 
 
 _CHAIN_FILE = Path(__file__).resolve().parent.parent / "data" / "industry_chain.json"
 _SEGMENTS_FILE = Path(__file__).resolve().parent.parent / "data" / "stock_segments.json"
+_FALLBACK_EXCLUDED_STOCK_IDS = {"2412", "3045", "4904"}
 
 
 @lru_cache(maxsize=1)
@@ -64,12 +67,87 @@ def ensure_stock_segment_map_table(db: Session) -> None:
               segment_id TEXT NOT NULL,
               is_primary INTEGER NOT NULL DEFAULT 0,
               source TEXT,
+              product_role TEXT,
+              confidence REAL,
+              review_status TEXT,
+              sources_json TEXT,
               updated_at TEXT,
               PRIMARY KEY (stock_id, segment_id)
             )
             """
         )
     )
+    existing = {str(col["name"]) for col in inspect(db.bind).get_columns("stock_segment_map")}
+    for name, typ in [
+        ("product_role", "TEXT"),
+        ("confidence", "REAL"),
+        ("review_status", "TEXT"),
+        ("sources_json", "TEXT"),
+    ]:
+        if name not in existing:
+            db.execute(text(f"ALTER TABLE stock_segment_map ADD COLUMN {name} {typ}"))
+
+
+def industry_topics() -> list[dict[str, Any]]:
+    return [
+        dict(item)
+        for item in (load_industry_chain().get("topics") or [])
+        if item.get("id") and item.get("name")
+    ]
+
+
+def normalized_relations() -> list[dict[str, Any]]:
+    relations: list[dict[str, Any]] = []
+    seen: set[tuple[str, str, str]] = set()
+
+    def add(source_id: Any, target_id: Any, relation_type: str = "input_to") -> None:
+        source = str(source_id or "").strip()
+        target = str(target_id or "").strip()
+        key = (source, target, relation_type)
+        if not source or not target or source == target or key in seen:
+            return
+        if source not in segment_by_id() or target not in segment_by_id():
+            return
+        seen.add(key)
+        relations.append(
+            {
+                "id": f"{source}__{target}__{relation_type}",
+                "source": source,
+                "target": target,
+                "type": relation_type,
+                "confidence": 0.9,
+                "review_status": "curated_structure",
+            }
+        )
+
+    explicit = load_industry_chain().get("relations") or []
+    for row in explicit:
+        add(row.get("source"), row.get("target"), str(row.get("type") or "input_to"))
+    if explicit:
+        return relations
+    for segment_id, segment in segment_by_id().items():
+        for target_id in segment.get("downstream") or []:
+            add(segment_id, target_id)
+        for source_id in segment.get("upstream") or []:
+            add(source_id, segment_id)
+    return relations
+
+
+def relation_paths_to(segment_id: str, max_hops: int = 2) -> list[list[str]]:
+    incoming: dict[str, list[str]] = {}
+    for relation in normalized_relations():
+        incoming.setdefault(str(relation["target"]), []).append(str(relation["source"]))
+    paths: list[list[str]] = []
+    frontier: list[list[str]] = [[str(segment_id)]]
+    for _ in range(max(1, max_hops)):
+        next_frontier: list[list[str]] = []
+        for path in frontier:
+            for source in incoming.get(path[0], []):
+                candidate = [source, *path]
+                paths.append(candidate)
+                next_frontier.append(candidate)
+        frontier = next_frontier
+    return paths
 
 
 def _keyword_segment_id(precise_group: str, stock_name: str = "", industry: str = "") -> str | None:
@@ -88,8 +166,6 @@ def _keyword_segment_id(precise_group: str, stock_name: str = "", industry: str 
 
 
 def build_stock_segment_map(db: Session) -> dict[str, Any]:
-    from datetime import datetime, timezone
-
     ensure_stock_segment_map_table(db)
     now = datetime.now(timezone.utc).isoformat(timespec="seconds")
     curated = load_stock_segments().get("stocks") or {}
@@ -111,6 +187,10 @@ def build_stock_segment_map(db: Session) -> dict[str, Any]:
                     "segment_id": seg_id,
                     "is_primary": 1 if item.get("is_primary") else 0,
                     "source": "curated",
+                    "product_role": str(item.get("product_role") or ""),
+                    "confidence": float(item.get("confidence") or 0.65),
+                    "review_status": str(item.get("review_status") or "needs_primary_evidence"),
+                    "sources_json": json.dumps(item.get("sources") or [], ensure_ascii=False),
                     "updated_at": now,
                 }
             )
@@ -122,7 +202,7 @@ def build_stock_segment_map(db: Session) -> dict[str, Any]:
     existing_pairs = {(r["stock_id"], r["segment_id"]) for r in rows} if rows else set()
     for sid, name, industry, grp in theme_rows:
         sid_s = str(sid or "").strip()
-        if not sid_s:
+        if not sid_s or sid_s in _FALLBACK_EXCLUDED_STOCK_IDS:
             continue
         has_curated = any(r["stock_id"] == sid_s and r["source"] == "curated" for r in rows)
         if has_curated:
@@ -139,6 +219,10 @@ def build_stock_segment_map(db: Session) -> dict[str, Any]:
                 "segment_id": seg_id,
                 "is_primary": 1,
                 "source": "keyword_fallback",
+                "product_role": "",
+                "confidence": 0.35,
+                "review_status": "automatic_unverified",
+                "sources_json": "[]",
                 "updated_at": now,
             }
         )
@@ -150,8 +234,14 @@ def build_stock_segment_map(db: Session) -> dict[str, Any]:
         db.execute(
             text(
                 """
-                INSERT INTO stock_segment_map(stock_id, segment_id, is_primary, source, updated_at)
-                VALUES (:stock_id, :segment_id, :is_primary, :source, :updated_at)
+                INSERT INTO stock_segment_map(
+                  stock_id, segment_id, is_primary, source, product_role,
+                  confidence, review_status, sources_json, updated_at
+                )
+                VALUES (
+                  :stock_id, :segment_id, :is_primary, :source, :product_role,
+                  :confidence, :review_status, :sources_json, :updated_at
+                )
                 """
             ),
             row,
@@ -208,7 +298,8 @@ def get_stock_segments(db: Session, stock_id: str) -> list[dict[str, Any]]:
     rows = db.execute(
         text(
             """
-            SELECT segment_id, is_primary, source
+            SELECT segment_id, is_primary, source, product_role, confidence,
+                   review_status, sources_json
             FROM stock_segment_map
             WHERE stock_id=:sid
             ORDER BY is_primary DESC, segment_id
@@ -217,8 +308,12 @@ def get_stock_segments(db: Session, stock_id: str) -> list[dict[str, Any]]:
         {"sid": stock_id},
     ).fetchall()
     out: list[dict[str, Any]] = []
-    for segment_id, is_primary, source in rows:
+    for segment_id, is_primary, source, product_role, confidence, review_status, sources_json in rows:
         seg = seg_map.get(str(segment_id or ""), {})
+        try:
+            sources = json.loads(sources_json or "[]")
+        except Exception:
+            sources = []
         out.append(
             {
                 "id": str(segment_id),
@@ -226,8 +321,13 @@ def get_stock_segments(db: Session, stock_id: str) -> list[dict[str, Any]]:
                 "is_primary": bool(is_primary),
                 "stage": str(seg.get("stage") or ""),
                 "pricing_power": str(seg.get("pricing_power") or ""),
+                "pricing_power_level": str(seg.get("pricing_power_level") or "medium"),
                 "pricing_logic": str(seg.get("pricing_logic") or ""),
                 "source": str(source or ""),
+                "product_role": str(product_role or ""),
+                "confidence": float(confidence or 0),
+                "review_status": str(review_status or ""),
+                "sources": sources if isinstance(sources, list) else [],
             }
         )
     return out
@@ -311,11 +411,40 @@ def supply_chain_map_payload(db: Session) -> dict[str, Any]:
             """
             SELECT segment_id, COUNT(DISTINCT stock_id) AS stock_n
             FROM stock_segment_map
+            WHERE source='curated'
             GROUP BY segment_id
             """
         )
     ).fetchall()
     count_map = {str(r[0]): int(r[1] or 0) for r in counts}
+    from backend.services.price_transmission import latest_industry_events, latest_segment_observation
+
+    membership_rows = db.execute(
+        text(
+            """
+            SELECT m.segment_id, m.stock_id, COALESCE(c.name, b.name, '') AS name,
+                   m.is_primary, m.product_role, m.confidence, m.review_status, m.source
+            FROM stock_segment_map m
+            LEFT JOIN stock_theme_cache c ON c.stock_id=m.stock_id
+            LEFT JOIN stock_basic b ON b.stock_id=m.stock_id
+            WHERE m.source='curated'
+            ORDER BY m.segment_id, m.is_primary DESC, m.stock_id
+            """
+        )
+    ).fetchall()
+    members: dict[str, list[dict[str, Any]]] = {}
+    for row in membership_rows:
+        members.setdefault(str(row[0]), []).append(
+            {
+                "stock_id": str(row[1]),
+                "name": str(row[2] or ""),
+                "is_primary": bool(row[3]),
+                "product_role": str(row[4] or ""),
+                "confidence": float(row[5] or 0),
+                "review_status": str(row[6] or ""),
+                "source": str(row[7] or ""),
+            }
+        )
     segments: list[dict[str, Any]] = []
     for seg_id, seg in seg_map.items():
         segments.append(
@@ -326,13 +455,101 @@ def supply_chain_map_payload(db: Session) -> dict[str, Any]:
                 "upstream": seg.get("upstream") or [],
                 "downstream": seg.get("downstream") or [],
                 "pricing_power": seg.get("pricing_power"),
+                "pricing_power_level": seg.get("pricing_power_level") or "medium",
+                "pricing_logic": seg.get("pricing_logic") or "",
+                "chokepoint_notes": seg.get("chokepoint_notes") or "",
+                "topic_ids": seg.get("topic_ids") or [],
                 "stock_count": count_map.get(seg_id, 0),
+                "stocks": members.get(seg_id, []),
                 "leaders": seg.get("leaders") or [],
+                "metrics": latest_segment_observation(db, seg_id),
+                "events": latest_industry_events(db, seg_id, limit=4),
             }
         )
     segments.sort(key=lambda x: (-int(x.get("stock_count") or 0), str(x.get("name") or "")))
     return {
-        "version": load_industry_chain().get("version", 1),
+        "version": max(2, int(load_industry_chain().get("version", 1) or 1)),
+        "generated_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
         "segment_count": len(segments),
+        "topics": industry_topics(),
+        "relations": normalized_relations(),
         "segments": segments,
+        "quality": audit_industry_taxonomy(db),
+        "source_policy": source_policy_summary(),
+    }
+
+
+def stock_search_index(db: Session) -> dict[str, Any]:
+    rows = db.execute(
+        text(
+            """
+            SELECT b.stock_id, COALESCE(c.name, b.name, '') AS name, b.type, b.industry,
+                   COALESCE(c.precise_group, '') AS precise_group
+            FROM stock_basic b
+            LEFT JOIN stock_theme_cache c ON c.stock_id=b.stock_id
+            WHERE LENGTH(b.stock_id)=4 AND b.stock_id GLOB '[0-9][0-9][0-9][0-9]'
+            ORDER BY CAST(b.stock_id AS INTEGER)
+            """
+        )
+    ).fetchall()
+    return {
+        "generated_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+        "count": len(rows),
+        "items": [
+            {
+                "stock_id": str(row[0]),
+                "name": str(row[1] or ""),
+                "market": str(row[2] or ""),
+                "industry": str(row[3] or ""),
+                "precise_group": str(row[4] or ""),
+            }
+            for row in rows
+        ],
+    }
+
+
+def audit_industry_taxonomy(db: Session) -> dict[str, Any]:
+    seg_ids = set(segment_by_id())
+    errors: list[str] = []
+    for relation in normalized_relations():
+        if relation["source"] not in seg_ids or relation["target"] not in seg_ids:
+            errors.append(f"invalid relation {relation['source']} -> {relation['target']}")
+        if relation["source"] == relation["target"]:
+            errors.append(f"self relation {relation['source']}")
+    rows = db.execute(
+        text(
+            """
+            SELECT stock_id, segment_id, source, confidence, review_status, sources_json
+            FROM stock_segment_map
+            """
+        )
+    ).fetchall()
+    review_queue: list[dict[str, Any]] = []
+    forbidden_refs: list[dict[str, str]] = []
+    for stock_id, segment_id, source, confidence, review_status, sources_json in rows:
+        try:
+            refs = json.loads(sources_json or "[]")
+        except Exception:
+            refs = []
+        for ref in refs if isinstance(refs, list) else []:
+            url = str(ref.get("url") or "") if isinstance(ref, dict) else ""
+            if url and is_forbidden_automation_source(url):
+                forbidden_refs.append({"stock_id": str(stock_id), "url": url})
+        if str(source or "") != "curated" or not refs or float(confidence or 0) < 0.7:
+            review_queue.append(
+                {
+                    "stock_id": str(stock_id),
+                    "segment_id": str(segment_id),
+                    "source": str(source or ""),
+                    "confidence": float(confidence or 0),
+                    "review_status": str(review_status or ""),
+                    "reason": "missing_primary_evidence" if not refs else "low_confidence_or_automatic",
+                }
+            )
+    return {
+        "ok": not errors and not forbidden_refs,
+        "errors": errors,
+        "forbidden_source_refs": forbidden_refs,
+        "review_queue_count": len(review_queue),
+        "review_queue": review_queue[:200],
     }

@@ -10,9 +10,13 @@ from sqlalchemy.orm import Session
 from backend.services.industry_taxonomy import (
     alias_to_segment_id,
     build_stock_segment_map,
+    industry_topics,
     load_industry_chain,
+    load_stock_segments,
+    normalized_relations,
     segment_by_id,
 )
+from backend.services.industry_sources import automation_source_allowed, is_forbidden_automation_source
 from backend.services.price_transmission import (
     compute_chokepoint_score,
     compute_transmission,
@@ -40,6 +44,31 @@ class TaxonomyLoadingTests(unittest.TestCase):
         self.assertTrue(path.exists())
         payload = json.loads(path.read_text(encoding="utf-8"))
         self.assertGreaterEqual(len(payload.get("stocks") or {}), 150)
+
+    def test_v2_topics_relations_and_pricing_levels_are_valid(self):
+        self.assertGreaterEqual(len(industry_topics()), 5)
+        relations = normalized_relations()
+        self.assertEqual(len(relations), 93)
+        segment_ids = set(segment_by_id())
+        self.assertTrue(all(row["source"] in segment_ids and row["target"] in segment_ids for row in relations))
+        self.assertTrue(all(row["source"] != row["target"] for row in relations))
+        self.assertTrue(all(seg.get("pricing_power_level") in {"strong", "medium", "weak"} for seg in segment_by_id().values()))
+
+    def test_known_multi_segment_examples_remain_curated(self):
+        stocks = load_stock_segments().get("stocks") or {}
+        self.assertEqual([row["id"] for row in stocks["1303"]["segments"]], ["ccl", "glass_fiber", "resin_materials"])
+        self.assertEqual([row["id"] for row in stocks["2327"]["segments"]], ["mlcc", "chip_resistor"])
+        self.assertEqual(stocks["2330"]["segments"][0]["id"], "semiconductor_foundry")
+        self.assertEqual(stocks["2379"]["segments"][0]["id"], "networking_ic")
+        self.assertNotIn("4904", stocks)
+        self.assertEqual(stocks["2455"]["segments"][0]["id"], "led_epitaxy")
+        self.assertEqual(stocks["6442"]["segments"][0]["id"], "optical_transceiver")
+
+    def test_automation_source_policy_blocks_reference_sites(self):
+        self.assertTrue(is_forbidden_automation_source("https://statementdog.com/taiex"))
+        self.assertTrue(is_forbidden_automation_source("https://ic.tpex.org.tw/introduce.php"))
+        self.assertFalse(automation_source_allowed("https://statementdog.com/taiex"))
+        self.assertTrue(automation_source_allowed("https://openapi.twse.com.tw/v1/opendata/t187ap03_L"))
 
 
 class TrendClassificationTests(unittest.TestCase):
@@ -143,6 +172,8 @@ class TransmissionRulesTests(unittest.TestCase):
         self.assertTrue(types & {"cost_pressure", "pass_through"})
         for row in results:
             self.assertTrue(row.get("evidence"))
+            self.assertTrue(row.get("path"))
+            self.assertIn("confidence", row)
 
     def test_chokepoint_score_bounded(self):
         with Session(self.engine) as db:
@@ -170,7 +201,9 @@ class TaxonomyBuildTests(unittest.TestCase):
                 text(
                     """
                     INSERT INTO stock_theme_cache(stock_id, name, industry, precise_group, hot_tags, updated_at)
-                    VALUES('2327', '國巨', '電子零組件業', '被動元件-MLCC', '[]', '2026-07-10')
+                    VALUES
+                      ('2327', '國巨', '電子零組件業', '被動元件-MLCC', '[]', '2026-07-10'),
+                      ('4904', '遠傳', '通信網路業', '網通設備', '[]', '2026-07-10')
                     """
                 )
             )
@@ -182,6 +215,10 @@ class TaxonomyBuildTests(unittest.TestCase):
             ).fetchone()
             self.assertIsNotNone(row)
             self.assertIn(str(row[0]), {"mlcc", "chip_resistor"})
+            excluded = db.execute(
+                text("SELECT COUNT(*) FROM stock_segment_map WHERE stock_id='4904'")
+            ).scalar()
+            self.assertEqual(excluded, 0)
 
 
 if __name__ == "__main__":

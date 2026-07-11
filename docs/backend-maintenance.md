@@ -90,16 +90,20 @@
 
 `backend/services/warrant_flow.py` 讀取 TWSE `t187ap42_L` 與 TPEx `mopsfin_t187ap42_O`，但不保存數萬筆逐權證原始列，只按「日期 × 標的股票」彙總認購／認售成交量與成交額。公開資料沒有帳戶身分，因此 UI 必須稱為「權證大額活動代理」，不可宣稱已辨識特定大戶。異常規則以近期成交額倍數和認購／認售占比判斷，第一期只建立 baseline。
 
-`backend/services/supply_chain_intelligence.py` 與 `backend/services/price_transmission.py` 提供產業定位、上下游、海外龍頭趨勢、價格傳導與咽喉分數。資料來源：
+`backend/services/supply_chain_intelligence.py` 與 `backend/services/price_transmission.py` 提供產業定位、上下游、海外龍頭趨勢、價格傳導與咽喉分數。資料來源與契約：
 
-- `backend/data/industry_chain.json`：約 50 個電子業 segment（上下游 segment id、議價力、龍頭 symbol；龍頭可加 `news_query` 避免公司名歧義）。
-- `backend/data/stock_segments.json`：個股多標籤歸屬（含 primary）。**curation 規則**：每筆必須可個別驗證；水泥／鋼鐵／紡織／電信營運商等非電子業公司不得映射；正確性優先於覆蓋率，未映射者交由 `stock_theme_cache` keyword 兜底。
-- `backend/services/industry_taxonomy.py`：建 `stock_segment_map`（curated 優先，keyword 兜底），並由 primary segment 回填 `precise_group`。
-- `supply_chain_snapshot()`：依個股多 segment 預先組裝 `views[segment_id]`（上下游環節名、**僅該環節同業**台股連結、該環節海外龍頭含 `role`）；前端可切換 `active_segment_id`。上／下游欄不列出台股，避免與同業混淆。
+- `backend/data/industry_chain.json` v2：6 個電子／AI topics、51 個 segment、93 條有向 relation、明確 `pricing_power_level`、議價邏輯、瓶頸說明與海外龍頭。
+- `backend/data/stock_segments.json`：個股多標籤歸屬。新資料可填 `product_role`、`confidence`、`review_status`、`sources[]`；正式 curated 歸屬至少需一個 MOPS、交易所開放資料或公司公告等第一方來源。
+- 舊 curated 資料沒有偽造來源，預設 `confidence=0.65`、`needs_primary_evidence`；keyword fallback 為 `0.35`、`automatic_unverified`。`audit_industry_taxonomy()` 會產生待覆核清單。
+- `industry_event`：漲價、降價、缺貨、擴產、庫存與需求事件，保存方向、來源、發布日、信心與新鮮度；超過 30 日仍可顯示但標為過期。
+- `backend/services/industry_sources.py`：自動化來源白名單與禁止清單。財報狗、`ic.tpex.org.tw`、AI Stock Map 禁止排程爬取，只能人工抽樣比較；自動分類應使用 data.gov.tw、TWSE/TPEx OpenAPI、MOPS 與允許的公司公開資料。
+- `supply_chain_snapshot()`：依個股多 segment 組裝 `views[segment_id]`、`active_path`、`map_link`、結構化 `transmission[]`。傳導沿 relation 一至兩跳運算，必須回傳 path、confidence、as_of、sources；無資料時回 `insufficient`，不可冒充中性。
 - `global_indicator_kline`：Yahoo `range=6mo` 日線 + 趨勢分類（`strong_up/up/neutral/down/strong_down`）。
-- `segment_metrics` / `segment_news_signal`：族群營收 YoY 聚合、台股 20 日動能、龍頭趨勢彙總、zh-TW 漲價/缺貨新聞。
+- `segment_metrics` / `segment_news_signal`：族群營收 YoY、台股 20 日動能、龍頭趨勢與新聞摘要；新聞事件另正規化寫入 `industry_event`。
 
-排程：`refresh_stock_themes()` 會跑 taxonomy build；`daily/full/bootstrap` 另跑 `refresh_global_indicators()` 與 `refresh_segment_metrics()`。外部來源失敗只保留既有快照，不中斷部署。傳導結論必須附證據，不可寫成公司已公告事實。靜態匯出新增單一資產 `/api/market/supply-chain-map`；每檔 `/analysis` 內嵌 `supply_chain`（含 `segments`、`transmission[]`、`chokepoint`）。
+排程：`refresh_stock_themes()` 會 build taxonomy 並執行 audit；`daily/full/bootstrap` 另跑海外指標、segment metrics 與事件更新。平日 17:10 及週六 09:30 都會輸出 audit，外部來源失敗保留既有快照。靜態匯出只新增 `/api/market/supply-chain-map` 與 `/api/market/stock-index` 兩個市場資產；每檔 `/analysis` 仍內嵌個股 supply chain，不建立每題材／每關係檔案。
+
+前端 `/industry-map` 桌面使用 Vue Flow + Dagre；節點是 segment，不是公司。手機切換成上中下游清單。K 線、關鍵分點、自選股、估值與 ETF 個股查詢共用 `StockSearch.vue`，實際 API 與 route 一律仍傳股票代號。
 
 ## 主題標籤
 
@@ -167,6 +171,7 @@ SCHEDULER_ENABLED=false ./venv/bin/python scripts/export_static_api.py --refresh
 
 # 前端正式靜態 build
 cd frontend
+npm test
 VITE_STATIC_API=true npm run build
 
 # 每週手動補一批分點歷史
@@ -195,6 +200,9 @@ SCHEDULER_ENABLED=false ./venv/bin/uvicorn backend.main:app --host 0.0.0.0 --por
 | 分點攻防顯示樣本不足 | 查 `recent_battle.coverage_days` 與 `daily_chip` 最近五個交易日；每日只抓最新日，每週 workflow 才漸進補歷史 |
 | 型態頁 static GET 404 | 前端必須讀 canonical `top_n=200&min_volume=0`，門檻在瀏覽器套用 |
 | 海外指標空白 | 檢查 Yahoo chart 與 Google News RSS；失敗不應阻斷正式部署 |
+| 產業地圖沒有公司 | 先查 `stock_segment_map` 是否在 theme rebuild 後重建，再看 `/api/market/supply-chain-map` 的 `quality.review_queue_count` |
+| 產業事件全空 | 查 `industry_event`、Google News RSS 回應與 `segment_transmission.events_upserted`；無事件應顯示資料不足而非中性 |
+| 股票名稱搜尋查不到 | 確認 exporter 已產生 `/api/market/stock-index`，以及前端 static slug 與 API URL 完全一致 |
 
 ## 注意事項
 

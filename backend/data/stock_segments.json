@@ -502,7 +502,7 @@
     "2455": {
       "segments": [
         {
-          "id": "networking_equipment",
+          "id": "led_epitaxy",
           "is_primary": true
         }
       ]
@@ -1055,14 +1055,6 @@
         }
       ]
     },
-    "4904": {
-      "segments": [
-        {
-          "id": "networking_equipment",
-          "is_primary": true
-        }
-      ]
-    },
     "4906": {
       "segments": [
         {
@@ -1434,7 +1426,7 @@
     "6442": {
       "segments": [
         {
-          "id": "networking_equipment",
+          "id": "optical_transceiver",
           "is_primary": true
         }
       ]

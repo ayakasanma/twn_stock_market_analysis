@@ -18,9 +18,14 @@ from backend.services.industry_taxonomy import (
     get_segment_stocks,
     get_stock_segments,
     load_industry_chain,
+    relation_paths_to,
     segment_by_id,
 )
-from backend.services.price_transmission import transmission_for_stock
+from backend.services.price_transmission import (
+    latest_industry_events,
+    latest_segment_observation,
+    transmission_for_stock,
+)
 
 
 _HEADERS = {"User-Agent": "Mozilla/5.0 stock-analysis-data-loader"}
@@ -448,6 +453,7 @@ def _build_segment_view(db: Session, stock_id: str, segment: dict[str, Any]) -> 
         "stage": segment.get("stage") or meta.get("stage") or "待觀察",
         "position": segment.get("name") or meta.get("name") or "",
         "pricing_power": segment.get("pricing_power") or meta.get("pricing_power") or "待觀察",
+        "pricing_power_level": segment.get("pricing_power_level") or meta.get("pricing_power_level") or "medium",
         "pricing_logic": segment.get("pricing_logic") or meta.get("pricing_logic") or "",
         "upstream": {
             "segments": _segment_groups(upstream_ids),
@@ -469,6 +475,8 @@ def _build_segment_view(db: Session, stock_id: str, segment: dict[str, Any]) -> 
             "stocks": [],
         },
         "global_leaders": _latest_leaders(db, [seg_id] if seg_id else []),
+        "metrics": latest_segment_observation(db, seg_id) if seg_id and seg_id != "unknown" else {},
+        "events": latest_industry_events(db, seg_id, limit=4) if seg_id and seg_id != "unknown" else [],
     }
 
 
@@ -511,6 +519,13 @@ def supply_chain_snapshot(db: Session, stock_id: str) -> dict[str, Any]:
     ][:8]
 
     transmission, chokepoint = transmission_for_stock(db, stock_id)
+    path_ids = (relation_paths_to(primary_id, max_hops=2) or [[primary_id]])[0] if primary_id else []
+    primary_topic_id = str(((seg_map.get(primary_id, {}).get("topic_ids") or [""])[0]))
+    active_path = [
+        {"id": sid, "name": str(seg_map.get(sid, {}).get("name") or sid)}
+        for sid in path_ids
+        if sid
+    ]
 
     return {
         "stock_id": stock_id,
@@ -525,6 +540,7 @@ def supply_chain_snapshot(db: Session, stock_id: str) -> dict[str, Any]:
         "position": active.get("position") or "",
         "tags": tags,
         "pricing_power": active.get("pricing_power") or "待觀察",
+        "pricing_power_level": active.get("pricing_power_level") or "medium",
         "pricing_logic": active.get("pricing_logic") or "",
         "upstream": active.get("upstream") or {"segments": [], "stocks": []},
         "peers": active.get("peers") or {"segments": [], "stocks": []},
@@ -532,5 +548,7 @@ def supply_chain_snapshot(db: Session, stock_id: str) -> dict[str, Any]:
         "global_leaders": active.get("global_leaders") or [],
         "transmission": transmission,
         "chokepoint": chokepoint,
+        "active_path": active_path,
+        "map_link": f"/industry-map?topic={primary_topic_id}&segment={primary_id}&stock_id={stock_id}",
         "method_note": "可切換該公司的產業環節；台股連結只列該環節同業。海外龍頭附業務角色。價格傳導與咽喉分數附證據，需搭配公司公告與法說驗證。",
     }

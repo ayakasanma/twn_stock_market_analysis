@@ -7,13 +7,7 @@
       </p>
 
       <form class="add-row" @submit.prevent="addStock">
-        <input
-          v-model.trim="newStockId"
-          type="text"
-          inputmode="numeric"
-          placeholder="輸入股票代號（例如 2330）"
-          maxlength="8"
-        />
+        <StockSearch v-model="newStockId" placeholder="輸入股票代號或名稱" @submit="addStock" />
         <button type="submit">加入自選</button>
       </form>
 
@@ -132,6 +126,7 @@
 <script setup>
 import { ref, onMounted } from "vue";
 import { cachedFetch, fetchJson, isStaticApiMode } from "../stores/apiCache";
+import StockSearch from "../components/StockSearch.vue";
 
 const WATCHLIST_KEY = "chip_strategy_watchlist_v1";
 const WATCHLIST_LEGACY_BACKUP_KEY = "chip_strategy_watchlist_v1_migrated_backup";

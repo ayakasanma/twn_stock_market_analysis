@@ -88,7 +88,7 @@
 
       <div class="filters">
         <label>股票代號
-          <input v-model.trim="deep.stockId" placeholder="例如 2330" @keyup.enter="runDeep()" />
+          <StockSearch v-model="deep.stockId" placeholder="代號或名稱，例如台積電" @submit="runDeep()" />
         </label>
         <label>回看天數
           <input type="number" min="60" max="720" step="30" v-model.number="deep.lookbackDays" :disabled="isStaticApiMode" />
@@ -312,6 +312,7 @@
 import { ref, onMounted, onUnmounted, computed, reactive, nextTick } from "vue";
 import { createChart, ColorType } from "lightweight-charts";
 import { cachedFetch, fetchJson, invalidatePrefix, isStaticApiMode } from "../stores/apiCache";
+import StockSearch from "../components/StockSearch.vue";
 
 // ---------- Tab 1: 掃描 ----------
 const tab = ref("screen");

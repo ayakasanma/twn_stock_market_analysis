@@ -47,7 +47,7 @@ from backend.services.screening_engine import (
 from backend.services.stock_theme import get_stock_theme, list_stock_themes
 from backend.services.entry_signal import build_entry_signals
 from backend.services.stock_analysis import stock_analysis_payload
-from backend.services.industry_taxonomy import supply_chain_map_payload
+from backend.services.industry_taxonomy import stock_search_index, supply_chain_map_payload
 from backend.services.sql_compat import FOUR_DIGIT_STOCK_SQL
 from backend.services.valuation_engine import list_valuations, valuation_detail_index
 from backend.services.watchlist_store import list_watchlist
@@ -388,7 +388,12 @@ def export_static_api(out_dir: Path, refresh_mode: str, skip_refresh: bool) -> d
         exporter.safe(
             "/api/market/supply-chain-map",
             lambda: supply_chain_map_payload(db),
-            fallback={"version": 1, "segment_count": 0, "segments": []},
+            fallback={"version": 2, "segment_count": 0, "topics": [], "relations": [], "segments": [], "quality": {}},
+        )
+        exporter.safe(
+            "/api/market/stock-index",
+            lambda: stock_search_index(db),
+            fallback={"count": 0, "items": []},
         )
         for url, kwargs in [
             ("/api/valuation?sort=annual_eps_est&limit=200&min_eps=10", {"min_eps": 10.0}),
@@ -487,6 +492,8 @@ def export_static_api(out_dir: Path, refresh_mode: str, skip_refresh: bool) -> d
                         "segments": [],
                         "primary_segment": {},
                         "active_segment_id": "",
+                        "active_path": [],
+                        "map_link": "",
                         "views": {},
                         "upstream": {"segments": [], "stocks": []},
                         "peers": {"segments": [], "stocks": []},

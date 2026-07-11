@@ -7,13 +7,7 @@
         <p class="muted">以五年月均本益比分位與預估 EPS 建立六階估值帶。</p>
       </div>
       <form class="quick-search" @submit.prevent="loadStock">
-        <input
-          v-model.trim="searchId"
-          type="text"
-          inputmode="numeric"
-          placeholder="輸入股票代號"
-          maxlength="8"
-        />
+        <StockSearch v-model="searchId" placeholder="輸入股票代號或名稱" @submit="loadStock" />
         <button type="submit" :disabled="loading">查估值</button>
         <button type="button" class="secondary" :disabled="listLoading" @click="loadValuations(true)">
           重新整理
@@ -284,6 +278,7 @@
 import { ref, computed, onMounted, watch } from "vue";
 import { useRoute, useRouter } from "vue-router";
 import { cachedFetch, fetchJson, isStaticApiMode, invalidate } from "../stores/apiCache";
+import StockSearch from "../components/StockSearch.vue";
 
 const route = useRoute();
 const router = useRouter();

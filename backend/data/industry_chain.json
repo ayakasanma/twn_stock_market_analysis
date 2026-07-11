@@ -1,5 +1,5 @@
 {
-  "version": 1,
+  "version": 2,
   "updated_at": "2026-07-11",
   "segments": [
     {
@@ -40,6 +40,12 @@
           "role": "韓國綜合半導體/代工",
           "news_query": "Samsung Electronics stock"
         }
+      ],
+      "pricing_power_level": "strong",
+      "topic_ids": [
+        "ai-infrastructure",
+        "networking-equipment",
+        "semiconductor"
       ]
     },
     {
@@ -79,6 +85,12 @@
           "role": "網通/ASIC設計",
           "news_query": "Broadcom stock"
         }
+      ],
+      "pricing_power_level": "medium",
+      "topic_ids": [
+        "ai-infrastructure",
+        "networking-equipment",
+        "semiconductor"
       ]
     },
     {
@@ -119,6 +131,10 @@
           "role": "先進封測",
           "news_query": "Amkor stock"
         }
+      ],
+      "pricing_power_level": "medium",
+      "topic_ids": [
+        "semiconductor"
       ]
     },
     {
@@ -169,6 +185,11 @@
           "role": "日本設備龍頭",
           "news_query": "Tokyo Electron stock"
         }
+      ],
+      "pricing_power_level": "strong",
+      "topic_ids": [
+        "ai-infrastructure",
+        "semiconductor"
       ]
     },
     {
@@ -206,6 +227,11 @@
           "role": "矽晶圓/材料",
           "news_query": "Shin-Etsu Chemical stock"
         }
+      ],
+      "pricing_power_level": "medium",
+      "topic_ids": [
+        "ai-infrastructure",
+        "semiconductor"
       ]
     },
     {
@@ -242,6 +268,11 @@
           "role": "12吋矽晶圓",
           "news_query": "SUMCO stock"
         }
+      ],
+      "pricing_power_level": "strong",
+      "topic_ids": [
+        "ai-infrastructure",
+        "semiconductor"
       ]
     },
     {
@@ -281,6 +312,13 @@
           "role": "台系載板",
           "news_query": "Unimicron (TW) stock"
         }
+      ],
+      "pricing_power_level": "strong",
+      "topic_ids": [
+        "ai-infrastructure",
+        "networking-equipment",
+        "semiconductor",
+        "pcb-materials"
       ]
     },
     {
@@ -310,6 +348,12 @@
           "role": "載板綜合",
           "news_query": "Ibiden stock"
         }
+      ],
+      "pricing_power_level": "medium",
+      "topic_ids": [
+        "networking-equipment",
+        "semiconductor",
+        "pcb-materials"
       ]
     },
     {
@@ -356,6 +400,11 @@
           "role": "DRAM最大產能",
           "news_query": "Samsung stock"
         }
+      ],
+      "pricing_power_level": "weak",
+      "topic_ids": [
+        "ai-infrastructure",
+        "semiconductor"
       ]
     },
     {
@@ -394,6 +443,10 @@
           "role": "NAND/儲存",
           "news_query": "Western Digital stock"
         }
+      ],
+      "pricing_power_level": "weak",
+      "topic_ids": [
+        "semiconductor"
       ]
     },
     {
@@ -431,6 +484,11 @@
           "role": "NOR供應",
           "news_query": "Micron stock"
         }
+      ],
+      "pricing_power_level": "weak",
+      "topic_ids": [
+        "networking-equipment",
+        "semiconductor"
       ]
     },
     {
@@ -462,6 +520,11 @@
           "role": "伺服器/記憶體整合",
           "news_query": "Super Micro stock"
         }
+      ],
+      "pricing_power_level": "weak",
+      "topic_ids": [
+        "ai-infrastructure",
+        "edge-electronics"
       ]
     },
     {
@@ -500,6 +563,11 @@
           "role": "HBM領先",
           "news_query": "SK Hynix stock"
         }
+      ],
+      "pricing_power_level": "strong",
+      "topic_ids": [
+        "ai-infrastructure",
+        "semiconductor"
       ]
     },
     {
@@ -545,6 +613,11 @@
           "role": "高容值MLCC",
           "news_query": "Taiyo Yuden stock"
         }
+      ],
+      "pricing_power_level": "medium",
+      "topic_ids": [
+        "passive-components",
+        "edge-electronics"
       ]
     },
     {
@@ -583,6 +656,11 @@
           "role": "電阻/電感",
           "news_query": "TDK stock"
         }
+      ],
+      "pricing_power_level": "medium",
+      "topic_ids": [
+        "passive-components",
+        "edge-electronics"
       ]
     },
     {
@@ -613,6 +691,11 @@
           "role": "電感龍頭",
           "news_query": "TDK stock"
         }
+      ],
+      "pricing_power_level": "medium",
+      "topic_ids": [
+        "passive-components",
+        "edge-electronics"
       ]
     },
     {
@@ -643,6 +726,11 @@
           "role": "電容綜合",
           "news_query": "TDK stock"
         }
+      ],
+      "pricing_power_level": "weak",
+      "topic_ids": [
+        "passive-components",
+        "edge-electronics"
       ]
     },
     {
@@ -687,6 +775,11 @@
           "role": "銅礦",
           "news_query": "Southern Copper stock"
         }
+      ],
+      "pricing_power_level": "medium",
+      "topic_ids": [
+        "ai-infrastructure",
+        "pcb-materials"
       ]
     },
     {
@@ -716,6 +809,11 @@
           "role": "玻纖布龍頭",
           "news_query": "Nittobo stock"
         }
+      ],
+      "pricing_power_level": "medium",
+      "topic_ids": [
+        "ai-infrastructure",
+        "pcb-materials"
       ]
     },
     {
@@ -755,6 +853,11 @@
           "role": "玻纖/CCL上游",
           "news_query": "Nittobo stock"
         }
+      ],
+      "pricing_power_level": "medium",
+      "topic_ids": [
+        "ai-infrastructure",
+        "pcb-materials"
       ]
     },
     {
@@ -786,6 +889,12 @@
           "role": "PCB材料",
           "news_query": "Entegris stock"
         }
+      ],
+      "pricing_power_level": "medium",
+      "topic_ids": [
+        "ai-infrastructure",
+        "networking-equipment",
+        "pcb-materials"
       ]
     },
     {
@@ -818,6 +927,12 @@
           "role": "AI伺服器需求指標",
           "news_query": "Super Micro stock"
         }
+      ],
+      "pricing_power_level": "strong",
+      "topic_ids": [
+        "ai-infrastructure",
+        "networking-equipment",
+        "pcb-materials"
       ]
     },
     {
@@ -869,6 +984,11 @@
           "role": "光模組代工",
           "news_query": "Fabrinet optical stock"
         }
+      ],
+      "pricing_power_level": "strong",
+      "topic_ids": [
+        "ai-infrastructure",
+        "networking-equipment"
       ]
     },
     {
@@ -915,6 +1035,11 @@
           "role": "矽光子交換器",
           "news_query": "Broadcom stock"
         }
+      ],
+      "pricing_power_level": "strong",
+      "topic_ids": [
+        "ai-infrastructure",
+        "networking-equipment"
       ]
     },
     {
@@ -960,6 +1085,11 @@
           "role": "Wi-Fi/連線IC",
           "news_query": "Qualcomm stock"
         }
+      ],
+      "pricing_power_level": "strong",
+      "topic_ids": [
+        "ai-infrastructure",
+        "networking-equipment"
       ]
     },
     {
@@ -998,6 +1128,11 @@
           "role": "資料中心交換器",
           "news_query": "Arista Networks stock"
         }
+      ],
+      "pricing_power_level": "medium",
+      "topic_ids": [
+        "ai-infrastructure",
+        "networking-equipment"
       ]
     },
     {
@@ -1044,6 +1179,11 @@
           "role": "AI伺服器ODM",
           "news_query": "Super Micro stock"
         }
+      ],
+      "pricing_power_level": "medium",
+      "topic_ids": [
+        "ai-infrastructure",
+        "networking-equipment"
       ]
     },
     {
@@ -1082,6 +1222,10 @@
           "role": "熱管理",
           "news_query": "Modine cooling stock"
         }
+      ],
+      "pricing_power_level": "medium",
+      "topic_ids": [
+        "ai-infrastructure"
       ]
     },
     {
@@ -1115,6 +1259,12 @@
           "role": "電源龍頭",
           "news_query": "Delta Electronics power stock"
         }
+      ],
+      "pricing_power_level": "medium",
+      "topic_ids": [
+        "ai-infrastructure",
+        "networking-equipment",
+        "edge-electronics"
       ]
     },
     {
@@ -1144,6 +1294,11 @@
           "role": "BMC/MCU",
           "news_query": "Microchip stock"
         }
+      ],
+      "pricing_power_level": "strong",
+      "topic_ids": [
+        "ai-infrastructure",
+        "networking-equipment"
       ]
     },
     {
@@ -1173,6 +1328,11 @@
           "role": "車用/顯示IC",
           "news_query": "NXP stock"
         }
+      ],
+      "pricing_power_level": "medium",
+      "topic_ids": [
+        "semiconductor",
+        "edge-electronics"
       ]
     },
     {
@@ -1203,6 +1363,10 @@
           "role": "面板廠",
           "news_query": "LG Display panel stock"
         }
+      ],
+      "pricing_power_level": "weak",
+      "topic_ids": [
+        "edge-electronics"
       ]
     },
     {
@@ -1233,6 +1397,10 @@
           "role": "光學需求指標",
           "news_query": "Apple stock"
         }
+      ],
+      "pricing_power_level": "medium",
+      "topic_ids": [
+        "edge-electronics"
       ]
     },
     {
@@ -1263,6 +1431,11 @@
           "role": "連接器龍頭",
           "news_query": "Amphenol connector stock"
         }
+      ],
+      "pricing_power_level": "medium",
+      "topic_ids": [
+        "networking-equipment",
+        "edge-electronics"
       ]
     },
     {
@@ -1293,6 +1466,11 @@
           "role": "石英/被動元件",
           "news_query": "Taiyo Yuden stock"
         }
+      ],
+      "pricing_power_level": "medium",
+      "topic_ids": [
+        "networking-equipment",
+        "edge-electronics"
       ]
     },
     {
@@ -1331,6 +1509,10 @@
           "role": "SiC晶圓",
           "news_query": "Wolfspeed stock"
         }
+      ],
+      "pricing_power_level": "medium",
+      "topic_ids": [
+        "edge-electronics"
       ]
     },
     {
@@ -1366,6 +1548,10 @@
           "role": "車用MCU",
           "news_query": "STMicro stock"
         }
+      ],
+      "pricing_power_level": "medium",
+      "topic_ids": [
+        "edge-electronics"
       ]
     },
     {
@@ -1397,6 +1583,10 @@
           "role": "IC通路",
           "news_query": "Avnet stock"
         }
+      ],
+      "pricing_power_level": "weak",
+      "topic_ids": [
+        "edge-electronics"
       ]
     },
     {
@@ -1436,6 +1626,12 @@
           "role": "AI加速器",
           "news_query": "AMD stock"
         }
+      ],
+      "pricing_power_level": "strong",
+      "topic_ids": [
+        "ai-infrastructure",
+        "networking-equipment",
+        "semiconductor"
       ]
     },
     {
@@ -1475,6 +1671,12 @@
           "role": "封裝產能",
           "news_query": "ASE Technology semiconductor stock"
         }
+      ],
+      "pricing_power_level": "strong",
+      "topic_ids": [
+        "ai-infrastructure",
+        "networking-equipment",
+        "semiconductor"
       ]
     },
     {
@@ -1505,6 +1707,10 @@
           "role": "儲存裝置",
           "news_query": "Western Digital stock"
         }
+      ],
+      "pricing_power_level": "weak",
+      "topic_ids": [
+        "edge-electronics"
       ]
     },
     {
@@ -1540,6 +1746,11 @@
           "role": "銅礦",
           "news_query": "Freeport-McMoRan stock"
         }
+      ],
+      "pricing_power_level": "weak",
+      "topic_ids": [
+        "pcb-materials",
+        "passive-components"
       ]
     },
     {
@@ -1568,6 +1779,10 @@
           "role": "化工材料",
           "news_query": "Dow Inc chemical stock"
         }
+      ],
+      "pricing_power_level": "medium",
+      "topic_ids": [
+        "pcb-materials"
       ]
     },
     {
@@ -1594,6 +1809,10 @@
           "role": "陶瓷材料/MLCC",
           "news_query": "Murata stock"
         }
+      ],
+      "pricing_power_level": "medium",
+      "topic_ids": [
+        "passive-components"
       ]
     },
     {
@@ -1625,6 +1844,10 @@
           "role": "金屬價格指標",
           "news_query": "Copper Futures stock"
         }
+      ],
+      "pricing_power_level": "medium",
+      "topic_ids": [
+        "passive-components"
       ]
     },
     {
@@ -1653,6 +1876,10 @@
           "role": "消費電子需求",
           "news_query": "Apple stock"
         }
+      ],
+      "pricing_power_level": "weak",
+      "topic_ids": [
+        "edge-electronics"
       ]
     },
     {
@@ -1682,6 +1909,10 @@
           "role": "手機需求指標",
           "news_query": "Apple stock"
         }
+      ],
+      "pricing_power_level": "weak",
+      "topic_ids": [
+        "edge-electronics"
       ]
     },
     {
@@ -1710,6 +1941,10 @@
           "role": "工控/自動化",
           "news_query": "Honeywell stock"
         }
+      ],
+      "pricing_power_level": "medium",
+      "topic_ids": [
+        "edge-electronics"
       ]
     },
     {
@@ -1738,6 +1973,10 @@
           "role": "封測/導線架需求",
           "news_query": "ASE Technology semiconductor stock"
         }
+      ],
+      "pricing_power_level": "medium",
+      "topic_ids": [
+        "semiconductor"
       ]
     },
     {
@@ -1767,6 +2006,10 @@
           "role": "連接/屏蔽",
           "news_query": "Amphenol connector stock"
         }
+      ],
+      "pricing_power_level": "medium",
+      "topic_ids": [
+        "edge-electronics"
       ]
     },
     {
@@ -1794,7 +2037,721 @@
           "role": "半導體/PCB設備",
           "news_query": "Tokyo Electron stock"
         }
+      ],
+      "pricing_power_level": "strong",
+      "topic_ids": [
+        "pcb-materials"
       ]
+    }
+  ],
+  "topics": [
+    {
+      "id": "ai-infrastructure",
+      "name": "AI基礎設施",
+      "description": "從先進晶片、封裝、記憶體到伺服器電力與散熱。",
+      "root_segment_ids": [
+        "ai_accelerator",
+        "server_odm"
+      ]
+    },
+    {
+      "id": "networking-equipment",
+      "name": "網路設備｜高速交換器與無線網路",
+      "description": "網通晶片、光通訊、PCB、電源與系統設備。",
+      "root_segment_ids": [
+        "networking_equipment"
+      ]
+    },
+    {
+      "id": "semiconductor",
+      "name": "半導體製造與設計",
+      "description": "材料、設備、晶圓製造、IC設計與封裝測試。",
+      "root_segment_ids": [
+        "semiconductor_fabless",
+        "semiconductor_foundry"
+      ]
+    },
+    {
+      "id": "pcb-materials",
+      "name": "PCB與高階材料",
+      "description": "銅、樹脂、玻纖、銅箔基板、載板與PCB。",
+      "root_segment_ids": [
+        "pcb",
+        "hdi_pcb"
+      ]
+    },
+    {
+      "id": "passive-components",
+      "name": "被動元件",
+      "description": "MLCC、電阻、電感與電容及其上游材料。",
+      "root_segment_ids": [
+        "mlcc",
+        "chip_resistor",
+        "inductor"
+      ]
+    },
+    {
+      "id": "edge-electronics",
+      "name": "邊緣與終端電子",
+      "description": "車用、工業電腦、手機、顯示與消費電子。",
+      "root_segment_ids": [
+        "automotive_electronics",
+        "industrial_pc",
+        "consumer_electronics"
+      ]
+    }
+  ],
+  "relations": [
+    {
+      "source": "silicon_wafer",
+      "target": "semiconductor_foundry",
+      "type": "input_to",
+      "confidence": 0.9,
+      "review_status": "curated_structure"
+    },
+    {
+      "source": "semiconductor_equipment",
+      "target": "semiconductor_foundry",
+      "type": "input_to",
+      "confidence": 0.9,
+      "review_status": "curated_structure"
+    },
+    {
+      "source": "semiconductor_materials",
+      "target": "semiconductor_foundry",
+      "type": "input_to",
+      "confidence": 0.9,
+      "review_status": "curated_structure"
+    },
+    {
+      "source": "semiconductor_foundry",
+      "target": "semiconductor_fabless",
+      "type": "input_to",
+      "confidence": 0.9,
+      "review_status": "curated_structure"
+    },
+    {
+      "source": "advanced_packaging",
+      "target": "semiconductor_fabless",
+      "type": "input_to",
+      "confidence": 0.9,
+      "review_status": "curated_structure"
+    },
+    {
+      "source": "semiconductor_equipment",
+      "target": "semiconductor_osat",
+      "type": "input_to",
+      "confidence": 0.9,
+      "review_status": "curated_structure"
+    },
+    {
+      "source": "abf_substrate",
+      "target": "semiconductor_osat",
+      "type": "input_to",
+      "confidence": 0.9,
+      "review_status": "curated_structure"
+    },
+    {
+      "source": "bt_substrate",
+      "target": "semiconductor_osat",
+      "type": "input_to",
+      "confidence": 0.9,
+      "review_status": "curated_structure"
+    },
+    {
+      "source": "semiconductor_materials",
+      "target": "semiconductor_equipment",
+      "type": "input_to",
+      "confidence": 0.9,
+      "review_status": "curated_structure"
+    },
+    {
+      "source": "resin_materials",
+      "target": "semiconductor_materials",
+      "type": "input_to",
+      "confidence": 0.9,
+      "review_status": "curated_structure"
+    },
+    {
+      "source": "semiconductor_materials",
+      "target": "silicon_wafer",
+      "type": "input_to",
+      "confidence": 0.9,
+      "review_status": "curated_structure"
+    },
+    {
+      "source": "copper_foil",
+      "target": "abf_substrate",
+      "type": "input_to",
+      "confidence": 0.9,
+      "review_status": "curated_structure"
+    },
+    {
+      "source": "resin_materials",
+      "target": "abf_substrate",
+      "type": "input_to",
+      "confidence": 0.9,
+      "review_status": "curated_structure"
+    },
+    {
+      "source": "glass_fiber",
+      "target": "abf_substrate",
+      "type": "input_to",
+      "confidence": 0.9,
+      "review_status": "curated_structure"
+    },
+    {
+      "source": "copper_foil",
+      "target": "bt_substrate",
+      "type": "input_to",
+      "confidence": 0.9,
+      "review_status": "curated_structure"
+    },
+    {
+      "source": "resin_materials",
+      "target": "bt_substrate",
+      "type": "input_to",
+      "confidence": 0.9,
+      "review_status": "curated_structure"
+    },
+    {
+      "source": "semiconductor_equipment",
+      "target": "dram",
+      "type": "input_to",
+      "confidence": 0.9,
+      "review_status": "curated_structure"
+    },
+    {
+      "source": "semiconductor_materials",
+      "target": "dram",
+      "type": "input_to",
+      "confidence": 0.9,
+      "review_status": "curated_structure"
+    },
+    {
+      "source": "semiconductor_equipment",
+      "target": "nand_flash",
+      "type": "input_to",
+      "confidence": 0.9,
+      "review_status": "curated_structure"
+    },
+    {
+      "source": "semiconductor_materials",
+      "target": "nand_flash",
+      "type": "input_to",
+      "confidence": 0.9,
+      "review_status": "curated_structure"
+    },
+    {
+      "source": "semiconductor_foundry",
+      "target": "nor_flash",
+      "type": "input_to",
+      "confidence": 0.9,
+      "review_status": "curated_structure"
+    },
+    {
+      "source": "dram",
+      "target": "memory_module",
+      "type": "input_to",
+      "confidence": 0.9,
+      "review_status": "curated_structure"
+    },
+    {
+      "source": "nand_flash",
+      "target": "memory_module",
+      "type": "input_to",
+      "confidence": 0.9,
+      "review_status": "curated_structure"
+    },
+    {
+      "source": "semiconductor_foundry",
+      "target": "memory_ic_design",
+      "type": "input_to",
+      "confidence": 0.9,
+      "review_status": "curated_structure"
+    },
+    {
+      "source": "advanced_packaging",
+      "target": "memory_ic_design",
+      "type": "input_to",
+      "confidence": 0.9,
+      "review_status": "curated_structure"
+    },
+    {
+      "source": "ceramic_powder",
+      "target": "mlcc",
+      "type": "input_to",
+      "confidence": 0.9,
+      "review_status": "curated_structure"
+    },
+    {
+      "source": "metal_materials",
+      "target": "mlcc",
+      "type": "input_to",
+      "confidence": 0.9,
+      "review_status": "curated_structure"
+    },
+    {
+      "source": "metal_materials",
+      "target": "chip_resistor",
+      "type": "input_to",
+      "confidence": 0.9,
+      "review_status": "curated_structure"
+    },
+    {
+      "source": "ceramic_powder",
+      "target": "chip_resistor",
+      "type": "input_to",
+      "confidence": 0.9,
+      "review_status": "curated_structure"
+    },
+    {
+      "source": "metal_materials",
+      "target": "inductor",
+      "type": "input_to",
+      "confidence": 0.9,
+      "review_status": "curated_structure"
+    },
+    {
+      "source": "metal_materials",
+      "target": "aluminum_cap",
+      "type": "input_to",
+      "confidence": 0.9,
+      "review_status": "curated_structure"
+    },
+    {
+      "source": "copper_commodity",
+      "target": "copper_foil",
+      "type": "input_to",
+      "confidence": 0.9,
+      "review_status": "curated_structure"
+    },
+    {
+      "source": "resin_materials",
+      "target": "glass_fiber",
+      "type": "input_to",
+      "confidence": 0.9,
+      "review_status": "curated_structure"
+    },
+    {
+      "source": "copper_foil",
+      "target": "ccl",
+      "type": "input_to",
+      "confidence": 0.9,
+      "review_status": "curated_structure"
+    },
+    {
+      "source": "glass_fiber",
+      "target": "ccl",
+      "type": "input_to",
+      "confidence": 0.9,
+      "review_status": "curated_structure"
+    },
+    {
+      "source": "resin_materials",
+      "target": "ccl",
+      "type": "input_to",
+      "confidence": 0.9,
+      "review_status": "curated_structure"
+    },
+    {
+      "source": "ccl",
+      "target": "pcb",
+      "type": "input_to",
+      "confidence": 0.9,
+      "review_status": "curated_structure"
+    },
+    {
+      "source": "copper_foil",
+      "target": "pcb",
+      "type": "input_to",
+      "confidence": 0.9,
+      "review_status": "curated_structure"
+    },
+    {
+      "source": "ccl",
+      "target": "hdi_pcb",
+      "type": "input_to",
+      "confidence": 0.9,
+      "review_status": "curated_structure"
+    },
+    {
+      "source": "copper_foil",
+      "target": "hdi_pcb",
+      "type": "input_to",
+      "confidence": 0.9,
+      "review_status": "curated_structure"
+    },
+    {
+      "source": "abf_substrate",
+      "target": "hdi_pcb",
+      "type": "input_to",
+      "confidence": 0.9,
+      "review_status": "curated_structure"
+    },
+    {
+      "source": "semiconductor_fabless",
+      "target": "optical_transceiver",
+      "type": "input_to",
+      "confidence": 0.9,
+      "review_status": "curated_structure"
+    },
+    {
+      "source": "cpo_optical",
+      "target": "optical_transceiver",
+      "type": "input_to",
+      "confidence": 0.9,
+      "review_status": "curated_structure"
+    },
+    {
+      "source": "semiconductor_fabless",
+      "target": "cpo_optical",
+      "type": "input_to",
+      "confidence": 0.9,
+      "review_status": "curated_structure"
+    },
+    {
+      "source": "semiconductor_foundry",
+      "target": "cpo_optical",
+      "type": "input_to",
+      "confidence": 0.9,
+      "review_status": "curated_structure"
+    },
+    {
+      "source": "semiconductor_foundry",
+      "target": "networking_ic",
+      "type": "input_to",
+      "confidence": 0.9,
+      "review_status": "curated_structure"
+    },
+    {
+      "source": "advanced_packaging",
+      "target": "networking_ic",
+      "type": "input_to",
+      "confidence": 0.9,
+      "review_status": "curated_structure"
+    },
+    {
+      "source": "networking_ic",
+      "target": "networking_equipment",
+      "type": "input_to",
+      "confidence": 0.9,
+      "review_status": "curated_structure"
+    },
+    {
+      "source": "optical_transceiver",
+      "target": "networking_equipment",
+      "type": "input_to",
+      "confidence": 0.9,
+      "review_status": "curated_structure"
+    },
+    {
+      "source": "pcb",
+      "target": "networking_equipment",
+      "type": "input_to",
+      "confidence": 0.9,
+      "review_status": "curated_structure"
+    },
+    {
+      "source": "ai_accelerator",
+      "target": "server_odm",
+      "type": "input_to",
+      "confidence": 0.9,
+      "review_status": "curated_structure"
+    },
+    {
+      "source": "dram",
+      "target": "server_odm",
+      "type": "input_to",
+      "confidence": 0.9,
+      "review_status": "curated_structure"
+    },
+    {
+      "source": "hdi_pcb",
+      "target": "server_odm",
+      "type": "input_to",
+      "confidence": 0.9,
+      "review_status": "curated_structure"
+    },
+    {
+      "source": "cooling_thermal",
+      "target": "server_odm",
+      "type": "input_to",
+      "confidence": 0.9,
+      "review_status": "curated_structure"
+    },
+    {
+      "source": "power_supply",
+      "target": "server_odm",
+      "type": "input_to",
+      "confidence": 0.9,
+      "review_status": "curated_structure"
+    },
+    {
+      "source": "metal_materials",
+      "target": "cooling_thermal",
+      "type": "input_to",
+      "confidence": 0.9,
+      "review_status": "curated_structure"
+    },
+    {
+      "source": "copper_commodity",
+      "target": "cooling_thermal",
+      "type": "input_to",
+      "confidence": 0.9,
+      "review_status": "curated_structure"
+    },
+    {
+      "source": "semiconductor_fabless",
+      "target": "power_supply",
+      "type": "input_to",
+      "confidence": 0.9,
+      "review_status": "curated_structure"
+    },
+    {
+      "source": "inductor",
+      "target": "power_supply",
+      "type": "input_to",
+      "confidence": 0.9,
+      "review_status": "curated_structure"
+    },
+    {
+      "source": "aluminum_cap",
+      "target": "power_supply",
+      "type": "input_to",
+      "confidence": 0.9,
+      "review_status": "curated_structure"
+    },
+    {
+      "source": "semiconductor_foundry",
+      "target": "bmc_management",
+      "type": "input_to",
+      "confidence": 0.9,
+      "review_status": "curated_structure"
+    },
+    {
+      "source": "semiconductor_foundry",
+      "target": "display_driver_ic",
+      "type": "input_to",
+      "confidence": 0.9,
+      "review_status": "curated_structure"
+    },
+    {
+      "source": "display_driver_ic",
+      "target": "display_panel",
+      "type": "input_to",
+      "confidence": 0.9,
+      "review_status": "curated_structure"
+    },
+    {
+      "source": "display_panel",
+      "target": "camera_optics",
+      "type": "input_to",
+      "confidence": 0.9,
+      "review_status": "curated_structure"
+    },
+    {
+      "source": "metal_materials",
+      "target": "connector",
+      "type": "input_to",
+      "confidence": 0.9,
+      "review_status": "curated_structure"
+    },
+    {
+      "source": "semiconductor_materials",
+      "target": "quartz_crystal",
+      "type": "input_to",
+      "confidence": 0.9,
+      "review_status": "curated_structure"
+    },
+    {
+      "source": "semiconductor_materials",
+      "target": "led_epitaxy",
+      "type": "input_to",
+      "confidence": 0.9,
+      "review_status": "curated_structure"
+    },
+    {
+      "source": "semiconductor_fabless",
+      "target": "automotive_electronics",
+      "type": "input_to",
+      "confidence": 0.9,
+      "review_status": "curated_structure"
+    },
+    {
+      "source": "mlcc",
+      "target": "automotive_electronics",
+      "type": "input_to",
+      "confidence": 0.9,
+      "review_status": "curated_structure"
+    },
+    {
+      "source": "connector",
+      "target": "automotive_electronics",
+      "type": "input_to",
+      "confidence": 0.9,
+      "review_status": "curated_structure"
+    },
+    {
+      "source": "semiconductor_fabless",
+      "target": "ic_distribution",
+      "type": "input_to",
+      "confidence": 0.9,
+      "review_status": "curated_structure"
+    },
+    {
+      "source": "dram",
+      "target": "ic_distribution",
+      "type": "input_to",
+      "confidence": 0.9,
+      "review_status": "curated_structure"
+    },
+    {
+      "source": "nand_flash",
+      "target": "ic_distribution",
+      "type": "input_to",
+      "confidence": 0.9,
+      "review_status": "curated_structure"
+    },
+    {
+      "source": "semiconductor_foundry",
+      "target": "ai_accelerator",
+      "type": "input_to",
+      "confidence": 0.9,
+      "review_status": "curated_structure"
+    },
+    {
+      "source": "advanced_packaging",
+      "target": "ai_accelerator",
+      "type": "input_to",
+      "confidence": 0.9,
+      "review_status": "curated_structure"
+    },
+    {
+      "source": "dram",
+      "target": "ai_accelerator",
+      "type": "input_to",
+      "confidence": 0.9,
+      "review_status": "curated_structure"
+    },
+    {
+      "source": "hdi_pcb",
+      "target": "ai_accelerator",
+      "type": "input_to",
+      "confidence": 0.9,
+      "review_status": "curated_structure"
+    },
+    {
+      "source": "abf_substrate",
+      "target": "advanced_packaging",
+      "type": "input_to",
+      "confidence": 0.9,
+      "review_status": "curated_structure"
+    },
+    {
+      "source": "semiconductor_equipment",
+      "target": "advanced_packaging",
+      "type": "input_to",
+      "confidence": 0.9,
+      "review_status": "curated_structure"
+    },
+    {
+      "source": "nand_flash",
+      "target": "storage_ssd",
+      "type": "input_to",
+      "confidence": 0.9,
+      "review_status": "curated_structure"
+    },
+    {
+      "source": "memory_module",
+      "target": "storage_ssd",
+      "type": "input_to",
+      "confidence": 0.9,
+      "review_status": "curated_structure"
+    },
+    {
+      "source": "copper_commodity",
+      "target": "metal_materials",
+      "type": "input_to",
+      "confidence": 0.9,
+      "review_status": "curated_structure"
+    },
+    {
+      "source": "semiconductor_fabless",
+      "target": "consumer_electronics",
+      "type": "input_to",
+      "confidence": 0.9,
+      "review_status": "curated_structure"
+    },
+    {
+      "source": "mlcc",
+      "target": "consumer_electronics",
+      "type": "input_to",
+      "confidence": 0.9,
+      "review_status": "curated_structure"
+    },
+    {
+      "source": "display_panel",
+      "target": "consumer_electronics",
+      "type": "input_to",
+      "confidence": 0.9,
+      "review_status": "curated_structure"
+    },
+    {
+      "source": "semiconductor_fabless",
+      "target": "smartphone_odm",
+      "type": "input_to",
+      "confidence": 0.9,
+      "review_status": "curated_structure"
+    },
+    {
+      "source": "camera_optics",
+      "target": "smartphone_odm",
+      "type": "input_to",
+      "confidence": 0.9,
+      "review_status": "curated_structure"
+    },
+    {
+      "source": "mlcc",
+      "target": "smartphone_odm",
+      "type": "input_to",
+      "confidence": 0.9,
+      "review_status": "curated_structure"
+    },
+    {
+      "source": "semiconductor_fabless",
+      "target": "industrial_pc",
+      "type": "input_to",
+      "confidence": 0.9,
+      "review_status": "curated_structure"
+    },
+    {
+      "source": "connector",
+      "target": "industrial_pc",
+      "type": "input_to",
+      "confidence": 0.9,
+      "review_status": "curated_structure"
+    },
+    {
+      "source": "power_supply",
+      "target": "industrial_pc",
+      "type": "input_to",
+      "confidence": 0.9,
+      "review_status": "curated_structure"
+    },
+    {
+      "source": "metal_materials",
+      "target": "wire_bonding",
+      "type": "input_to",
+      "confidence": 0.9,
+      "review_status": "curated_structure"
+    },
+    {
+      "source": "metal_materials",
+      "target": "emi_shielding",
+      "type": "input_to",
+      "confidence": 0.9,
+      "review_status": "curated_structure"
     }
   ]
 }
