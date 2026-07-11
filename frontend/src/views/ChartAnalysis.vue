@@ -934,7 +934,10 @@ const valuationSnapshot = computed(() => {
 });
 const valuationBounds = computed(() => {
   const s = valuationSnapshot.value || {};
-  return [s.price_b1, s.price_b2, s.price_b3, s.price_b4, s.price_b5].map(Number).filter(Number.isFinite);
+  return [s.price_b1, s.price_b2, s.price_b3, s.price_b4, s.price_b5]
+    .filter((value) => value != null && value !== "")
+    .map(Number)
+    .filter(Number.isFinite);
 });
 const valuationTierClass = computed(() => {
   const tier = valuationSnapshot.value?.tier;
@@ -950,6 +953,8 @@ const forecastMethodText = computed(() => ({
   revenue_adjusted: "月營收動能校正",
   revenue_run_rate: "營收與 EPS 聯合校正",
   cyclical_revenue_run_rate: "景氣循環營收動能校正",
+  analyst_consensus: "經覆核次年度法人共識",
+  peer_ps: "同業 P/S 替代估值",
 }[valuationSnapshot.value?.forecast_method] || "前瞻 EPS 模型"));
 
 async function loadStockAnalysis(force = false) {

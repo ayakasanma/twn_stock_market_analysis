@@ -50,6 +50,7 @@ from backend.services.stock_analysis import stock_analysis_payload
 from backend.services.industry_taxonomy import stock_search_index, supply_chain_map_payload
 from backend.services.sql_compat import FOUR_DIGIT_STOCK_SQL
 from backend.services.valuation_engine import list_valuations, valuation_detail_index
+from backend.services.valuation_inputs import valuation_review_queue
 from backend.services.watchlist_store import list_watchlist
 
 
@@ -379,6 +380,11 @@ def export_static_api(out_dir: Path, refresh_mode: str, skip_refresh: bool) -> d
             "/api/valuation/detail-index?quarters=8",
             lambda: valuation_detail_index(db, quarters=8),
             fallback={"count": 0, "quarters": 8, "items": []},
+        )
+        exporter.safe(
+            "/api/valuation/review-queue",
+            lambda: valuation_review_queue(db),
+            fallback={"count": 0, "items": []},
         )
         exporter.safe(
             "/api/market/entry-signals?limit=5000",

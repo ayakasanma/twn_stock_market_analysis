@@ -33,6 +33,9 @@ INDEXES = [
     "CREATE INDEX IF NOT EXISTS idx_monthly_pe_stock_ym ON monthly_pe(stock_id, ym)",
     "CREATE INDEX IF NOT EXISTS idx_valuation_tier ON valuation_snapshot(tier)",
     "CREATE INDEX IF NOT EXISTS idx_valuation_grade ON valuation_snapshot(eps_grade)",
+    "CREATE INDEX IF NOT EXISTS idx_forward_eps_stock_year ON forward_eps_estimate(stock_id, target_year, review_status)",
+    "CREATE INDEX IF NOT EXISTS idx_catalyst_stock_status ON catalyst_scenario(stock_id, review_status)",
+    "CREATE INDEX IF NOT EXISTS idx_capital_stock_date ON stock_capital_snapshot(stock_id, date)",
     "CREATE INDEX IF NOT EXISTS idx_screen_cache_lookup ON screen_result_cache(screen_type, as_of, params_hash)",
     "CREATE INDEX IF NOT EXISTS idx_etf_holdings_etf_date ON etf_holdings(etf_id, date)",
     "CREATE INDEX IF NOT EXISTS idx_etf_holdings_stock_date ON etf_holdings(stock_id, date)",
@@ -149,6 +152,14 @@ def ensure_valuation_tables(conn) -> None:
         ("forecast_confidence", "TEXT"),
         ("forecast_signal_count", "INTEGER"),
         ("cycle_tier", "TEXT"),
+        ("valuation_method", "TEXT"),
+        ("band_metric", "TEXT"),
+        ("target_period", "TEXT"),
+        ("band_source", "TEXT"),
+        ("anchor_values_json", "TEXT"),
+        ("price_anchors_json", "TEXT"),
+        ("peer_count", "INTEGER"),
+        ("status_reason", "TEXT"),
     ]:
         if not _column_exists(conn, "valuation_snapshot", name):
             conn.execute(text(f"ALTER TABLE valuation_snapshot ADD COLUMN {name} {typ}"))
@@ -162,6 +173,71 @@ def ensure_valuation_tables(conn) -> None:
               payload_json TEXT NOT NULL,
               updated_at TEXT NOT NULL,
               PRIMARY KEY (screen_type, as_of, params_hash)
+            )
+            """
+        )
+    )
+    conn.execute(
+        text(
+            """
+            CREATE TABLE IF NOT EXISTS forward_eps_estimate (
+              estimate_id TEXT PRIMARY KEY,
+              stock_id TEXT NOT NULL,
+              target_year INTEGER NOT NULL,
+              eps REAL NOT NULL,
+              institution TEXT NOT NULL,
+              source_url TEXT NOT NULL,
+              source_title TEXT,
+              published_at TEXT NOT NULL,
+              discovered_at TEXT NOT NULL,
+              review_status TEXT NOT NULL DEFAULT 'pending',
+              reviewed_at TEXT,
+              notes TEXT,
+              updated_at TEXT NOT NULL
+            )
+            """
+        )
+    )
+    conn.execute(
+        text(
+            """
+            CREATE TABLE IF NOT EXISTS catalyst_scenario (
+              scenario_id TEXT PRIMARY KEY,
+              stock_id TEXT NOT NULL,
+              title TEXT NOT NULL,
+              target_period TEXT,
+              shipment_start_quarter TEXT,
+              units_low REAL,
+              units_base REAL,
+              units_high REAL,
+              asp REAL,
+              fx_rate REAL,
+              attribution_ratio REAL,
+              net_margin REAL,
+              diluted_shares REAL,
+              source_type TEXT,
+              source_name TEXT,
+              source_url TEXT,
+              published_at TEXT,
+              review_status TEXT NOT NULL DEFAULT 'pending',
+              notes TEXT,
+              updated_at TEXT NOT NULL
+            )
+            """
+        )
+    )
+    conn.execute(
+        text(
+            """
+            CREATE TABLE IF NOT EXISTS stock_capital_snapshot (
+              date TEXT NOT NULL,
+              stock_id TEXT NOT NULL,
+              issued_common_shares REAL NOT NULL,
+              diluted_shares REAL,
+              source_name TEXT NOT NULL,
+              source_url TEXT NOT NULL,
+              updated_at TEXT NOT NULL,
+              PRIMARY KEY (date, stock_id)
             )
             """
         )

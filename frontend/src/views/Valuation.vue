@@ -4,7 +4,7 @@
       <div>
         <p class="eyebrow">VALUATION BOARD</p>
         <h2>台股價值估值總表</h2>
-        <p class="muted">以五年月均本益比分位與預估 EPS 建立六階估值帶。</p>
+        <p class="muted">自身歷史 PE、同業 PE 與虧損股 P/S 分層估值；前瞻 EPS 優先採用經覆核法人共識。</p>
       </div>
       <form class="quick-search" @submit.prevent="loadStock">
         <StockSearch v-model="searchId" placeholder="輸入股票代號或名稱" @submit="loadStock" />
@@ -84,14 +84,20 @@
           @click="activeScenarioId = scenario.id"
         >
           <span>{{ scenario.label }}</span>
-          <strong>{{ fmt(scenario.eps, 2) }}</strong>
+          <strong>{{ scenario.band_metric === "ps" ? "P/S" : fmt(scenario.eps, 2) }}</strong>
+          <small>{{ scenario.target_period || "-" }} · {{ forecastConfidenceLabel(scenario.confidence) }}</small>
         </button>
       </div>
 
+      <div v-if="detail.primary_valuation?.reason" class="valuation-reason">
+        <strong>{{ valuationMethodLabel(detail.primary_valuation) }}</strong>
+        <span>{{ detail.primary_valuation.reason }}</span>
+      </div>
+
       <div class="headline-metrics">
-        <div><span>選用前瞻 EPS</span><strong class="accent-number">{{ fmt(activeValuation?.eps, 2) }}</strong></div>
+        <div><span>{{ activeBandMetric === "ps" ? "估值方法" : "選用前瞻 EPS" }}</span><strong class="accent-number">{{ activeBandMetric === "ps" ? "同業 P/S" : fmt(activeValuation?.eps, 2) }}</strong></div>
         <div><span>近四季 EPS（TTM）</span><strong>{{ fmt(detail.estimates?.ttm, 2) }}</strong></div>
-        <div><span>目前本益比</span><strong>{{ fmt(activeValuation?.current_pe, 1) }}x</strong></div>
+        <div><span>目前本益比</span><strong>{{ activeBandMetric === "pe" ? `${fmt(activeValuation?.current_pe, 1)}x` : "不適用" }}</strong></div>
         <div><span>歷史 PE 百分位</span><strong>{{ fmt(detail.snapshot?.pe_percentile, 1) }}%</strong></div>
         <div><span>近月營收 YoY</span><strong :class="metricClass(detail.estimates?.revenue_avg_yoy)">{{ fmtSigned(detail.estimates?.revenue_avg_yoy, 1) }}</strong></div>
         <div><span>最新單季 EPS</span><strong>{{ fmt(detail.estimates?.latest_quarter_eps, 2) }}</strong></div>
@@ -123,28 +129,28 @@
             </thead>
             <tbody>
               <tr>
-                <th>PE 邊界</th>
-                <td v-for="(_, i) in tierNames" :key="'pe-' + i">{{ peRangeLabel(i) }}</td>
+                <th>{{ activeBandMetric.toUpperCase() }} 錨點</th>
+                <td v-for="(_, i) in tierNames" :key="'metric-' + i">{{ metricRangeLabel(i) }}</td>
               </tr>
               <tr class="selected-row">
-                <th>{{ activeValuation?.label || "選用模型" }}<small>EPS {{ fmt(activeValuation?.eps, 2) }}</small></th>
+                <th>{{ activeValuation?.label || "選用模型" }}<small>{{ activeBandMetric === "ps" ? "TTM 營收基準" : `EPS ${fmt(activeValuation?.eps, 2)}` }}</small></th>
                 <td v-for="(_, i) in tierNames" :key="'active-' + i">{{ tierRangeLabel(i, scenarioBounds) }}</td>
               </tr>
-              <tr>
+              <tr v-if="activeBandMetric === 'pe'">
                 <th>TTM 對照<small>EPS {{ fmt(detail.estimates?.ttm, 2) }}</small></th>
                 <td v-for="(_, i) in tierNames" :key="'ttm-' + i">{{ tierRangeLabel(i, ttmBounds) }}</td>
               </tr>
             </tbody>
           </table>
-          <div class="percentile-line">
+          <div v-if="activeBandMetric === 'pe' && detail.snapshot?.pe_percentile != null" class="percentile-line">
             <span>目前 PE {{ fmt(activeValuation?.current_pe, 1) }}x</span>
             <div><i :style="{ width: percentileWidth + '%' }"></i></div>
             <span>P{{ Math.round(detail.snapshot?.pe_percentile || 0) }}</span>
           </div>
           <p class="forecast-note">
-            {{ forecastMethodLabel(activeValuation?.method || detail.snapshot?.forecast_method) }}；
-            模型信心 {{ forecastConfidenceLabel(activeValuation?.confidence || detail.snapshot?.forecast_confidence) }}。
-            檔位邊界使用近五年月均 PE 分位數，切換 EPS 後即時重算價格帶。
+            <strong>適用：</strong>{{ activeValuation?.applicability || "依目前可用資料選擇" }}；
+            <strong>限制：</strong>{{ activeValuation?.limitations || "資料不足時不作推薦" }}。
+            六個錨點以 robust 低高端平均建立；缺值不會轉成零。
           </p>
         </div>
 
@@ -166,6 +172,36 @@
             </div>
           </div>
         </div>
+      </div>
+
+      <div v-if="detail.consensus" class="evidence-section">
+        <div class="evidence-head">
+          <div><p class="eyebrow">FORWARD CONSENSUS</p><h3>{{ detail.consensus.target_year }} 法人 EPS 共識</h3></div>
+          <strong>{{ fmt(detail.consensus.median_eps, 2) }}</strong>
+        </div>
+        <p class="muted">區間 {{ fmt(detail.consensus.low_eps, 2) }}–{{ fmt(detail.consensus.high_eps, 2) }}，{{ detail.consensus.source_count }} 家具名機構；少於 3 家只顯示、不影響推薦。</p>
+        <div class="source-list">
+          <a v-for="source in detail.consensus.sources || []" :key="source.estimate_id" :href="source.url" target="_blank" rel="noreferrer">
+            <span>{{ source.institution }}</span><strong>EPS {{ fmt(source.eps, 2) }}</strong><small>{{ source.published_at }}</small>
+          </a>
+        </div>
+      </div>
+
+      <div v-if="detail.catalyst_scenarios?.length" class="evidence-section catalyst-section">
+        <div class="evidence-head"><div><p class="eyebrow">CATALYST SCENARIO</p><h3>新產品／訂單題材情境</h3></div><span class="warning-chip">不納入自動推薦</span></div>
+        <article v-for="scenario in detail.catalyst_scenarios" :key="scenario.scenario_id" class="catalyst-row">
+          <div><strong>{{ scenario.title }}</strong><span>{{ scenario.target_period }} · 起始 {{ scenario.shipment_start_quarter }}</span></div>
+          <div class="case-grid">
+            <div v-for="caseName in ['low', 'base', 'high']" :key="caseName"><span>{{ catalystCaseLabel(caseName) }}</span><strong>+{{ fmt(scenario.cases?.[caseName]?.incremental_eps, 2) }} EPS</strong><small>增量營收 {{ fmtBillion(scenario.cases?.[caseName]?.incremental_revenue) }}</small></div>
+          </div>
+          <p>{{ scenario.warning }} {{ scenario.notes }}</p>
+          <a :href="scenario.source_url" target="_blank" rel="noreferrer">{{ scenario.source_name }} · {{ scenario.published_at }}</a>
+        </article>
+      </div>
+
+      <div v-if="scenarioBounds.length !== 5" class="no-band">
+        <strong>目前無法建立估值帶</strong>
+        <span>{{ detail.primary_valuation?.reason || statusLabel(detail.snapshot?.status) }}</span>
       </div>
     </section>
 
@@ -193,9 +229,12 @@
           </select>
           <select v-model="activeStatus">
             <option value="ALL">全部狀態</option>
-            <option value="ok">可估</option>
-            <option value="insufficient_history">歷史不足</option>
+            <option value="ok_own_pe">自身 PE</option>
+            <option value="ok_peer_pe">同業 PE</option>
+            <option value="ok_peer_ps">同業 P/S</option>
+            <option value="insufficient_peers">同業不足</option>
             <option value="no_eps">缺 EPS</option>
+            <option value="no_shares">缺股本</option>
             <option value="no_price">缺價格</option>
           </select>
         </div>
@@ -235,7 +274,7 @@
               <th @click="setSort('stock_id')">代碼</th>
               <th>名稱 / 題材</th>
               <th @click="setSort('tier_rank')">估值帶</th>
-              <th @click="setSort('current_pe')">PE</th>
+              <th @click="setSort('current_pe')">估值指標</th>
               <th @click="setSort('annual_eps_est')">EPS</th>
               <th>合理區間</th>
               <th @click="setSort('pe_percentile')">PE%</th>
@@ -254,7 +293,7 @@
                 </div>
               </td>
               <td><span class="tier-pill" :class="tierClass(r.tier)">{{ r.tier || "-" }}</span></td>
-              <td>{{ fmt(rowPe(r), 1) }}</td>
+              <td>{{ r.band_metric === "ps" ? "P/S 替代" : `${fmt(rowPe(r), 1)}x` }}</td>
               <td>{{ fmt(r.annual_eps_est ?? r.forecast_eps, 2) }}</td>
               <td>{{ rangeLabel(r) }}</td>
               <td>{{ fmt(r.pe_percentile, 1) }}%</td>
@@ -316,7 +355,7 @@ const summary = computed(() => {
   return {
     total: rows.length,
     withEps: rows.filter((r) => Number(r.annual_eps_est ?? r.forecast_eps) > 0).length,
-    withBand: rows.filter((r) => r.status === "ok" && tierRank[r.tier] != null).length,
+    withBand: rows.filter((r) => String(r.status || "").startsWith("ok_") && tierRank[r.tier] != null).length,
     cheap: rows.filter((r) => r.tier === "特價" || r.tier === "便宜").length,
     expensive: rows.filter((r) => r.tier === "昂貴" || r.tier === "瘋狂").length,
     medianPe: mid,
@@ -357,7 +396,7 @@ const scenarioOptions = computed(() => {
   return s.forecast_eps > 0
     ? [{
         id: "base",
-        label: "模型基準",
+        label: "自動推薦",
         eps: s.forecast_eps,
         method: s.forecast_method,
         confidence: s.forecast_confidence,
@@ -365,6 +404,8 @@ const scenarioOptions = computed(() => {
         tier: s.tier,
         price_bounds: [s.price_b1, s.price_b2, s.price_b3, s.price_b4, s.price_b5],
         future_quarters: detail.value?.estimates?.future_quarters || [],
+        band_metric: s.band_metric || "pe",
+        metric_anchors: parseNumberList(s.anchor_values_json),
       }]
     : [];
 });
@@ -373,9 +414,18 @@ const activeValuation = computed(() =>
   scenarioOptions.value.find((x) => x.id === activeScenarioId.value) || scenarioOptions.value[0] || null
 );
 
-const scenarioBounds = computed(() =>
-  (activeValuation.value?.price_bounds || []).map(Number).filter(Number.isFinite)
-);
+const scenarioBounds = computed(() => (activeValuation.value?.price_bounds || [])
+  .filter((value) => value != null && value !== "")
+  .map(Number)
+  .filter(Number.isFinite));
+
+const activeBandMetric = computed(() => activeValuation.value?.band_metric || detail.value?.primary_valuation?.band_metric || "pe");
+const metricAnchors = computed(() => {
+  const direct = activeValuation.value?.metric_anchors;
+  if (Array.isArray(direct) && direct.length === 6) return direct.map(Number);
+  const primary = detail.value?.primary_valuation?.metric_anchors;
+  return Array.isArray(primary) ? primary.map(Number) : [];
+});
 
 const ttmBounds = computed(() => {
   const eps = Number(detail.value?.estimates?.ttm);
@@ -434,6 +484,21 @@ function fmtSigned(v, digits = 1) {
   if (v == null || Number.isNaN(Number(v))) return "-";
   const n = Number(v);
   return `${n > 0 ? "+" : ""}${n.toFixed(digits)}%`;
+}
+
+function fmtBillion(value) {
+  if (value == null || Number.isNaN(Number(value))) return "-";
+  return `${(Number(value) / 100000000).toFixed(1)} 億`;
+}
+
+function parseNumberList(value) {
+  if (Array.isArray(value)) return value.filter((x) => x != null).map(Number).filter(Number.isFinite);
+  try {
+    const parsed = JSON.parse(value || "[]");
+    return Array.isArray(parsed) ? parsed.filter((x) => x != null).map(Number).filter(Number.isFinite) : [];
+  } catch {
+    return [];
+  }
 }
 
 function metricClass(v) {
@@ -497,9 +562,12 @@ function tierClass(tier) {
 
 function statusLabel(status) {
   return {
-    ok: "可估",
-    insufficient_history: "歷史不足",
+    ok_own_pe: "自身 PE",
+    ok_peer_pe: "同業 PE",
+    ok_peer_ps: "同業 P/S",
+    insufficient_peers: "同業不足",
     no_eps: "缺 EPS",
+    no_shares: "缺股本",
     no_price: "缺價格",
   }[status] || "未知";
 }
@@ -524,12 +592,13 @@ function tierRangeLabel(index, values) {
   return `${fmt(b[index - 1], 0)}–${fmt(b[index], 0)}`;
 }
 
-function peRangeLabel(index) {
-  const q = (detail.value?.pe_quantiles || []).map(Number);
-  if (q.length !== 5) return "-";
-  if (index === 0) return `≤ ${fmt(q[0], 1)}x`;
-  if (index === 5) return `> ${fmt(q[4], 1)}x`;
-  return `${fmt(q[index - 1], 1)}–${fmt(q[index], 1)}x`;
+function metricRangeLabel(index) {
+  const anchors = metricAnchors.value;
+  if (anchors.length !== 6) return "-";
+  const suffix = "x";
+  if (index === 0) return `≤ ${fmt(anchors[1], 1)}${suffix}`;
+  if (index === 5) return `> ${fmt(anchors[5], 1)}${suffix}`;
+  return `${fmt(anchors[index], 1)}–${fmt(anchors[index + 1], 1)}${suffix}`;
 }
 
 function chartLink(stockId) {
@@ -549,7 +618,19 @@ function forecastMethodLabel(method) {
 }
 
 function forecastConfidenceLabel(value) {
-  return { reported: "已公告", medium: "中", low_medium: "低至中", low: "低" }[value] || "-";
+  return { reported: "已公告", medium: "中", low_medium: "低至中", low: "低", reference_only: "僅參考" }[value] || "-";
+}
+
+function valuationMethodLabel(primary) {
+  return {
+    own_pe: "自身歷史 PE",
+    peer_pe: "同業前瞻 PE",
+    peer_ps: "同業 P/S 替代估值",
+  }[primary?.method] || "估值資料狀態";
+}
+
+function catalystCaseLabel(value) {
+  return { low: "保守", base: "基準", high: "樂觀" }[value] || value;
 }
 
 function detailFromRow(row) {
@@ -564,6 +645,18 @@ function detailFromRow(row) {
     as_of: row.as_of || "",
     tiers: tierNames,
     snapshot: { ...row, current_pe: rowPe(row) },
+    primary_valuation: {
+      status: row.status,
+      reason: row.status_reason,
+      method: row.valuation_method,
+      band_metric: row.band_metric,
+      target_period: row.target_period,
+      band_source: row.band_source,
+      metric_anchors: parseNumberList(row.anchor_values_json),
+      price_anchors: parseNumberList(row.price_anchors_json),
+      price_boundaries: parseNumberList(row.price_anchors_json).slice(1),
+      peer_count: row.peer_count || 0,
+    },
     estimates: {
       forecast_method: row.forecast_method || "",
       ttm: row.ttm_eps,
@@ -574,6 +667,8 @@ function detailFromRow(row) {
     },
     pe_quantiles: [row.pe_q1, row.pe_q2, row.pe_q3, row.pe_q4, row.pe_q5],
     scenario_valuations: [],
+    consensus: null,
+    catalyst_scenarios: [],
   };
 }
 
@@ -758,6 +853,30 @@ h2 { margin: 0 0 0.25rem; font-size: 1.18rem; }
 .stock-name-link:hover { color: var(--accent); text-decoration: underline; }
 .quick-search, .filters, .sort-row, .tag-row { display: flex; gap: 0.5rem; flex-wrap: wrap; }
 .quick-search { justify-content: flex-end; }
+.scenario-switch button small { display: block; margin-top: 0.12rem; color: var(--muted); font-size: 0.66rem; font-weight: 500; }
+.valuation-reason { display: flex; gap: 0.55rem 1rem; align-items: baseline; padding: 0.7rem 0.85rem; margin: 0.8rem 0; background: var(--accent-weak); border-left: 3px solid var(--accent); }
+.valuation-reason span { color: var(--muted); }
+.forecast-note strong { color: var(--text); }
+.evidence-section { margin-top: 1rem; padding-top: 1rem; border-top: 1px solid var(--border); }
+.evidence-head { display: flex; justify-content: space-between; align-items: flex-start; gap: 1rem; }
+.evidence-head h3 { margin: 0; font-size: 1rem; }
+.evidence-head > strong { color: var(--accent); font-size: 1.35rem; font-variant-numeric: tabular-nums; }
+.source-list { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 0.5rem; margin-top: 0.7rem; }
+.source-list a { display: grid; grid-template-columns: 1fr auto; gap: 0.2rem 0.5rem; padding: 0.65rem; color: inherit; text-decoration: none; border: 1px solid var(--border); border-radius: 6px; }
+.source-list a:hover { border-color: var(--accent); }
+.source-list small { grid-column: 1 / -1; color: var(--muted); }
+.warning-chip { padding: 0.25rem 0.45rem; color: #9a5b00; background: #fff4d6; border: 1px solid #e2bd69; border-radius: 4px; font-size: 0.72rem; font-weight: 700; }
+.catalyst-row { margin-top: 0.7rem; padding: 0.85rem; border: 1px solid var(--border); border-radius: 6px; }
+.catalyst-row > div:first-child { display: flex; justify-content: space-between; gap: 1rem; }
+.catalyst-row > div:first-child span, .catalyst-row p { color: var(--muted); }
+.catalyst-row p { margin: 0.65rem 0 0.35rem; line-height: 1.55; font-size: 0.78rem; }
+.catalyst-row > a { color: var(--accent); font-size: 0.76rem; }
+.case-grid { display: grid; grid-template-columns: repeat(3, 1fr); gap: 1px; margin-top: 0.7rem; background: var(--border); border: 1px solid var(--border); }
+.case-grid > div { display: flex; flex-direction: column; gap: 0.12rem; padding: 0.55rem; background: var(--card); }
+.case-grid span, .case-grid small { color: var(--muted); font-size: 0.7rem; }
+.case-grid strong { font-variant-numeric: tabular-nums; }
+.no-band { display: flex; gap: 0.8rem; padding: 0.8rem; margin-top: 0.8rem; color: var(--muted); background: var(--panel); border: 1px solid var(--border); }
+.no-band strong { color: var(--text); }
 .quick-search input { width: 150px; }
 .valuation-page button { border-radius: 8px; padding: 0.48rem 0.8rem; }
 .valuation-page button.compact { padding: 0.42rem 0.65rem; }
@@ -997,9 +1116,9 @@ tbody tr { cursor: pointer; }
 .tier-expensive { color: #a13d44; background: rgba(180, 83, 90, 0.14); }
 .tier-crazy { color: #7a2f68; background: rgba(143, 58, 120, 0.14); }
 .tier-unknown { color: var(--muted); background: var(--panel); }
-.status-ok { color: var(--positive); background: var(--positive-weak); }
-.status-insufficient_history { color: var(--warn); background: var(--warn-weak); }
-.status-no_eps, .status-no_price, .status-unknown { color: var(--muted); background: var(--panel); }
+.status-ok_own_pe, .status-ok_peer_pe, .status-ok_peer_ps { color: var(--positive); background: var(--positive-weak); }
+.status-insufficient_peers { color: var(--warn); background: var(--warn-weak); }
+.status-no_eps, .status-no_shares, .status-no_price, .status-unknown { color: var(--muted); background: var(--panel); }
 button.linkish { background: transparent; color: var(--accent); padding: 0; }
 .empty { padding: 1rem; margin: 0; }
 
@@ -1026,6 +1145,8 @@ button.linkish { background: transparent; color: var(--accent); padding: 0; }
   .tier-bar { grid-template-columns: repeat(3, 1fr); min-height: 112px; margin-top: 1rem; }
   .price-marker { display: none; }
   .scenario-switch { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .source-list, .case-grid { grid-template-columns: 1fr; }
+  .valuation-reason, .no-band, .catalyst-row > div:first-child { flex-direction: column; }
   .valuation-matrix-wrap { overflow-x: auto; }
   .valuation-matrix { min-width: 780px; }
   .quick-search input,

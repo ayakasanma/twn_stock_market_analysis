@@ -1,6 +1,7 @@
 # backend/services/valuation_engine.py - EPS 預估與六階估值
 from __future__ import annotations
 
+import json
 from datetime import date, datetime, timedelta
 from typing import Any
 
@@ -11,6 +12,12 @@ from sqlalchemy.orm import Session
 
 from backend.services.bulk_write import upsert_many
 from backend.services.db_migrations import ensure_valuation_tables
+from backend.services.valuation_inputs import (
+    approved_consensus,
+    catalyst_scenarios,
+    latest_capital,
+    sync_curated_valuation_inputs,
+)
 
 TIERS = ["特價", "便宜", "合理", "偏高", "昂貴", "瘋狂"]
 TIER_RANK = {tier: i for i, tier in enumerate(TIERS)}
@@ -20,8 +27,48 @@ EPS_GRADES = [
     (13.0, "A"),
     (10.0, "B"),
 ]
-MIN_PE_MONTHS = 24
+MIN_PE_MONTHS = 20
 DEFAULT_FORECAST_METHOD = "ttm"
+MIN_PRECISE_PEERS = 8
+MIN_INDUSTRY_PEERS = 12
+MODEL_GUIDANCE = {
+    "analyst_consensus": {
+        "applicability": "大型法人覆蓋股與次年度估值",
+        "limitations": "少於3家、來源超過180日或目標年度不同時不作推薦",
+    },
+    "ttm": {
+        "applicability": "獲利與毛利率相對穩定的公司",
+        "limitations": "轉折、循環谷底或仍在虧損時容易落後",
+    },
+    "ytd_annualized": {
+        "applicability": "當年度已有財報且季節性相對穩定",
+        "limitations": "一次性收益與淡旺季會放大誤差",
+    },
+    "reported_run_rate": {
+        "applicability": "已公告季度且至少兩項獲利加速證據",
+        "limitations": "單季一次性收益或淡旺季明顯時需降權",
+    },
+    "revenue_adjusted": {
+        "applicability": "營收領先獲利轉折且已有至少3個月資料",
+        "limitations": "毛利率或產品組合劇變時僅供低信心參考",
+    },
+    "revenue_run_rate": {
+        "applicability": "營收與已公告EPS同步加速",
+        "limitations": "營收成長未轉成利潤時會高估",
+    },
+    "cyclical_revenue_run_rate": {
+        "applicability": "循環股由谷底回升且營收、EPS同時加速",
+        "limitations": "景氣反轉時衰退速度可能快於模型",
+    },
+    "cycle_high": {
+        "applicability": "循環股景氣上緣壓力測試",
+        "limitations": "不是自動推薦基準，不能視為公司財測",
+    },
+    "peer_ps": {
+        "applicability": "EPS非正但營收與股本可用的轉折或成長股",
+        "limitations": "未反映毛利率與費用結構差異，不可冒充PE",
+    },
+}
 CYCLICAL_GROUP_MARKERS = (
     "記憶體",
     "被動元件-MLCC",
@@ -84,6 +131,34 @@ def _tier_from_price(price: float, bounds: list[float]) -> str:
     if price <= bounds[4]:
         return TIERS[4]
     return TIERS[5]
+
+
+def robust_six_anchors(values: list[float], min_samples: int = MIN_PE_MONTHS) -> list[float] | None:
+    """Build six stable valuation anchors from a bounded, trimmed sample."""
+    clean = [float(v) for v in values if v is not None and 0 < float(v) < 200][-60:]
+    clean.sort()
+    if len(clean) < min_samples:
+        return None
+    trim = int(len(clean) * 0.10)
+    trimmed = clean[trim : len(clean) - trim] if trim and len(clean) - trim * 2 >= 4 else clean
+    if len(trimmed) < 4:
+        return None
+    sample_n = min(10, max(4, int(len(trimmed) * 0.20)))
+    sample_n = min(sample_n, len(trimmed) // 2)
+    low = float(np.mean(trimmed[:sample_n]))
+    high = float(np.mean(trimmed[-sample_n:]))
+    if not np.isfinite(low) or not np.isfinite(high) or low <= 0 or high <= low:
+        return None
+    step = (high - low) / 5.0
+    anchors = [round(low + step * idx, 6) for idx in range(6)]
+    return anchors if all(anchors[idx] < anchors[idx + 1] for idx in range(5)) else None
+
+
+def _scenario_guidance(method: str) -> dict[str, str]:
+    return MODEL_GUIDANCE.get(
+        method,
+        {"applicability": "需搭配資料來源判讀", "limitations": "資料不足時不作自動推薦"},
+    )
 
 
 def _next_quarters(recent: list[dict[str, Any]], annual_eps: float | None) -> list[dict[str, Any]]:
@@ -296,6 +371,7 @@ def estimate_eps(db: Session, stock_id: str, as_of: date | None = None) -> dict[
     optimistic scenario is never presented as a fact.
     """
     as_of = as_of or date.today()
+    consensus = approved_consensus(db, stock_id, as_of)
     edf = _load_eps_series(db, stock_id, as_of)
     reported = _reported_eps_frame(edf, as_of)
     ttm = _ttm_eps_at(reported, as_of)
@@ -425,6 +501,15 @@ def estimate_eps(db: Session, stock_id: str, as_of: date | None = None) -> dict[
         elif signal_count >= 2:
             forecast_confidence = "low_medium"
 
+    target_period = f"next_12_months_from_{as_of}"
+    if consensus and consensus.get("is_recommended"):
+        forecast_eps = float(consensus["median_eps"])
+        forecast_low_eps = float(consensus["low_eps"])
+        forecast_high_eps = float(consensus["high_eps"])
+        forecast_method = "analyst_consensus"
+        forecast_confidence = str(consensus.get("confidence") or "medium")
+        target_period = str(consensus.get("target_period") or as_of.year + 1)
+
     recent_eps = []
     if not reported.empty:
         for _, r in reported.tail(8).iterrows():
@@ -438,16 +523,22 @@ def estimate_eps(db: Session, stock_id: str, as_of: date | None = None) -> dict[
             )
 
     scenario_defs = [
-        ("base", "模型基準", forecast_eps, forecast_method, forecast_confidence),
-        ("ttm", "近四季 TTM", ttm, "ttm", "reported"),
-        ("reported", "公告季年化", ytd_annualized, "ytd_annualized", "reported"),
-        ("revenue", "營收動能", revenue_adjusted, "revenue_adjusted", "low_medium"),
-        ("high", "景氣上緣", forecast_high_eps, "cycle_high", forecast_confidence),
+        ("base", "自動推薦", forecast_eps, forecast_method, forecast_confidence, target_period, True),
+        ("consensus", "法人共識", consensus.get("median_eps") if consensus else None, "analyst_consensus", consensus.get("confidence") if consensus else "reference_only", str(consensus.get("target_period")) if consensus else "", False),
+        ("ttm", "近四季 TTM", ttm, "ttm", "reported", "TTM", False),
+        ("reported", "公告季年化", ytd_annualized, "ytd_annualized", "reported", str(as_of.year), False),
+        ("revenue", "營收動能", revenue_adjusted, "revenue_adjusted", "low_medium", "next_12_months", False),
+        ("high", "景氣上緣", forecast_high_eps, "cycle_high", forecast_confidence, target_period, False),
     ]
     forecast_scenarios = []
-    for scenario_id, label, eps_value, method, confidence in scenario_defs:
+    seen: set[tuple[str, float]] = set()
+    for scenario_id, label, eps_value, method, confidence, scenario_period, recommended in scenario_defs:
         if eps_value is None or float(eps_value) <= 0:
             continue
+        key = (str(method), round(float(eps_value), 4))
+        if key in seen and scenario_id != "base":
+            continue
+        seen.add(key)
         forecast_scenarios.append(
             {
                 "id": scenario_id,
@@ -455,6 +546,10 @@ def estimate_eps(db: Session, stock_id: str, as_of: date | None = None) -> dict[
                 "eps": round(float(eps_value), 4),
                 "method": method,
                 "confidence": confidence,
+                "target_period": scenario_period,
+                "source_count": int(consensus.get("source_count") or 0) if method == "analyst_consensus" and consensus else 0,
+                "recommended": recommended,
+                **_scenario_guidance(method),
                 "future_quarters": _next_quarters(recent_eps, float(eps_value)),
             }
         )
@@ -480,6 +575,8 @@ def estimate_eps(db: Session, stock_id: str, as_of: date | None = None) -> dict[
         "forecast_confidence": forecast_confidence,
         "forecast_signal_count": signal_count,
         "forecast_method": forecast_method,
+        "target_period": target_period,
+        "consensus": consensus,
         "forecast_scenarios": forecast_scenarios,
         "future_quarters": _next_quarters(recent_eps, forecast_eps),
         "recent_quarters": recent_eps,
@@ -489,6 +586,7 @@ def estimate_eps(db: Session, stock_id: str, as_of: date | None = None) -> dict[
 def rebuild_valuation_snapshot(db: Session, as_of: date | None = None) -> dict[str, Any]:
     ensure_valuation_tables(db)
     as_of = as_of or date.today()
+    sync_curated_valuation_inputs(db)
 
     pe_rows = db.execute(
         text(
@@ -516,30 +614,108 @@ def rebuild_valuation_snapshot(db: Session, as_of: date | None = None) -> dict[s
     close_rows = db.execute(
         text(
             """
-            SELECT stock_id, close FROM kline_technical
-            WHERE date = (SELECT MAX(date) FROM kline_technical WHERE date <= :d)
+            SELECT k.stock_id, k.close
+            FROM kline_technical k
+            JOIN (
+              SELECT stock_id, MAX(date) AS max_date
+              FROM kline_technical WHERE date<=:d GROUP BY stock_id
+            ) latest ON latest.stock_id=k.stock_id AND latest.max_date=k.date
             """
         ),
         {"d": str(as_of)},
     ).fetchall()
     close_map = {str(r[0]): float(r[1]) for r in close_rows if r and r[1] is not None}
 
-    name_rows = db.execute(text("SELECT stock_id, name FROM stock_basic")).fetchall()
-    name_map = {str(r[0]): str(r[1] or "") for r in name_rows if r and r[0]}
+    stock_rows = db.execute(
+        text(
+            """
+            SELECT s.stock_id, s.name, s.industry, COALESCE(t.precise_group, '')
+            FROM stock_basic s LEFT JOIN stock_theme_cache t ON t.stock_id=s.stock_id
+            """
+        )
+    ).fetchall()
+    stock_meta = {
+        str(r[0]): {"name": str(r[1] or ""), "industry": str(r[2] or ""), "precise_group": str(r[3] or "")}
+        for r in stock_rows if r and r[0]
+    }
+    revenue_rows = db.execute(
+        text(
+            """
+            SELECT stock_id, SUM(revenue) FROM (
+              SELECT stock_id, revenue,
+                     ROW_NUMBER() OVER (PARTITION BY stock_id ORDER BY date DESC) AS rn
+              FROM monthly_revenue WHERE date<=:d AND revenue IS NOT NULL
+            ) x WHERE rn<=12 GROUP BY stock_id
+            """
+        ),
+        {"d": str(as_of)},
+    ).fetchall()
+    revenue_map = {str(r[0]): float(r[1]) for r in revenue_rows if r and r[1] is not None and float(r[1]) > 0}
+    capital_rows = db.execute(
+        text(
+            """
+            SELECT c.stock_id, c.issued_common_shares, c.diluted_shares
+            FROM stock_capital_snapshot c
+            JOIN (
+              SELECT stock_id, MAX(date) AS max_date FROM stock_capital_snapshot GROUP BY stock_id
+            ) latest ON latest.stock_id=c.stock_id AND latest.max_date=c.date
+            """
+        )
+    ).fetchall()
+    capital_map = {
+        str(r[0]): float(r[2] or r[1])
+        for r in capital_rows if r and (r[2] is not None or r[1] is not None) and float(r[2] or r[1]) > 0
+    }
 
     snap_rows: list[dict[str, Any]] = []
     now_s = datetime.now().isoformat(timespec="seconds")
-    stocks_done = 0
+    all_sids = set(pe_df["stock_id"].astype(str).unique()) | set(close_map) | set(stock_meta)
+    inputs: dict[str, dict[str, Any]] = {}
+    precise_peers: dict[str, list[float]] = {}
+    industry_peers: dict[str, list[float]] = {}
+    precise_ps: dict[str, list[float]] = {}
+    industry_ps: dict[str, list[float]] = {}
 
-    all_sids = set(pe_df["stock_id"].astype(str).unique()) | set(close_map.keys())
-    for sid in all_sids:
-        sid = str(sid)
+    for sid in sorted(all_sids):
         sub = pe_df[pe_df["stock_id"] == sid].sort_values("ym").tail(60)
-        valid_pe = [float(x) for x in sub["pe"].tolist() if x and float(x) > 0]
-        months_covered = len(valid_pe)
+        valid_pe = [float(x) for x in sub["pe"].tolist() if x is not None and 0 < float(x) < 200]
         current_close = close_map.get(sid)
-
         est = estimate_eps(db, sid, as_of)
+        meta = stock_meta.get(sid) or {"name": "", "industry": "", "precise_group": ""}
+        inputs[sid] = {
+            "valid_pe": valid_pe,
+            "months_covered": len(valid_pe),
+            "current_close": current_close,
+            "est": est,
+            "meta": meta,
+            "revenue": revenue_map.get(sid),
+            "shares": capital_map.get(sid),
+        }
+        forecast_eps = est.get("forecast_eps")
+        if current_close and forecast_eps and float(forecast_eps) > 0:
+            peer_pe = float(current_close) / float(forecast_eps)
+            if 0 < peer_pe < 200:
+                if meta["precise_group"]:
+                    precise_peers.setdefault(meta["precise_group"], []).append(peer_pe)
+                if meta["industry"]:
+                    industry_peers.setdefault(meta["industry"], []).append(peer_pe)
+        revenue = revenue_map.get(sid)
+        shares = capital_map.get(sid)
+        if current_close and revenue and shares:
+            ps = float(current_close) * float(shares) / float(revenue)
+            if 0 < ps < 200:
+                if meta["precise_group"]:
+                    precise_ps.setdefault(meta["precise_group"], []).append(ps)
+                if meta["industry"]:
+                    industry_ps.setdefault(meta["industry"], []).append(ps)
+
+    for sid in sorted(inputs):
+        item = inputs[sid]
+        valid_pe = item["valid_pe"]
+        months_covered = item["months_covered"]
+        current_close = item["current_close"]
+        est = item["est"]
+        meta = item["meta"]
         forecast_eps = est.get("forecast_eps")
         forecast_method = est.get("forecast_method", DEFAULT_FORECAST_METHOD)
         forecast_low_eps = est.get("forecast_low_eps")
@@ -549,30 +725,95 @@ def rebuild_valuation_snapshot(db: Session, as_of: date | None = None) -> dict[s
         ttm = est.get("ttm")
         annual_eps = forecast_eps
 
-        status = "ok"
+        status = "insufficient_peers"
+        status_reason = "找不到足量可比公司"
         tier = "未知"
         pe_q = [None] * 5
         price_b = [None] * 5
+        anchors: list[float] | None = None
+        price_anchors: list[float] | None = None
         pe_pct = None
         cycle_tier = "未知"
+        valuation_method = ""
+        band_metric = ""
+        band_source = ""
+        peer_count = 0
+        target_period = str(est.get("target_period") or "")
 
-        if months_covered < MIN_PE_MONTHS:
-            status = "insufficient_history"
-        elif forecast_eps is None or forecast_eps <= 0:
-            status = "no_eps"
-        elif current_close is None:
+        if current_close is None:
             status = "no_price"
+            status_reason = "缺少最新收盤價"
+        elif forecast_eps is not None and float(forecast_eps) > 0:
+            anchors = robust_six_anchors(valid_pe)
+            if anchors:
+                status = "ok_own_pe"
+                status_reason = "使用自身近五年有效月均PE"
+                valuation_method = "own_pe"
+                band_metric = "pe"
+                band_source = "own_history"
+            else:
+                precise_values = precise_peers.get(meta["precise_group"], []) if meta["precise_group"] else []
+                industry_values = industry_peers.get(meta["industry"], []) if meta["industry"] else []
+                anchors = robust_six_anchors(precise_values, MIN_PRECISE_PEERS)
+                if anchors:
+                    status = "ok_peer_pe"
+                    status_reason = f"自身僅{months_covered}個有效月，改用精細族群前瞻PE"
+                    valuation_method = "peer_pe"
+                    band_metric = "pe"
+                    band_source = "precise_group"
+                    peer_count = len(precise_values)
+                else:
+                    anchors = robust_six_anchors(industry_values, MIN_INDUSTRY_PEERS)
+                    if anchors:
+                        status = "ok_peer_pe"
+                        status_reason = f"精細族群不足，改用{meta['industry'] or '原產業'}前瞻PE"
+                        valuation_method = "peer_pe"
+                        band_metric = "pe"
+                        band_source = "industry"
+                        peer_count = len(industry_values)
+            if anchors:
+                pe_q = anchors[1:]
+                price_anchors = [round(float(anchor) * float(forecast_eps), 2) for anchor in anchors]
+                price_b = price_anchors[1:]
         else:
-            arr = np.array(valid_pe, dtype=float)
-            qs = np.quantile(arr, [1 / 6, 2 / 6, 3 / 6, 4 / 6, 5 / 6])
-            pe_q = [float(x) for x in qs]
-            price_b = [round(float(q) * float(forecast_eps), 2) for q in pe_q]
-            tier = _tier_from_price(current_close, price_b)
-            if forecast_high_eps is not None and float(forecast_high_eps) > 0:
+            shares = item.get("shares")
+            revenue = item.get("revenue")
+            if not shares:
+                status = "no_shares"
+                status_reason = "缺少MOPS普通股數，無法計算P/S價格帶"
+            elif not revenue:
+                status = "no_eps"
+                status_reason = "EPS非正且缺少近12月營收"
+            else:
+                precise_values = precise_ps.get(meta["precise_group"], []) if meta["precise_group"] else []
+                industry_values = industry_ps.get(meta["industry"], []) if meta["industry"] else []
+                anchors = robust_six_anchors(precise_values, MIN_PRECISE_PEERS)
+                if anchors:
+                    band_source = "precise_group"
+                    peer_count = len(precise_values)
+                else:
+                    anchors = robust_six_anchors(industry_values, MIN_INDUSTRY_PEERS)
+                    if anchors:
+                        band_source = "industry"
+                        peer_count = len(industry_values)
+                if anchors:
+                    status = "ok_peer_ps"
+                    status_reason = "EPS非正，使用同業P/S與TTM營收替代估值"
+                    valuation_method = "peer_ps"
+                    band_metric = "ps"
+                    price_anchors = [round(float(anchor) * float(revenue) / float(shares), 2) for anchor in anchors]
+                    price_b = price_anchors[1:]
+                else:
+                    status = "insufficient_peers"
+                    status_reason = "EPS非正且同業P/S樣本不足"
+
+        if price_anchors and len(price_b) == 5:
+            tier = _tier_from_price(float(current_close), price_b)
+            if band_metric == "pe" and forecast_high_eps is not None and float(forecast_high_eps) > 0:
                 cycle_bounds = [float(q) * float(forecast_high_eps) for q in pe_q]
-                cycle_tier = _tier_from_price(current_close, cycle_bounds)
-            cur_pe = current_close / forecast_eps if forecast_eps > 0 else None
-            if cur_pe:
+                cycle_tier = _tier_from_price(float(current_close), cycle_bounds)
+            if band_metric == "pe" and forecast_eps and float(forecast_eps) > 0:
+                cur_pe = float(current_close) / float(forecast_eps)
                 pe_pct = _pe_percentile(cur_pe, valid_pe)
 
         snap_rows.append(
@@ -604,10 +845,17 @@ def rebuild_valuation_snapshot(db: Session, as_of: date | None = None) -> dict[s
                 "pe_percentile": pe_pct,
                 "months_covered": months_covered,
                 "status": status,
+                "status_reason": status_reason,
+                "valuation_method": valuation_method,
+                "band_metric": band_metric,
+                "target_period": target_period,
+                "band_source": band_source,
+                "anchor_values_json": json.dumps(anchors, ensure_ascii=False) if anchors else None,
+                "price_anchors_json": json.dumps(price_anchors, ensure_ascii=False) if price_anchors else None,
+                "peer_count": peer_count,
                 "updated_at": now_s,
             }
         )
-        stocks_done += 1
 
     sql = """
     INSERT INTO valuation_snapshot(
@@ -615,13 +863,17 @@ def rebuild_valuation_snapshot(db: Session, as_of: date | None = None) -> dict[s
       forecast_confidence, forecast_signal_count, ttm_eps, annual_eps_est,
       pe_q1, pe_q2, pe_q3, pe_q4, pe_q5,
       price_b1, price_b2, price_b3, price_b4, price_b5,
-      current_close, tier, cycle_tier, eps_grade, pe_percentile, months_covered, status, updated_at
+      current_close, tier, cycle_tier, eps_grade, pe_percentile, months_covered, status,
+      valuation_method, band_metric, target_period, band_source, anchor_values_json,
+      price_anchors_json, peer_count, status_reason, updated_at
     ) VALUES(
       :stock_id, :as_of, :forecast_eps, :forecast_method, :forecast_low_eps, :forecast_high_eps,
       :forecast_confidence, :forecast_signal_count, :ttm_eps, :annual_eps_est,
       :pe_q1, :pe_q2, :pe_q3, :pe_q4, :pe_q5,
       :price_b1, :price_b2, :price_b3, :price_b4, :price_b5,
-      :current_close, :tier, :cycle_tier, :eps_grade, :pe_percentile, :months_covered, :status, :updated_at
+      :current_close, :tier, :cycle_tier, :eps_grade, :pe_percentile, :months_covered, :status,
+      :valuation_method, :band_metric, :target_period, :band_source, :anchor_values_json,
+      :price_anchors_json, :peer_count, :status_reason, :updated_at
     )
     ON CONFLICT(stock_id) DO UPDATE SET
       as_of=excluded.as_of,
@@ -642,10 +894,18 @@ def rebuild_valuation_snapshot(db: Session, as_of: date | None = None) -> dict[s
       pe_percentile=excluded.pe_percentile,
       months_covered=excluded.months_covered,
       status=excluded.status,
+      valuation_method=excluded.valuation_method, band_metric=excluded.band_metric,
+      target_period=excluded.target_period, band_source=excluded.band_source,
+      anchor_values_json=excluded.anchor_values_json,
+      price_anchors_json=excluded.price_anchors_json,
+      peer_count=excluded.peer_count, status_reason=excluded.status_reason,
       updated_at=excluded.updated_at
     """
     written = upsert_many(db, sql, snap_rows)
-    return {"stocks": stocks_done, "rows_upserted": written, "as_of": str(as_of)}
+    status_counts: dict[str, int] = {}
+    for row in snap_rows:
+        status_counts[row["status"]] = status_counts.get(row["status"], 0) + 1
+    return {"stocks": len(snap_rows), "rows_upserted": written, "as_of": str(as_of), "status_counts": status_counts}
 
 
 def get_valuation(db: Session, stock_id: str, as_of: date | None = None) -> dict[str, Any]:
@@ -695,22 +955,74 @@ def get_valuation(db: Session, stock_id: str, as_of: date | None = None) -> dict
             snap["current_pe"] = None
         snap["tier_rank"] = TIER_RANK.get(str(snap.get("tier") or ""), None)
 
+    def parse_list(value: Any) -> list[float]:
+        try:
+            parsed = json.loads(str(value or "[]"))
+            return [float(x) for x in parsed] if isinstance(parsed, list) else []
+        except (TypeError, ValueError, json.JSONDecodeError):
+            return []
+
+    band_anchors = parse_list(snap.get("anchor_values_json"))
+    price_anchors = parse_list(snap.get("price_anchors_json"))
+
     pe_quantiles = [snap.get(f"pe_q{i}") for i in range(1, 6)]
     scenario_valuations = []
     close = snap.get("current_close")
-    for scenario in est.get("forecast_scenarios") or []:
-        eps_value = scenario.get("eps")
-        if not eps_value or any(q is None for q in pe_quantiles):
-            continue
-        scenario_bounds = [round(float(q) * float(eps_value), 2) for q in pe_quantiles]
+    if snap.get("band_metric") == "pe" and len(band_anchors) == 6:
+        metric_boundaries = band_anchors[1:]
+        for scenario in est.get("forecast_scenarios") or []:
+            eps_value = scenario.get("eps")
+            if not eps_value:
+                continue
+            scenario_bounds = [round(float(q) * float(eps_value), 2) for q in metric_boundaries]
+            scenario_valuations.append(
+                {
+                    **scenario,
+                    "band_metric": "pe",
+                    "metric_anchors": band_anchors,
+                    "metric_boundaries": metric_boundaries,
+                    "price_bounds": scenario_bounds,
+                    "tier": _tier_from_price(float(close), scenario_bounds) if close is not None else "未知",
+                    "current_pe": float(close) / float(eps_value) if close is not None else None,
+                }
+            )
+    elif snap.get("band_metric") == "ps" and len(band_anchors) == 6 and len(price_anchors) == 6:
         scenario_valuations.append(
             {
-                **scenario,
-                "price_bounds": scenario_bounds,
-                "tier": _tier_from_price(float(close), scenario_bounds) if close is not None else "未知",
-                "current_pe": float(close) / float(eps_value) if close is not None else None,
+                "id": "base",
+                "label": "自動推薦：同業P/S",
+                "eps": None,
+                "method": "peer_ps",
+                "confidence": "low_medium",
+                "target_period": "TTM revenue",
+                "source_count": int(snap.get("peer_count") or 0),
+                "recommended": True,
+                **_scenario_guidance("peer_ps"),
+                "band_metric": "ps",
+                "metric_anchors": band_anchors,
+                "metric_boundaries": band_anchors[1:],
+                "price_bounds": price_anchors[1:],
+                "tier": snap.get("tier") or "未知",
+                "current_pe": None,
+                "future_quarters": [],
             }
         )
+
+    primary_valuation = {
+        "status": snap.get("status"),
+        "reason": snap.get("status_reason"),
+        "method": snap.get("valuation_method"),
+        "forecast_method": snap.get("forecast_method"),
+        "band_metric": snap.get("band_metric"),
+        "target_period": snap.get("target_period"),
+        "band_source": snap.get("band_source"),
+        "metric_anchors": band_anchors,
+        "metric_boundaries": band_anchors[1:] if len(band_anchors) == 6 else [],
+        "price_anchors": price_anchors,
+        "price_boundaries": price_anchors[1:] if len(price_anchors) == 6 else [],
+        "tier": snap.get("tier"),
+        "peer_count": int(snap.get("peer_count") or 0),
+    }
 
     theme_row = db.execute(
         text(
@@ -724,8 +1036,6 @@ def get_valuation(db: Session, stock_id: str, as_of: date | None = None) -> dict
     ).fetchone()
     hot_tags: list[str] = []
     if theme_row:
-        import json
-
         try:
             tags = json.loads(str(theme_row[1] or "[]"))
             if isinstance(tags, list):
@@ -759,6 +1069,17 @@ def get_valuation(db: Session, stock_id: str, as_of: date | None = None) -> dict
         },
         "pe_quantiles": pe_quantiles,
         "scenario_valuations": scenario_valuations,
+        "primary_valuation": primary_valuation,
+        "consensus": est.get("consensus"),
+        "peer_basis": {
+            "source": snap.get("band_source"),
+            "sample_count": int(snap.get("peer_count") or 0),
+            "metric": snap.get("band_metric"),
+            "precise_group": str(theme_row[0] or "") if theme_row else "",
+            "industry": str(theme_row[3] or "") if theme_row and theme_row[3] else (str(name_row[1]) if name_row and name_row[1] else ""),
+        },
+        "capital": latest_capital(db, stock_id),
+        "catalyst_scenarios": catalyst_scenarios(db, stock_id),
     }
 
 

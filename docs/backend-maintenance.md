@@ -50,16 +50,37 @@
 - `monthly_pe`：月均價除以當時 TTM EPS。
 - `valuation_snapshot`：每檔最新估值快照。
 - `stock_theme_cache`：精細族群與熱門題材 tag。
+- `forward_eps_estimate`：自動發現與人工覆核的逐機構前瞻 EPS。
+- `stock_capital_snapshot`：TWSE/TPEx MOPS OpenAPI 公開普通股數，供 P/S 與題材增量 EPS 使用。
+- `catalyst_scenario`：新產品／訂單低、中、高假設；永遠獨立於自動推薦。
+
+核准資料的 production authority 是版控檔 `backend/data/valuation_estimates.json` 與 `backend/data/valuation_catalysts.json`。資料庫可保存 `pending` 發現結果，但只有 JSON 同步進來的 `approved` 資料可以影響正式 API。核准前必須確認公開來源同時指出股票、目標年度、具名機構與 EPS；不可保存付費報告全文。
 
 維護順序在 `refresh_pipeline.ensure_valuation_inputs()`：
 
-1. `load_latest_monthly_revenue()` 同步最新公告月營收與 YoY。
-2. 找出 EPS 少於 4 季，或未更新到應已公告季度的股票。
-3. 用 `load_real_eps_sinotrade()` 補或更新 EPS。
-4. 用 `build_monthly_pe(years=5)` 重建月均 PE。
-5. 用 `rebuild_valuation_snapshot()` 重建估值帶。
+1. `sync_curated_valuation_inputs()` 將版控核准資料同步到 DB。
+2. `discover_forward_eps_candidates()` 從公開新聞 RSS 發現候選，只寫 `pending` review queue。
+3. `sync_capital_snapshots()` 從 TWSE `t187ap03_L` 與 TPEx `mopsfin_t187ap03_O` 同步股本。
+4. `load_latest_monthly_revenue()` 同步最新公告月營收與 YoY。
+5. 找出 EPS 少於 4 季，或未更新到應已公告季度的股票，再用 `load_real_eps_sinotrade()` 補齊。
+6. 用 `build_monthly_pe(years=5)` 重建月均 PE。
+7. 用 `rebuild_valuation_snapshot()` 重建估值帶。
 
-`estimate_eps()` 不是直接把 TTM 當作唯一預估值。它保留 TTM，並在有足夠佐證時加入：已公告年度累計年化、最新月營收 YoY、最新單季 QoQ/YoY，以及精細族群是否為景氣循環類。API 會同時回傳模型基準、TTM、公告季年化、營收動能與景氣上緣情境；每個情境都有自己的未來四季虛線指引與重算後價格邊界。每檔快照會保存：
+`estimate_eps()` 的自動推薦順序是：至少三家、180 日內、同一目標年度的核准法人共識；有至少兩項加速證據的公告 run-rate；有三個月資料的營收動能；TTM。少於三家共識只顯示參考，不可推薦。每個模型都回傳 `applicability`、`limitations`、`target_period`、`confidence` 與 `source_count`。
+
+估值帶 v2 不再使用簡單分位數，也不把 null 轉成 0：
+
+1. 自身 PE 保留 `0 < PE < 200` 的最近 60 個月，至少 20 個月。
+2. 排序後移除頭尾各 10%，低端與高端各取 `min(10, max(4, 20%樣本))` 平均。
+3. 在低高端間等距建立六個錨點；第 2 至第 6 錨點是五個檔位 boundary。
+4. 自身不足時，正 EPS 優先用精細族群至少 8 家的前瞻 PE，再退到原產業至少 12 家。
+5. EPS 非正時，使用同業 P/S：`價格 = 同業 P/S × TTM營收 ÷ 普通股數`。此時 `band_metric=ps` 且 `pe_q1..pe_q5` 必須維持 null。
+
+狀態值：`ok_own_pe`、`ok_peer_pe`、`ok_peer_ps`、`no_eps`、`no_shares`、`insufficient_peers`、`no_price`。每筆另有 `status_reason`、`band_source`、`peer_count`、六個 metric anchors 與六個 price anchors JSON。
+
+題材增量 EPS 公式為 `數量 × ASP × 匯率 × 公司承接比例 × 淨利率 ÷ 稀釋股數`。上詮 CPO/FAU 初始情境只根據公司公開量產時程設定研究假設；UI 必須同時顯示「非公司財測」與來源，且不得加進 `forecast_eps`。
+
+原有公告與營收模型仍保留。API 會同時回傳自動推薦、TTM、公告季年化、營收動能與景氣上緣情境；每個情境都有自己的未來四季虛線指引與重算後價格邊界。每檔快照會保存：
 
 - `forecast_eps`：估值帶使用的基準前瞻 EPS。
 - `forecast_low_eps` / `forecast_high_eps`：保守與上緣情境，不應當作已實現盈餘。
@@ -73,6 +94,7 @@
 ```text
 /api/valuation?sort=stock_id&direction=asc&limit=5000
 /api/valuation/detail-index?quarters=8
+/api/valuation/review-queue
 ```
 
 前端在靜態模式用這兩包 JSON 做搜尋、估值帶排序、本益比排序與標籤篩選；打開個股時改讀 `/api/stocks/{stock_id}/analysis`，一次取得完整估值、籌碼、集保、型態、分點與衍生商品。正式匯出會刻意包含全市場逐檔 K 線、籌碼與 ETF 個股反查，讓估值表、ETF 頁、自選股都可以點入任一股票的 K 線。這約為每檔 7 個 JSON，在目前全市場規模下低於 Cloudflare Pages Free 20,000 static assets 限制；調整匯出時務必保留此檔案預算。
@@ -189,7 +211,10 @@ SCHEDULER_ENABLED=false ./venv/bin/uvicorn backend.main:app --host 0.0.0.0 --por
 
 | 現象 | 優先檢查 |
 | --- | --- |
-| 估值表股票很多但估值帶都是未知 | `quarterly_eps` 是否有資料、`kline_technical` 是否有 24+ 月、`monthly_pe` 是否已重建 |
+| 估值表股票很多但估值帶都是未知 | `quarterly_eps` 是否有資料、`kline_technical` 是否有 20+ 個有效 PE 月、`monthly_pe` 是否已重建 |
+| 麗臺等顯示 0–0 邊界 | 確認前端先排除 null 再轉 `Number`；後端 `price_b1..b5` 不可用 0 代表缺值 |
+| 虧損股仍顯示 PE | 查 `band_metric`、股本與 TTM 營收；`ok_peer_ps` 的 `pe_q1..pe_q5` 必須為 null |
+| 台積電未採次年度共識 | 查三筆核准來源是否在 180 日內、機構是否去重、目標年度是否為次年；再看 `/api/valuation/review-queue` |
 | EPS 精選太少 | 正式 workflow 是否跑到 `valuation_inputs.eps`，或永豐 DJ EPS 來源是否回空 |
 | 主題仍是粗分類 | `stock_theme_cache` 是否已 rebuild/refine，必要時補 `_TAG_KEYWORDS` 或 `_HOT_TOPIC_OVERRIDES` |
 | 靜態頁 GET 404 | `scripts/export_static_api.py` 是否有匯出前端實際呼叫的 URL slug |
