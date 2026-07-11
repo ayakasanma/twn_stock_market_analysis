@@ -585,6 +585,7 @@ def estimate_eps(db: Session, stock_id: str, as_of: date | None = None) -> dict[
 
 def rebuild_valuation_snapshot(db: Session, as_of: date | None = None) -> dict[str, Any]:
     ensure_valuation_tables(db)
+    _ensure_theme_cache_table(db)
     as_of = as_of or date.today()
     sync_curated_valuation_inputs(db)
 
@@ -650,7 +651,12 @@ def rebuild_valuation_snapshot(db: Session, as_of: date | None = None) -> dict[s
         ),
         {"d": str(as_of)},
     ).fetchall()
-    revenue_map = {str(r[0]): float(r[1]) for r in revenue_rows if r and r[1] is not None and float(r[1]) > 0}
+    # MOPS monthly revenue is reported in NT$ thousands; market cap is in NT$.
+    revenue_map = {
+        str(r[0]): float(r[1]) * 1000.0
+        for r in revenue_rows
+        if r and r[1] is not None and float(r[1]) > 0
+    }
     capital_rows = db.execute(
         text(
             """

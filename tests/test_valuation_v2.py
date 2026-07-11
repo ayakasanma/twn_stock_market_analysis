@@ -135,10 +135,10 @@ class ValuationEngineV2Tests(unittest.TestCase):
             )
             revenue_rows = []
             for idx in range(12):
-                revenue_rows.append({"date": f"2025-{idx + 1:02d}-28", "sid": "3363", "revenue": 160_000_000})
+                revenue_rows.append({"date": f"2025-{idx + 1:02d}-28", "sid": "3363", "revenue": 160_000})
                 for peer_idx in range(1, 9):
                     revenue_rows.append(
-                        {"date": f"2025-{idx + 1:02d}-28", "sid": f"8{peer_idx:03d}", "revenue": 80_000_000 + peer_idx * 5_000_000}
+                        {"date": f"2025-{idx + 1:02d}-28", "sid": f"8{peer_idx:03d}", "revenue": 80_000 + peer_idx * 5_000}
                     )
             conn.execute(
                 text(
