@@ -40,6 +40,11 @@ from backend.services.sinotrade_market_loader import load_real_eps_sinotrade
 from backend.services.sql_compat import FOUR_DIGIT_STOCK_SQL
 from backend.services.stock_theme import rebuild_stock_theme_cache, secondary_refine_theme_cache
 from backend.services.valuation_engine import build_monthly_pe, rebuild_valuation_snapshot
+from backend.services.valuation_inputs import (
+    discover_forward_eps_candidates,
+    sync_capital_snapshots,
+    sync_curated_valuation_inputs,
+)
 
 
 Progress = Callable[[str, int], None]
@@ -343,6 +348,10 @@ def refresh_stock_themes(db: Session, progress_cb: Progress | None = None) -> di
 
 def ensure_valuation_inputs(db: Session, progress_cb: Progress | None = None) -> dict[str, Any]:
     settings = get_settings()
+    curated_result = sync_curated_valuation_inputs(db)
+    discovery_result = discover_forward_eps_candidates(db)
+    _report(progress_cb, "同步MOPS公開股本", 85)
+    capital_result = sync_capital_snapshots(db)
     _report(progress_cb, "同步最新月營收", 85)
     try:
         revenue_result: dict[str, Any] = load_latest_monthly_revenue(db)
@@ -376,6 +385,9 @@ def ensure_valuation_inputs(db: Session, progress_cb: Progress | None = None) ->
         "eps_missing_or_partial": len(missing_eps),
         "expected_eps_date": str(expected_eps_date),
         "revenue": revenue_result,
+        "curated": curated_result,
+        "discovery": discovery_result,
+        "capital": capital_result,
         "eps": None,
         "monthly_pe": None,
     }

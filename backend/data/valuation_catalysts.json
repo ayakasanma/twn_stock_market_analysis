@@ -1,0 +1,27 @@
+{
+  "version": 1,
+  "reviewed_at": "2026-07-11",
+  "scenarios": [
+    {
+      "scenario_id": "3363-cpo-fau-2027",
+      "stock_id": "3363",
+      "title": "CPO / FAU 2027量產爬坡",
+      "target_period": "2027",
+      "shipment_start_quarter": "2026Q3",
+      "units_low": 25000,
+      "units_base": 75000,
+      "units_high": 125000,
+      "asp": 500,
+      "fx_rate": 32,
+      "attribution_ratio": 1.0,
+      "net_margin": 0.10,
+      "diluted_shares": 113640567,
+      "source_type": "company_public_statement_and_research_assumption",
+      "source_name": "上詮公開說明 / MoneyDJ",
+      "source_url": "https://www.moneydj.com/kmdj/news/newsviewer.aspx?a=1dad1865-0c65-40c3-a90c-8274c118d92a",
+      "published_at": "2026-04-20",
+      "review_status": "approved",
+      "notes": "公司公開時程為2026Q3開始出貨、2027放量、2028單線接近滿載且年營收貢獻約40億元。數量、ASP、匯率與淨利率是研究假設，不是公司財測；只供獨立情境分析。"
+    }
+  ]
+}

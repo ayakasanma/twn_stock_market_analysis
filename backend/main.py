@@ -97,6 +97,7 @@ from backend.services.valuation_engine import (
     list_valuations,
     valuation_detail_index,
 )
+from backend.services.valuation_inputs import valuation_review_queue
 from backend.services.entry_signal import build_entry_signals
 from backend.services.industry_taxonomy import stock_search_index, supply_chain_map_payload
 from backend.services.stock_analysis import stock_analysis_payload
@@ -652,6 +653,11 @@ def api_valuation_detail_index(
 ):
     """All-market recent quarterly EPS for static valuation cards."""
     return valuation_detail_index(db, quarters=quarters)
+
+
+@app.get("/api/valuation/review-queue")
+def api_valuation_review_queue(db: Session = Depends(get_db)):
+    return valuation_review_queue(db)
 
 
 @app.get("/api/valuation/{stock_id}")

@@ -1,0 +1,43 @@
+{
+  "version": 1,
+  "reviewed_at": "2026-07-11",
+  "authority": "approved forward EPS inputs; discovery records remain pending in the database",
+  "estimates": [
+    {
+      "estimate_id": "2330-2027-citi-20260330",
+      "stock_id": "2330",
+      "target_year": 2027,
+      "eps": 130.72,
+      "institution": "花旗證券",
+      "source_url": "https://udn.com/news/story/7252/9412563",
+      "source_title": "花旗：台積電2027年EPS可達130.72元",
+      "published_at": "2026-03-30",
+      "review_status": "approved",
+      "notes": "公開新聞明確引述具名機構與2027年EPS。"
+    },
+    {
+      "estimate_id": "2330-2027-goldman-20260409",
+      "stock_id": "2330",
+      "target_year": 2027,
+      "eps": 125.0,
+      "institution": "高盛證券",
+      "source_url": "https://money.udn.com/money/story/5607/9437529",
+      "source_title": "台積電內外資按讚 上調獲利預估",
+      "published_at": "2026-04-09",
+      "review_status": "approved",
+      "notes": "公開新聞明確列出高盛2027年EPS預估。"
+    },
+    {
+      "estimate_id": "2330-2027-mega-20260508",
+      "stock_id": "2330",
+      "target_year": 2027,
+      "eps": 131.6,
+      "institution": "兆豐國際投顧",
+      "source_url": "https://www.megasia.com.tw/emegaResearch/openReportPDF.do?id=6903f77ff40000008560",
+      "source_title": "台積電個股報告：產能快馬加鞭",
+      "published_at": "2026-05-08",
+      "review_status": "approved",
+      "notes": "公開研究報告摘要列出2026/2027 EPS 100.5/131.6；系統只保存數值與來源，不保存報告全文。"
+    }
+  ]
+}
