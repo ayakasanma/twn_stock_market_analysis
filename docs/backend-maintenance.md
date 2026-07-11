@@ -74,7 +74,7 @@
 2. 排序後移除頭尾各 10%，低端與高端各取 `min(10, max(4, 20%樣本))` 平均。
 3. 在低高端間等距建立六個錨點；第 2 至第 6 錨點是五個檔位 boundary。
 4. 自身不足時，正 EPS 優先用精細族群至少 8 家的前瞻 PE，再退到原產業至少 12 家。
-5. EPS 非正時，使用同業 P/S：`價格 = 同業 P/S × TTM營收 ÷ 普通股數`。此時 `band_metric=ps` 且 `pe_q1..pe_q5` 必須維持 null。
+5. EPS 非正時，使用同業 P/S：`價格 = 同業 P/S × (MOPS TTM營收千元 × 1000) ÷ 普通股數`。此時 `band_metric=ps` 且 `pe_q1..pe_q5` 必須維持 null；不可混用千元營收與元市值。
 
 狀態值：`ok_own_pe`、`ok_peer_pe`、`ok_peer_ps`、`no_eps`、`no_shares`、`insufficient_peers`、`no_price`。每筆另有 `status_reason`、`band_source`、`peer_count`、六個 metric anchors 與六個 price anchors JSON。
 
