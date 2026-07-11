@@ -18,7 +18,7 @@
             class="nav-item"
             @click="navOpen = false"
           >
-            <span class="nav-icon">{{ item.icon }}</span>
+            <component :is="item.icon" class="nav-icon" :size="18" />
             <span class="nav-text">{{ item.name }}</span>
           </router-link>
         </div>
@@ -42,8 +42,12 @@
 </template>
 
 <script setup>
-import { ref, computed } from "vue";
+import { ref, computed, markRaw } from "vue";
 import { useRoute } from "vue-router";
+import {
+  BadgeCheck, Bot, BriefcaseBusiness, ChartNoAxesCombined, CircleDollarSign, Database,
+  Gauge, House, Network, Rocket, Search, ShieldAlert, Star, Tags, Target,
+} from "@lucide/vue";
 
 const navOpen = ref(false);
 const route = useRoute();
@@ -52,36 +56,36 @@ const groups = [
   {
     label: "總覽",
     items: [
-      { to: "/", name: "首頁", icon: "🏠" },
-      { to: "/dashboard", name: "儀表板", icon: "📊" },
-      { to: "/data-manager", name: "資料庫", icon: "🗄️" },
+      { to: "/", name: "首頁", icon: markRaw(House) },
+      { to: "/dashboard", name: "儀表板", icon: markRaw(Gauge) },
+      { to: "/data-manager", name: "資料庫", icon: markRaw(Database) },
     ],
   },
   {
     label: "選股策略",
     items: [
-      { to: "/rising", name: "飆風向上股", icon: "🚀" },
-      { to: "/high-risk", name: "高危險出貨股", icon: "⚠️" },
-      { to: "/triple-confirm", name: "三重驗證策略", icon: "✅" },
-      { to: "/seven-factors", name: "七因子模型", icon: "🎯" },
-      { to: "/pattern-rankings", name: "技術型態排行", icon: "📈" },
+      { to: "/rising", name: "飆風向上股", icon: markRaw(Rocket) },
+      { to: "/high-risk", name: "高危險出貨股", icon: markRaw(ShieldAlert) },
+      { to: "/triple-confirm", name: "三重驗證策略", icon: markRaw(BadgeCheck) },
+      { to: "/seven-factors", name: "七因子模型", icon: markRaw(Target) },
+      { to: "/pattern-rankings", name: "技術型態排行", icon: markRaw(ChartNoAxesCombined) },
     ],
   },
   {
     label: "籌碼追蹤",
     items: [
-      { to: "/key-branch", name: "關鍵分點", icon: "🔍" },
-      { to: "/etf-flow", name: "ETF 進出", icon: "💼" },
+      { to: "/key-branch", name: "關鍵分點", icon: markRaw(Search) },
+      { to: "/etf-flow", name: "ETF 進出", icon: markRaw(BriefcaseBusiness) },
     ],
   },
   {
     label: "分析工具",
     items: [
-      { to: "/valuation", name: "估值表", icon: "💰" },
-      { to: "/chart", name: "K 線 AI", icon: "🤖" },
-      { to: "/industry-map", name: "產業地圖", icon: "🧭" },
-      { to: "/watchlist", name: "自選股", icon: "⭐" },
-      { to: "/theme-manager", name: "主題標籤", icon: "🏷️" },
+      { to: "/valuation", name: "估值表", icon: markRaw(CircleDollarSign) },
+      { to: "/chart", name: "K 線 AI", icon: markRaw(Bot) },
+      { to: "/industry-map", name: "產業地圖", icon: markRaw(Network) },
+      { to: "/watchlist", name: "自選股", icon: markRaw(Star) },
+      { to: "/theme-manager", name: "主題標籤", icon: markRaw(Tags) },
     ],
   },
 ];
@@ -164,8 +168,8 @@ body {
   font-weight: 700;
   font-size: 1.15rem;
   color: #fff;
-  background: linear-gradient(135deg, #0a84ff, #0055d4);
-  box-shadow: 0 2px 8px rgba(10, 132, 255, 0.35);
+  background: #175c73;
+  box-shadow: 0 2px 8px rgba(23, 92, 115, 0.24);
 }
 .brand-text { display: flex; flex-direction: column; line-height: 1.2; }
 .brand-text strong { font-size: 0.95rem; letter-spacing: 0.01em; }
@@ -201,7 +205,7 @@ body {
   box-shadow: 0 2px 8px rgba(0, 113, 227, 0.3);
   transition: none;
 }
-.nav-icon { width: 1.4rem; text-align: center; font-size: 1rem; }
+.nav-icon { width: 1.4rem; flex: 0 0 1.4rem; }
 
 /* ---------- 主內容 ---------- */
 .body { flex: 1; margin-left: var(--sidebar-w); min-width: 0; display: flex; flex-direction: column; }

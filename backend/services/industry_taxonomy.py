@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import statistics
 from datetime import datetime, timezone
 from functools import lru_cache
 from pathlib import Path
@@ -265,24 +266,28 @@ def sync_precise_group_from_primary(db: Session) -> int:
     rows = db.execute(
         text(
             """
-            SELECT m.stock_id, m.segment_id
+            SELECT m.stock_id, m.segment_id, m.source
             FROM stock_segment_map m
             WHERE m.is_primary=1
             """
         )
     ).fetchall()
     changed = 0
-    for stock_id, segment_id in rows:
+    for stock_id, segment_id, source in rows:
         seg = seg_map.get(str(segment_id or ""), {})
         group_name = str(seg.get("name") or segment_id or "").strip()
         if not group_name:
             continue
+        where_clause = "stock_id=:sid" if str(source or "") == "curated" else (
+            "stock_id=:sid AND (precise_group IS NULL OR precise_group='' "
+            "OR precise_group LIKE '%-其他' OR precise_group LIKE '%-綜合')"
+        )
         result = db.execute(
             text(
-                """
+                f"""
                 UPDATE stock_theme_cache
                 SET precise_group=:grp, updated_at=:ts
-                WHERE stock_id=:sid AND (precise_group IS NULL OR precise_group='' OR precise_group LIKE '%-其他' OR precise_group LIKE '%-綜合')
+                WHERE {where_clause}
                 """
             ),
             {"grp": group_name, "ts": now, "sid": str(stock_id)},
@@ -403,6 +408,154 @@ def get_segment_stocks(
     return out
 
 
+def segment_capital_flows(db: Session, days: int = 5) -> dict[str, dict[str, Any]]:
+    """Aggregate recent institutional net buying and turnover by curated segment."""
+    inspector = inspect(db.bind)
+    if not inspector.has_table("kline_technical") or not inspector.has_table("institutional_daily"):
+        return {}
+
+    coverage_rows = db.execute(
+        text(
+            """
+            SELECT date, COUNT(DISTINCT stock_id) AS stock_count
+            FROM kline_technical
+            GROUP BY date
+            ORDER BY date DESC
+            LIMIT 30
+            """
+        )
+    ).fetchall()
+    max_coverage = max([int(row[1] or 0) for row in coverage_rows] or [0])
+    min_coverage = max(1, int(max_coverage * 0.7))
+    dates = [str(row[0]) for row in coverage_rows if row and row[0] and int(row[1] or 0) >= min_coverage][
+        : max(1, min(int(days), 20))
+    ]
+    if not dates:
+        return {}
+
+    daily_rows = db.execute(
+        text(
+            """
+            WITH recent_dates AS (
+              SELECT date FROM (
+                SELECT date, COUNT(DISTINCT stock_id) AS stock_count
+                FROM kline_technical
+                GROUP BY date
+                ORDER BY date DESC
+                LIMIT 30
+              )
+              WHERE stock_count >= :min_coverage
+              ORDER BY date DESC
+              LIMIT :days
+            ), daily_inst AS (
+              SELECT date, stock_id, SUM(COALESCE(buy, 0) - COALESCE(sell, 0)) AS net_shares
+              FROM institutional_daily
+              WHERE date IN (SELECT date FROM recent_dates)
+              GROUP BY date, stock_id
+            )
+            SELECT k.stock_id, k.date, k.close, k.volume, COALESCE(i.net_shares, 0) AS net_shares
+            FROM kline_technical k
+            JOIN recent_dates d ON d.date=k.date
+            LEFT JOIN daily_inst i ON i.date=k.date AND i.stock_id=k.stock_id
+            WHERE k.close IS NOT NULL
+            """
+        ),
+        {"days": len(dates), "min_coverage": min_coverage},
+    ).fetchall()
+    history_rows = db.execute(
+        text(
+            """
+            SELECT stock_id, volume FROM (
+              SELECT k.stock_id, k.volume,
+                     ROW_NUMBER() OVER (PARTITION BY k.stock_id ORDER BY k.date DESC) AS row_n
+              FROM kline_technical k
+              WHERE k.stock_id IN (
+                SELECT DISTINCT stock_id FROM stock_segment_map WHERE source='curated'
+              )
+            )
+            WHERE row_n <= 90 AND volume > 0
+            """
+        )
+    ).fetchall()
+    volume_history: dict[str, list[float]] = {}
+    for stock_id, volume in history_rows:
+        volume_history.setdefault(str(stock_id), []).append(float(volume or 0))
+    volume_baseline = {
+        stock_id: float(statistics.median(values))
+        for stock_id, values in volume_history.items()
+        if values
+    }
+
+    stock_flow: dict[str, dict[str, Any]] = {}
+    for stock_id, _row_date, close, volume, net_shares in daily_rows:
+        sid = str(stock_id)
+        close_value = float(close or 0)
+        volume_lots = float(volume or 0)
+        baseline = volume_baseline.get(sid, 0)
+        if baseline > 0 and volume_lots / baseline >= 300:
+            scaled_ratio = (volume_lots / 1000.0) / baseline
+            if 0.05 <= scaled_ratio <= 20:
+                volume_lots /= 1000.0
+        item = stock_flow.setdefault(
+            sid,
+            {"net_million": 0.0, "turnover_million": 0.0, "positive_days": 0, "negative_days": 0},
+        )
+        net_value = float(net_shares or 0)
+        item["net_million"] += net_value * close_value / 1_000_000.0
+        item["turnover_million"] += volume_lots * 1000.0 * close_value / 1_000_000.0
+        item["positive_days"] += 1 if net_value > 0 else 0
+        item["negative_days"] += 1 if net_value < 0 else 0
+    memberships = db.execute(
+        text(
+            """
+            SELECT segment_id, stock_id
+            FROM stock_segment_map
+            WHERE source='curated'
+            """
+        )
+    ).fetchall()
+    grouped: dict[str, list[dict[str, Any]]] = {}
+    for segment_id, stock_id in memberships:
+        flow = stock_flow.get(str(stock_id))
+        if flow is not None:
+            grouped.setdefault(str(segment_id), []).append(flow)
+
+    result: dict[str, dict[str, Any]] = {}
+    for segment_id, rows in grouped.items():
+        net_million = sum(float(row["net_million"]) for row in rows)
+        turnover_million = sum(float(row["turnover_million"]) for row in rows)
+        result[segment_id] = {
+            "as_of": dates[0],
+            "days": len(dates),
+            "institutional_net_million": round(net_million, 1),
+            "turnover_million": round(turnover_million, 1),
+            "flow_intensity_pct": round(net_million / turnover_million * 100, 3) if turnover_million > 0 else None,
+            "positive_stock_count": sum(1 for row in rows if float(row["net_million"]) > 0),
+            "negative_stock_count": sum(1 for row in rows if float(row["net_million"]) < 0),
+            "stock_count_with_data": len(rows),
+            "data_status": "ok" if rows else "insufficient",
+        }
+    return result
+
+
+def _add_capital_heat_scores(segments: list[dict[str, Any]]) -> None:
+    flows = [segment.get("capital_flow") or {} for segment in segments]
+    max_net = max([abs(float(row.get("institutional_net_million") or 0)) for row in flows] or [1.0]) or 1.0
+    max_intensity = max([abs(float(row.get("flow_intensity_pct") or 0)) for row in flows] or [1.0]) or 1.0
+    max_momentum = max(
+        [abs(float((segment.get("metrics") or {}).get("tw_momentum_20d") or 0)) for segment in segments] or [1.0]
+    ) or 1.0
+    for segment in segments:
+        flow = segment.get("capital_flow") or {}
+        if flow.get("data_status") != "ok":
+            flow["heat_score"] = None
+            continue
+        net_component = float(flow.get("institutional_net_million") or 0) / max_net
+        intensity_component = float(flow.get("flow_intensity_pct") or 0) / max_intensity
+        momentum_component = float((segment.get("metrics") or {}).get("tw_momentum_20d") or 0) / max_momentum
+        flow["heat_score"] = round(max(-100.0, min(100.0, 70 * net_component + 20 * intensity_component + 10 * momentum_component)), 1)
+
+
 def supply_chain_map_payload(db: Session) -> dict[str, Any]:
     ensure_stock_segment_map_table(db)
     seg_map = segment_by_id()
@@ -423,7 +576,8 @@ def supply_chain_map_payload(db: Session) -> dict[str, Any]:
         text(
             """
             SELECT m.segment_id, m.stock_id, COALESCE(c.name, b.name, '') AS name,
-                   m.is_primary, m.product_role, m.confidence, m.review_status, m.source
+                   m.is_primary, m.product_role, m.confidence, m.review_status, m.source,
+                   m.sources_json
             FROM stock_segment_map m
             LEFT JOIN stock_theme_cache c ON c.stock_id=m.stock_id
             LEFT JOIN stock_basic b ON b.stock_id=m.stock_id
@@ -432,21 +586,44 @@ def supply_chain_map_payload(db: Session) -> dict[str, Any]:
             """
         )
     ).fetchall()
+    curated_stocks = load_stock_segments().get("stocks") or {}
+    db_profiles: dict[str, dict[str, Any]] = {}
+    if inspect(db.bind).has_table("stock_profile"):
+        for row in db.execute(text("SELECT stock_id, summary, source, updated_at FROM stock_profile")).fetchall():
+            db_profiles[str(row[0])] = {
+                "summary": str(row[1] or ""),
+                "source_label": str(row[2] or ""),
+                "reviewed_at": str(row[3] or "")[:10],
+                "status": "reference",
+            }
     members: dict[str, list[dict[str, Any]]] = {}
     for row in membership_rows:
+        stock_id = str(row[1])
+        curated_payload = curated_stocks.get(stock_id) or {}
+        profile = curated_payload.get("profile") or db_profiles.get(stock_id) or {}
+        try:
+            sources = json.loads(row[8] or "[]")
+        except Exception:
+            sources = []
         members.setdefault(str(row[0]), []).append(
             {
-                "stock_id": str(row[1]),
+                "stock_id": stock_id,
                 "name": str(row[2] or ""),
                 "is_primary": bool(row[3]),
                 "product_role": str(row[4] or ""),
                 "confidence": float(row[5] or 0),
                 "review_status": str(row[6] or ""),
                 "source": str(row[7] or ""),
+                "sources": sources if isinstance(sources, list) else [],
+                "profile": profile if isinstance(profile, dict) else {},
+                "themes": curated_payload.get("themes") or [],
             }
         )
+    capital_flows = segment_capital_flows(db, days=5)
     segments: list[dict[str, Any]] = []
     for seg_id, seg in seg_map.items():
+        segment_members = members.get(seg_id, [])
+        evidence_count = sum(1 for item in segment_members if item.get("sources"))
         segments.append(
             {
                 "id": seg_id,
@@ -460,12 +637,19 @@ def supply_chain_map_payload(db: Session) -> dict[str, Any]:
                 "chokepoint_notes": seg.get("chokepoint_notes") or "",
                 "topic_ids": seg.get("topic_ids") or [],
                 "stock_count": count_map.get(seg_id, 0),
-                "stocks": members.get(seg_id, []),
+                "stocks": segment_members,
+                "evidence_coverage": {
+                    "verified": evidence_count,
+                    "total": len(segment_members),
+                    "ratio": round(evidence_count / len(segment_members), 3) if segment_members else None,
+                },
                 "leaders": seg.get("leaders") or [],
                 "metrics": latest_segment_observation(db, seg_id),
+                "capital_flow": capital_flows.get(seg_id, {"days": 5, "data_status": "insufficient", "heat_score": None}),
                 "events": latest_industry_events(db, seg_id, limit=4),
             }
         )
+    _add_capital_heat_scores(segments)
     segments.sort(key=lambda x: (-int(x.get("stock_count") or 0), str(x.get("name") or "")))
     return {
         "version": max(2, int(load_industry_chain().get("version", 1) or 1)),

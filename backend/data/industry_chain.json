@@ -936,6 +936,47 @@
       ]
     },
     {
+      "id": "fiber_optic_components",
+      "name": "光纖元件與光路組件",
+      "stage": "上游",
+      "aliases": [
+        "光纖元件",
+        "WDM",
+        "光分路器",
+        "光纖陣列",
+        "FAU"
+      ],
+      "upstream": [],
+      "downstream": [
+        "optical_transceiver",
+        "cpo_optical"
+      ],
+      "pricing_power": "客製認證與精密製程驅動",
+      "pricing_logic": "高速光通訊所需的 WDM、光纖陣列與精密耦合元件須經客戶認證；規格升級初期，具良率與量產能力者較能轉嫁成本。",
+      "chokepoint_notes": "高密度光纖陣列、低損耗耦合與精密封裝良率會影響 800G、1.6T 與 CPO 放量。",
+      "leaders": [
+        {
+          "symbol": "COHR",
+          "name": "Coherent",
+          "market": "US",
+          "role": "光通訊元件與材料",
+          "news_query": "Coherent optical components stock"
+        },
+        {
+          "symbol": "LITE",
+          "name": "Lumentum",
+          "market": "US",
+          "role": "光電元件",
+          "news_query": "Lumentum optical components stock"
+        }
+      ],
+      "pricing_power_level": "medium",
+      "topic_ids": [
+        "ai-infrastructure",
+        "networking-equipment"
+      ]
+    },
+    {
       "id": "optical_transceiver",
       "name": "光收發模組",
       "stage": "中游",
@@ -946,7 +987,8 @@
       ],
       "upstream": [
         "semiconductor_fabless",
-        "cpo_optical"
+        "cpo_optical",
+        "fiber_optic_components"
       ],
       "downstream": [
         "networking_equipment",
@@ -1040,6 +1082,84 @@
       "topic_ids": [
         "ai-infrastructure",
         "networking-equipment"
+      ]
+    },
+    {
+      "id": "compound_semiconductor_foundry",
+      "name": "化合物半導體晶圓代工",
+      "stage": "中游",
+      "aliases": [
+        "砷化鎵晶圓代工",
+        "GaAs Foundry",
+        "III-V 族半導體"
+      ],
+      "upstream": [
+        "semiconductor_materials"
+      ],
+      "downstream": [
+        "networking_ic",
+        "optical_transceiver"
+      ],
+      "pricing_power": "特殊製程與認證驅動",
+      "pricing_logic": "GaAs、InP 等特殊製程供應商少，製程平台與客戶認證可形成黏著度；終端需求轉弱時仍受產能利用率影響。",
+      "chokepoint_notes": "高頻功率放大器與光電元件需專用 III-V 族製程，產能與良率是主要限制。",
+      "leaders": [
+        {
+          "symbol": "SWKS",
+          "name": "Skyworks",
+          "market": "US",
+          "role": "RF 前端需求指標",
+          "news_query": "Skyworks RF stock"
+        },
+        {
+          "symbol": "QRVO",
+          "name": "Qorvo",
+          "market": "US",
+          "role": "RF 與化合物半導體",
+          "news_query": "Qorvo RF stock"
+        }
+      ],
+      "pricing_power_level": "medium",
+      "topic_ids": [
+        "networking-equipment",
+        "semiconductor",
+        "edge-electronics"
+      ]
+    },
+    {
+      "id": "glass_substrate_packaging",
+      "name": "玻璃基板與 TGV 封裝",
+      "stage": "上游",
+      "aliases": [
+        "玻璃基板",
+        "TGV",
+        "玻璃載板",
+        "FOPLP Glass"
+      ],
+      "upstream": [
+        "semiconductor_materials",
+        "semiconductor_equipment"
+      ],
+      "downstream": [
+        "advanced_packaging",
+        "ai_accelerator"
+      ],
+      "pricing_power": "製程驗證與量產良率驅動",
+      "pricing_logic": "大尺寸玻璃載板具平坦度與成本潛力，但仍須通過 TGV、RDL、可靠度與客戶驗證；未量產前不應直接視為既有獲利。",
+      "chokepoint_notes": "TGV 鑽孔、金屬化、RDL 精度、翹曲與量產良率是導入 AI/HPC 封裝的關鍵。",
+      "leaders": [
+        {
+          "symbol": "INTC",
+          "name": "Intel",
+          "market": "US",
+          "role": "玻璃基板封裝技術指標",
+          "news_query": "Intel glass substrate packaging"
+        }
+      ],
+      "pricing_power_level": "medium",
+      "topic_ids": [
+        "ai-infrastructure",
+        "semiconductor"
       ]
     },
     {
@@ -2751,6 +2871,55 @@
       "target": "emi_shielding",
       "type": "input_to",
       "confidence": 0.9,
+      "review_status": "curated_structure"
+    },
+    {
+      "source": "fiber_optic_components",
+      "target": "optical_transceiver",
+      "type": "input_to",
+      "confidence": 0.95,
+      "review_status": "curated_primary_evidence"
+    },
+    {
+      "source": "fiber_optic_components",
+      "target": "cpo_optical",
+      "type": "input_to",
+      "confidence": 0.8,
+      "review_status": "curated_structure"
+    },
+    {
+      "source": "semiconductor_materials",
+      "target": "compound_semiconductor_foundry",
+      "type": "input_to",
+      "confidence": 0.9,
+      "review_status": "curated_structure"
+    },
+    {
+      "source": "compound_semiconductor_foundry",
+      "target": "networking_ic",
+      "type": "input_to",
+      "confidence": 0.8,
+      "review_status": "curated_structure"
+    },
+    {
+      "source": "compound_semiconductor_foundry",
+      "target": "optical_transceiver",
+      "type": "input_to",
+      "confidence": 0.75,
+      "review_status": "curated_structure"
+    },
+    {
+      "source": "glass_substrate_packaging",
+      "target": "advanced_packaging",
+      "type": "input_to",
+      "confidence": 0.85,
+      "review_status": "curated_primary_evidence"
+    },
+    {
+      "source": "glass_substrate_packaging",
+      "target": "ai_accelerator",
+      "type": "input_to",
+      "confidence": 0.7,
       "review_status": "curated_structure"
     }
   ]
