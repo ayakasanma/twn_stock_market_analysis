@@ -486,6 +486,8 @@ def export_static_api(out_dir: Path, refresh_mode: str, skip_refresh: bool) -> d
                         "tags": [],
                         "segments": [],
                         "primary_segment": {},
+                        "active_segment_id": "",
+                        "views": {},
                         "upstream": {"segments": [], "stocks": []},
                         "peers": {"segments": [], "stocks": []},
                         "downstream": {"segments": [], "stocks": []},

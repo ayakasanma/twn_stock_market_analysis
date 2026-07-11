@@ -356,17 +356,21 @@ def _theme_row(db: Session, stock_id: str) -> dict[str, Any]:
 def _latest_leaders(db: Session, segment_ids: list[str]) -> list[dict[str, Any]]:
     ensure_global_indicator_kline_table(db)
     seg_map = segment_by_id()
-    leaders: list[tuple[str, str]] = []
+    # Preserve first role/segment for each symbol in the requested order.
+    leaders: list[tuple[str, str, str, str]] = []
     seen: set[str] = set()
     for seg_id in segment_ids:
-        for leader in seg_map.get(seg_id, {}).get("leaders") or []:
+        seg = seg_map.get(seg_id, {})
+        seg_name = str(seg.get("name") or seg_id)
+        for leader in seg.get("leaders") or []:
             symbol = _normalize_symbol(str(leader.get("symbol") or ""))
             name = str(leader.get("name") or symbol)
+            role = str(leader.get("role") or "").strip()
             if symbol and symbol not in seen:
-                leaders.append((symbol, name))
+                leaders.append((symbol, name, role, seg_name))
                 seen.add(symbol)
     out: list[dict[str, Any]] = []
-    for symbol, fallback_name in leaders:
+    for symbol, fallback_name, role, seg_name in leaders:
         row = db.execute(
             text(
                 """
@@ -387,6 +391,8 @@ def _latest_leaders(db: Session, segment_ids: list[str]) -> list[dict[str, Any]]
                 {
                     "symbol": symbol.upper(),
                     "name": fallback_name,
+                    "role": role,
+                    "segment_name": seg_name,
                     "status": "pending_refresh",
                     "headlines": [],
                 }
@@ -401,6 +407,8 @@ def _latest_leaders(db: Session, segment_ids: list[str]) -> list[dict[str, Any]]
                 "date": str(row[0]),
                 "symbol": str(row[1]).upper(),
                 "name": str(row[2] or fallback_name),
+                "role": role,
+                "segment_name": seg_name,
                 "price": float(row[3]) if row[3] is not None else None,
                 "change_pct": float(row[4]) if row[4] is not None else None,
                 "currency": str(row[5] or ""),
@@ -424,7 +432,44 @@ def _segment_groups(segment_ids: list[str]) -> list[dict[str, str]]:
             "name": str(seg_map.get(sid, {}).get("name") or sid),
         }
         for sid in segment_ids
+        if sid
     ]
+
+
+def _build_segment_view(db: Session, stock_id: str, segment: dict[str, Any]) -> dict[str, Any]:
+    """Upstream/downstream names + peer stocks for one selected segment only."""
+    seg_map = segment_by_id()
+    seg_id = str(segment.get("id") or "")
+    meta = seg_map.get(seg_id, {})
+    upstream_ids = list(dict.fromkeys(meta.get("upstream") or []))
+    downstream_ids = list(dict.fromkeys(meta.get("downstream") or []))
+    return {
+        "segment_id": seg_id,
+        "stage": segment.get("stage") or meta.get("stage") or "待觀察",
+        "position": segment.get("name") or meta.get("name") or "",
+        "pricing_power": segment.get("pricing_power") or meta.get("pricing_power") or "待觀察",
+        "pricing_logic": segment.get("pricing_logic") or meta.get("pricing_logic") or "",
+        "upstream": {
+            "segments": _segment_groups(upstream_ids),
+            # Intentionally empty: Taiwan stock links are peers-only in the UI.
+            "stocks": [],
+        },
+        "peers": {
+            "segments": _segment_groups([seg_id] if seg_id else []),
+            "stocks": get_segment_stocks(
+                db,
+                [seg_id] if seg_id else [],
+                exclude_stock_id=stock_id,
+                curated_only=True,
+                limit=12,
+            ),
+        },
+        "downstream": {
+            "segments": _segment_groups(downstream_ids),
+            "stocks": [],
+        },
+        "global_leaders": _latest_leaders(db, [seg_id] if seg_id else []),
+    }
 
 
 def supply_chain_snapshot(db: Session, stock_id: str) -> dict[str, Any]:
@@ -448,33 +493,24 @@ def supply_chain_snapshot(db: Session, stock_id: str) -> dict[str, Any]:
 
     primary = next((s for s in segments if s.get("is_primary")), segments[0])
     primary_id = str(primary.get("id") or "")
-    primary_seg = seg_map.get(primary_id, {})
 
-    upstream_ids: list[str] = []
-    downstream_ids: list[str] = []
-    peer_ids: list[str] = []
+    views: dict[str, Any] = {}
     for seg in segments:
         sid = str(seg.get("id") or "")
-        meta = seg_map.get(sid, {})
-        upstream_ids.extend(meta.get("upstream") or [])
-        downstream_ids.extend(meta.get("downstream") or [])
-        if sid:
-            peer_ids.append(sid)
-    upstream_ids = list(dict.fromkeys(upstream_ids))
-    downstream_ids = list(dict.fromkeys(downstream_ids))
-    peer_ids = list(dict.fromkeys(peer_ids))
+        if not sid:
+            continue
+        views[sid] = _build_segment_view(db, stock_id, seg)
 
-    tags = list(
-        dict.fromkeys(
-            [
-                *(theme.get("tags") or []),
-                *[str(s.get("name") or "") for s in segments],
-            ]
-        )
-    )[:12]
+    active = views.get(primary_id) or next(iter(views.values()), {})
+    # Hot tags that merely repeat segment names are omitted; segments are selectable.
+    segment_names = {str(s.get("name") or "") for s in segments}
+    tags = [
+        tag
+        for tag in (theme.get("tags") or [])
+        if tag and tag not in segment_names
+    ][:8]
 
     transmission, chokepoint = transmission_for_stock(db, stock_id)
-    leader_segment_ids = list(dict.fromkeys([*(s.get("id") for s in segments if s.get("id")), *upstream_ids, *downstream_ids]))
 
     return {
         "stock_id": stock_id,
@@ -483,25 +519,18 @@ def supply_chain_snapshot(db: Session, stock_id: str) -> dict[str, Any]:
         "precise_group": primary.get("name") or theme.get("precise_group") or "",
         "segments": segments,
         "primary_segment": primary,
-        "stage": primary.get("stage") or primary_seg.get("stage") or "待觀察",
-        "position": primary.get("name") or theme.get("precise_group") or "",
+        "active_segment_id": primary_id,
+        "views": views,
+        "stage": active.get("stage") or "待觀察",
+        "position": active.get("position") or "",
         "tags": tags,
-        "pricing_power": primary.get("pricing_power") or primary_seg.get("pricing_power") or "待觀察",
-        "pricing_logic": primary.get("pricing_logic") or primary_seg.get("pricing_logic") or "",
-        "upstream": {
-            "segments": _segment_groups(upstream_ids),
-            "stocks": get_segment_stocks(db, upstream_ids, exclude_stock_id=stock_id, curated_only=True),
-        },
-        "peers": {
-            "segments": _segment_groups(peer_ids),
-            "stocks": get_segment_stocks(db, peer_ids, exclude_stock_id=stock_id, curated_only=True),
-        },
-        "downstream": {
-            "segments": _segment_groups(downstream_ids),
-            "stocks": get_segment_stocks(db, downstream_ids, exclude_stock_id=stock_id, curated_only=True),
-        },
-        "global_leaders": _latest_leaders(db, leader_segment_ids),
+        "pricing_power": active.get("pricing_power") or "待觀察",
+        "pricing_logic": active.get("pricing_logic") or "",
+        "upstream": active.get("upstream") or {"segments": [], "stocks": []},
+        "peers": active.get("peers") or {"segments": [], "stocks": []},
+        "downstream": active.get("downstream") or {"segments": [], "stocks": []},
+        "global_leaders": active.get("global_leaders") or [],
         "transmission": transmission,
         "chokepoint": chokepoint,
-        "method_note": "產業鏈由 curated 標籤與 stock_segment_map 精確 join；價格傳導與咽喉分數附證據，需搭配公司公告與法說驗證。",
+        "method_note": "可切換該公司的產業環節；台股連結只列該環節同業。海外龍頭附業務角色。價格傳導與咽喉分數附證據，需搭配公司公告與法說驗證。",
     }
