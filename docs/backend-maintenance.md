@@ -95,6 +95,7 @@
 - `backend/data/industry_chain.json`：約 50 個電子業 segment（上下游 segment id、議價力、龍頭 symbol；龍頭可加 `news_query` 避免公司名歧義）。
 - `backend/data/stock_segments.json`：個股多標籤歸屬（含 primary）。**curation 規則**：每筆必須可個別驗證；水泥／鋼鐵／紡織／電信營運商等非電子業公司不得映射；正確性優先於覆蓋率，未映射者交由 `stock_theme_cache` keyword 兜底。
 - `backend/services/industry_taxonomy.py`：建 `stock_segment_map`（curated 優先，keyword 兜底），並由 primary segment 回填 `precise_group`。
+- `supply_chain_snapshot()`：依個股多 segment 預先組裝 `views[segment_id]`（上下游環節名、**僅該環節同業**台股連結、該環節海外龍頭含 `role`）；前端可切換 `active_segment_id`。上／下游欄不列出台股，避免與同業混淆。
 - `global_indicator_kline`：Yahoo `range=6mo` 日線 + 趨勢分類（`strong_up/up/neutral/down/strong_down`）。
 - `segment_metrics` / `segment_news_signal`：族群營收 YoY 聚合、台股 20 日動能、龍頭趨勢彙總、zh-TW 漲價/缺貨新聞。
 

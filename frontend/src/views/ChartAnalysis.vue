@@ -255,31 +255,45 @@
     <div v-if="supplyChain" class="card supply-chain-block">
       <div class="section-head"><div><p class="eyebrow">SUPPLY CHAIN</p><h3>產業定位與價格傳導</h3></div><span class="source-badge">curated + 市場快照</span></div>
       <div class="position-line">
-        <div><span>產業環節</span><strong>{{ supplyChain.stage }} · {{ supplyChain.position || supplyChain.primary_segment?.name }}</strong></div>
-        <div><span>議價能力</span><strong>{{ supplyChain.pricing_power }}</strong></div>
+        <div><span>產業環節</span><strong>{{ activeSupplyView.stage }} · {{ activeSupplyView.position }}</strong></div>
+        <div><span>議價能力</span><strong>{{ activeSupplyView.pricing_power }}</strong></div>
       </div>
       <div class="supply-tags">
-        <span v-for="seg in supplyChain.segments || []" :key="seg.id" :class="['segment-tag', seg.is_primary ? 'primary' : 'secondary']">
+        <button
+          v-for="seg in supplyChain.segments || []"
+          :key="seg.id"
+          type="button"
+          :class="['segment-tag', selectedSegmentId === seg.id ? 'active' : '', seg.is_primary ? 'primary' : 'secondary']"
+          @click="selectedSegmentId = seg.id"
+        >
           {{ seg.name }}<em v-if="seg.is_primary">主</em>
-        </span>
+        </button>
         <span v-for="tag in supplyChain.tags" :key="tag" class="topic-tag">{{ tag }}</span>
       </div>
       <div class="chain-flow">
         <div class="chain-node">
           <span>上游</span>
-          <strong>{{ (supplyChain.upstream?.segments || []).map(s => s.name).join(' / ') || '待補' }}</strong>
-          <div class="chain-links"><router-link v-for="row in supplyChain.upstream?.stocks || []" :key="row.stock_id" :to="`/chart?stock_id=${row.stock_id}`">{{ row.name }} {{ row.stock_id }}</router-link></div>
+          <strong>{{ (activeSupplyView.upstream?.segments || []).map(s => s.name).join(' / ') || '待補' }}</strong>
+          <p class="chain-hint">僅顯示環節名稱；台股同業見中欄</p>
         </div>
         <div class="chain-arrow">→</div>
         <div class="chain-node current">
-          <span>目前環節</span><strong>{{ supplyChain.primary_segment?.name || supplyChain.precise_group || supplyChain.industry }}</strong>
-          <div class="chain-links"><router-link v-for="row in supplyChain.peers?.stocks || []" :key="row.stock_id" :to="`/chart?stock_id=${row.stock_id}`">{{ row.name }} {{ row.stock_id }}</router-link></div>
+          <span>目前環節 · 同業</span>
+          <strong>{{ activeSupplyView.position || supplyChain.precise_group || supplyChain.industry }}</strong>
+          <div class="chain-links">
+            <router-link
+              v-for="row in activeSupplyView.peers?.stocks || []"
+              :key="row.stock_id"
+              :to="`/chart?stock_id=${row.stock_id}`"
+            >{{ row.name }} {{ row.stock_id }}</router-link>
+            <span v-if="!(activeSupplyView.peers?.stocks || []).length" class="muted small">尚無其他同業映射</span>
+          </div>
         </div>
         <div class="chain-arrow">→</div>
         <div class="chain-node">
           <span>下游</span>
-          <strong>{{ (supplyChain.downstream?.segments || []).map(s => s.name).join(' / ') || '待補' }}</strong>
-          <div class="chain-links"><router-link v-for="row in supplyChain.downstream?.stocks || []" :key="row.stock_id" :to="`/chart?stock_id=${row.stock_id}`">{{ row.name }} {{ row.stock_id }}</router-link></div>
+          <strong>{{ (activeSupplyView.downstream?.segments || []).map(s => s.name).join(' / ') || '待補' }}</strong>
+          <p class="chain-hint">僅顯示環節名稱；台股同業見中欄</p>
         </div>
       </div>
       <div v-if="supplyChain.transmission?.length" class="transmission-cards">
@@ -292,7 +306,7 @@
           <ul v-if="item.evidence?.length"><li v-for="(ev, eidx) in item.evidence" :key="eidx">{{ ev }}</li></ul>
         </div>
       </div>
-      <p v-else-if="supplyChain.pricing_logic" class="pricing-logic">{{ supplyChain.pricing_logic }}</p>
+      <p v-else-if="activeSupplyView.pricing_logic" class="pricing-logic">{{ activeSupplyView.pricing_logic }}</p>
       <div v-if="supplyChain.chokepoint" class="chokepoint-card">
         <div class="chokepoint-head">
           <strong>咽喉／漲價壓力</strong>
@@ -303,11 +317,12 @@
         </ul>
         <p v-else class="muted small">尚無足夠證據計算咽喉分數。</p>
       </div>
-      <div v-if="supplyChain.global_leaders?.length" class="global-leaders">
-        <div v-for="leader in supplyChain.global_leaders" :key="leader.symbol" class="leader-row">
+      <div v-if="(activeSupplyView.global_leaders || []).length" class="global-leaders">
+        <div v-for="leader in activeSupplyView.global_leaders" :key="leader.symbol" class="leader-row">
           <div>
             <strong>{{ leader.name }}</strong>
             <span>{{ leader.symbol }} · {{ leader.date || '等待更新' }}</span>
+            <em v-if="leader.role" class="role-badge">{{ leader.role }}</em>
             <em v-if="leader.trend" :class="['trend-badge', leader.trend]">{{ trendLabel(leader.trend) }}</em>
             <em v-else-if="leader.status === 'pending_refresh'" class="trend-badge pending">待更新</em>
           </div>
@@ -551,6 +566,35 @@ const institutional = ref(null);
 const etfExposure = ref(null);
 const warrants = ref(null);
 const supplyChain = ref(null);
+const selectedSegmentId = ref("");
+const activeSupplyView = computed(() => {
+  const sc = supplyChain.value;
+  if (!sc) {
+    return {
+      stage: "",
+      position: "",
+      pricing_power: "",
+      pricing_logic: "",
+      upstream: { segments: [], stocks: [] },
+      peers: { segments: [], stocks: [] },
+      downstream: { segments: [], stocks: [] },
+      global_leaders: [],
+    };
+  }
+  const sid = selectedSegmentId.value || sc.active_segment_id || sc.primary_segment?.id;
+  const view = (sc.views && sid && sc.views[sid]) || null;
+  if (view) return view;
+  return {
+    stage: sc.stage || "",
+    position: sc.position || sc.primary_segment?.name || "",
+    pricing_power: sc.pricing_power || "",
+    pricing_logic: sc.pricing_logic || "",
+    upstream: sc.upstream || { segments: [], stocks: [] },
+    peers: sc.peers || { segments: [], stocks: [] },
+    downstream: sc.downstream || { segments: [], stocks: [] },
+    global_leaders: sc.global_leaders || [],
+  };
+});
 const tierNames = ["特價", "便宜", "合理", "偏高", "昂貴", "瘋狂"];
 const tierBoundaryNames = ["特價≤", "便宜≤", "合理≤", "偏高≤", "昂貴≤"];
 
@@ -882,6 +926,11 @@ async function loadStockAnalysis(force = false) {
     etfExposure.value = payload?.etf || null;
     warrants.value = payload?.warrants || null;
     supplyChain.value = payload?.supply_chain || null;
+    selectedSegmentId.value =
+      payload?.supply_chain?.active_segment_id
+      || payload?.supply_chain?.primary_segment?.id
+      || payload?.supply_chain?.segments?.[0]?.id
+      || "";
     chip.value = payload?.chip || null;
     chipSeries.value = payload?.chip_series || null;
     patterns.value = payload?.patterns?.patterns || [];
@@ -898,6 +947,7 @@ async function loadStockAnalysis(force = false) {
     etfExposure.value = null;
     warrants.value = null;
     supplyChain.value = null;
+    selectedSegmentId.value = "";
     kbResult.value = null;
     selectedBranchId.value = "";
     branchMarkers = [];
@@ -1522,6 +1572,7 @@ async function loadKline(force = false) {
     etfExposure.value = null;
     warrants.value = null;
     supplyChain.value = null;
+    selectedSegmentId.value = "";
     destroyChart();
   }
   try {
@@ -2298,11 +2349,14 @@ onUnmounted(() => {
 .supply-tags { display: flex; flex-wrap: wrap; gap: 0.35rem; margin-top: 0.65rem; }
 .supply-tags .segment-tag,
 .supply-tags .topic-tag { padding: 0.2rem 0.45rem; border-radius: 4px; font-size: 0.7rem; font-weight: 700; }
-.supply-tags .segment-tag { background: var(--accent-weak); color: var(--accent); }
-.supply-tags .segment-tag.primary { outline: 1px solid var(--accent); }
-.supply-tags .segment-tag.secondary { opacity: 0.85; }
+.supply-tags .segment-tag { background: var(--accent-weak); color: var(--accent); border: 0; cursor: pointer; font: inherit; font-weight: 700; }
+.supply-tags .segment-tag.primary { outline: 1px solid color-mix(in srgb, var(--accent) 45%, transparent); }
+.supply-tags .segment-tag.secondary { opacity: 0.9; }
+.supply-tags .segment-tag.active { background: var(--accent); color: #fff; outline: none; }
 .supply-tags .segment-tag em { margin-left: 0.2rem; font-size: 0.62rem; font-style: normal; opacity: 0.8; }
 .supply-tags .topic-tag { background: var(--panel); color: var(--text-2); border: 1px solid var(--border); font-weight: 600; }
+.chain-hint { margin: 0.35rem 0 0; color: var(--muted); font-size: 0.68rem; line-height: 1.35; }
+.role-badge { display: inline-block; margin-left: 0.35rem; padding: 0.08rem 0.35rem; border-radius: 4px; background: var(--panel); color: var(--text-2); font-size: 0.66rem; font-style: normal; font-weight: 600; }
 .transmission-cards { display: grid; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); gap: 0.55rem; margin-top: 0.75rem; }
 .transmission-card { padding: 0.6rem; border: 1px solid var(--border); background: var(--panel); font-size: 0.76rem; line-height: 1.45; }
 .transmission-card.cost_pressure { border-left: 3px solid var(--negative); }
