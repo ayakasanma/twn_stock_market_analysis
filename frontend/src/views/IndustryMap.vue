@@ -212,7 +212,10 @@
           <section class="detail-section">
             <h4>海外指標</h4>
             <div class="leader-list">
-              <span v-for="leader in selectedSegment.leaders || []" :key="leader.symbol"><strong>{{ leader.name }}</strong>{{ leader.symbol }} · {{ leader.role }}</span>
+              <template v-for="leader in selectedSegment.leaders || []" :key="leader.symbol">
+                <router-link v-if="globalLeaderChartLink(leader)" :to="globalLeaderChartLink(leader)"><strong>{{ leader.name }}</strong>{{ leader.symbol }} · {{ leader.role }}<small>查看 K 線 →</small></router-link>
+                <span v-else><strong>{{ leader.name }}</strong>{{ leader.symbol }} · {{ leader.role }}</span>
+              </template>
             </div>
           </section>
         </template>
@@ -375,6 +378,12 @@ function stockVerified(stock) {
 }
 function segmentName(id) { return segmentIndex.value[id]?.name || id || ""; }
 function tone(value) { return Number(value) > 0 ? "positive" : Number(value) < 0 ? "negative" : ""; }
+function globalLeaderChartLink(leader) {
+  const symbol = String(leader?.symbol || "").trim();
+  const market = String(leader?.market || "").toUpperCase();
+  if (!symbol || market === "TW" || market === "COMEX") return "";
+  return `/chart?stock_id=${encodeURIComponent(symbol)}&auto=1`;
+}
 function fmtPct(value, digits = 1) { return value == null ? "-" : `${Number(value) >= 0 ? "+" : ""}${Number(value).toFixed(digits)}%`; }
 function pct(value) { return `${Math.round(Number(value || 0) * 100)}%`; }
 function formatDate(value) { return String(value || "").slice(0, 10) || "-"; }
@@ -507,7 +516,7 @@ onBeforeUnmount(() => window.removeEventListener("resize", syncViewport));
 .company-list em { grid-column: 2; grid-row: 1 / span 2; align-self: center; font-size: 0.58rem; font-style: normal; }.company-list em.verified { color: var(--positive); }.company-list em.review { color: var(--warn); }
 .event-list a { grid-template-columns: auto 1fr; }.event-list small { grid-column: 2; }.event-direction { align-self: start; padding: 0.12rem 0.3rem; border-radius: 3px; background: var(--warn-weak); color: var(--warn); font-size: 0.58rem; }
 .event-direction.down { background: var(--positive-weak); color: var(--positive); }
-.leader-list span { display: grid; padding-bottom: 0.4rem; border-bottom: 1px solid var(--border); color: var(--muted); font-size: 0.65rem; }.leader-list strong { color: var(--text); font-size: 0.75rem; }
+.leader-list span, .leader-list a { display: grid; padding-bottom: 0.4rem; border-bottom: 1px solid var(--border); color: var(--muted); font-size: 0.65rem; text-decoration: none; }.leader-list strong { color: var(--text); font-size: 0.75rem; }.leader-list a:hover strong, .leader-list a small { color: var(--accent); }
 .company-profile { margin-top: 0.9rem; padding: 0.8rem 0; border-block: 1px solid var(--border-strong); }
 .company-profile header { display: flex; justify-content: space-between; align-items: center; gap: 0.6rem; }.company-profile header h4 { margin: 0.14rem 0 0; font-size: 0.92rem; }.company-profile header a { display: flex; align-items: center; gap: 0.25rem; padding: 0.38rem 0.48rem; border: 1px solid var(--accent); border-radius: 4px; color: var(--accent); font-size: 0.66rem; font-weight: 700; text-decoration: none; }
 .company-profile .positioning { display: block; margin-top: 0.65rem; color: #1d637a; font-size: 0.76rem; }.company-profile > p { margin: 0.35rem 0 0.55rem; color: var(--text-2); font-size: 0.72rem; line-height: 1.55; }

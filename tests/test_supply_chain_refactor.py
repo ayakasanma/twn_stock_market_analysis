@@ -163,9 +163,47 @@ class TaxonomyLoadingTests(unittest.TestCase):
                 self.assertTrue(segment.get("product_role"), stock_id)
                 self.assertTrue(segment.get("sources"), stock_id)
 
+    def test_reference_dataset_reconciliation_is_primary_sourced(self):
+        stocks = load_stock_segments().get("stocks") or {}
+        expected = {
+            "1303": {"glass_fiber"},
+            "1802": {"glass_fiber"},
+            "1815": {"glass_fiber"},
+            "2351": {"wire_bonding"},
+            "3016": {"silicon_wafer"},
+            "3189": {"abf_substrate", "bt_substrate"},
+            "3532": {"silicon_wafer"},
+            "5285": {"wire_bonding"},
+            "5340": {"glass_fiber"},
+            "5475": {"glass_fiber"},
+            "6182": {"silicon_wafer"},
+            "6488": {"silicon_wafer"},
+            "6548": {"wire_bonding"},
+            "8046": {"abf_substrate", "bt_substrate"},
+        }
+        forbidden_reference_domains = ("aistockmap.com", "ic.tpex.org.tw", "statementdog.com")
+        for stock_id, segment_ids in expected.items():
+            stock = stocks[stock_id]
+            self.assertTrue(stock.get("profile", {}).get("sources"), stock_id)
+            matched = [row for row in stock["segments"] if row["id"] in segment_ids]
+            self.assertEqual({row["id"] for row in matched}, segment_ids, stock_id)
+            for segment in matched:
+                self.assertEqual(segment.get("review_status"), "verified_primary", stock_id)
+                self.assertGreaterEqual(segment.get("confidence", 0), 0.9, stock_id)
+                self.assertTrue(segment.get("product_role"), stock_id)
+                self.assertTrue(segment.get("sources"), stock_id)
+                urls = [str(source.get("url") or "").lower() for source in segment["sources"]]
+                self.assertFalse(any(domain in url for domain in forbidden_reference_domains for url in urls), stock_id)
+
+        holding = stocks["5483"]
+        self.assertEqual(holding.get("profile", {}).get("status"), "holding_exposure_only")
+        self.assertEqual(holding["segments"][0].get("review_status"), "verified_secondary")
+        self.assertLess(holding["segments"][0].get("confidence", 1), 0.8)
+
     def test_automation_source_policy_blocks_reference_sites(self):
         self.assertTrue(is_forbidden_automation_source("https://statementdog.com/taiex"))
         self.assertTrue(is_forbidden_automation_source("https://ic.tpex.org.tw/introduce.php"))
+        self.assertTrue(is_forbidden_automation_source("https://aistockmap.com/"))
         self.assertFalse(automation_source_allowed("https://statementdog.com/taiex"))
         self.assertTrue(automation_source_allowed("https://openapi.twse.com.tw/v1/opendata/t187ap03_L"))
 

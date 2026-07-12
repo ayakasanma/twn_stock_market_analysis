@@ -59,7 +59,10 @@ const listId = `stock-search-${Math.random().toString(36).slice(2, 9)}`;
 const matches = computed(() => searchStocks(items.value, query.value, 8));
 
 function marketLabel(value) {
-  return value === "twse" ? "上市" : value === "tpex" ? "上櫃" : "";
+  const market = String(value || "");
+  if (market === "twse") return "上市";
+  if (market === "tpex") return "上櫃";
+  return market.toUpperCase();
 }
 
 function displayValue(item) {

@@ -33,7 +33,7 @@ from backend.services.etf_holdings_loader import (
     stock_etf_reverse_lookup,
     stock_flow_ranking,
 )
-from backend.services.kline_read import get_kline_series, get_stock_name
+from backend.services.kline_read import get_kline_metadata, get_kline_series, get_stock_name
 from backend.services.pattern_catalog import get_catalog
 from backend.services.pattern_ranker import get_pattern_rank_history_dates, get_pattern_rankings
 from backend.services.refresh_pipeline import latest_kline_date, run_refresh_pipeline
@@ -164,16 +164,20 @@ def stock_theme_or_none(db, stock_id: str) -> dict[str, Any] | None:
 
 def stock_kline_payload(db, stock_id: str, *, limit: int, tf: str) -> dict[str, Any]:
     bars = get_kline_series(db, stock_id, limit=limit, tf=tf)
-    val_row = db.execute(
-        text("SELECT tier FROM valuation_snapshot WHERE stock_id=:sid"),
-        {"sid": stock_id},
-    ).fetchone()
+    metadata = get_kline_metadata(db, stock_id)
+    val_row = None
+    if not metadata["is_global"]:
+        val_row = db.execute(
+            text("SELECT tier FROM valuation_snapshot WHERE stock_id=:sid"),
+            {"sid": stock_id},
+        ).fetchone()
     return {
-        "stock_id": stock_id,
+        "stock_id": stock_id.upper() if metadata["is_global"] else stock_id,
         "name": get_stock_name(db, stock_id),
+        **metadata,
         "tf": tf.upper(),
         "count": len(bars),
-        "theme": stock_theme_or_none(db, stock_id),
+        "theme": None if metadata["is_global"] else stock_theme_or_none(db, stock_id),
         "valuation_tier": str(val_row[0]) if val_row and val_row[0] else None,
         "bars": bars,
     }
@@ -214,6 +218,21 @@ def all_market_stock_ids(db) -> list[str]:
         )
     ).fetchall()
     return [str(r[0]) for r in rows if r and r[0]]
+
+
+def all_global_stock_symbols(db) -> list[str]:
+    """Overseas listed leaders with stored K-line data; excludes TW duplicates and commodity futures."""
+    rows = db.execute(
+        text(
+            """
+            SELECT DISTINCT symbol
+            FROM global_indicator_kline
+            WHERE UPPER(COALESCE(market, '')) NOT IN ('TW', 'COMEX')
+            ORDER BY UPPER(symbol)
+            """
+        )
+    ).fetchall()
+    return [str(row[0]).upper() for row in rows if row and row[0]]
 
 
 def export_static_api(out_dir: Path, refresh_mode: str, skip_refresh: bool) -> dict[str, Any]:
@@ -512,6 +531,15 @@ def export_static_api(out_dir: Path, refresh_mode: str, skip_refresh: bool) -> d
             )
             exported_stocks += 1
 
+        global_symbols = all_global_stock_symbols(db)
+        for symbol in global_symbols:
+            for tf, limit in [("D", 360), ("W", 200), ("M", 120)]:
+                exporter.safe(
+                    f"/api/stocks/{symbol}/kline?limit={limit}&tf={tf}",
+                    lambda symbol=symbol, tf=tf, limit=limit: stock_kline_payload(db, symbol, limit=limit, tf=tf),
+                    fallback={"stock_id": symbol, "tf": tf, "count": 0, "is_global": True, "bars": []},
+                )
+
         exporter.finish(
             {
                 "mode": "static",
@@ -521,10 +549,18 @@ def export_static_api(out_dir: Path, refresh_mode: str, skip_refresh: bool) -> d
                 "refresh_mode": refresh_mode,
                 "refresh_result": refresh_result,
                 "exported_stock_count": exported_stocks,
+                "exported_global_stock_count": len(global_symbols),
                 "static_chart_files_per_stock": 7,
+                "static_chart_files_per_global_stock": 3,
             }
         )
-        return {"out_dir": str(out_dir), "urls": len(exporter.urls), "stocks": exported_stocks, "as_of": str(as_of)}
+        return {
+            "out_dir": str(out_dir),
+            "urls": len(exporter.urls),
+            "stocks": exported_stocks,
+            "global_stocks": len(global_symbols),
+            "as_of": str(as_of),
+        }
     finally:
         db.close()
 
