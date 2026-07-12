@@ -54,6 +54,8 @@ workflow 會自動：
 
 匯出器會檢查全市場 `/analysis` 覆蓋率。若台股 analysis fallback 超過 `max(5, ceil(匯出股票數 × 1%))`，workflow 會在 build／Cloudflare 上傳前失敗，保留上一個正式版本；請查看 `_static_export_error` 或 manifest URL entry 的 `error` 修根因，不要調高門檻掩蓋回歸。
 
+策略實驗室另有發布閘門：`/api/market/strategy-lab` 必須為 ready、至少四個 variants 各有 30 筆樣本、至少四個不同家族各自有 30 筆以上樣本外證據，且 `stock_decisions` 覆蓋至少 90% 匯出台股。重複／insufficient 家族不計；匯出器先建立這個單一市場資產，再將對應決策嵌入 entry signals 與既有每股 `/analysis`。
+
 排程為台北時間平日 17:10，盤後更新一次。這比每天跑多次更省 GitHub Actions 免費分鐘，也足夠支援台股日資料。
 
 ### 背景抓取資料來源
@@ -64,7 +66,8 @@ workflow 會自動：
 - 三大法人：排程從 TWSE/TPEx 公開資料補齊。
 - 集保戶數：排程從 TDCC/政府開放資料的「集保戶股權分散表」抓最新全市場 CSV，寫入 SQLite cache 後再匯出 static API。
 - ETF 進出：排程抓 TWSE ETF 清單、MoneyDJ ETF 最新持股；主動式 ETF 可搭配公開 GitHub CSV 歷史快照計算進出。
-- 關鍵分點：排程用永豐主力免費頁更新成交活躍股票，再分批回補歷史；不讓前端開頁時對外抓取。
+- 關鍵分點：每日排程用永豐主力免費頁更新所有四碼股票最新日；週日 workflow 每批 240 檔，目標 45 個有效 K 線交易日（約兩個月）。請求會跳過休市、上市前與已有日期，不讓前端開頁時對外抓取。
+- 策略回測：Actions 以 `kline_technical` 約五年 OHLCV 預算五個技術策略家族、年度／景氣與 walk-forward 結果。公開文章只定義規則，TWSE／財政部官方頁用來確認成本；文章頁不是每日市場資料來源，分點短歷史也不會冒充五年證據。
 - 產業地圖：排程重建電子／AI taxonomy、海外指標、族群動能與價格／供需事件，再匯出單一 v2 地圖 JSON。自動化來源限開放資料；財報狗、櫃買產業價值鏈頁與 AI Stock Map 不得由排程爬取。
 - 股票搜尋：全市場台股及已有 K 線的海外上市領先股預先匯出成單一 `/api/market/stock-index`，K 線、分點、自選、估值與 ETF 查詢都在瀏覽器本地比對，不增加即時後端負擔。海外代號使用相同 `/api/stocks/{symbol}/kline?limit=...&tf=D|W|M` 契約，但不匯出台股專用 `/analysis`、籌碼與 ETF 檔案。
 
@@ -92,6 +95,7 @@ workflow 會自動：
 - 七因子
 - 三重確認
 - 技術型態排行
+- 策略實驗室、個股淨勝率／樣本外摘要與買／等／避開／禁追決策
 - 全市場估值表、PE/P/S 估值帶排序、法人共識來源與獨立題材情境
 - ETF overview/flow/top holdings
 - 資料庫狀態與逐股覆蓋率
@@ -119,6 +123,8 @@ npm test
 VITE_STATIC_API=true npm run build
 npm run preview
 ```
+
+首次導入五年策略回測或 cache 中仍有低於 1280 根的舊股時，先手動執行一次 `refresh_mode=bootstrap` 或 `full`；成功後日常排程回到 `daily`。分點 45 日目標由每日小批與週日 240 檔逐步累積，不應在單次部署同時強抓全市場兩個月而造成超時。
 
 ## 官方參考
 

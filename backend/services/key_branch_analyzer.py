@@ -774,6 +774,7 @@ def scan_watchlist_build_candidates(
     as_of: date | None = None,
     lookback_days: int = DEFAULT_LOOKBACK_DAYS,
     limit: int = 30,
+    strategy_decisions: dict[str, dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     """自選股快速建倉掃描。
 
@@ -784,4 +785,10 @@ def scan_watchlist_build_candidates(
     cleaned = list(dict.fromkeys(cleaned))
     if not cleaned:
         return {"as_of": str(as_of or date.today()), "count": 0, "items": []}
-    return build_entry_signals(db, stock_ids=cleaned, as_of=as_of, limit=limit)
+    return build_entry_signals(
+        db,
+        stock_ids=cleaned,
+        as_of=as_of,
+        limit=limit,
+        strategy_decisions=strategy_decisions,
+    )
