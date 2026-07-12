@@ -29,7 +29,14 @@ def _as_date(value: Any) -> date:
 
 def stock_analysis_payload(db: Session, stock_id: str) -> dict[str, Any]:
     latest_row = db.execute(
-        text("SELECT MAX(date) FROM kline_technical WHERE stock_id=:sid"),
+        text(
+            """
+            SELECT MAX(date) FROM kline_technical
+            WHERE stock_id=:sid
+              AND open IS NOT NULL AND high IS NOT NULL
+              AND low IS NOT NULL AND close IS NOT NULL
+            """
+        ),
         {"sid": stock_id},
     ).fetchone()
     as_of = _as_date(latest_row[0] if latest_row else None)

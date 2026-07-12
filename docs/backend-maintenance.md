@@ -36,6 +36,7 @@
 - `daily` 掃最近 60 日；`full` / `bootstrap` 掃最近 2,000 日。
 - 同股前後各 12 根成交量取中位數。只有孤立值超過基準 300 倍，且除以 1000 後落在基準 0.1 至 10 倍，才自動修復為張。
 - OHLC 缺值、非正值、最高／最低價區間不合法及停更股票只列入報告，不自動猜值。
+- 公開市場資料偶會產生成交量 0 且 OHLC 全為 NULL 的停牌／無報價 placeholder。資料庫保留原始列供稽核，但 `get_kline_series()` 必須在套用 limit 前排除任一 OHLC 缺值的列；個股 analysis `as_of` 也只取最新有效 K 棒。
 - 本機動態後端可用 `POST /api/data/audit-kline-job?fix=true&lookback_days=45` 手動啟動；線上靜態版由 Actions 排程執行。
 
 2026-07-10 的事故根因是 TWSE/TPEx 最近日資料把股數寫入以張為單位的欄位，正式 CDN 全市場掃描在 1,974 檔中找到 797 根高度確定的 1000 倍異常。修復需同時保留三層防線：來源轉換、最近區間重疊更新、資料庫稽核；不可只在前端把 `M` 改成 `K`。
@@ -100,7 +101,7 @@
 
 前端在靜態模式用這兩包 JSON 做搜尋、估值帶排序、本益比排序與標籤篩選；打開個股時改讀 `/api/stocks/{stock_id}/analysis`，一次取得完整估值、籌碼、集保、型態、分點與衍生商品。正式匯出會刻意包含全市場逐檔 K 線、籌碼與 ETF 個股反查，讓估值表、ETF 頁、自選股都可以點入任一股票的 K 線。這約為每檔 7 個 JSON，在目前全市場規模下低於 Cloudflare Pages Free 20,000 static assets 限制；調整匯出時務必保留此檔案預算。
 
-`scripts/export_static_api.py` 會在 manifest 為每個 fallback URL 保存截短的 `error`，並對台股 `/analysis` 執行發布閘門：市場規模至少 100 檔時，fallback 不得超過 `max(5, ceil(股票數 × 1%))`，否則匯出直接失敗，保留上一個正式部署。2026-07-13 曾因 `_latest_leaders()` 新增 `:market` SQL bind 卻未傳參數，造成 446 檔 analysis 被空殼 fallback 蓋過；不可移除此閘門或只依 workflow 綠燈判斷分析覆蓋率。
+`scripts/export_static_api.py` 會在 manifest 為每個 fallback URL 保存截短的 `error`，並對台股 `/analysis` 執行發布閘門：市場規模至少 100 檔時，fallback 不得超過 `max(5, ceil(股票數 × 1%))`，否則匯出直接失敗，保留上一個正式部署。2026-07-13 曾因 `_latest_leaders()` 新增 `:market` SQL bind 卻未傳參數，造成 446 檔 analysis 被空殼 fallback 蓋過；修正 bind 後閘門又抓到 36 檔含 NULL OHLC placeholder 的個股在型態運算失敗。不可移除此閘門或只依 workflow 綠燈判斷分析覆蓋率。
 
 ## 集保與衍生商品
 
