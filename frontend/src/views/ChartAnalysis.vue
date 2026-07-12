@@ -119,7 +119,7 @@
       <div ref="chartEl" class="chart-el"></div>
     </div>
 
-    <div class="analysis-grid">
+    <div v-if="!isGlobal" class="analysis-grid">
     <div v-if="chip || chipLoading || chipError" class="card chip-block">
       <div class="section-head"><div><p class="eyebrow">CHIP</p><h3>籌碼與集保</h3></div><router-link :to="`/key-branch?stock_id=${stockId}`">查看分點角力</router-link></div>
       <p v-if="chipLoading" class="muted">籌碼資料讀取中…</p>
@@ -915,10 +915,11 @@ const priceChangePct = computed(() => {
 const technicalSummary = computed(() => {
   const row = latestBar.value;
   if (!row) return { label: "資料不足", reason: "尚未載入 K 線" };
-  const close = Number(row.close);
-  const ma20 = Number(row.ma20);
-  const kdK = Number(row.kd_k);
-  const slope = Number(row.ma20_slope_pct);
+  const numericOrNaN = (value) => (value == null || value === "" ? Number.NaN : Number(value));
+  const close = numericOrNaN(row.close);
+  const ma20 = numericOrNaN(row.ma20);
+  const kdK = numericOrNaN(row.kd_k);
+  const slope = numericOrNaN(row.ma20_slope_pct);
   let score = 0;
   const reasons = [];
   if (Number.isFinite(ma20)) {
