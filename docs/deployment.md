@@ -52,6 +52,8 @@ workflow 會自動：
 4. 用 `VITE_STATIC_API=true` build 前端。
 5. 用 Wrangler Direct Upload 部署到 Cloudflare Pages。
 
+匯出器會檢查全市場 `/analysis` 覆蓋率。若台股 analysis fallback 超過 `max(5, ceil(匯出股票數 × 1%))`，workflow 會在 build／Cloudflare 上傳前失敗，保留上一個正式版本；請查看 `_static_export_error` 或 manifest URL entry 的 `error` 修根因，不要調高門檻掩蓋回歸。
+
 排程為台北時間平日 17:10，盤後更新一次。這比每天跑多次更省 GitHub Actions 免費分鐘，也足夠支援台股日資料。
 
 ### 背景抓取資料來源
