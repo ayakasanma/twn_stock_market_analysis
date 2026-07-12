@@ -44,6 +44,8 @@
           <option value="capital_inflow">法人資金流入</option>
           <option value="capital_outflow">法人資金流出</option>
           <option value="event">有近期事件</option>
+          <option value="price_rising">價格壓力升高</option>
+          <option value="chokepoint_high">高瓶頸環節</option>
           <option value="insufficient">資料不足</option>
         </select>
       </label>
@@ -52,15 +54,6 @@
 
     <p v-if="error" class="error">{{ error }}</p>
     <p v-else-if="loading" class="loading">產業地圖載入中...</p>
-
-    <section v-if="!loading" class="mobile-stage-list">
-      <div v-for="stage in ['上游', '中游', '下游']" :key="stage" class="stage-band">
-        <h3>{{ stage }}</h3>
-        <button v-for="segment in visibleSegments.filter((row) => row.stage === stage)" :key="segment.id" type="button" @click="selectSegment(segment.id)">
-          <strong>{{ segment.name }}</strong><span>{{ mapMode === "capital" ? money(segment.capital_flow?.institutional_net_million) : signalLabel(segment.signal?.direction) }}</span>
-        </button>
-      </div>
-    </section>
 
     <section v-if="!loading && !error" class="map-shell">
       <div class="graph-pane">
@@ -86,7 +79,7 @@
             <div :class="['segment-node', mapMode === 'structure' ? stageClass(data.segment.stage) : 'capital-node', { selected: data.segment.id === selectedSegmentId }]" :style="mapMode === 'capital' ? nodeFlowStyle(data.segment) : undefined">
               <span>{{ data.segment.stage }}</span>
               <strong>{{ data.segment.name }}</strong>
-              <small v-if="mapMode === 'structure'">{{ data.segment.stock_count || 0 }} 檔 · {{ pricingLabel(data.segment.pricing_power_level) }}</small>
+              <small v-if="mapMode === 'structure'">{{ data.segment.verified_stock_count || 0 }} 檔已覆核 · {{ chokeShort(data.segment.chokepoint) }}</small>
               <small v-else>{{ data.segment.stock_count || 0 }} 檔 · 強度 {{ fmtPct(data.segment.capital_flow?.flow_intensity_pct, 2) }}</small>
               <em v-if="mapMode === 'capital'" :class="tone(data.segment.capital_flow?.institutional_net_million)">{{ money(data.segment.capital_flow?.institutional_net_million) }}</em>
               <em v-else :class="['signal-badge', signalClass(data.segment.signal?.direction)]">{{ signalLabel(data.segment.signal?.direction) }}</em>
@@ -115,9 +108,31 @@
           <h3>{{ selectedSegment.name }}</h3>
           <div class="segment-meta">
             <span>{{ pricingLabel(selectedSegment.pricing_power_level) }}</span>
-            <span>瓶頸：{{ selectedSegment.chokepoint_notes ? "有" : "待觀察" }}</span>
+            <span :class="`choke-${selectedSegment.chokepoint?.level || 'insufficient'}`">{{ chokeLabel(selectedSegment.chokepoint?.level) }} {{ scoreText(selectedSegment.chokepoint?.score) }}</span>
+            <span>{{ priceOutlookLabel(selectedSegment.chokepoint?.price_outlook) }}</span>
           </div>
           <p class="pricing-copy">{{ selectedSegment.pricing_logic || "尚無價格傳導說明。" }}</p>
+
+          <section class="chokepoint-summary">
+            <header>
+              <div><span>供應鏈瓶頸判讀</span><strong>{{ chokeLabel(selectedSegment.chokepoint?.level) }}</strong></div>
+              <div class="choke-score"><b>{{ selectedSegment.chokepoint?.score ?? "-" }}</b><small>信心 {{ pct(selectedSegment.chokepoint?.confidence) }}</small></div>
+            </header>
+            <div class="choke-components">
+              <span>結構 <strong>{{ scoreText(selectedSegment.chokepoint?.structural_score) }}</strong></span>
+              <span>週期 <strong :class="tone(selectedSegment.chokepoint?.cyclical_score)">{{ signedScore(selectedSegment.chokepoint?.cyclical_score) }}</strong></span>
+              <span>價格 <strong>{{ priceOutlookLabel(selectedSegment.chokepoint?.price_outlook) }}</strong></span>
+            </div>
+            <div v-if="selectedSegment.chokepoint?.factors?.length" class="factor-list">
+              <div v-for="factor in selectedSegment.chokepoint.factors" :key="factor.id">
+                <span>{{ factor.label }}</span><i><b :style="{ width: `${Math.round(Number(factor.value || 0) * 100)}%` }"></b></i><strong>{{ Math.round(Number(factor.value || 0) * 100) }}</strong>
+              </div>
+            </div>
+            <div v-if="selectedSegment.chokepoint?.evidence?.length" class="choke-evidence">
+              <p v-for="item in selectedSegment.chokepoint.evidence.slice(0, 3)" :key="item">{{ item }}</p>
+            </div>
+            <p v-else class="muted small">缺少結構化瓶頸因子或近期供需證據，暫不給分。</p>
+          </section>
 
           <section :class="['signal-summary', signalClass(selectedSegment.signal?.direction)]">
             <header>
@@ -144,12 +159,12 @@
           </div>
 
           <section class="detail-section">
-            <div class="detail-title"><h4>台股公司與角色</h4><span>證據 {{ selectedSegment.evidence_coverage?.verified || 0 }}/{{ selectedSegment.evidence_coverage?.total || 0 }}</span></div>
+            <div class="detail-title"><h4>台股公司與角色</h4><span>已覆核 {{ selectedSegment.verified_stock_count || 0 }} / 全部 {{ selectedSegment.stock_count || 0 }}</span></div>
             <div v-if="selectedSegment.stocks?.length" class="company-list">
               <button v-for="stock in selectedSegment.stocks" :key="stock.stock_id" type="button" :class="{ active: stock.stock_id === selectedStockId }" @click="selectedStockId = stock.stock_id">
                 <strong>{{ stock.stock_id }} {{ stock.name }}</strong>
                 <span>{{ stock.product_role || (stock.is_primary ? "主要環節" : "相關環節") }}</span>
-                <em :class="stock.confidence >= 0.7 ? 'verified' : 'review'">{{ stock.confidence >= 0.7 ? "已覆核" : "待補證據" }}</em>
+                <em :class="stockVerified(stock) ? 'verified' : 'review'">{{ stockVerified(stock) ? "已覆核" : "待補證據" }}</em>
               </button>
             </div>
             <p v-else class="muted small">目前沒有已映射的台股。</p>
@@ -198,6 +213,15 @@
           </section>
         </template>
       </aside>
+    </section>
+
+    <section v-if="!loading && !error" class="mobile-stage-list">
+      <div v-for="stage in ['上游', '中游', '下游']" :key="stage" class="stage-band">
+        <h3>{{ stage }}</h3>
+        <button v-for="segment in visibleSegments.filter((row) => row.stage === stage)" :key="segment.id" type="button" :class="{ active: segment.id === selectedSegmentId }" @click="selectSegment(segment.id)">
+          <strong>{{ segment.name }}</strong><span>{{ mapMode === "capital" ? money(segment.capital_flow?.institutional_net_million) : signalLabel(segment.signal?.direction) }}</span>
+        </button>
+      </div>
     </section>
 
   </div>
@@ -252,10 +276,13 @@ const visibleSegments = computed(() => {
   const topic = activeTopic.value;
   const q = query.value.toLowerCase();
   return segments.value.filter((segment) => {
+    if (segment.is_abstract) return false;
     if (!q && topic && !(segment.topic_ids || []).includes(topic.id)) return false;
     if (stageFilter.value !== "all" && segment.stage !== stageFilter.value) return false;
     if (freshOnly.value && !freshEvents(segment).length) return false;
     if (signalFilter.value === "event" && !(segment.signal?.types || []).includes("recent_event")) return false;
+    if (signalFilter.value === "price_rising" && segment.chokepoint?.price_outlook !== "rising") return false;
+    if (signalFilter.value === "chokepoint_high" && !["critical", "high"].includes(segment.chokepoint?.level)) return false;
     if (["bullish", "bearish", "insufficient"].includes(signalFilter.value) && segment.signal?.direction !== signalFilter.value) return false;
     if (["capital_inflow", "capital_outflow"].includes(signalFilter.value) && !(segment.signal?.types || []).includes(signalFilter.value)) return false;
     if (!q) return true;
@@ -316,11 +343,32 @@ function applyTopic() {
 
 function stageClass(stage) { return stage === "上游" ? "upstream" : stage === "下游" ? "downstream" : "midstream"; }
 function pricingLabel(value) { return ({ strong: "議價力強", medium: "議價力中", weak: "議價力弱" }[value] || "議價力待觀察"); }
-function relationTypeLabel(value) { return ({ input_to: "供應投入", demand_to: "需求傳導", substitute: "替代關係" }[value] || "產業關係"); }
+function relationTypeLabel(value) {
+  return ({
+    input_to: "供應投入",
+    demand_to: "需求傳導",
+    substitute: "替代關係",
+    manufactures_for: "晶圓／製造服務",
+    enables: "技術賦能",
+    designs_for: "設計服務",
+    capacity_enabler: "產能關鍵設備",
+  }[value] || "產業關係");
+}
 function eventLabel(value) { return ({ price_increase: "漲價", price_decrease: "降價", shortage: "缺貨", capacity_expansion: "擴產", inventory_adjustment: "庫存", demand_signal: "需求" }[value] || "事件"); }
 function trendLabel(value) { return ({ bullish: "偏多", bearish: "偏空", neutral: "中性", pending: "待更新" }[value] || "資料不足"); }
 function signalLabel(value) { return ({ bullish: "綜合偏多", bearish: "綜合偏空", mixed: "多空分歧", neutral: "方向中性", insufficient: "資料不足" }[value] || "資料不足"); }
 function signalClass(value) { return `signal-${value || "insufficient"}`; }
+function chokeLabel(value) { return ({ critical: "關鍵瓶頸", high: "高瓶頸", watch: "持續觀察", low: "低瓶頸", insufficient: "證據不足" }[value] || "證據不足"); }
+function priceOutlookLabel(value) { return ({ rising: "價格壓力升高", easing: "供應壓力緩解", latent: "結構瓶頸潛伏", balanced: "供需大致平衡", insufficient: "價格證據不足" }[value] || "價格證據不足"); }
+function scoreText(value) { return value == null ? "-" : String(Math.round(Number(value))); }
+function signedScore(value) { return value == null ? "-" : `${Number(value) > 0 ? "+" : ""}${Number(value).toFixed(1)}`; }
+function chokeShort(value) { return value?.score == null ? "瓶頸待證" : `瓶頸 ${Math.round(Number(value.score))}`; }
+function stockVerified(stock) {
+  return Number(stock?.confidence || 0) >= 0.8
+    && String(stock?.review_status || "").startsWith("verified")
+    && Array.isArray(stock?.sources)
+    && stock.sources.some((source) => source?.url);
+}
 function segmentName(id) { return segmentIndex.value[id]?.name || id || ""; }
 function tone(value) { return Number(value) > 0 ? "positive" : Number(value) < 0 ? "negative" : ""; }
 function fmtPct(value, digits = 1) { return value == null ? "-" : `${Number(value) >= 0 ? "+" : ""}${Number(value).toFixed(digits)}%`; }
@@ -433,6 +481,13 @@ onBeforeUnmount(() => window.removeEventListener("resize", syncViewport));
 .close-detail { position: absolute; right: 0.7rem; top: 0.7rem; width: 1.7rem; height: 1.7rem; padding: 0; border-radius: 4px; background: var(--panel); color: var(--text); }
 .segment-meta { display: flex; gap: 0.35rem; flex-wrap: wrap; }.segment-meta span, .relation-type { padding: 0.2rem 0.4rem; border-radius: 4px; background: var(--panel); color: var(--text-2); font-size: 0.7rem; }
 .pricing-copy { margin: 0.75rem 0; color: var(--text-2); font-size: 0.8rem; line-height: 1.55; }
+.segment-meta .choke-critical { background: #f8d9d5; color: #9f2f2b; }.segment-meta .choke-high { background: #fae8d0; color: #8d560e; }.segment-meta .choke-watch { background: #e8edf4; color: #405d7a; }.segment-meta .choke-low { background: #dfeee8; color: #236a59; }
+.chokepoint-summary { margin: 0.75rem 0; padding: 0.75rem; border: 1px solid #d8d3c7; border-left: 4px solid #b07a2e; border-radius: 5px; background: #fcfaf5; }
+.chokepoint-summary header { display: flex; justify-content: space-between; align-items: center; gap: 0.6rem; }.chokepoint-summary header > div:first-child { display: grid; gap: 0.15rem; }.chokepoint-summary header span { color: var(--muted); font-size: 0.6rem; }.chokepoint-summary header strong { font-size: 0.86rem; }
+.choke-score { display: grid; justify-items: end; }.choke-score b { font-size: 1.15rem; }.choke-score small { color: var(--muted); font-size: 0.58rem; }
+.choke-components { display: grid; grid-template-columns: repeat(3, 1fr); gap: 0.35rem; margin: 0.55rem 0; }.choke-components span { display: grid; gap: 0.12rem; padding-top: 0.35rem; border-top: 1px solid #ddd7ca; color: var(--muted); font-size: 0.58rem; }.choke-components strong { color: var(--text); font-size: 0.68rem; }
+.factor-list { display: grid; gap: 0.32rem; }.factor-list > div { display: grid; grid-template-columns: 108px 1fr 22px; align-items: center; gap: 0.4rem; }.factor-list span, .factor-list strong { font-size: 0.6rem; }.factor-list span { color: var(--text-2); }.factor-list strong { text-align: right; }.factor-list i { height: 5px; overflow: hidden; border-radius: 3px; background: #e4e0d7; }.factor-list b { display: block; height: 100%; border-radius: inherit; background: #b07a2e; }
+.choke-evidence { display: grid; gap: 0.25rem; margin-top: 0.55rem; padding-top: 0.5rem; border-top: 1px solid #ddd7ca; }.choke-evidence p { margin: 0; color: var(--text-2); font-size: 0.62rem; line-height: 1.45; }.choke-evidence p::before { content: "· "; color: #9a681f; }
 .signal-summary { margin: 0.75rem 0; padding: 0.7rem; border: 1px solid var(--border); border-left: 4px solid #92979a; border-radius: 5px; background: #f7f7f5; }.signal-summary.signal-bullish { border-left-color: #c8443d; background: #fff7f6; }.signal-summary.signal-bearish { border-left-color: #23836e; background: #f4fbf9; }.signal-summary.signal-mixed { border-left-color: #c28125; background: #fffaf2; }
 .signal-summary header { display: flex; justify-content: space-between; align-items: center; gap: 0.6rem; }.signal-summary header > div:first-child { display: grid; gap: 0.15rem; }.signal-summary header span { color: var(--muted); font-size: 0.6rem; }.signal-summary header strong { font-size: 0.88rem; }.signal-score { display: grid; justify-items: end; }.signal-score b { font-size: 1.15rem; }.signal-score small, .signal-summary > small { color: var(--muted); font-size: 0.58rem; }
 .signal-drivers { display: grid; grid-template-columns: 1fr 1fr; gap: 0.35rem; margin: 0.55rem 0; }.signal-drivers div { display: grid; gap: 0.12rem; padding-top: 0.35rem; border-top: 1px solid var(--border); }.signal-drivers span { color: var(--muted); font-size: 0.57rem; }.signal-drivers strong { font-size: 0.68rem; }.signal-summary > p { margin: 0.5rem 0; color: var(--muted); font-size: 0.68rem; }
@@ -462,7 +517,7 @@ onBeforeUnmount(() => window.removeEventListener("resize", syncViewport));
 @media (max-width: 760px) {
   .map-header { align-items: flex-start; flex-direction: column; }.header-actions { width: 100%; justify-content: space-between; }.map-toolbar { align-items: stretch; }.map-toolbar label { flex: 1 1 140px; }.check-filter { padding: 0; }
   .map-shell { display: block; min-height: 0; }.graph-pane { display: none; }.detail-pane { max-height: none; border: 1px solid var(--border); }
-  .mobile-stage-list { display: grid; gap: 0.8rem; margin-bottom: 0.8rem; }.stage-band { border-top: 2px solid var(--border-strong); }.stage-band h3 { font-size: 0.86rem; }
-  .stage-band button { display: flex; justify-content: space-between; width: 100%; margin-bottom: 0.35rem; padding: 0.55rem; border-radius: 5px; background: var(--card); color: var(--text); border: 1px solid var(--border); }.stage-band span { color: var(--muted); }
+  .mobile-stage-list { display: grid; gap: 0.8rem; margin-top: 0.8rem; }.stage-band { border-top: 2px solid var(--border-strong); }.stage-band h3 { font-size: 0.86rem; }
+  .stage-band button { display: flex; justify-content: space-between; width: 100%; margin-bottom: 0.35rem; padding: 0.55rem; border-radius: 5px; background: var(--card); color: var(--text); border: 1px solid var(--border); }.stage-band button.active { border-color: var(--accent); background: var(--accent-weak); }.stage-band span { color: var(--muted); }
 }
 </style>

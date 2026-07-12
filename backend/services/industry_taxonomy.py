@@ -470,7 +470,10 @@ def segment_capital_flows(db: Session, days: int = 5) -> dict[str, dict[str, Any
                      ROW_NUMBER() OVER (PARTITION BY k.stock_id ORDER BY k.date DESC) AS row_n
               FROM kline_technical k
               WHERE k.stock_id IN (
-                SELECT DISTINCT stock_id FROM stock_segment_map WHERE source='curated'
+                SELECT DISTINCT stock_id FROM stock_segment_map
+                WHERE source='curated' AND confidence >= 0.8
+                  AND review_status LIKE 'verified%'
+                  AND COALESCE(sources_json, '[]') NOT IN ('', '[]')
               )
             )
             WHERE row_n <= 90 AND volume > 0
@@ -510,7 +513,9 @@ def segment_capital_flows(db: Session, days: int = 5) -> dict[str, dict[str, Any
             """
             SELECT segment_id, stock_id
             FROM stock_segment_map
-            WHERE source='curated'
+            WHERE source='curated' AND confidence >= 0.8
+              AND review_status LIKE 'verified%'
+              AND COALESCE(sources_json, '[]') NOT IN ('', '[]')
             """
         )
     ).fetchall()
@@ -570,7 +575,21 @@ def supply_chain_map_payload(db: Session) -> dict[str, Any]:
         )
     ).fetchall()
     count_map = {str(r[0]): int(r[1] or 0) for r in counts}
+    verified_counts = db.execute(
+        text(
+            """
+            SELECT segment_id, COUNT(DISTINCT stock_id) AS stock_n
+            FROM stock_segment_map
+            WHERE source='curated' AND confidence >= 0.8
+              AND review_status LIKE 'verified%'
+              AND COALESCE(sources_json, '[]') NOT IN ('', '[]')
+            GROUP BY segment_id
+            """
+        )
+    ).fetchall()
+    verified_count_map = {str(r[0]): int(r[1] or 0) for r in verified_counts}
     from backend.services.price_transmission import (
+        compute_segment_chokepoint,
         latest_industry_events,
         latest_segment_observation,
         latest_segment_signal,
@@ -633,6 +652,9 @@ def supply_chain_map_payload(db: Session) -> dict[str, Any]:
                 "id": seg_id,
                 "name": seg.get("name"),
                 "stage": seg.get("stage"),
+                "family": seg.get("family") or "",
+                "business_model": seg.get("business_model") or "",
+                "is_abstract": bool(seg.get("is_abstract")),
                 "upstream": seg.get("upstream") or [],
                 "downstream": seg.get("downstream") or [],
                 "pricing_power": seg.get("pricing_power"),
@@ -641,6 +663,8 @@ def supply_chain_map_payload(db: Session) -> dict[str, Any]:
                 "chokepoint_notes": seg.get("chokepoint_notes") or "",
                 "topic_ids": seg.get("topic_ids") or [],
                 "stock_count": count_map.get(seg_id, 0),
+                "verified_stock_count": verified_count_map.get(seg_id, 0),
+                "unverified_stock_count": max(0, count_map.get(seg_id, 0) - verified_count_map.get(seg_id, 0)),
                 "stocks": segment_members,
                 "evidence_coverage": {
                     "verified": evidence_count,
@@ -651,6 +675,7 @@ def supply_chain_map_payload(db: Session) -> dict[str, Any]:
                 "metrics": latest_segment_observation(db, seg_id),
                 "capital_flow": capital_flows.get(seg_id, {"days": 5, "data_status": "insufficient", "heat_score": None}),
                 "signal": latest_segment_signal(db, seg_id),
+                "chokepoint": compute_segment_chokepoint(db, seg_id),
                 "events": latest_industry_events(db, seg_id, limit=4),
             }
         )
@@ -698,13 +723,19 @@ def stock_search_index(db: Session) -> dict[str, Any]:
 
 
 def audit_industry_taxonomy(db: Session) -> dict[str, Any]:
-    seg_ids = set(segment_by_id())
+    segment_map = segment_by_id()
+    seg_ids = set(segment_map)
     errors: list[str] = []
+    relation_keys: set[tuple[str, str, str]] = set()
     for relation in normalized_relations():
         if relation["source"] not in seg_ids or relation["target"] not in seg_ids:
             errors.append(f"invalid relation {relation['source']} -> {relation['target']}")
         if relation["source"] == relation["target"]:
             errors.append(f"self relation {relation['source']}")
+        relation_key = (str(relation["source"]), str(relation["target"]), str(relation.get("type") or ""))
+        if relation_key in relation_keys:
+            errors.append(f"duplicate relation {relation_key[0]} -> {relation_key[1]} ({relation_key[2]})")
+        relation_keys.add(relation_key)
     rows = db.execute(
         text(
             """
@@ -716,6 +747,10 @@ def audit_industry_taxonomy(db: Session) -> dict[str, Any]:
     review_queue: list[dict[str, Any]] = []
     forbidden_refs: list[dict[str, str]] = []
     for stock_id, segment_id, source, confidence, review_status, sources_json in rows:
+        if segment_id not in seg_ids:
+            errors.append(f"stock {stock_id} references invalid segment {segment_id}")
+        if bool((segment_map.get(str(segment_id)) or {}).get("is_abstract")):
+            errors.append(f"stock {stock_id} mapped to abstract segment {segment_id}")
         try:
             refs = json.loads(sources_json or "[]")
         except Exception:

@@ -185,7 +185,14 @@ def _iso_published(value: str) -> str:
 
 def _segment_stock_ids(db: Session, segment_id: str) -> list[str]:
     rows = db.execute(
-        text("SELECT stock_id FROM stock_segment_map WHERE segment_id=:sid"),
+        text(
+            """
+            SELECT stock_id FROM stock_segment_map
+            WHERE segment_id=:sid AND source='curated' AND confidence >= 0.8
+              AND review_status LIKE 'verified%'
+              AND COALESCE(sources_json, '[]') NOT IN ('', '[]')
+            """
+        ),
         {"sid": segment_id},
     ).fetchall()
     return [str(r[0]) for r in rows if r and r[0]]
@@ -708,43 +715,130 @@ def _latest_segment_news(db: Session, segment_id: str) -> dict[str, Any]:
     }
 
 
-def compute_chokepoint_score(db: Session, segment_ids: list[str]) -> dict[str, Any]:
-    if not segment_ids:
-        return {"score": 0, "evidence": []}
-    score = 0.0
+_BOTTLENECK_FACTOR_META = {
+    "supplier_concentration": ("供應集中度", 0.28),
+    "qualification_barrier": ("認證與驗證摩擦", 0.24),
+    "capacity_expansion_lead_time": ("擴產所需時間", 0.24),
+    "substitution_difficulty": ("替代難度", 0.24),
+}
+
+
+def compute_segment_chokepoint(db: Session, segment_id: str) -> dict[str, Any]:
+    """Score a bottleneck from explicit structure plus fresh supply/demand evidence."""
+    seg = segment_by_id().get(str(segment_id), {})
+    raw_factors = seg.get("bottleneck_factors") or {}
+    factors: list[dict[str, Any]] = []
+    weighted = 0.0
+    weight_seen = 0.0
+    for factor_id, (label, weight) in _BOTTLENECK_FACTOR_META.items():
+        raw = raw_factors.get(factor_id)
+        if raw is None:
+            continue
+        value = max(0.0, min(1.0, float(raw)))
+        weighted += value * weight
+        weight_seen += weight
+        factors.append({"id": factor_id, "label": label, "value": round(value, 2)})
+
+    if not factors:
+        return {
+            "segment_id": str(segment_id),
+            "score": None,
+            "level": "insufficient",
+            "price_outlook": "insufficient",
+            "structural_score": None,
+            "cyclical_score": None,
+            "confidence": 0.0,
+            "factors": [],
+            "evidence": [],
+            "as_of": None,
+        }
+
+    structural_score = round((weighted / weight_seen) * 60.0, 1) if weight_seen else 0.0
+    metric = _latest_segment_metric(db, str(segment_id))
+    events = [event for event in latest_industry_events(db, str(segment_id), limit=8) if not event.get("is_stale")]
+    cyclical_score = 0.0
     evidence: list[str] = []
-    seg_map = segment_by_id()
-    for seg_id in segment_ids:
-        seg = seg_map.get(seg_id, {})
-        notes = str(seg.get("chokepoint_notes") or "").strip()
-        if notes:
-            score += 8
-            evidence.append(f"{seg.get('name', seg_id)}：{notes}")
-        metric = _latest_segment_metric(db, seg_id)
-        news = _latest_segment_news(db, seg_id)
-        yoy = metric.get("revenue_yoy_median")
-        accel = metric.get("revenue_yoy_accel")
-        momentum = metric.get("tw_momentum_20d")
-        leader = metric.get("leader_trend_summary")
-        if yoy is not None and yoy >= 15:
-            score += 12
-            evidence.append(f"{seg.get('name', seg_id)} 族群營收 YoY 中位數 {yoy:.1f}%")
-        if accel is not None and accel >= 5:
-            score += 10
-            evidence.append(f"{seg.get('name', seg_id)} 營收 YoY 加速 {accel:.1f} 個百分點")
-        if momentum is not None and momentum >= 8:
-            score += 10
-            evidence.append(f"{seg.get('name', seg_id)} 台股 20 日動能中位數 {momentum:.1f}%")
-        if leader == "bullish":
-            score += 12
-            evidence.append(f"{seg.get('name', seg_id)} 海外龍頭趨勢偏多")
-        if news.get("hit_count", 0) >= 1:
-            score += min(15, 5 * int(news["hit_count"]))
-            for h in (news.get("headlines") or [])[:2]:
-                title = str(h.get("title") or "").strip()
-                if title:
-                    evidence.append(f"新聞：{title}")
-    return {"score": min(100, int(round(score))), "evidence": evidence[:8]}
+    rising_event = False
+    easing_event = False
+    as_of = metric.get("date") or seg.get("bottleneck_reviewed_at")
+    for event in events:
+        event_type = str(event.get("event_type") or "")
+        direction = str(event.get("direction") or "")
+        confidence = max(0.0, min(1.0, float(event.get("confidence") or 0)))
+        if event_type == "shortage" and direction == "up":
+            cyclical_score += 16.0 * confidence
+            rising_event = True
+        elif event_type == "price_increase" and direction == "up":
+            cyclical_score += 14.0 * confidence
+            rising_event = True
+        elif event_type == "demand_signal" and direction == "up":
+            cyclical_score += 8.0 * confidence
+            rising_event = True
+        elif event_type in {"capacity_expansion", "price_decrease", "inventory_adjustment"} or direction == "down":
+            cyclical_score -= 10.0 * max(0.4, confidence)
+            easing_event = True
+        title = str(event.get("title") or "").strip()
+        if title and len(evidence) < 3:
+            evidence.append(title)
+        as_of = event.get("effective_date") or event.get("published_at") or as_of
+
+    yoy = metric.get("revenue_yoy_median")
+    accel = metric.get("revenue_yoy_accel")
+    leader = str(metric.get("leader_trend_summary") or "")
+    if yoy is not None and accel is not None and float(yoy) >= 15 and float(accel) >= 5:
+        cyclical_score += min(10.0, 4.0 + float(accel) * 0.2)
+        evidence.append(f"營收 YoY {float(yoy):.1f}% 且加速 {float(accel):.1f} 個百分點")
+    if leader == "bullish":
+        cyclical_score += 4.0
+        evidence.append("海外指標趨勢偏多")
+    elif leader == "bearish":
+        cyclical_score -= 4.0
+        evidence.append("海外指標趨勢偏弱")
+
+    cyclical_score = round(max(-20.0, min(40.0, cyclical_score)), 1)
+    score = int(round(max(0.0, min(100.0, structural_score + cyclical_score))))
+    level = "critical" if score >= 75 else "high" if score >= 60 else "watch" if score >= 40 else "low"
+    if easing_event and cyclical_score < 0:
+        price_outlook = "easing"
+    elif rising_event and score >= 55:
+        price_outlook = "rising"
+    elif structural_score >= 40:
+        price_outlook = "latent"
+    else:
+        price_outlook = "balanced"
+    notes = str(seg.get("chokepoint_notes") or "").strip()
+    if notes:
+        evidence.insert(0, notes)
+    confidence = min(0.95, 0.35 + len(factors) * 0.1 + (0.12 if events else 0.0) + (0.08 if yoy is not None else 0.0))
+    return {
+        "segment_id": str(segment_id),
+        "score": score,
+        "level": level,
+        "price_outlook": price_outlook,
+        "structural_score": structural_score,
+        "cyclical_score": cyclical_score,
+        "confidence": round(confidence, 2),
+        "factors": factors,
+        "evidence": list(dict.fromkeys(evidence))[:8],
+        "as_of": str(as_of or "") or None,
+    }
+
+
+def compute_chokepoint_score(db: Session, segment_ids: list[str]) -> dict[str, Any]:
+    analyses = [compute_segment_chokepoint(db, seg_id) for seg_id in segment_ids if seg_id]
+    usable = [item for item in analyses if item.get("score") is not None]
+    if not usable:
+        return {
+            "score": None,
+            "level": "insufficient",
+            "price_outlook": "insufficient",
+            "confidence": 0.0,
+            "evidence": [],
+            "factors": [],
+            "segments": analyses,
+        }
+    primary = max(usable, key=lambda item: int(item.get("score") or 0))
+    return {**primary, "segments": analyses}
 
 
 def compute_transmission(db: Session, stock_id: str, segments: list[dict[str, Any]]) -> list[dict[str, Any]]:

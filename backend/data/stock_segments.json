@@ -97,10 +97,22 @@
       ]
     },
     "2302": {
+      "profile": {
+        "summary": "麗正以整流二極體、電晶體與功率分離元件的垂直整合製造為核心，不是 Fabless IC 設計公司。",
+        "products": ["整流二極體", "小訊號二極體", "功率分離元件", "碳化矽元件"],
+        "positioning": "整流器與分離式功率半導體製造商",
+        "status": "company_confirmed",
+        "reviewed_at": "2026-07-12",
+        "sources": [{"title": "麗正公司與產品概述", "url": "https://rt.rectron.com.tw/web/about/about.jsp?cp_id=CP1672387884153", "type": "company"}]
+      },
       "segments": [
         {
-          "id": "semiconductor_fabless",
-          "is_primary": true
+          "id": "discrete_power_semiconductor",
+          "is_primary": true,
+          "product_role": "整流二極體與功率分離元件製造",
+          "confidence": 0.98,
+          "review_status": "verified_primary",
+          "sources": [{"title": "麗正公司與產品概述", "url": "https://rt.rectron.com.tw/web/about/about.jsp?cp_id=CP1672387884153", "type": "company"}]
         }
       ]
     },
@@ -221,10 +233,22 @@
       ]
     },
     "2342": {
+      "profile": {
+        "summary": "茂矽提供功率半導體元件與電源管理 IC 的晶圓製造服務，產品涵蓋 MOSFET、IGBT、類比 IC 與二極體；不是純 Fabless 設計商。",
+        "products": ["功率半導體晶圓製造", "Trench MOSFET", "IGBT", "類比 IC 與二極體製造"],
+        "positioning": "功率半導體特殊製程晶圓製造商",
+        "status": "company_confirmed",
+        "reviewed_at": "2026-07-12",
+        "sources": [{"title": "茂矽公司簡介", "url": "https://www.mosel.com.tw/about_1.html", "type": "company"}]
+      },
       "segments": [
         {
-          "id": "semiconductor_fabless",
-          "is_primary": true
+          "id": "power_semiconductor_foundry",
+          "is_primary": true,
+          "product_role": "功率半導體與類比 IC 晶圓製造服務",
+          "confidence": 0.98,
+          "review_status": "verified_primary",
+          "sources": [{"title": "茂矽公司簡介", "url": "https://www.mosel.com.tw/about_1.html", "type": "company"}]
         }
       ]
     },
@@ -315,8 +339,12 @@
     "2363": {
       "segments": [
         {
-          "id": "semiconductor_fabless",
-          "is_primary": true
+          "id": "consumer_connectivity_soc",
+          "is_primary": true,
+          "product_role": "PC／消費電子晶片組與多媒體 SoC",
+          "confidence": 0.9,
+          "review_status": "verified_primary",
+          "sources": [{"title": "矽統產品與公司資訊", "url": "https://www.sis.com/", "type": "company"}]
         }
       ]
     },
@@ -360,11 +388,11 @@
       "segments": [
         {
           "id": "networking_ic",
-          "is_primary": true
-        },
-        {
-          "id": "semiconductor_fabless",
-          "is_primary": false
+          "is_primary": true,
+          "product_role": "乙太網路、Wi-Fi 與連結晶片",
+          "confidence": 0.98,
+          "review_status": "verified_primary",
+          "sources": [{"title": "瑞昱產品與公司資訊", "url": "https://www.realtek.com/", "type": "company"}]
         }
       ]
     },
@@ -448,8 +476,12 @@
     "2401": {
       "segments": [
         {
-          "id": "semiconductor_fabless",
-          "is_primary": true
+          "id": "consumer_connectivity_soc",
+          "is_primary": true,
+          "product_role": "多媒體、語音與消費應用 SoC",
+          "confidence": 0.92,
+          "review_status": "verified_primary",
+          "sources": [{"title": "凌陽產品與公司資訊", "url": "https://www.sunplus.com/", "type": "company"}]
         }
       ]
     },
@@ -595,8 +627,12 @@
     "2454": {
       "segments": [
         {
-          "id": "semiconductor_fabless",
-          "is_primary": true
+          "id": "consumer_connectivity_soc",
+          "is_primary": true,
+          "product_role": "行動裝置、家居娛樂、連結與 IoT SoC",
+          "confidence": 0.99,
+          "review_status": "verified_primary",
+          "sources": [{"title": "聯發科公司與平台概述", "url": "https://www.mediatek.com/zh-tw/company/discover", "type": "company"}]
         }
       ]
     },
@@ -611,8 +647,12 @@
     "2458": {
       "segments": [
         {
-          "id": "semiconductor_fabless",
-          "is_primary": true
+          "id": "sensor_hmi_ic",
+          "is_primary": true,
+          "product_role": "觸控、指向裝置、生物辨識與人機介面晶片",
+          "confidence": 0.99,
+          "review_status": "verified_primary",
+          "sources": [{"title": "義隆公司與產品概述", "url": "https://www.emc.com.tw/emc/tw/about/introduction", "type": "company"}]
         }
       ]
     },
@@ -711,8 +751,12 @@
     "3014": {
       "segments": [
         {
-          "id": "semiconductor_fabless",
-          "is_primary": true
+          "id": "high_speed_interface_ic",
+          "is_primary": true,
+          "product_role": "PC I/O、嵌入式控制器與 USB Type-C 控制晶片",
+          "confidence": 0.97,
+          "review_status": "verified_primary",
+          "sources": [{"title": "聯陽公司與產品概述", "url": "https://www.ite.com.tw/tw/about", "type": "company"}]
         }
       ]
     },
@@ -797,19 +841,23 @@
       "segments": [
         {
           "id": "display_driver_ic",
-          "is_primary": true
-        },
-        {
-          "id": "semiconductor_fabless",
-          "is_primary": false
+          "is_primary": true,
+          "product_role": "全系列平面顯示驅動與影像 SoC",
+          "confidence": 0.99,
+          "review_status": "verified_primary",
+          "sources": [{"title": "聯詠顯示驅動晶片產品", "url": "https://www.novatek.com.tw/zh-TW/Product/product/Index/display_driver_ic", "type": "company_product"}]
         }
       ]
     },
     "3035": {
       "segments": [
         {
-          "id": "semiconductor_fabless",
-          "is_primary": true
+          "id": "asic_design_service",
+          "is_primary": true,
+          "product_role": "ASIC／SoC 設計、生產服務與矽智財",
+          "confidence": 0.99,
+          "review_status": "verified_primary",
+          "sources": [{"title": "智原公司與 ASIC 服務概述", "url": "https://www.faraday-tech.com/tw/entry/InvestorRelations", "type": "company"}]
         }
       ]
     },
@@ -874,10 +922,22 @@
       ]
     },
     "3105": {
+      "profile": {
+        "summary": "穩懋是砷化鎵與氮化鎵化合物半導體專業晶圓代工廠，不是 IC 設計公司。",
+        "products": ["GaAs 晶圓代工", "GaN 晶圓代工", "射頻與毫米波製程", "光通訊與感測製程"],
+        "positioning": "化合物半導體專業晶圓代工商",
+        "status": "company_confirmed",
+        "reviewed_at": "2026-07-12",
+        "sources": [{"title": "穩懋公司與代工服務概述", "url": "https://www.winfoundry.com/zh-TW/", "type": "company"}]
+      },
       "segments": [
         {
-          "id": "semiconductor_fabless",
-          "is_primary": true
+          "id": "compound_semiconductor_foundry",
+          "is_primary": true,
+          "product_role": "GaAs／GaN 專業晶圓代工",
+          "confidence": 0.99,
+          "review_status": "verified_primary",
+          "sources": [{"title": "穩懋公司與代工服務概述", "url": "https://www.winfoundry.com/zh-TW/", "type": "company"}]
         }
       ]
     },
@@ -975,8 +1035,12 @@
     "3227": {
       "segments": [
         {
-          "id": "semiconductor_fabless",
-          "is_primary": true
+          "id": "sensor_hmi_ic",
+          "is_primary": true,
+          "product_role": "光學導航、影像感測與人機介面感測晶片",
+          "confidence": 0.97,
+          "review_status": "verified_primary",
+          "sources": [{"title": "原相產品與公司資訊", "url": "https://www.pixart.com/", "type": "company"}]
         }
       ]
     },
@@ -1002,7 +1066,7 @@
       },
       "segments": [
         {
-          "id": "semiconductor_fabless",
+          "id": "mcu_embedded_ic",
           "is_primary": true,
           "product_role": "低功耗 CPU、MCU／NPU 與 SoC IC 設計",
           "confidence": 0.95,
@@ -1078,10 +1142,30 @@
       ]
     },
     "3374": {
+      "profile": {
+        "summary": "精材是晶圓級尺寸封裝與測試服務商，核心包含光學感測器 CSP、MEMS／感測器封裝及客製晶圓級結構；不是鏡頭光學廠。",
+        "products": ["晶圓級晶片尺寸封裝", "光學感測器 CSP", "MEMS 與感測器封裝", "TSV／RDL 客製封裝"],
+        "positioning": "晶圓級封裝與感測器封測服務商",
+        "status": "company_confirmed",
+        "reviewed_at": "2026-07-12",
+        "sources": [{"title": "精材光學感測器晶圓級封裝服務", "url": "https://www.xintec.com.tw/chi/Sales/PS_Optical-Sensor-CSP.html", "type": "company_product"}]
+      },
       "segments": [
         {
-          "id": "camera_optics",
-          "is_primary": true
+          "id": "advanced_packaging",
+          "is_primary": true,
+          "product_role": "晶圓級封裝、TSV／RDL 與感測器 CSP",
+          "confidence": 0.99,
+          "review_status": "verified_primary",
+          "sources": [{"title": "精材光學感測器晶圓級封裝服務", "url": "https://www.xintec.com.tw/chi/Sales/PS_Optical-Sensor-CSP.html", "type": "company_product"}]
+        },
+        {
+          "id": "semiconductor_osat",
+          "is_primary": false,
+          "product_role": "晶圓級封裝與測試服務",
+          "confidence": 0.97,
+          "review_status": "verified_primary",
+          "sources": [{"title": "精材專業晶圓級封裝服務", "url": "https://www.xintec.com.tw/chi/IT/index.html", "type": "company"}]
         }
       ]
     },
@@ -1112,8 +1196,12 @@
     "3443": {
       "segments": [
         {
-          "id": "semiconductor_fabless",
-          "is_primary": true
+          "id": "asic_design_service",
+          "is_primary": true,
+          "product_role": "先進 ASIC、SoC 整合與量產服務",
+          "confidence": 0.99,
+          "review_status": "verified_primary",
+          "sources": [{"title": "創意電子公司與 ASIC 服務概述", "url": "https://www.guc-asic.com/public/tw/about/us", "type": "company"}]
         }
       ]
     },
@@ -1229,8 +1317,12 @@
     "3529": {
       "segments": [
         {
-          "id": "semiconductor_fabless",
-          "is_primary": true
+          "id": "semiconductor_ip",
+          "is_primary": true,
+          "product_role": "嵌入式非揮發性記憶體矽智財授權",
+          "confidence": 0.98,
+          "review_status": "verified_primary",
+          "sources": [{"title": "力旺矽智財與公司資訊", "url": "https://www.ememory.com.tw/", "type": "company"}]
         }
       ]
     },
@@ -1243,10 +1335,22 @@
       ]
     },
     "3535": {
+      "profile": {
+        "summary": "晶彩科研發自動光學檢測與檢量測設備，服務半導體、次世代顯示與面板產線；公司不是鏡頭光學廠。",
+        "products": ["半導體檢量測機", "Micro LED 檢量測設備", "面板顯示器檢量測機", "AOI 自動光學檢測"],
+        "positioning": "半導體與顯示 AOI 檢量測設備商",
+        "status": "company_confirmed",
+        "reviewed_at": "2026-07-12",
+        "sources": [{"title": "晶彩科技產品與公司概述", "url": "https://www.favite.com/", "type": "company"}]
+      },
       "segments": [
         {
-          "id": "camera_optics",
-          "is_primary": true
+          "id": "inspection_metrology_equipment",
+          "is_primary": true,
+          "product_role": "半導體與顯示 AOI 檢量測設備",
+          "confidence": 0.99,
+          "review_status": "verified_primary",
+          "sources": [{"title": "晶彩科技產品與公司概述", "url": "https://www.favite.com/", "type": "company"}]
         }
       ]
     },
@@ -1298,8 +1402,12 @@
     "3592": {
       "segments": [
         {
-          "id": "semiconductor_fabless",
-          "is_primary": true
+          "id": "display_driver_ic",
+          "is_primary": true,
+          "product_role": "TFT-LCD、AMOLED 顯示驅動與觸控整合晶片",
+          "confidence": 0.98,
+          "review_status": "verified_primary",
+          "sources": [{"title": "瑞鼎產品與公司資訊", "url": "https://www.raydium.com/", "type": "company"}]
         }
       ]
     },
@@ -1330,12 +1438,12 @@
     "3661": {
       "segments": [
         {
-          "id": "semiconductor_fabless",
-          "is_primary": true
-        },
-        {
-          "id": "ai_accelerator",
-          "is_primary": false
+          "id": "asic_design_service",
+          "is_primary": true,
+          "product_role": "AI／HPC 高複雜度 ASIC 與 SoC 設計量產服務",
+          "confidence": 0.99,
+          "review_status": "verified_primary",
+          "sources": [{"title": "世芯公司與 ASIC 服務概述", "url": "https://www.alchip.com/public/cn/Investors/financials/overview", "type": "company"}]
         }
       ]
     },
@@ -1402,8 +1510,12 @@
     "4919": {
       "segments": [
         {
-          "id": "semiconductor_fabless",
-          "is_primary": true
+          "id": "mcu_embedded_ic",
+          "is_primary": true,
+          "product_role": "MCU、MPU、音訊與嵌入式控制晶片",
+          "confidence": 0.98,
+          "review_status": "verified_primary",
+          "sources": [{"title": "新唐 MCU 與產品資訊", "url": "https://www.nuvoton.com/products/microcontrollers/", "type": "company_product"}]
         }
       ]
     },
@@ -1430,16 +1542,24 @@
     "4966": {
       "segments": [
         {
-          "id": "semiconductor_fabless",
-          "is_primary": true
+          "id": "high_speed_interface_ic",
+          "is_primary": true,
+          "product_role": "DisplayPort、PCIe、USB 與高速中繼器晶片",
+          "confidence": 0.99,
+          "review_status": "verified_primary",
+          "sources": [{"title": "譜瑞高速介面產品概述", "url": "https://www.paradetech.com/zh-hant/%E6%96%B0%E8%81%9E%E4%B8%AD%E5%BF%83/", "type": "company"}]
         }
       ]
     },
     "4968": {
       "segments": [
         {
-          "id": "semiconductor_fabless",
-          "is_primary": true
+          "id": "rf_wireless_ic",
+          "is_primary": true,
+          "product_role": "Wi-Fi 與無線通訊 RF 前端晶片",
+          "confidence": 0.96,
+          "review_status": "verified_primary",
+          "sources": [{"title": "立積產品與公司資訊", "url": "https://www.richwave.com.tw/", "type": "company"}]
         }
       ]
     },
@@ -1470,8 +1590,12 @@
     "5269": {
       "segments": [
         {
-          "id": "semiconductor_fabless",
-          "is_primary": true
+          "id": "high_speed_interface_ic",
+          "is_primary": true,
+          "product_role": "USB、PCIe、SATA 與高速 Switch 控制晶片",
+          "confidence": 0.99,
+          "review_status": "verified_primary",
+          "sources": [{"title": "祥碩公司與高速介面產品", "url": "https://www.asmedia.com.tw/zh-Hant/about.html", "type": "company"}]
         }
       ]
     },
@@ -1479,11 +1603,11 @@
       "segments": [
         {
           "id": "bmc_management",
-          "is_primary": true
-        },
-        {
-          "id": "semiconductor_fabless",
-          "is_primary": false
+          "is_primary": true,
+          "product_role": "伺服器 BMC 與遠端管理晶片",
+          "confidence": 0.99,
+          "review_status": "verified_primary",
+          "sources": [{"title": "信驊 BMC 產品與公司資訊", "url": "https://www.aspeedtech.com/", "type": "company"}]
         }
       ]
     },
@@ -1514,8 +1638,12 @@
     "5471": {
       "segments": [
         {
-          "id": "semiconductor_fabless",
-          "is_primary": true
+          "id": "mcu_embedded_ic",
+          "is_primary": true,
+          "product_role": "MCU、語音控制與消費嵌入式晶片",
+          "confidence": 0.96,
+          "review_status": "verified_primary",
+          "sources": [{"title": "松翰產品與公司資訊", "url": "https://www.sonix.com.tw/", "type": "company"}]
         }
       ]
     },
@@ -1721,8 +1849,12 @@
     "6237": {
       "segments": [
         {
-          "id": "semiconductor_fabless",
-          "is_primary": true
+          "id": "audio_ic",
+          "is_primary": true,
+          "product_role": "USB／PCIe 音效晶片與音訊演算法",
+          "confidence": 0.99,
+          "review_status": "verified_primary",
+          "sources": [{"title": "驊訊公司與音訊 IC 概述", "url": "https://www.cmedia.com.tw/tw/about/history/introduction", "type": "company"}]
         }
       ]
     },
@@ -1846,8 +1978,12 @@
     "6415": {
       "segments": [
         {
-          "id": "semiconductor_fabless",
-          "is_primary": true
+          "id": "power_management_ic",
+          "is_primary": true,
+          "product_role": "電源管理、DC-DC、PMIC 與車規類比晶片",
+          "confidence": 0.99,
+          "review_status": "verified_primary",
+          "sources": [{"title": "矽力杰公司與電源管理產品", "url": "https://www.silergy.com/zh/esg/about", "type": "company"}]
         }
       ]
     },
@@ -1918,8 +2054,12 @@
     "6756": {
       "segments": [
         {
-          "id": "semiconductor_fabless",
-          "is_primary": true
+          "id": "high_speed_interface_ic",
+          "is_primary": true,
+          "product_role": "USB、USB Type-C／PD 與高速周邊控制晶片",
+          "confidence": 0.96,
+          "review_status": "verified_primary",
+          "sources": [{"title": "威鋒電子產品與公司資訊", "url": "https://www.via-labs.com/", "type": "company"}]
         }
       ]
     },
@@ -1932,26 +2072,54 @@
       ]
     },
     "6789": {
+      "profile": {
+        "summary": "采鈺從事影像感測器與微型光學元件的半導體光學製造，提供彩色濾光膜、微透鏡、光學薄膜與晶圓級測試；不是 Fabless IC 設計商。",
+        "products": ["彩色濾光膜", "晶圓級微透鏡", "光學薄膜", "影像感測器晶圓級測試"],
+        "positioning": "影像感測器晶圓級光學製造服務商",
+        "status": "company_confirmed",
+        "reviewed_at": "2026-07-12",
+        "sources": [{"title": "台積公司與采鈺成立背景", "url": "https://pr.tsmc.com/chinese/news/1266", "type": "company"}]
+      },
       "segments": [
         {
-          "id": "semiconductor_fabless",
-          "is_primary": true
+          "id": "image_sensor_wafer_services",
+          "is_primary": true,
+          "product_role": "CIS 彩色濾光膜、微透鏡與晶圓級光學製造",
+          "confidence": 0.98,
+          "review_status": "verified_primary",
+          "sources": [{"title": "台積公司與采鈺成立背景", "url": "https://pr.tsmc.com/chinese/news/1266", "type": "company"}]
         }
       ]
     },
     "6937": {
+      "profile": {
+        "summary": "天虹提供 ALD、PVD 等先進半導體設備與零備件服務，涵蓋前段製程與先進封裝；不是 IC 設計公司。",
+        "products": ["ALD 設備", "PVD 設備", "半導體製程設備", "設備零備件與服務"],
+        "positioning": "先進半導體設備與服務供應商",
+        "status": "company_confirmed",
+        "reviewed_at": "2026-07-12",
+        "sources": [{"title": "天虹公司與半導體設備概述", "url": "https://www.skytech.com.tw/about_tw_2.php", "type": "company"}]
+      },
       "segments": [
         {
-          "id": "semiconductor_fabless",
-          "is_primary": true
+          "id": "semiconductor_equipment",
+          "is_primary": true,
+          "product_role": "ALD／PVD 與先進半導體製程設備",
+          "confidence": 0.99,
+          "review_status": "verified_primary",
+          "sources": [{"title": "天虹公司與半導體設備概述", "url": "https://www.skytech.com.tw/about_tw_2.php", "type": "company"}]
         }
       ]
     },
     "8016": {
       "segments": [
         {
-          "id": "semiconductor_fabless",
-          "is_primary": true
+          "id": "display_driver_ic",
+          "is_primary": true,
+          "product_role": "AIoT、工控與車載顯示驅動晶片",
+          "confidence": 0.99,
+          "review_status": "verified_primary",
+          "sources": [{"title": "矽創顯示驅動晶片產品", "url": "https://www.sitronix.com.tw/tw/products-service/", "type": "company_product"}]
         }
       ]
     },
@@ -1986,8 +2154,12 @@
     "8081": {
       "segments": [
         {
-          "id": "semiconductor_fabless",
-          "is_primary": true
+          "id": "power_management_ic",
+          "is_primary": true,
+          "product_role": "顯示、電腦與伺服器用類比電源管理 IC",
+          "confidence": 0.99,
+          "review_status": "verified_primary",
+          "sources": [{"title": "致新公司與類比 IC 方案", "url": "https://www.gmt.com.tw/", "type": "company"}]
         }
       ]
     },
