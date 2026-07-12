@@ -52,7 +52,7 @@ class TaxonomyLoadingTests(unittest.TestCase):
     def test_v2_topics_relations_and_pricing_levels_are_valid(self):
         self.assertGreaterEqual(len(industry_topics()), 5)
         relations = normalized_relations()
-        self.assertEqual(len(relations), 107)
+        self.assertEqual(len(relations), 147)
         segment_ids = set(segment_by_id())
         self.assertTrue(all(row["source"] in segment_ids and row["target"] in segment_ids for row in relations))
         self.assertTrue(all(row["source"] != row["target"] for row in relations))
@@ -65,7 +65,7 @@ class TaxonomyLoadingTests(unittest.TestCase):
         self.assertEqual(stocks["2330"]["segments"][0]["id"], "semiconductor_foundry")
         self.assertEqual(stocks["2379"]["segments"][0]["id"], "networking_ic")
         self.assertEqual(stocks["3163"]["segments"][0]["id"], "fiber_optic_components")
-        self.assertEqual(stocks["3228"]["segments"][0]["id"], "semiconductor_fabless")
+        self.assertEqual(stocks["3228"]["segments"][0]["id"], "mcu_embedded_ic")
         self.assertEqual(stocks["3558"]["segments"][0]["id"], "networking_equipment")
         self.assertEqual(stocks["8086"]["segments"][0]["id"], "compound_semiconductor_foundry")
         self.assertEqual(stocks["6217"]["segments"][0]["id"], "connector")
@@ -85,6 +85,18 @@ class TaxonomyLoadingTests(unittest.TestCase):
         self.assertNotIn("4904", stocks)
         self.assertEqual(stocks["2455"]["segments"][0]["id"], "led_epitaxy")
         self.assertEqual(stocks["6442"]["segments"][0]["id"], "optical_transceiver")
+        self.assertEqual([row["id"] for row in stocks["3374"]["segments"]], ["advanced_packaging", "semiconductor_osat"])
+        self.assertEqual(stocks["3535"]["segments"][0]["id"], "inspection_metrology_equipment")
+        self.assertEqual(stocks["2302"]["segments"][0]["id"], "discrete_power_semiconductor")
+        self.assertEqual(stocks["2342"]["segments"][0]["id"], "power_semiconductor_foundry")
+        self.assertEqual(stocks["3105"]["segments"][0]["id"], "compound_semiconductor_foundry")
+        self.assertEqual(stocks["6789"]["segments"][0]["id"], "image_sensor_wafer_services")
+        self.assertEqual(stocks["6937"]["segments"][0]["id"], "semiconductor_equipment")
+        self.assertTrue(all(stocks[stock_id]["segments"][0]["id"] == "asic_design_service" for stock_id in ("3035", "3443", "3661")))
+        self.assertTrue(all(stocks[stock_id]["segments"][0]["id"] == "display_driver_ic" for stock_id in ("3034", "3592", "8016")))
+        self.assertFalse(any(row["id"] == "semiconductor_fabless" for stock in stocks.values() for row in stock.get("segments", [])))
+        camera_stocks = {stock_id for stock_id, stock in stocks.items() if any(row["id"] == "camera_optics" for row in stock.get("segments", []))}
+        self.assertEqual(camera_stocks, {"3008", "3406"})
 
     def test_automation_source_policy_blocks_reference_sites(self):
         self.assertTrue(is_forbidden_automation_source("https://statementdog.com/taiex"))
@@ -199,7 +211,7 @@ class TransmissionRulesTests(unittest.TestCase):
 
     def test_chokepoint_score_bounded(self):
         with Session(self.engine) as db:
-            score = compute_chokepoint_score(db, ["copper_foil", "ccl"])
+            score = compute_chokepoint_score(db, ["asic_design_service"])
         self.assertGreaterEqual(score["score"], 0)
         self.assertLessEqual(score["score"], 100)
         self.assertTrue(score["evidence"])
@@ -247,7 +259,7 @@ class SegmentCapitalFlowTests(unittest.TestCase):
     def test_five_day_flow_uses_shares_and_lot_turnover_units(self):
         engine = create_engine("sqlite+pysqlite:///:memory:")
         with engine.begin() as conn:
-            conn.execute(text("CREATE TABLE stock_segment_map (stock_id TEXT, segment_id TEXT, source TEXT)"))
+            conn.execute(text("CREATE TABLE stock_segment_map (stock_id TEXT, segment_id TEXT, source TEXT, confidence REAL, review_status TEXT, sources_json TEXT)"))
             conn.execute(
                 text(
                     """
@@ -266,7 +278,7 @@ class SegmentCapitalFlowTests(unittest.TestCase):
                     """
                 )
             )
-            conn.execute(text("INSERT INTO stock_segment_map VALUES ('3163', 'fiber_optic_components', 'curated')"))
+            conn.execute(text("INSERT INTO stock_segment_map VALUES ('3163', 'fiber_optic_components', 'curated', 0.95, 'verified_primary', '[{\"url\":\"https://example.com\"}]')"))
             conn.execute(
                 text(
                     """
@@ -296,10 +308,10 @@ class SegmentCapitalFlowTests(unittest.TestCase):
     def test_contiguous_share_volume_run_is_normalized_from_history(self):
         engine = create_engine("sqlite+pysqlite:///:memory:")
         with engine.begin() as conn:
-            conn.execute(text("CREATE TABLE stock_segment_map (stock_id TEXT, segment_id TEXT, source TEXT)"))
+            conn.execute(text("CREATE TABLE stock_segment_map (stock_id TEXT, segment_id TEXT, source TEXT, confidence REAL, review_status TEXT, sources_json TEXT)"))
             conn.execute(text("CREATE TABLE kline_technical (date TEXT, stock_id TEXT, close REAL, volume INTEGER)"))
             conn.execute(text("CREATE TABLE institutional_daily (date TEXT, stock_id TEXT, name TEXT, buy INTEGER, sell INTEGER)"))
-            conn.execute(text("INSERT INTO stock_segment_map VALUES ('2408', 'dram', 'curated')"))
+            conn.execute(text("INSERT INTO stock_segment_map VALUES ('2408', 'dram', 'curated', 0.95, 'verified_primary', '[{\"url\":\"https://example.com\"}]')"))
             conn.execute(
                 text(
                     """
@@ -350,7 +362,7 @@ class SegmentSignalTests(unittest.TestCase):
     def test_database_signal_combines_capital_momentum_revenue_and_leader(self):
         engine = create_engine("sqlite+pysqlite:///:memory:")
         with engine.begin() as conn:
-            conn.execute(text("CREATE TABLE stock_segment_map (stock_id TEXT, segment_id TEXT, source TEXT)"))
+            conn.execute(text("CREATE TABLE stock_segment_map (stock_id TEXT, segment_id TEXT, source TEXT, confidence REAL, review_status TEXT, sources_json TEXT)"))
             conn.execute(text("CREATE TABLE kline_technical (date TEXT, stock_id TEXT, close REAL, volume INTEGER)"))
             conn.execute(text("CREATE TABLE institutional_daily (date TEXT, stock_id TEXT, name TEXT, buy INTEGER, sell INTEGER)"))
             conn.execute(
@@ -364,7 +376,7 @@ class SegmentSignalTests(unittest.TestCase):
                     """
                 )
             )
-            conn.execute(text("INSERT INTO stock_segment_map VALUES ('2383', 'ccl', 'curated')"))
+            conn.execute(text("INSERT INTO stock_segment_map VALUES ('2383', 'ccl', 'curated', 0.95, 'verified_primary', '[{\"url\":\"https://example.com\"}]')"))
             for day in range(1, 6):
                 conn.execute(
                     text("INSERT INTO kline_technical VALUES (:date, '2383', 100, 1000)"),
@@ -385,7 +397,7 @@ class SegmentSignalTests(unittest.TestCase):
         with Session(engine) as db:
             result = refresh_segment_signals(db, snapshot_date="2026-07-05")
             signal = latest_segment_signal(db, "ccl")
-        self.assertGreaterEqual(result["signals_upserted"], 57)
+        self.assertGreaterEqual(result["signals_upserted"], 70)
         self.assertEqual(signal["direction"], "bullish")
         self.assertIn("capital_inflow", signal["types"])
         self.assertGreater(signal["score"], 18)
