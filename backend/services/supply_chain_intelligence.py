@@ -453,7 +453,7 @@ def _latest_leaders(db: Session, segment_ids: list[str]) -> list[dict[str, Any]]
                 ORDER BY g.date DESC LIMIT 1
                 """
             ),
-            {"symbol": symbol},
+            {"symbol": symbol, "market": market},
         ).fetchone()
         if not row:
             out.append(
