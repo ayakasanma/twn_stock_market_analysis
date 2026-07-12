@@ -121,7 +121,7 @@ def _all_leaders() -> list[tuple[str, str, str, str]]:
             name = str(leader.get("name") or symbol).strip()
             news_query = str(leader.get("news_query") or name).strip() or name
             market = str(leader.get("market") or "GLOBAL").strip().upper()
-            if symbol and symbol not in seen:
+            if symbol and market != "TW" and symbol not in seen:
                 leaders.append((symbol, name, news_query, market))
                 seen.add(symbol)
     return leaders
