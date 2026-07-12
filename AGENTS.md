@@ -71,6 +71,8 @@ Daily deploys fetch the latest broker flow for every four-digit stock. `.github/
 
 `kline_technical.volume` is always board lots. TWSE `MI_INDEX` and TPEx `TradingShares` are shares and must be divided by 1000 at ingestion; Sinotrade DJ and existing chart/API contracts are lots. `data_quality.audit_and_repair_kline_data()` runs in every market refresh and records `data_quality_audit`. Full/bootstrap scans 2,000 days; daily scans 60 days. Preserve the conservative x1000 detector and its tests in `tests/test_data_quality.py`.
 
+`get_kline_series()` excludes rows with any NULL OHLC field before applying its limit. Public feeds may emit zero-volume placeholder rows for suspended/no-quote sessions; these are retained in the database for audit but are not valid candles and must never reach charts, pattern arithmetic, or the stock-analysis `as_of` date.
+
 ### Gotchas
 
 - `scripts/seed_sample_data.py` has a broken import (`from backend.models import Base` — `Base` lives in `backend.database`) and fails immediately. Load data via the API endpoints above instead.

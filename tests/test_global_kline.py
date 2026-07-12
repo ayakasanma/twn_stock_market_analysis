@@ -1,9 +1,11 @@
 import unittest
+from datetime import date
 from unittest.mock import patch
 
 from sqlalchemy import create_engine, text
 from sqlalchemy.orm import Session
 
+from backend.services.chip_strength import profit_ratio
 from backend.services.kline_read import get_kline_metadata, get_kline_series, get_stock_name
 from backend.services.industry_taxonomy import stock_search_index
 from backend.services.supply_chain_intelligence import _all_leaders, _latest_leaders, refresh_global_indicators
@@ -15,6 +17,19 @@ class GlobalKlineReadTests(unittest.TestCase):
         with self.engine.begin() as conn:
             conn.execute(text("CREATE TABLE stock_basic (stock_id TEXT PRIMARY KEY, name TEXT, type TEXT, industry TEXT)"))
             conn.execute(text("CREATE TABLE stock_theme_cache (stock_id TEXT PRIMARY KEY, name TEXT, precise_group TEXT)"))
+            conn.execute(
+                text(
+                    """
+                    CREATE TABLE kline_technical (
+                      date DATE NOT NULL, stock_id TEXT NOT NULL,
+                      open REAL, high REAL, low REAL, close REAL, volume INTEGER,
+                      kd_k REAL, kd_d REAL, boll_upper REAL, boll_mid REAL,
+                      boll_lower REAL, ma20 REAL, ma20_slope_pct REAL,
+                      PRIMARY KEY(date, stock_id)
+                    )
+                    """
+                )
+            )
             conn.execute(
                 text(
                     """
@@ -61,6 +76,28 @@ class GlobalKlineReadTests(unittest.TestCase):
             self.assertEqual(
                 get_kline_metadata(db, "NVDA"),
                 {"is_global": True, "market": "US", "currency": "USD"},
+            )
+
+    def test_taiwan_kline_ignores_null_ohlc_placeholders_before_limit(self):
+        with self.engine.begin() as conn:
+            conn.execute(
+                text(
+                    """
+                    INSERT INTO kline_technical(date, stock_id, open, high, low, close, volume)
+                    VALUES
+                      ('2026-07-08', '1213', 10, 11, 9, 10, 100),
+                      ('2026-07-09', '1213', NULL, NULL, NULL, NULL, 0),
+                      ('2026-07-10', '1213', 11, 13, 10, 12, 100)
+                    """
+                )
+            )
+        with Session(self.engine) as db:
+            daily = get_kline_series(db, "1213", limit=2, tf="D")
+            self.assertEqual([row["date"] for row in daily], ["2026-07-08", "2026-07-10"])
+            self.assertAlmostEqual(
+                profit_ratio(db, "1213", date(2026, 7, 10), lookback=20),
+                10.7692,
+                places=3,
             )
 
     def test_stock_search_index_exposes_overseas_symbol(self):

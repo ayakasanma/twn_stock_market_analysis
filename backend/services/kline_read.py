@@ -69,7 +69,17 @@ def _to_daily_bars(
     end: Optional[date],
     limit: int,
 ) -> list[dict[str, Any]]:
-    stmt = select(KLineTechnical).where(KLineTechnical.stock_id == stock_id)
+    # Public market feeds occasionally emit a zero-volume placeholder row whose
+    # OHLC fields are all NULL (for example, a suspended/no-quote session). Such
+    # rows are not candles and must not consume the requested limit or reach
+    # chart-pattern arithmetic.
+    stmt = select(KLineTechnical).where(
+        KLineTechnical.stock_id == stock_id,
+        KLineTechnical.open.is_not(None),
+        KLineTechnical.high.is_not(None),
+        KLineTechnical.low.is_not(None),
+        KLineTechnical.close.is_not(None),
+    )
     if start is not None:
         stmt = stmt.where(KLineTechnical.date >= start)
     if end is not None:
@@ -106,7 +116,13 @@ def _to_global_daily_bars(
 ) -> list[dict[str, Any]]:
     if not inspect(db.get_bind()).has_table("global_indicator_kline"):
         return []
-    clauses = ["symbol=:symbol"]
+    clauses = [
+        "symbol=:symbol",
+        "open IS NOT NULL",
+        "high IS NOT NULL",
+        "low IS NOT NULL",
+        "close IS NOT NULL",
+    ]
     params: dict[str, Any] = {"symbol": str(stock_id or "").strip().lower(), "limit": max(1, min(limit, 5000))}
     if start is not None:
         clauses.append("date>=:start")
