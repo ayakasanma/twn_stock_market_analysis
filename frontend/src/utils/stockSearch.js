@@ -28,7 +28,7 @@ export function searchStocks(items, query, limit = 8) {
   return (items || [])
     .map((item) => ({ item, score: scoreStock(item, query) }))
     .filter((row) => row.score != null)
-    .sort((a, b) => a.score - b.score || Number(a.item.stock_id) - Number(b.item.stock_id))
+    .sort((a, b) => a.score - b.score || String(a.item.stock_id).localeCompare(String(b.item.stock_id), "en", { numeric: true }))
     .slice(0, limit)
     .map((row) => row.item);
 }

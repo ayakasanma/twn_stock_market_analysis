@@ -47,14 +47,16 @@ ON CONFLICT(date, symbol) DO UPDATE SET
 
 _KLINE_UPSERT = """
 INSERT INTO global_indicator_kline(
-  symbol, date, close, volume, ret_5d, ret_20d, ret_60d,
+  symbol, date, name, market, currency, open, high, low, close, volume, ret_5d, ret_20d, ret_60d,
   ma20, ma60, drawdown_60d, consecutive_down_weeks, trend, updated_at
 )
 VALUES(
-  :symbol, :date, :close, :volume, :ret_5d, :ret_20d, :ret_60d,
+  :symbol, :date, :name, :market, :currency, :open, :high, :low, :close, :volume, :ret_5d, :ret_20d, :ret_60d,
   :ma20, :ma60, :drawdown_60d, :consecutive_down_weeks, :trend, :updated_at
 )
 ON CONFLICT(symbol, date) DO UPDATE SET
+  name=excluded.name, market=excluded.market, currency=excluded.currency,
+  open=excluded.open, high=excluded.high, low=excluded.low,
   close=excluded.close, volume=excluded.volume,
   ret_5d=excluded.ret_5d, ret_20d=excluded.ret_20d, ret_60d=excluded.ret_60d,
   ma20=excluded.ma20, ma60=excluded.ma60, drawdown_60d=excluded.drawdown_60d,
@@ -70,6 +72,12 @@ def ensure_global_indicator_kline_table(db: Session) -> None:
             CREATE TABLE IF NOT EXISTS global_indicator_kline (
               symbol TEXT NOT NULL,
               date TEXT NOT NULL,
+              name TEXT,
+              market TEXT,
+              currency TEXT,
+              open REAL,
+              high REAL,
+              low REAL,
               close REAL,
               volume REAL,
               ret_5d REAL,
@@ -86,23 +94,35 @@ def ensure_global_indicator_kline_table(db: Session) -> None:
             """
         )
     )
+    columns = {str(row[1]) for row in db.execute(text("PRAGMA table_info(global_indicator_kline)")).fetchall()}
+    for name, typ in [
+        ("name", "TEXT"),
+        ("market", "TEXT"),
+        ("currency", "TEXT"),
+        ("open", "REAL"),
+        ("high", "REAL"),
+        ("low", "REAL"),
+    ]:
+        if name not in columns:
+            db.execute(text(f"ALTER TABLE global_indicator_kline ADD COLUMN {name} {typ}"))
 
 
 def _normalize_symbol(symbol: str) -> str:
     return str(symbol or "").strip().lower()
 
 
-def _all_leaders() -> list[tuple[str, str, str]]:
-    """Return (symbol, display_name, news_query) for each unique leader."""
-    leaders: list[tuple[str, str, str]] = []
+def _all_leaders() -> list[tuple[str, str, str, str]]:
+    """Return (symbol, display_name, news_query, market) for each unique leader."""
+    leaders: list[tuple[str, str, str, str, str]] = []
     seen: set[str] = set()
     for seg in load_industry_chain().get("segments") or []:
         for leader in seg.get("leaders") or []:
             symbol = _normalize_symbol(str(leader.get("symbol") or ""))
             name = str(leader.get("name") or symbol).strip()
             news_query = str(leader.get("news_query") or name).strip() or name
+            market = str(leader.get("market") or "GLOBAL").strip().upper()
             if symbol and symbol not in seen:
-                leaders.append((symbol, name, news_query))
+                leaders.append((symbol, name, news_query, market))
                 seen.add(symbol)
     return leaders
 
@@ -204,30 +224,39 @@ def classify_trend(
     }
 
 
-def _yahoo_history(symbol: str) -> tuple[list[int], list[float], list[float | None], str]:
+def _yahoo_history(symbol: str, history_range: str = "6mo") -> dict[str, Any]:
     yahoo_symbol = str(symbol).upper()
     last_error: Exception | None = None
     for attempt in range(3):
         host = "query2.finance.yahoo.com" if attempt % 2 == 0 else "query1.finance.yahoo.com"
         try:
             response = requests.get(
-                f"https://{host}/v8/finance/chart/{quote_plus(yahoo_symbol)}?range=6mo&interval=1d",
+                f"https://{host}/v8/finance/chart/{quote_plus(yahoo_symbol)}?range={history_range}&interval=1d",
                 headers=_HEADERS,
                 timeout=30,
             )
             response.raise_for_status()
             result = (response.json().get("chart", {}).get("result") or [None])[0] or {}
-            timestamps = [int(ts) for ts in (result.get("timestamp") or [])]
+            timestamps = result.get("timestamp") or []
             quote = (result.get("indicators", {}).get("quote") or [{}])[0]
-            closes = [float(c) for c in (quote.get("close") or []) if c is not None]
-            volumes = quote.get("volume") or []
-            if not closes:
+            fields = {key: quote.get(key) or [] for key in ("open", "high", "low", "close", "volume")}
+            rows: list[dict[str, Any]] = []
+            for idx, raw_ts in enumerate(timestamps):
+                raw_close = fields["close"][idx] if idx < len(fields["close"]) else None
+                if raw_ts is None or raw_close is None:
+                    continue
+                close = float(raw_close)
+                row = {"timestamp": int(raw_ts), "close": close}
+                for key in ("open", "high", "low"):
+                    raw_value = fields[key][idx] if idx < len(fields[key]) else None
+                    row[key] = float(raw_value) if raw_value is not None else close
+                raw_volume = fields["volume"][idx] if idx < len(fields["volume"]) else None
+                row["volume"] = float(raw_volume) if raw_volume is not None else None
+                rows.append(row)
+            if not rows:
                 raise ValueError(f"no price history for {yahoo_symbol}")
             currency = str(result.get("meta", {}).get("currency") or "USD")
-            # align timestamps to closes length
-            if len(timestamps) > len(closes):
-                timestamps = timestamps[-len(closes) :]
-            return timestamps, closes, volumes, currency
+            return {"rows": rows, "currency": currency}
         except Exception as exc:
             last_error = exc
             time.sleep(0.4 * (attempt + 1))
@@ -255,15 +284,30 @@ def _news(symbol: str, name: str) -> list[dict[str, str]]:
     return items
 
 
-def refresh_global_indicators(db: Session, max_workers: int = 6) -> dict[str, Any]:
+def refresh_global_indicators(
+    db: Session,
+    max_workers: int = 6,
+    *,
+    full_history: bool = False,
+) -> dict[str, Any]:
     now = datetime.now(timezone.utc).isoformat(timespec="seconds")
     ensure_global_indicator_kline_table(db)
     results: list[dict[str, Any]] = []
     kline_rows: list[dict[str, Any]] = []
     failures: list[dict[str, str]] = []
 
-    def _one(symbol: str, name: str, news_query: str) -> tuple[dict[str, Any], dict[str, Any]]:
-        timestamps, closes, volumes, currency = _yahoo_history(symbol)
+    history_counts = {
+        str(row[0]): int(row[1] or 0)
+        for row in db.execute(text("SELECT symbol, COUNT(*) FROM global_indicator_kline GROUP BY symbol")).fetchall()
+    }
+
+    def _one(symbol: str, name: str, news_query: str, market: str) -> tuple[dict[str, Any], list[dict[str, Any]]]:
+        history_range = "5y" if full_history or history_counts.get(symbol, 0) < 240 else "6mo"
+        history = _yahoo_history(symbol, history_range=history_range)
+        raw_rows = history["rows"]
+        currency = str(history["currency"])
+        timestamps = [int(row["timestamp"]) for row in raw_rows]
+        closes = [float(row["close"]) for row in raw_rows]
         trend_data = classify_trend(closes, timestamps=timestamps)
         latest_ts = timestamps[-1] if timestamps else int(datetime.now(timezone.utc).timestamp())
         snapshot_date = datetime.fromtimestamp(latest_ts, tz=timezone.utc).date().isoformat()
@@ -285,34 +329,52 @@ def refresh_global_indicators(db: Session, max_workers: int = 6) -> dict[str, An
             "headlines_json": json.dumps(headlines, ensure_ascii=False),
             "updated_at": now,
         }
-        kline = {
-            "symbol": _normalize_symbol(symbol),
-            "date": snapshot_date,
-            "close": price,
-            "volume": float(volumes[-1]) if volumes and volumes[-1] is not None else None,
-            "ret_5d": trend_data.get("ret_5d"),
-            "ret_20d": trend_data.get("ret_20d"),
-            "ret_60d": trend_data.get("ret_60d"),
-            "ma20": trend_data.get("ma20"),
-            "ma60": trend_data.get("ma60"),
-            "drawdown_60d": trend_data.get("drawdown_60d"),
-            "consecutive_down_weeks": trend_data.get("consecutive_down_weeks"),
-            "trend": trend_data.get("trend"),
-            "updated_at": now,
-        }
+        kline: list[dict[str, Any]] = []
+        cumulative = [0.0]
+        for close in closes:
+            cumulative.append(cumulative[-1] + close)
+        for idx, raw in enumerate(raw_rows):
+            latest = idx == len(raw_rows) - 1
+            count20 = min(20, idx + 1)
+            count60 = min(60, idx + 1)
+            ma20 = (cumulative[idx + 1] - cumulative[idx + 1 - count20]) / count20 if count20 == 20 else None
+            ma60 = (cumulative[idx + 1] - cumulative[idx + 1 - count60]) / count60 if count60 == 60 else None
+            kline.append(
+                {
+                    "symbol": _normalize_symbol(symbol),
+                    "date": datetime.fromtimestamp(int(raw["timestamp"]), tz=timezone.utc).date().isoformat(),
+                    "name": name,
+                    "market": market,
+                    "currency": currency,
+                    "open": raw["open"],
+                    "high": raw["high"],
+                    "low": raw["low"],
+                    "close": raw["close"],
+                    "volume": raw["volume"],
+                    "ret_5d": trend_data.get("ret_5d") if latest else None,
+                    "ret_20d": trend_data.get("ret_20d") if latest else None,
+                    "ret_60d": trend_data.get("ret_60d") if latest else None,
+                    "ma20": ma20,
+                    "ma60": ma60,
+                    "drawdown_60d": trend_data.get("drawdown_60d") if latest else None,
+                    "consecutive_down_weeks": trend_data.get("consecutive_down_weeks") if latest else 0,
+                    "trend": trend_data.get("trend") if latest else None,
+                    "updated_at": now,
+                }
+            )
         return snapshot, kline
 
     with ThreadPoolExecutor(max_workers=max(1, min(max_workers, 8))) as pool:
         futures = {
-            pool.submit(_one, symbol, name, news_query): (symbol, name)
-            for symbol, name, news_query in _all_leaders()
+            pool.submit(_one, symbol, name, news_query, market): (symbol, name)
+            for symbol, name, news_query, market in _all_leaders()
         }
         for future in as_completed(futures):
             symbol, _ = futures[future]
             try:
                 snapshot, kline = future.result()
                 results.append(snapshot)
-                kline_rows.append(kline)
+                kline_rows.extend(kline)
             except Exception as exc:
                 failures.append({"symbol": symbol, "error": str(exc)[:200]})
     if results:
@@ -371,17 +433,19 @@ def _latest_leaders(db: Session, segment_ids: list[str]) -> list[dict[str, Any]]
             symbol = _normalize_symbol(str(leader.get("symbol") or ""))
             name = str(leader.get("name") or symbol)
             role = str(leader.get("role") or "").strip()
+            market = str(leader.get("market") or "GLOBAL").strip().upper()
             if symbol and symbol not in seen:
-                leaders.append((symbol, name, role, seg_name))
+                leaders.append((symbol, name, role, seg_name, market))
                 seen.add(symbol)
     out: list[dict[str, Any]] = []
-    for symbol, fallback_name, role, seg_name in leaders:
+    for symbol, fallback_name, role, seg_name, market in leaders:
         row = db.execute(
             text(
                 """
                 SELECT g.date, g.symbol, s.name, g.close, s.change_pct, s.currency,
                        s.market_time, s.headlines_json,
-                       g.ret_20d, g.ret_60d, g.trend, g.drawdown_60d, g.consecutive_down_weeks
+                       g.ret_20d, g.ret_60d, g.trend, g.drawdown_60d, g.consecutive_down_weeks,
+                       COALESCE(g.market, :market)
                 FROM global_indicator_kline g
                 LEFT JOIN global_indicator_snapshot s
                   ON s.symbol=g.symbol AND s.date=g.date
@@ -398,6 +462,7 @@ def _latest_leaders(db: Session, segment_ids: list[str]) -> list[dict[str, Any]]
                     "name": fallback_name,
                     "role": role,
                     "segment_name": seg_name,
+                    "market": market,
                     "status": "pending_refresh",
                     "headlines": [],
                 }
@@ -414,6 +479,7 @@ def _latest_leaders(db: Session, segment_ids: list[str]) -> list[dict[str, Any]]
                 "name": str(row[2] or fallback_name),
                 "role": role,
                 "segment_name": seg_name,
+                "market": str(row[13] or market).upper(),
                 "price": float(row[3]) if row[3] is not None else None,
                 "change_pct": float(row[4]) if row[4] is not None else None,
                 "currency": str(row[5] or ""),

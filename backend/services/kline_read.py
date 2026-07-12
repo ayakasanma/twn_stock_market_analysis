@@ -4,7 +4,7 @@ from __future__ import annotations
 from datetime import date, datetime, timedelta
 from typing import Any, Literal, Optional
 
-from sqlalchemy import select
+from sqlalchemy import inspect, select, text
 from sqlalchemy.orm import Session
 
 from backend.models import KLineTechnical, StockBasic
@@ -13,10 +13,53 @@ Timeframe = Literal["D", "W", "M"]
 
 
 def get_stock_name(db: Session, stock_id: str) -> Optional[str]:
-    row = db.execute(
-        select(StockBasic.name).where(StockBasic.stock_id == stock_id)
+    inspector = inspect(db.get_bind())
+    row = None
+    if inspector.has_table("stock_basic"):
+        row = db.execute(
+            select(StockBasic.name).where(StockBasic.stock_id == stock_id)
+        ).scalar_one_or_none()
+    if row:
+        return str(row)
+    if not inspector.has_table("global_indicator_kline"):
+        return None
+    global_row = db.execute(
+        text(
+            """
+            SELECT name FROM global_indicator_kline
+            WHERE symbol=:symbol AND name IS NOT NULL AND name!=''
+            ORDER BY date DESC LIMIT 1
+            """
+        ),
+        {"symbol": str(stock_id or "").strip().lower()},
     ).scalar_one_or_none()
-    return str(row) if row else None
+    return str(global_row) if global_row else None
+
+
+def get_kline_metadata(db: Session, stock_id: str) -> dict[str, Any]:
+    """Return market metadata and whether the identifier is an overseas indicator."""
+    inspector = inspect(db.get_bind())
+    local = None
+    if inspector.has_table("stock_basic"):
+        local = db.execute(
+            select(StockBasic.stock_id).where(StockBasic.stock_id == stock_id)
+        ).scalar_one_or_none()
+    if local:
+        return {"is_global": False, "market": "TW", "currency": "TWD"}
+    if not inspector.has_table("global_indicator_kline"):
+        return {"is_global": False, "market": "", "currency": ""}
+    row = db.execute(
+        text(
+            """
+            SELECT market, currency FROM global_indicator_kline
+            WHERE symbol=:symbol ORDER BY date DESC LIMIT 1
+            """
+        ),
+        {"symbol": str(stock_id or "").strip().lower()},
+    ).fetchone()
+    if not row:
+        return {"is_global": False, "market": "", "currency": ""}
+    return {"is_global": True, "market": str(row[0] or "GLOBAL"), "currency": str(row[1] or "")}
 
 
 def _to_daily_bars(
@@ -51,6 +94,55 @@ def _to_daily_bars(
             "ma20_slope_pct": r.ma20_slope_pct,
         }
         for r in rows
+    ]
+
+
+def _to_global_daily_bars(
+    db: Session,
+    stock_id: str,
+    start: Optional[date],
+    end: Optional[date],
+    limit: int,
+) -> list[dict[str, Any]]:
+    if not inspect(db.get_bind()).has_table("global_indicator_kline"):
+        return []
+    clauses = ["symbol=:symbol"]
+    params: dict[str, Any] = {"symbol": str(stock_id or "").strip().lower(), "limit": max(1, min(limit, 5000))}
+    if start is not None:
+        clauses.append("date>=:start")
+        params["start"] = start.isoformat()
+    if end is not None:
+        clauses.append("date<=:end")
+        params["end"] = end.isoformat()
+    rows = db.execute(
+        text(
+            f"""
+            SELECT date, open, high, low, close, volume, ma20
+            FROM global_indicator_kline
+            WHERE {' AND '.join(clauses)}
+            ORDER BY date DESC LIMIT :limit
+            """
+        ),
+        params,
+    ).fetchall()
+    rows.reverse()
+    return [
+        {
+            "date": str(row[0]),
+            "open": row[1],
+            "high": row[2],
+            "low": row[3],
+            "close": row[4],
+            "volume": int(row[5] or 0),
+            "kd_k": None,
+            "kd_d": None,
+            "boll_upper": None,
+            "boll_mid": None,
+            "boll_lower": None,
+            "ma20": row[6],
+            "ma20_slope_pct": None,
+        }
+        for row in rows
     ]
 
 
@@ -133,12 +225,14 @@ def get_kline_series(
     tf = tf.upper()  # type: ignore[assignment]
     if tf not in ("D", "W", "M"):
         tf = "D"
+    metadata = get_kline_metadata(db, stock_id)
+    daily_reader = _to_global_daily_bars if metadata["is_global"] else _to_daily_bars
     if tf == "D":
-        return _to_daily_bars(db, stock_id, start, end, limit)
+        return daily_reader(db, stock_id, start, end, limit)
     # 週/月：拉足夠的日線資料 (weekly: 5x; monthly: 22x)
     multiplier = 6 if tf == "W" else 24
     raw_limit = min(5000, max(limit * multiplier, 100))
-    bars = _to_daily_bars(db, stock_id, start, end, raw_limit)
+    bars = daily_reader(db, stock_id, start, end, raw_limit)
     agg = _aggregate(bars, tf)
     # 取最後 limit 根
     return agg[-limit:]

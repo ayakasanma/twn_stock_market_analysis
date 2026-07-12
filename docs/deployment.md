@@ -56,7 +56,7 @@ workflow 會自動：
 
 ### 背景抓取資料來源
 
-- K 線：`full` / `bootstrap` 會用免費公開來源補齊低於 1280 根日 K 的全市場股票，讓估值帶有約五年歷史 PE 可用；後續 `daily` 排程用 TWSE/TPEx 公開資料補齊到最新交易日。
+- K 線：`full` / `bootstrap` 會用免費公開來源補齊低於 1280 根日 K 的全市場台股，讓估值帶有約五年歷史 PE 可用；後續 `daily` 排程用 TWSE/TPEx 公開資料補齊到最新交易日。產業地圖的海外上市領先股另存 `global_indicator_kline` 完整 OHLCV；首次或少於 240 根時抓五年，既有代號每日重疊更新近六個月，`full/bootstrap` 強制回補五年。
 - EPS/估值：排程先同步版控核准的法人共識與題材情境，從公開新聞 RSS 發現待覆核候選，並由 TWSE/TPEx MOPS OpenAPI 同步股本。正 EPS 依自身／同業 PE，虧損股依同業 P/S；題材情境永遠不影響自動推薦。
 - 主題標籤：排程會重建 `stock_theme_cache` 並做二次 refine；熱門題材可由關鍵字規則、個股 override 或 `stock_themes.json` 維護。
 - 三大法人：排程從 TWSE/TPEx 公開資料補齊。
@@ -64,7 +64,7 @@ workflow 會自動：
 - ETF 進出：排程抓 TWSE ETF 清單、MoneyDJ ETF 最新持股；主動式 ETF 可搭配公開 GitHub CSV 歷史快照計算進出。
 - 關鍵分點：排程用永豐主力免費頁更新成交活躍股票，再分批回補歷史；不讓前端開頁時對外抓取。
 - 產業地圖：排程重建電子／AI taxonomy、海外指標、族群動能與價格／供需事件，再匯出單一 v2 地圖 JSON。自動化來源限開放資料；財報狗、櫃買產業價值鏈頁與 AI Stock Map 不得由排程爬取。
-- 股票搜尋：全市場代號與名稱預先匯出成單一 `/api/market/stock-index`，K 線、分點、自選、估值與 ETF 查詢都在瀏覽器本地比對，不增加即時後端負擔。
+- 股票搜尋：全市場台股及已有 K 線的海外上市領先股預先匯出成單一 `/api/market/stock-index`，K 線、分點、自選、估值與 ETF 查詢都在瀏覽器本地比對，不增加即時後端負擔。海外代號使用相同 `/api/stocks/{symbol}/kline?limit=...&tf=D|W|M` 契約，但不匯出台股專用 `/analysis`、籌碼與 ETF 檔案。
 
 使用者開頁時不會觸發資料抓取；資料抓取只在 GitHub Actions 背景執行。集保「最新總戶數」在每次成功排程後可顯示；「週變化」需要 SQLite cache 至少累積兩期 TDCC 資料。
 
@@ -93,7 +93,7 @@ workflow 會自動：
 - 全市場估值表、PE/P/S 估值帶排序、法人共識來源與獨立題材情境
 - ETF overview/flow/top holdings
 - 資料庫狀態與逐股覆蓋率
-- 全市場日／週／月 K 線、集保戶數、籌碼強弱與 ETF 個股反查
+- 全市場台股及產業地圖海外上市領先股的日／週／月 K 線；台股另有集保戶數、籌碼強弱與 ETF 個股反查
 - 自選股（本機瀏覽器保存）與預先計算的快速建倉評估
 - 電子／AI 互動產業地圖、價格傳導事件與全站股票名稱搜尋
 

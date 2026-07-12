@@ -6,20 +6,21 @@
           <p class="eyebrow">STOCK WORKBENCH</p>
           <h2>{{ name || "個股完整分析" }}<span v-if="stockId">（{{ stockId }}）</span></h2>
         </div>
-        <span class="ai-lamp" :class="aiLampClass">
+        <span v-if="isGlobal" class="ai-lamp ready"><i class="dot"></i>{{ globalMarket || "海外" }} · {{ globalCurrency }}</span>
+        <span v-else class="ai-lamp" :class="aiLampClass">
           <i class="dot"></i>{{ aiLampText }}
         </span>
       </div>
       <div class="row">
         <label class="sr-only" for="chart-stock-id">股票代號</label>
-        <StockSearch v-model="stockId" input-id="chart-stock-id" placeholder="輸入代號或名稱，例如台積電" @submit="loadKline(false)" />
+        <StockSearch v-model="stockId" input-id="chart-stock-id" placeholder="輸入台股或海外代號，例如 2330、NVDA" @submit="loadKline(false)" />
         <div class="tf-group" role="group" aria-label="timeframe">
           <button type="button" v-for="t in ['D','W','M']" :key="t" :class="['tf', tf===t && 'active']" @click="switchTf(t)">{{ tfLabel(t) }}</button>
         </div>
         <button type="button" :disabled="loading" @click="loadKline(false)">載入分析</button>
         <button v-if="!isStaticApiMode" type="button" class="secondary" :disabled="loading" @click="loadKline(true)">強制重抓</button>
-        <button v-if="!isStaticApiMode" type="button" class="secondary" :disabled="loading || !bars.length" @click="runAi(false)">AI / 規則分析</button>
-        <button type="button" class="secondary" :disabled="loading || !bars.length" @click="detectPatterns(true)">{{ isStaticApiMode ? "重新載入型態" : "重新偵測型態" }}</button>
+        <button v-if="!isStaticApiMode && !isGlobal" type="button" class="secondary" :disabled="loading || !bars.length" @click="runAi(false)">AI / 規則分析</button>
+        <button v-if="!isGlobal" type="button" class="secondary" :disabled="loading || !bars.length" @click="detectPatterns(true)">{{ isStaticApiMode ? "重新載入型態" : "重新偵測型態" }}</button>
       </div>
       <div class="row overlays">
         <span class="muted small">疊加型態線：</span>
@@ -27,7 +28,7 @@
         <label class="chk"><input type="checkbox" v-model="showBoll" @change="redrawOverlays" />布林上/下軌</label>
         <label class="chk"><input type="checkbox" v-model="showSR" @change="redrawOverlays" />量價壓力/支撐</label>
         <label class="chk"><input type="checkbox" v-model="showTrend" @change="redrawOverlays" />趨勢線</label>
-        <label class="chk"><input type="checkbox" v-model="showValuation" @change="redrawOverlays" />平均估值線</label>
+        <label v-if="!isGlobal" class="chk"><input type="checkbox" v-model="showValuation" @change="redrawOverlays" />平均估值線</label>
         <span class="muted small" style="margin-left:auto">SR 區間 <input v-model.number="srLookback" type="number" min="10" max="120" class="numin" @change="redrawOverlays" /> 日</span>
       </div>
       <div v-if="kbResult?.branches?.length" class="branch-overlay-toolbar">
@@ -55,6 +56,7 @@
       <p v-if="error" class="error">{{ error }}</p>
       <p v-else-if="loading" class="loading">載入中…</p>
       <p v-else-if="metaLine" class="muted">{{ metaLine }}</p>
+      <p v-if="isGlobal && bars.length" class="data-note">海外產業領先股僅提供每日更新的價格與成交量 K 線；台股法人、分點、集保與本地估值欄位不適用。</p>
       <div v-if="themeInfo" class="theme-box">
         <p class="muted small">
           精細族群：<b>{{ themeInfo.precise_group || themeInfo.industry || "—" }}</b>
@@ -77,17 +79,27 @@
         <strong>{{ technicalSummary.label }}</strong>
         <em>{{ technicalSummary.reason }}</em>
       </div>
-      <div>
+      <div v-if="!isGlobal">
         <span>籌碼判定</span>
         <strong :class="'tone-' + chipSummary.level">{{ chipSummary.label }}</strong>
         <em>{{ chipSummary.reason }}</em>
       </div>
-      <div>
+      <div v-else>
+        <span>交易市場</span>
+        <strong>{{ globalMarket || "海外" }}</strong>
+        <em>產業地圖領先股</em>
+      </div>
+      <div v-if="!isGlobal">
         <span>目前估值</span>
         <strong :class="valuationTierClass">{{ valuationSnapshot?.tier || "資料不足" }}</strong>
         <em v-if="valuationSnapshot?.current_pe">PE {{ fmtNumber(valuationSnapshot.current_pe, 1) }}x</em>
       </div>
-      <div>
+      <div v-else>
+        <span>報價幣別</span>
+        <strong>{{ globalCurrency || "—" }}</strong>
+        <em>未進行匯率換算</em>
+      </div>
+      <div v-if="!isGlobal">
         <span>近期型態</span>
         <strong>{{ bestPattern?.name_zh || "無明確型態" }}</strong>
         <em v-if="bestPattern">信心 {{ Math.round((bestPattern.confidence || 0) * 100) }}%</em>
@@ -97,8 +109,8 @@
     <div class="card chart-wrap analysis-chart-card">
       <div class="chart-card-head">
         <div>
-          <h3>價格、成交量與估值帶</h3>
-          <p class="muted small">紅漲綠跌；估值線依目前選用的前瞻 EPS 與近五年 PE 分位數計算。</p>
+          <h3>{{ isGlobal ? "海外價格與成交量" : "價格、成交量與估值帶" }}</h3>
+          <p class="muted small">{{ isGlobal ? "紅漲綠跌；資料由每日海外指標更新流程建檔。" : "紅漲綠跌；估值線依目前選用的前瞻 EPS 與近五年 PE 分位數計算。" }}</p>
         </div>
         <div v-if="valuationBounds.length" class="valuation-legend">
           <span v-for="(value, i) in valuationBounds" :key="i"><i :class="'vline-' + i"></i>{{ tierBoundaryNames[i] }} {{ fmtNumber(value, 0) }}</span>
@@ -339,7 +351,8 @@
       <div v-if="(activeSupplyView.global_leaders || []).length" class="global-leaders">
         <div v-for="leader in activeSupplyView.global_leaders" :key="leader.symbol" class="leader-row">
           <div>
-            <strong>{{ leader.name }}</strong>
+            <router-link v-if="globalLeaderChartLink(leader)" :to="globalLeaderChartLink(leader)"><strong>{{ leader.name }}</strong></router-link>
+            <strong v-else>{{ leader.name }}</strong>
             <span>{{ leader.symbol }} · {{ leader.date || '等待更新' }}</span>
             <em v-if="leader.role" class="role-badge">{{ leader.role }}</em>
             <em v-if="leader.trend" :class="['trend-badge', leader.trend]">{{ trendLabel(leader.trend) }}</em>
@@ -359,7 +372,7 @@
     </div>
     </div>
 
-    <div v-if="bars.length" class="card kb-block">
+    <div v-if="bars.length && !isGlobal" class="card kb-block">
       <div class="kb-head">
         <h3>關鍵分點（回測驗證）</h3>
         <div class="kb-actions">
@@ -566,6 +579,9 @@ const bars = ref([]);
 const name = ref("");
 const metaLine = ref("");
 const themeInfo = ref(null);
+const isGlobal = ref(false);
+const globalMarket = ref("");
+const globalCurrency = ref("");
 const aiResult = ref(null);
 const aiError = ref("");
 const aiAvail = ref(null);
@@ -825,6 +841,13 @@ function supplyEventLabel(value) {
     inventory_adjustment: "庫存",
     demand_signal: "需求",
   }[value] || "事件";
+}
+
+function globalLeaderChartLink(leader) {
+  const symbol = String(leader?.symbol || "").trim();
+  const market = String(leader?.market || "").toUpperCase();
+  if (!symbol || market === "TW" || market === "COMEX") return "";
+  return `/chart?stock_id=${encodeURIComponent(symbol)}&auto=1`;
 }
 
 function chokepointTone(score) {
@@ -1595,6 +1618,9 @@ async function loadKline(force = false) {
     bars.value = [];
     metaLine.value = "";
     themeInfo.value = null;
+    isGlobal.value = false;
+    globalMarket.value = "";
+    globalCurrency.value = "";
     aiResult.value = null;
     chip.value = null;
     chipError.value = "";
@@ -1626,13 +1652,18 @@ async function loadKline(force = false) {
     const json = await cachedFetch(`kline:${id}:${tf.value}:${limit}`, () => fetchJson(url), { force });
     bars.value = json.bars || [];
     name.value = json.name || "";
+    isGlobal.value = Boolean(json.is_global);
+    globalMarket.value = json.market || "";
+    globalCurrency.value = json.currency || "";
     themeInfo.value = json.theme || null;
     metaLine.value = `${json.stock_id} ${name.value ? "／" + name.value : ""}，${tfLabel(tf.value)}線，共 ${json.count} 根`;
     loadedStockId = id;
     loadedTf = tf.value;
     saveLastView();
-    await loadStockAnalysis(force);
-    await loadAiAvailability(force);
+    if (!isGlobal.value) {
+      await loadStockAnalysis(force);
+      await loadAiAvailability(force);
+    }
     await nextTick();
     buildChart();
     buildChipMiniCharts();

@@ -403,6 +403,12 @@ def ensure_market_intelligence_tables(conn) -> None:
             CREATE TABLE IF NOT EXISTS global_indicator_kline (
               symbol TEXT NOT NULL,
               date TEXT NOT NULL,
+              name TEXT,
+              market TEXT,
+              currency TEXT,
+              open REAL,
+              high REAL,
+              low REAL,
               close REAL,
               volume REAL,
               ret_5d REAL,
@@ -419,6 +425,16 @@ def ensure_market_intelligence_tables(conn) -> None:
             """
         )
     )
+    for name, typ in [
+        ("name", "TEXT"),
+        ("market", "TEXT"),
+        ("currency", "TEXT"),
+        ("open", "REAL"),
+        ("high", "REAL"),
+        ("low", "REAL"),
+    ]:
+        if not _column_exists(conn, "global_indicator_kline", name):
+            conn.execute(text(f"ALTER TABLE global_indicator_kline ADD COLUMN {name} {typ}"))
     conn.execute(
         text(
             """
