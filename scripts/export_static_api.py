@@ -136,10 +136,13 @@ class StaticApiExporter:
         try:
             return self.record(url, producer(), source=source)
         except Exception as exc:
+            error = str(exc)[:500]
             payload = sanitize(fallback)
             if isinstance(payload, dict):
-                payload["_static_export_error"] = str(exc)[:500]
-            return self.record(url, payload, source="fallback")
+                payload["_static_export_error"] = error
+            result = self.record(url, payload, source="fallback")
+            self.urls[-1]["error"] = error
+            return result
 
     def finish(self, extra: dict[str, Any]) -> None:
         manifest = {
@@ -234,6 +237,28 @@ def all_global_stock_symbols(db) -> list[str]:
     ).fetchall()
     allowed = listed_global_leader_symbols()
     return [str(row[0]).upper() for row in rows if row and row[0] and str(row[0]).lower() in allowed]
+
+
+def validate_static_analysis_coverage(exporter: StaticApiExporter, stock_count: int) -> dict[str, int]:
+    """Block deployment when per-stock analysis generation has degraded beyond a small tolerance."""
+    fallbacks = [
+        entry
+        for entry in exporter.urls
+        if entry.get("source") == "fallback"
+        and str(entry.get("url") or "").startswith("/api/stocks/")
+        and str(entry.get("url") or "").endswith("/analysis")
+    ]
+    allowed = max(5, math.ceil(max(stock_count, 0) * 0.01))
+    if stock_count >= 100 and len(fallbacks) > allowed:
+        samples = "; ".join(
+            f"{entry.get('url')}: {entry.get('error', 'unknown error')}"
+            for entry in fallbacks[:3]
+        )
+        raise RuntimeError(
+            f"static analysis coverage failed: {len(fallbacks)}/{stock_count} fallbacks "
+            f"(allowed {allowed}); {samples}"
+        )
+    return {"analysis_fallback_count": len(fallbacks), "analysis_fallback_allowed": allowed}
 
 
 def export_static_api(out_dir: Path, refresh_mode: str, skip_refresh: bool) -> dict[str, Any]:
@@ -541,6 +566,8 @@ def export_static_api(out_dir: Path, refresh_mode: str, skip_refresh: bool) -> d
                     fallback={"stock_id": symbol, "tf": tf, "count": 0, "is_global": True, "bars": []},
                 )
 
+        analysis_quality = validate_static_analysis_coverage(exporter, exported_stocks)
+
         exporter.finish(
             {
                 "mode": "static",
@@ -553,6 +580,7 @@ def export_static_api(out_dir: Path, refresh_mode: str, skip_refresh: bool) -> d
                 "exported_global_stock_count": len(global_symbols),
                 "static_chart_files_per_stock": 7,
                 "static_chart_files_per_global_stock": 3,
+                **analysis_quality,
             }
         )
         return {

@@ -6,7 +6,7 @@ from sqlalchemy.orm import Session
 
 from backend.services.kline_read import get_kline_metadata, get_kline_series, get_stock_name
 from backend.services.industry_taxonomy import stock_search_index
-from backend.services.supply_chain_intelligence import _all_leaders, refresh_global_indicators
+from backend.services.supply_chain_intelligence import _all_leaders, _latest_leaders, refresh_global_indicators
 
 
 class GlobalKlineReadTests(unittest.TestCase):
@@ -80,6 +80,44 @@ class GlobalKlineReadTests(unittest.TestCase):
 
 
 class GlobalKlineRefreshTests(unittest.TestCase):
+    def test_latest_leaders_binds_fallback_market(self):
+        engine = create_engine("sqlite+pysqlite:///:memory:")
+        with engine.begin() as conn:
+            conn.execute(
+                text(
+                    """
+                    CREATE TABLE global_indicator_kline (
+                      symbol TEXT, date TEXT, close REAL, ret_20d REAL, ret_60d REAL,
+                      trend TEXT, drawdown_60d REAL, consecutive_down_weeks INTEGER, market TEXT,
+                      PRIMARY KEY(symbol, date)
+                    )
+                    """
+                )
+            )
+            conn.execute(
+                text(
+                    """
+                    CREATE TABLE global_indicator_snapshot (
+                      symbol TEXT, date TEXT, name TEXT, change_pct REAL, currency TEXT,
+                      market_time TEXT, headlines_json TEXT,
+                      PRIMARY KEY(symbol, date)
+                    )
+                    """
+                )
+            )
+            conn.execute(
+                text(
+                    """
+                    INSERT INTO global_indicator_kline VALUES
+                      ('tsm', '2026-07-10', 300, 5, 10, 'up', -2, 0, NULL)
+                    """
+                )
+            )
+        with Session(engine) as db:
+            leaders = _latest_leaders(db, ["semiconductor_foundry"])
+            row = next(item for item in leaders if item["symbol"] == "TSM")
+            self.assertEqual(row["market"], "US")
+
     def test_first_refresh_persists_full_ohlcv_history(self):
         engine = create_engine("sqlite+pysqlite:///:memory:")
         with engine.begin() as conn:
