@@ -45,7 +45,8 @@ from backend.services.screening_engine import (
     screening_triple_confirmation,
 )
 from backend.services.stock_theme import get_stock_theme, list_stock_themes
-from backend.services.entry_signal import build_entry_signals
+from backend.services.entry_signal import build_entry_signals, integrate_strategy_decision
+from backend.services.strategy_lab import get_strategy_lab_snapshot
 from backend.services.stock_analysis import stock_analysis_payload
 from backend.services.industry_taxonomy import listed_global_leader_symbols, stock_search_index, supply_chain_map_payload
 from backend.services.sql_compat import FOUR_DIGIT_STOCK_SQL
@@ -261,6 +262,47 @@ def validate_static_analysis_coverage(exporter: StaticApiExporter, stock_count: 
     return {"analysis_fallback_count": len(fallbacks), "analysis_fallback_allowed": allowed}
 
 
+def validate_strategy_lab_payload(payload: Any, stock_count: int) -> dict[str, Any]:
+    """Do not publish a large market with a missing or empty validation snapshot."""
+    if stock_count < 100:
+        return {"strategy_lab_status": str((payload or {}).get("status") or "small_dataset")}
+    status = str((payload or {}).get("status") or "")
+    variants = list((payload or {}).get("variants") or [])
+    ready_variant_items = [
+        item
+        for item in variants
+        if int(((item.get("metrics") or {}).get("sample_count") or 0)) >= 30
+    ]
+    ready_variants = len(ready_variant_items)
+    families = list((payload or {}).get("families") or [])
+    ready_family_ids = {
+        str(item.get("family"))
+        for item in families
+        if item.get("family")
+        and int(((item.get("metrics") or {}).get("sample_count") or 0)) >= 30
+    }
+    decision_count = int((payload or {}).get("decision_count") or 0)
+    minimum_decisions = math.floor(stock_count * 0.90)
+    if (
+        status != "ready"
+        or ready_variants < 4
+        or len(ready_family_ids) < 4
+        or decision_count < minimum_decisions
+    ):
+        raise RuntimeError(
+            "strategy lab coverage failed: "
+            f"status={status or 'missing'}, ready_variants={ready_variants}, ready_families={len(ready_family_ids)}, "
+            f"decisions={decision_count}/{stock_count} (minimum {minimum_decisions})"
+        )
+    return {
+        "strategy_lab_status": status,
+        "strategy_lab_ready_variants": ready_variants,
+        "strategy_lab_family_count": len(ready_family_ids),
+        "strategy_lab_current_count": int((payload or {}).get("current_count") or 0),
+        "strategy_lab_decision_count": decision_count,
+    }
+
+
 def export_static_api(out_dir: Path, refresh_mode: str, skip_refresh: bool) -> dict[str, Any]:
     if out_dir.exists():
         shutil.rmtree(out_dir)
@@ -297,8 +339,8 @@ def export_static_api(out_dir: Path, refresh_mode: str, skip_refresh: bool) -> d
                         db,
                         "rising",
                         as_of,
-                        {"min_volume": 1000, "use_branch": False},
-                        lambda: screening_rising_storm(db, as_of, min_volume=1000),
+                        {"min_volume": 1000, "use_branch": True},
+                        lambda: screening_rising_storm(db, as_of, min_volume=1000, use_branch_for_main=True),
                     )
                 ),
                 "items": items,
@@ -314,8 +356,8 @@ def export_static_api(out_dir: Path, refresh_mode: str, skip_refresh: bool) -> d
                         db,
                         "high_risk",
                         as_of,
-                        {"lookback": 5, "rise_threshold": 10.0, "min_volume": 1000, "use_branch": False},
-                        lambda: screening_high_risk(db, as_of, lookback_short=5, rise_threshold_pct=10.0, min_volume=1000),
+                        {"lookback": 5, "rise_threshold": 10.0, "min_volume": 1000, "use_branch": True},
+                        lambda: screening_high_risk(db, as_of, lookback_short=5, rise_threshold_pct=10.0, min_volume=1000, use_branch_for_main=True),
                     )
                 ),
                 "items": items,
@@ -333,8 +375,8 @@ def export_static_api(out_dir: Path, refresh_mode: str, skip_refresh: bool) -> d
                             db,
                             "seven_factors",
                             as_of,
-                            {"min_volume": 1000, "consecutive_days": 3, "use_branch": False, "min_bull": 0},
-                            lambda: screening_seven_factors(db, as_of, min_volume=1000),
+                            {"min_volume": 1000, "consecutive_days": 3, "use_branch": True, "min_bull": 0},
+                            lambda: screening_seven_factors(db, as_of, min_volume=1000, use_branch=True),
                         )
                         if x.get("count_bull", 0) >= 1
                     ]
@@ -431,11 +473,34 @@ def export_static_api(out_dir: Path, refresh_mode: str, skip_refresh: bool) -> d
             lambda: valuation_review_queue(db),
             fallback={"count": 0, "items": []},
         )
-        exporter.safe(
+        strategy_lab = exporter.safe(
+            "/api/market/strategy-lab",
+            # A deploy follows mutating refresh/audit stages. Always rebuild the
+            # single snapshot once so in-place source corrections cannot reuse
+            # a same-date cache even if a future watermark misses an edge case.
+            lambda: get_strategy_lab_snapshot(db, force=True),
+            fallback={"status": "unavailable", "variants": [], "families": [], "current_signals": [], "stock_decisions": []},
+        )
+        strategy_decisions = {
+            str(item.get("stock_id")): item
+            for item in (strategy_lab.get("stock_decisions") or strategy_lab.get("current_signals") or [])
+            if item.get("stock_id")
+        }
+        entry_signals = exporter.safe(
             "/api/market/entry-signals?limit=5000",
-            lambda: build_entry_signals(db, as_of=as_of, limit=5000),
+            lambda: build_entry_signals(
+                db,
+                as_of=as_of,
+                limit=5000,
+                strategy_decisions=strategy_decisions,
+            ),
             fallback={"count": 0, "items": []},
         )
+        entry_signal_map = {
+            str(item.get("stock_id")): item
+            for item in (entry_signals.get("items") or [])
+            if item.get("stock_id")
+        }
         exporter.safe(
             "/api/market/supply-chain-map",
             lambda: supply_chain_map_payload(db),
@@ -524,7 +589,14 @@ def export_static_api(out_dir: Path, refresh_mode: str, skip_refresh: bool) -> d
                 )
             exporter.safe(
                 f"/api/stocks/{sid}/analysis",
-                lambda sid=sid: stock_analysis_payload(db, sid),
+                lambda sid=sid: stock_analysis_payload(
+                    db,
+                    sid,
+                    strategy_decision=integrate_strategy_decision(
+                        strategy_decisions.get(sid),
+                        entry_signal_map.get(sid),
+                    ),
+                ),
                 fallback={
                     "stock_id": sid,
                     "name": get_stock_name(db, sid),
@@ -535,6 +607,10 @@ def export_static_api(out_dir: Path, refresh_mode: str, skip_refresh: bool) -> d
                     "key_branches": {"branches": []},
                     "institutional": {"institutions": [], "signals": []},
                     "chip_conclusion": {},
+                    "strategy_decision": integrate_strategy_decision(
+                        strategy_decisions.get(sid),
+                        entry_signal_map.get(sid),
+                    ),
                     "etf": {"items": []},
                     "derivatives": {"convertible_bonds": [], "stock_futures": [], "interpretation": {}},
                     "warrants": {"signal": "no_data"},
@@ -567,6 +643,7 @@ def export_static_api(out_dir: Path, refresh_mode: str, skip_refresh: bool) -> d
                 )
 
         analysis_quality = validate_static_analysis_coverage(exporter, exported_stocks)
+        strategy_quality = validate_strategy_lab_payload(strategy_lab, exported_stocks)
 
         exporter.finish(
             {
@@ -581,6 +658,7 @@ def export_static_api(out_dir: Path, refresh_mode: str, skip_refresh: bool) -> d
                 "static_chart_files_per_stock": 7,
                 "static_chart_files_per_global_stock": 3,
                 **analysis_quality,
+                **strategy_quality,
             }
         )
         return {

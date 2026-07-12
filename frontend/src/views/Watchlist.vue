@@ -36,6 +36,7 @@
           <tr>
             <th>標的</th>
             <th>建倉</th>
+            <th>追價 / 回測</th>
             <th>估值</th>
             <th>分批計畫</th>
             <th>盤勢</th>
@@ -56,6 +57,16 @@
               </strong>
               <span>{{ r.action }}</span>
             </td>
+            <td class="validation-cell">
+              <strong :class="chaseClass(r.chase)">{{ chaseLabel(r.chase) }}</strong>
+              <template v-if="r.strategy_validation">
+                <span>{{ strategyFamilyLabel(r.strategy_validation.family) }}</span>
+                <small v-if="r.strategy_validation.is_active_signal === false" class="warn">目前未觸發，只顯示條件式歷史</small>
+                <small>樣本外 n={{ fmtInt(r.strategy_validation.backtest?.walk_forward_market?.sample_count) }}</small>
+                <small>{{ r.strategy_validation.family === "distribution_warning" ? "避跌效益" : "淨平均" }} <b :class="metricClass(r.strategy_validation.backtest?.walk_forward_market?.avg_return_pct)">{{ pct(r.strategy_validation.backtest?.walk_forward_market?.avg_return_pct) }}</b> · 勝率 {{ pct(r.strategy_validation.backtest?.walk_forward_market?.win_rate_pct) }}</small>
+              </template>
+              <small v-else>今日無經回測策略訊號，維持觀察</small>
+            </td>
             <td class="valuation-cell">
               <span :class="tierClass(r.valuation_tier)">{{ r.valuation_tier || "-" }}</span>
               <small v-if="r.cycle_tier && r.cycle_tier !== r.valuation_tier">上緣 {{ r.cycle_tier }}</small>
@@ -65,6 +76,7 @@
               <strong>{{ r.suggest_buy_range?.[0] }} - {{ r.suggest_buy_range?.[1] }}</strong>
               <span>{{ trancheLabel(r.entry_plan) }}</span>
               <small>風險停損 {{ r.suggest_stop_loss }}</small>
+              <small v-if="r.exit_plan?.targets?.length">目標 {{ r.exit_plan.targets.join(" / ") }} · 時間停損 {{ r.exit_plan.time_stop_days || "-" }} 日</small>
             </td>
             <td class="market-cell">
               <span>當日 {{ signedPct(r.day_chg_pct) }}</span>
@@ -390,6 +402,33 @@ function fmtNumber(value) {
   return Number.isFinite(n) ? n.toFixed(2) : "-";
 }
 
+function fmtInt(value) {
+  const n = Number(value);
+  return value != null && Number.isFinite(n) ? Math.round(n).toLocaleString() : "-";
+}
+
+function pct(value) {
+  const n = Number(value);
+  return value != null && Number.isFinite(n) ? `${n.toFixed(2)}%` : "-";
+}
+
+function metricClass(value) {
+  const n = Number(value);
+  return value == null || !Number.isFinite(n) ? "muted" : n > 0 ? "positive" : n < 0 ? "negative" : "";
+}
+
+function chaseLabel(value) {
+  return ({ chase_allowed: "突破初段可追", pullback_only: "只等回檔", do_not_chase: "禁止追價" })[value] || "等待確認";
+}
+
+function chaseClass(value) {
+  return value === "chase_allowed" ? "positive" : value === "do_not_chase" ? "negative" : "warn";
+}
+
+function strategyFamilyLabel(value) {
+  return ({ breakout: "量價突破", boll_squeeze: "布林收斂突破", ma20_pullback: "月線回檔", floor_reversal: "地板反轉", distribution_warning: "出貨警示" })[value] || value || "-";
+}
+
 function formatTime(ts) {
   try {
     const parsed = new Date(ts);
@@ -408,7 +447,7 @@ onMounted(initPage);
   flex-direction: column;
   gap: 1rem;
 }
-.watchlist table { min-width: 1100px; }
+.watchlist table { min-width: 1320px; }
 .table-wrap {
   overflow-x: auto;
   max-width: 100%;
@@ -431,6 +470,7 @@ onMounted(initPage);
 .stock-cell .stock-link,
 .setup-cell strong,
 .setup-cell span,
+.validation-cell > *,
 .valuation-cell > *,
 .plan-cell > *,
 .market-cell span,
@@ -439,6 +479,8 @@ onMounted(initPage);
 .judgement-cell > * { display: block; }
 .setup-cell strong { font-size: 1rem; }
 .setup-cell span,
+.validation-cell span,
+.validation-cell small,
 .valuation-cell small,
 .plan-cell small,
 .market-cell span,
@@ -446,6 +488,11 @@ onMounted(initPage);
 .branch-cell span,
 .judgement-cell small { color: var(--muted); font-size: 0.78rem; line-height: 1.45; }
 .plan-cell { min-width: 220px; }
+.validation-cell { min-width: 170px; }
+.validation-cell strong,
+.validation-cell span,
+.validation-cell small { display: block; line-height: 1.45; }
+.validation-cell small { color: var(--muted); font-size: .72rem; }
 .plan-cell span,
 .theme-cell span,
 .judgement-cell span { font-size: 0.8rem; line-height: 1.45; white-space: normal; }

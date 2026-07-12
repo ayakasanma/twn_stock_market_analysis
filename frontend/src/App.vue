@@ -46,7 +46,7 @@ import { ref, computed, markRaw } from "vue";
 import { useRoute } from "vue-router";
 import {
   BadgeCheck, Bot, BriefcaseBusiness, ChartNoAxesCombined, CircleDollarSign, Database,
-  Gauge, House, Network, Rocket, Search, ShieldAlert, Star, Tags, Target,
+  FlaskConical, Gauge, House, Network, Rocket, Search, ShieldAlert, Star, Tags, Target,
 } from "@lucide/vue";
 
 const navOpen = ref(false);
@@ -64,6 +64,7 @@ const groups = [
   {
     label: "選股策略",
     items: [
+      { to: "/strategies", name: "策略實驗室", icon: markRaw(FlaskConical) },
       { to: "/rising", name: "飆風向上股", icon: markRaw(Rocket) },
       { to: "/high-risk", name: "高危險出貨股", icon: markRaw(ShieldAlert) },
       { to: "/triple-confirm", name: "三重驗證策略", icon: markRaw(BadgeCheck) },

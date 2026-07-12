@@ -27,7 +27,11 @@ def _as_date(value: Any) -> date:
         return date.today()
 
 
-def stock_analysis_payload(db: Session, stock_id: str) -> dict[str, Any]:
+def stock_analysis_payload(
+    db: Session,
+    stock_id: str,
+    strategy_decision: dict[str, Any] | None = None,
+) -> dict[str, Any]:
     latest_row = db.execute(
         text(
             """
@@ -87,6 +91,7 @@ def stock_analysis_payload(db: Session, stock_id: str) -> dict[str, Any]:
         "key_branches": key_branches,
         "institutional": institutional,
         "chip_conclusion": chip_conclusion(chip, institutional, key_branches),
+        "strategy_decision": strategy_decision,
         "etf": stock_etf_exposure(db, stock_id),
         "derivatives": derivative_snapshot(db, stock_id),
         "warrants": warrant_flow_snapshot(db, stock_id),

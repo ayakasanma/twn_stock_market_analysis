@@ -200,6 +200,62 @@ def catch_up_market_data(db: Session, progress_cb: Progress | None = None) -> di
     return result
 
 
+def mainforce_history_coverage(
+    db: Session,
+    stock_ids: list[str],
+    *,
+    start: date,
+    target_days: int,
+) -> dict[str, dict[str, int]]:
+    """Compare branch coverage with sessions that can actually exist per stock."""
+    ids = list(dict.fromkeys(str(sid) for sid in stock_ids if str(sid)))
+    if not ids:
+        return {}
+    params: dict[str, Any] = {"start": str(start)}
+    if len(ids) <= 500:
+        placeholders = ",".join(f":sid{i}" for i in range(len(ids)))
+        params.update({f"sid{i}": sid for i, sid in enumerate(ids)})
+        stock_filter = f"stock_id IN ({placeholders}) AND"
+    else:
+        stock_filter = ""
+    coverage_rows = db.execute(
+        text(
+            f"""
+            SELECT stock_id, COUNT(DISTINCT date) AS days_n
+            FROM daily_chip
+            WHERE {stock_filter} date >= :start
+            GROUP BY stock_id
+            """
+        ),
+        params,
+    ).fetchall()
+    eligible_rows = db.execute(
+        text(
+            f"""
+            SELECT stock_id, COUNT(DISTINCT date) AS days_n
+            FROM kline_technical
+            WHERE {stock_filter} date >= :start
+              AND open IS NOT NULL AND high IS NOT NULL
+              AND low IS NOT NULL AND close IS NOT NULL
+              AND open>0 AND high>0 AND low>0 AND close>0
+              AND volume IS NOT NULL AND volume>0
+            GROUP BY stock_id
+            """
+        ),
+        params,
+    ).fetchall()
+    covered = {str(row[0]): int(row[1] or 0) for row in coverage_rows}
+    eligible = {str(row[0]): int(row[1] or 0) for row in eligible_rows}
+    return {
+        sid: {
+            "covered_days": covered.get(sid, 0),
+            "eligible_days": eligible.get(sid, 0),
+            "target_days": min(max(1, int(target_days)), eligible.get(sid, 0)),
+        }
+        for sid in ids
+    }
+
+
 def refresh_mainforce(
     db: Session,
     progress_cb: Progress | None = None,
@@ -225,26 +281,19 @@ def refresh_mainforce(
     as_of = latest_kline_date(db) or date.today()
     min_days = max(5, int(settings.data_refresh_mainforce_min_history_days or 24))
     history_days = max(min_days, int(settings.data_refresh_mainforce_history_days or 45))
-    params: dict[str, Any] = {"start": str(as_of - timedelta(days=history_days * 2))}
-    if len(ids) <= 500:
-        placeholders = ",".join(f":sid{i}" for i in range(len(ids)))
-        params.update({f"sid{i}": sid for i, sid in enumerate(ids)})
-        stock_filter = f"stock_id IN ({placeholders}) AND"
-    else:
-        stock_filter = ""
-    coverage_rows = db.execute(
-        text(
-            f"""
-            SELECT stock_id, COUNT(DISTINCT date) AS days_n
-            FROM daily_chip
-            WHERE {stock_filter} date >= :start
-            GROUP BY stock_id
-            """
-        ),
-        params,
-    ).fetchall()
-    coverage = {str(r[0]): int(r[1] or 0) for r in coverage_rows}
-    incomplete = [sid for sid in ids if coverage.get(sid, 0) < min_days]
+    history_start = as_of - timedelta(days=history_days * 2)
+    coverage = mainforce_history_coverage(
+        db,
+        ids,
+        start=history_start,
+        target_days=min_days,
+    )
+    incomplete = [
+        sid
+        for sid in ids
+        if coverage[sid]["target_days"] > 0
+        and coverage[sid]["covered_days"] < coverage[sid]["target_days"]
+    ]
     base_limit = max(0, int(settings.data_refresh_mainforce_backfill_limit or 0))
     history_limit = min(len(incomplete), base_limit * (3 if aggressive_history else 1))
     backfill: dict[str, Any] | None = None
@@ -263,6 +312,7 @@ def refresh_mainforce(
         "history": backfill,
         "universe_stocks": len(ids),
         "history_target_days": min_days,
+        "history_recent_listing_adjustment": "min(target_days, valid_kline_sessions)",
         "history_incomplete_before": len(incomplete),
         "history_backfill_stocks": history_limit,
     }
@@ -425,8 +475,8 @@ def warm_screen_cache(db: Session, progress_cb: Progress | None = None) -> dict[
         db,
         "rising",
         as_of,
-        {"min_volume": 1000, "use_branch": False},
-        lambda: screening_rising_storm(db, as_of, min_volume=1000),
+        {"min_volume": 1000, "use_branch": True},
+        lambda: screening_rising_storm(db, as_of, min_volume=1000, use_branch_for_main=True),
     )
     warmed["rising"] = len(rising)
 
@@ -434,8 +484,8 @@ def warm_screen_cache(db: Session, progress_cb: Progress | None = None) -> dict[
         db,
         "high_risk",
         as_of,
-        {"lookback": 5, "rise_threshold": 20.0, "min_volume": 1000, "use_branch": False},
-        lambda: screening_high_risk(db, as_of, min_volume=1000),
+        {"lookback": 5, "rise_threshold": 20.0, "min_volume": 1000, "use_branch": True},
+        lambda: screening_high_risk(db, as_of, min_volume=1000, use_branch_for_main=True),
     )
     warmed["high_risk"] = len(high_risk)
 
@@ -443,8 +493,8 @@ def warm_screen_cache(db: Session, progress_cb: Progress | None = None) -> dict[
         db,
         "seven_factors",
         as_of,
-        {"min_volume": 1000, "consecutive_days": 3, "use_branch": False, "min_bull": 0},
-        lambda: screening_seven_factors(db, as_of, min_volume=1000),
+        {"min_volume": 1000, "consecutive_days": 3, "use_branch": True, "min_bull": 0},
+        lambda: screening_seven_factors(db, as_of, min_volume=1000, use_branch=True),
     )
     warmed["seven_factors"] = len(seven)
 

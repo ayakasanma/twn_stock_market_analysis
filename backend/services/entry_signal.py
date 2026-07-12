@@ -81,6 +81,7 @@ def build_entry_signals(
     stock_ids: list[str] | None = None,
     as_of: date | None = None,
     limit: int = 5000,
+    strategy_decisions: dict[str, dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     """Score entries with valuation, price location, chips and branch coverage.
 
@@ -169,7 +170,8 @@ def build_entry_signals(
         ),
         {"start": str(as_of - timedelta(days=8)), "as_of": str(as_of)},
     ).fetchall()
-    institution_map = {str(r[0]): float(r[1] or 0) for r in inst_rows}
+    # institutional_daily is stored in shares; decision payloads use board lots.
+    institution_map = {str(r[0]): float(r[1] or 0) / 1000.0 for r in inst_rows}
 
     etf_rows = db.execute(
         text(
@@ -198,7 +200,7 @@ def build_entry_signals(
     try:
         branch_map = {
             str(row["stock_id"]): row
-            for row in key_branch_stocks(db, as_of, lookback=10, min_total_net=50, min_concentration=0.25, limit=500)
+            for row in key_branch_stocks(db, as_of, lookback=10, min_total_net=50, min_concentration=0.25, limit=5000)
         }
     except Exception:
         branch_map = {}
@@ -269,7 +271,7 @@ def build_entry_signals(
             reasons.append(f"前瞻估值為{tier}")
         elif tier in {"昂貴", "瘋狂"}:
             risks.append(f"前瞻估值為{tier}")
-        if valuation.get("status") != "ok":
+        if valuation.get("status") not in {"ok_own_pe", "ok_peer_pe", "ok_peer_ps"}:
             risks.append("估值資料尚未完整")
 
         chip_score = 0.0
@@ -318,6 +320,52 @@ def build_entry_signals(
             tech_breakout_ok=setup_score >= 62,
         )
         plan = _entry_plan(close, ma20, setup_score, day_chg)
+        validation = (strategy_decisions or {}).get(sid)
+        chase_veto = any("追價" in flag or "乖離" in flag for flag in risks)
+        chase = "do_not_chase" if chase_veto else "pullback_only"
+        exit_plan: dict[str, Any] = {
+            "stop": plan["risk_stop"],
+            "targets": [],
+            "time_stop_days": None,
+        }
+        if validation:
+            chase = str(validation.get("chase") or chase)
+            validated_entry = ((validation.get("entry") or {}).get("range") or [])
+            validated_exit = validation.get("exit") or {}
+            if len(validated_entry) == 2:
+                plan["buy_range"] = validated_entry
+            if validated_exit.get("stop") is not None:
+                plan["risk_stop"] = validated_exit.get("stop")
+            exit_plan = {
+                "stop": validated_exit.get("stop"),
+                "targets": validated_exit.get("targets") or [],
+                "time_stop_days": validated_exit.get("time_stop_days"),
+                "trailing_stop_pct": validated_exit.get("trailing_stop_pct"),
+            }
+            action = {
+                "buy_on_confirmation": "確認後分批建倉",
+                "wait_pullback": "等待回檔",
+                "wait_chip_confirmation": "等待籌碼確認",
+                "avoid_or_reduce": "避開／減碼",
+                "wait_for_signal": "等待策略觸發",
+            }.get(str(validation.get("decision") or ""), action)
+            exit_alert_triggered = bool((validation.get("exit_alert") or {}).get("triggered"))
+            if exit_alert_triggered:
+                action = "避開／減碼"
+                chase = "do_not_chase"
+                risks.append("近 5 日分點主力與近 2 日投信同步轉賣")
+            if not exit_alert_triggered and str(validation.get("decision") or "") == "buy_on_confirmation":
+                integrated_blockers = []
+                if setup_score < 62:
+                    integrated_blockers.append("綜合建倉分數尚未達 62")
+                if tier in {"昂貴", "瘋狂"}:
+                    integrated_blockers.append(f"估值為{tier}")
+                if integrated_blockers:
+                    action = "等待綜合條件確認"
+                    chase = "pullback_only"
+                    risks.extend(integrated_blockers)
+            if chase_veto:
+                chase = "do_not_chase"
         out.append(
             {
                 "stock_id": sid,
@@ -338,6 +386,7 @@ def build_entry_signals(
                 "forecast_confidence": valuation.get("forecast_confidence"),
                 "setup_score": setup_score,
                 "action": action,
+                "chase": chase,
                 "score_breakdown": {
                     "valuation": round(valuation_score, 1),
                     "technical": round(technical_score, 1),
@@ -347,6 +396,8 @@ def build_entry_signals(
                 "entry_plan": plan,
                 "suggest_buy_range": plan["buy_range"],
                 "suggest_stop_loss": plan["risk_stop"],
+                "exit_plan": exit_plan,
+                "strategy_validation": validation,
                 "institutional_net_8d": round(inst_net, 0),
                 "etf_holders": etf_count,
                 "branch_coverage_days": coverage_days,
@@ -360,6 +411,41 @@ def build_entry_signals(
     return {
         "as_of": str(as_of),
         "count": len(out[: max(1, min(limit, 5000))]),
-        "model": "valuation+price-location+chips+branch-v2",
+        "model": "valuation+price-location+chips+branch+walk-forward-v3",
         "items": out[: max(1, min(limit, 5000))],
     }
+
+
+def integrate_strategy_decision(
+    decision: dict[str, Any] | None,
+    entry_signal: dict[str, Any] | None,
+) -> dict[str, Any] | None:
+    """Attach the valuation/chip/price-location verdict to a technical decision."""
+    if not decision:
+        return None
+    merged = dict(decision)
+    if not entry_signal:
+        return merged
+    raw_decision = str(merged.get("decision") or "")
+    action = str(entry_signal.get("action") or "")
+    if raw_decision == "avoid_or_reduce" or action == "避開／減碼":
+        final_decision = "avoid_or_reduce"
+    elif raw_decision == "wait_for_signal":
+        final_decision = "wait_for_signal"
+    elif raw_decision == "wait_chip_confirmation":
+        final_decision = "wait_chip_confirmation"
+    elif raw_decision == "buy_on_confirmation" and action == "確認後分批建倉":
+        final_decision = "buy_on_confirmation"
+    else:
+        final_decision = "wait_integrated_confirmation"
+    merged["final_decision"] = final_decision
+    merged["integrated"] = {
+        "action": action,
+        "chase": entry_signal.get("chase"),
+        "setup_score": entry_signal.get("setup_score"),
+        "valuation_tier": entry_signal.get("valuation_tier"),
+        "score_breakdown": entry_signal.get("score_breakdown") or {},
+        "risk_flags": entry_signal.get("risk_flags") or [],
+        "reasons": entry_signal.get("reasons") or [],
+    }
+    return merged
