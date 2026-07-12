@@ -570,7 +570,11 @@ def supply_chain_map_payload(db: Session) -> dict[str, Any]:
         )
     ).fetchall()
     count_map = {str(r[0]): int(r[1] or 0) for r in counts}
-    from backend.services.price_transmission import latest_industry_events, latest_segment_observation
+    from backend.services.price_transmission import (
+        latest_industry_events,
+        latest_segment_observation,
+        latest_segment_signal,
+    )
 
     membership_rows = db.execute(
         text(
@@ -646,6 +650,7 @@ def supply_chain_map_payload(db: Session) -> dict[str, Any]:
                 "leaders": seg.get("leaders") or [],
                 "metrics": latest_segment_observation(db, seg_id),
                 "capital_flow": capital_flows.get(seg_id, {"days": 5, "data_status": "insufficient", "heat_score": None}),
+                "signal": latest_segment_signal(db, seg_id),
                 "events": latest_industry_events(db, seg_id, limit=4),
             }
         )

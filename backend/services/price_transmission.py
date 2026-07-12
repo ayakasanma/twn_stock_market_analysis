@@ -18,6 +18,7 @@ from backend.services.industry_taxonomy import (
     get_stock_segments,
     load_industry_chain,
     relation_paths_to,
+    segment_capital_flows,
     segment_by_id,
 )
 
@@ -74,6 +75,21 @@ ON CONFLICT(event_id) DO UPDATE SET
   updated_at=excluded.updated_at
 """
 
+_SEGMENT_SIGNAL_UPSERT = """
+INSERT INTO segment_signal_snapshot(
+  segment_id, date, direction, score, confidence, signal_types_json,
+  drivers_json, updated_at
+)
+VALUES(
+  :segment_id, :date, :direction, :score, :confidence, :signal_types_json,
+  :drivers_json, :updated_at
+)
+ON CONFLICT(segment_id, date) DO UPDATE SET
+  direction=excluded.direction, score=excluded.score, confidence=excluded.confidence,
+  signal_types_json=excluded.signal_types_json, drivers_json=excluded.drivers_json,
+  updated_at=excluded.updated_at
+"""
+
 
 def ensure_transmission_tables(db: Session) -> None:
     db.execute(
@@ -86,6 +102,23 @@ def ensure_transmission_tables(db: Session) -> None:
               revenue_yoy_accel REAL,
               tw_momentum_20d REAL,
               leader_trend_summary TEXT,
+              updated_at TEXT,
+              PRIMARY KEY (segment_id, date)
+            )
+            """
+        )
+    )
+    db.execute(
+        text(
+            """
+            CREATE TABLE IF NOT EXISTS segment_signal_snapshot (
+              segment_id TEXT NOT NULL,
+              date TEXT NOT NULL,
+              direction TEXT NOT NULL,
+              score REAL NOT NULL DEFAULT 0,
+              confidence REAL NOT NULL DEFAULT 0,
+              signal_types_json TEXT,
+              drivers_json TEXT,
               updated_at TEXT,
               PRIMARY KEY (segment_id, date)
             )
@@ -250,7 +283,7 @@ def _leader_trend_summary(db: Session, segment_id: str) -> str:
     rows = db.execute(
         text(
             f"""
-            SELECT symbol, trend
+            SELECT g.symbol, g.trend
             FROM global_indicator_kline g
             JOIN (
               SELECT symbol, MAX(date) AS max_date
@@ -300,10 +333,16 @@ def _scan_segment_news(segment_name: str) -> tuple[int, list[dict[str, str]]]:
         return 0, []
 
 
-def refresh_segment_metrics(db: Session, max_workers: int = 4) -> dict[str, Any]:
+def refresh_segment_metrics(
+    db: Session,
+    max_workers: int = 4,
+    *,
+    scan_news: bool = True,
+) -> dict[str, Any]:
     ensure_transmission_tables(db)
     now = datetime.now(timezone.utc)
-    snapshot_date = now.date().isoformat()
+    latest_market_date = db.execute(text("SELECT MAX(date) FROM kline_technical")).scalar()
+    snapshot_date = str(latest_market_date or now.date().isoformat())[:10]
     updated_at = now.isoformat(timespec="seconds")
     segments = load_industry_chain().get("segments") or []
     metric_rows: list[dict[str, Any]] = []
@@ -344,13 +383,14 @@ def refresh_segment_metrics(db: Session, max_workers: int = 4) -> dict[str, Any]
             "_failed": False,
         }
 
-    with ThreadPoolExecutor(max_workers=max(1, min(max_workers, 6))) as pool:
-        futures = {pool.submit(_news_one, seg): seg for seg in segments}
-        for future in as_completed(futures):
-            try:
-                news_rows.append(future.result())
-            except Exception:
-                news_failures += 1
+    if scan_news:
+        with ThreadPoolExecutor(max_workers=max(1, min(max_workers, 6))) as pool:
+            futures = {pool.submit(_news_one, seg): seg for seg in segments}
+            for future in as_completed(futures):
+                try:
+                    news_rows.append(future.result())
+                except Exception:
+                    news_failures += 1
 
     if metric_rows:
         upsert_many(db, _SEGMENT_METRICS_UPSERT, metric_rows)
@@ -387,11 +427,14 @@ def refresh_segment_metrics(db: Session, max_workers: int = 4) -> dict[str, Any]
         if event_rows:
             upsert_many(db, _INDUSTRY_EVENT_UPSERT, event_rows)
     db.commit()
+    signal_result = refresh_segment_signals(db, snapshot_date=snapshot_date)
     return {
         "metrics_upserted": len(metric_rows),
         "news_upserted": len(news_rows),
         "events_upserted": len(event_rows),
+        "signals_upserted": int(signal_result.get("signals_upserted") or 0),
         "news_failures": news_failures,
+        "news_scan_enabled": bool(scan_news),
         "date": snapshot_date,
     }
 
@@ -465,6 +508,180 @@ def latest_industry_events(db: Session, segment_id: str, limit: int = 5) -> list
             }
         )
     return out
+
+
+def _bounded_component(value: float, scale: float, limit: float) -> float:
+    return max(-limit, min(limit, float(value) * scale))
+
+
+def refresh_segment_signals(db: Session, snapshot_date: str | None = None) -> dict[str, Any]:
+    """Persist an explainable segment signal from database-backed market components."""
+    ensure_transmission_tables(db)
+    date_value = str(snapshot_date or datetime.now(timezone.utc).date().isoformat())
+    updated_at = datetime.now(timezone.utc).isoformat(timespec="seconds")
+    capital_map = segment_capital_flows(db, days=5)
+    rows: list[dict[str, Any]] = []
+    direction_counts = {"bullish": 0, "bearish": 0, "mixed": 0, "neutral": 0, "insufficient": 0}
+
+    for segment_id, segment in segment_by_id().items():
+        metric = _latest_segment_metric(db, segment_id)
+        capital = capital_map.get(segment_id) or {}
+        events = [event for event in latest_industry_events(db, segment_id, limit=8) if not event.get("is_stale")]
+        drivers: list[dict[str, Any]] = []
+        signal_types: list[str] = []
+
+        def add_driver(
+            driver_id: str,
+            label: str,
+            value: Any,
+            contribution: float,
+            *,
+            as_of: str | None = None,
+        ) -> None:
+            drivers.append(
+                {
+                    "id": driver_id,
+                    "label": label,
+                    "value": value,
+                    "contribution": round(float(contribution), 2),
+                    "tone": "positive" if contribution > 0 else "negative" if contribution < 0 else "neutral",
+                    "as_of": as_of or metric.get("date") or capital.get("as_of") or date_value,
+                }
+            )
+
+        flow_intensity = capital.get("flow_intensity_pct")
+        net_million = capital.get("institutional_net_million")
+        if capital.get("data_status") == "ok" and flow_intensity is not None:
+            contribution = _bounded_component(float(flow_intensity), 4.0, 35.0)
+            add_driver("institutional_flow", "近 5 日法人資金／成交額", flow_intensity, contribution, as_of=capital.get("as_of"))
+            if float(flow_intensity) >= 0.15 and float(net_million or 0) > 0:
+                signal_types.append("capital_inflow")
+            elif float(flow_intensity) <= -0.15 and float(net_million or 0) < 0:
+                signal_types.append("capital_outflow")
+
+        momentum = metric.get("tw_momentum_20d")
+        if momentum is not None:
+            contribution = _bounded_component(float(momentum), 1.25, 25.0)
+            add_driver("price_momentum", "台股 20 日動能中位數", momentum, contribution)
+            if float(momentum) >= 3:
+                signal_types.append("momentum_up")
+            elif float(momentum) <= -3:
+                signal_types.append("momentum_down")
+
+        revenue_yoy = metric.get("revenue_yoy_median")
+        if revenue_yoy is not None:
+            contribution = _bounded_component(float(revenue_yoy), 0.35, 15.0)
+            add_driver("revenue_yoy", "最新營收 YoY 中位數", revenue_yoy, contribution)
+            if float(revenue_yoy) >= 5:
+                signal_types.append("revenue_up")
+            elif float(revenue_yoy) <= -5:
+                signal_types.append("revenue_down")
+
+        revenue_accel = metric.get("revenue_yoy_accel")
+        if revenue_accel is not None:
+            add_driver(
+                "revenue_acceleration",
+                "營收 YoY 加速度",
+                revenue_accel,
+                _bounded_component(float(revenue_accel), 0.25, 10.0),
+            )
+
+        leader = str(metric.get("leader_trend_summary") or "")
+        if leader in {"bullish", "bearish", "neutral"}:
+            leader_score = 10.0 if leader == "bullish" else -10.0 if leader == "bearish" else 0.0
+            add_driver("overseas_leader", "海外龍頭趨勢", leader, leader_score)
+            if leader == "bullish":
+                signal_types.append("overseas_bullish")
+            elif leader == "bearish":
+                signal_types.append("overseas_bearish")
+
+        if events:
+            up_count = sum(1 for event in events if event.get("direction") == "up")
+            down_count = sum(1 for event in events if event.get("direction") == "down")
+            event_score = max(-15.0, min(15.0, float(up_count - down_count) * 5.0))
+            add_driver("supply_demand_events", "近 30 日供需事件", f"{up_count} 多 / {down_count} 空", event_score, as_of=events[0].get("effective_date"))
+            signal_types.append("recent_event")
+            if event_score > 0:
+                signal_types.append("event_up")
+            elif event_score < 0:
+                signal_types.append("event_down")
+
+        informative = [driver for driver in drivers if driver["id"] != "overseas_leader" or driver["value"] != "neutral"]
+        score = round(sum(float(driver["contribution"]) for driver in drivers), 1)
+        positive_n = sum(1 for driver in informative if float(driver["contribution"]) >= 3)
+        negative_n = sum(1 for driver in informative if float(driver["contribution"]) <= -3)
+        if len(informative) < 2:
+            direction = "insufficient"
+            signal_types.append("insufficient")
+        elif score >= 18:
+            direction = "bullish"
+            signal_types.append("bullish")
+        elif score <= -18:
+            direction = "bearish"
+            signal_types.append("bearish")
+        elif positive_n and negative_n:
+            direction = "mixed"
+            signal_types.append("mixed")
+        else:
+            direction = "neutral"
+            signal_types.append("neutral")
+        confidence = min(0.95, 0.25 + min(5, len(informative)) * 0.12 + (0.08 if events else 0.0))
+        if direction == "insufficient":
+            confidence = min(confidence, 0.35)
+
+        drivers.sort(key=lambda item: abs(float(item.get("contribution") or 0)), reverse=True)
+        direction_counts[direction] += 1
+        rows.append(
+            {
+                "segment_id": segment_id,
+                "date": date_value,
+                "direction": direction,
+                "score": score,
+                "confidence": round(confidence, 2),
+                "signal_types_json": json.dumps(list(dict.fromkeys(signal_types)), ensure_ascii=False),
+                "drivers_json": json.dumps(drivers[:8], ensure_ascii=False),
+                "updated_at": updated_at,
+            }
+        )
+
+    if rows:
+        upsert_many(db, _SEGMENT_SIGNAL_UPSERT, rows)
+    db.commit()
+    return {"signals_upserted": len(rows), "date": date_value, "direction_counts": direction_counts}
+
+
+def latest_segment_signal(db: Session, segment_id: str) -> dict[str, Any]:
+    ensure_transmission_tables(db)
+    row = db.execute(
+        text(
+            """
+            SELECT date, direction, score, confidence, signal_types_json, drivers_json
+            FROM segment_signal_snapshot
+            WHERE segment_id=:sid
+            ORDER BY date DESC
+            LIMIT 1
+            """
+        ),
+        {"sid": segment_id},
+    ).fetchone()
+    if not row:
+        return {"direction": "insufficient", "score": None, "confidence": 0, "types": ["insufficient"], "drivers": []}
+    try:
+        signal_types = json.loads(row[4] or "[]")
+    except Exception:
+        signal_types = []
+    try:
+        drivers = json.loads(row[5] or "[]")
+    except Exception:
+        drivers = []
+    return {
+        "as_of": str(row[0]),
+        "direction": str(row[1] or "insufficient"),
+        "score": float(row[2]) if row[2] is not None else None,
+        "confidence": float(row[3] or 0),
+        "types": signal_types if isinstance(signal_types, list) else [],
+        "drivers": drivers if isinstance(drivers, list) else [],
+    }
 
 
 def _latest_segment_news(db: Session, segment_id: str) -> dict[str, Any]:

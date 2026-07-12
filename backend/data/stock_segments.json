@@ -1,7 +1,7 @@
 {
   "version": 2,
-  "updated_at": "2026-07-11",
-  "notes": "Curated electronics-only mappings. Every entry must be individually verifiable. Non-electronics companies must never be mapped; correctness over coverage. Unmapped stocks fall back to stock_theme_cache keywords.",
+  "updated_at": "2026-07-12",
+  "notes": "Curated electronics-only mappings. Every entry must be individually verifiable. Non-electronics companies must never be mapped; correctness over coverage. Unmapped stocks fall back to stock_theme_cache keywords. TPEx value-chain pages may be used for manual spot checks only and are never an automated source.",
   "stocks": {
     "1303": {
       "segments": [
@@ -1502,10 +1502,44 @@
       ]
     },
     "6217": {
+      "profile": {
+        "summary": "中探針以測試探針、Pogo Pin、母端與大電流連接器為核心，應用涵蓋半導體測試、AI 伺服器、車用與新能源；公司不是 PCB 製造商。",
+        "products": [
+          "半導體測試探針",
+          "Pogo Pin 彈簧針連接器",
+          "大電流與充電連接器",
+          "高速互連解決方案"
+        ],
+        "positioning": "精密測試探針與客製連接器供應商",
+        "status": "company_confirmed",
+        "reviewed_at": "2026-07-12",
+        "sources": [
+          {
+            "title": "中探針產品與應用概述",
+            "url": "https://wp.ccpcontactprobes.com/",
+            "type": "company"
+          },
+          {
+            "title": "中探針測試解決方案",
+            "url": "https://wp.ccpcontactprobes.com/test-solutions/",
+            "type": "company_product"
+          }
+        ]
+      },
       "segments": [
         {
-          "id": "pcb",
-          "is_primary": true
+          "id": "connector",
+          "is_primary": true,
+          "product_role": "測試探針、Pogo Pin 與大電流連接器",
+          "confidence": 0.98,
+          "review_status": "verified_primary",
+          "sources": [
+            {
+              "title": "中探針產品與應用概述",
+              "url": "https://wp.ccpcontactprobes.com/",
+              "type": "company"
+            }
+          ]
         }
       ]
     },
@@ -1831,10 +1865,54 @@
       ]
     },
     "8210": {
+      "profile": {
+        "summary": "勤誠專注機架式、塔式伺服器、儲存與個人電腦機殼整合方案，服務模式涵蓋標準品、JDM／ODM 與 OEM Plus；公司不是 PCB 板廠。",
+        "products": [
+          "機架式與塔式伺服器機殼",
+          "儲存系統機殼",
+          "AI 伺服器機構整合",
+          "機櫃級機構解決方案"
+        ],
+        "positioning": "伺服器機殼與機構整合方案供應商",
+        "status": "company_confirmed",
+        "reviewed_at": "2026-07-12",
+        "sources": [
+          {
+            "title": "勤誠公司與機構解決方案概述",
+            "url": "https://www.chenbro.com/zh-TW/about",
+            "type": "company"
+          }
+        ]
+      },
+      "themes": [
+        {
+          "name": "AI 伺服器機構與整機櫃",
+          "status": "confirmed_product_exposure",
+          "confidence": 0.92,
+          "note": "公司已具伺服器機殼與多階段機構整合能力；實際 AI 專案貢獻仍依公司財報與法說追蹤。",
+          "sources": [
+            {
+              "title": "勤誠公司與機構解決方案概述",
+              "url": "https://www.chenbro.com/zh-TW/about",
+              "type": "company"
+            }
+          ]
+        }
+      ],
       "segments": [
         {
-          "id": "pcb",
-          "is_primary": true
+          "id": "server_chassis",
+          "is_primary": true,
+          "product_role": "伺服器機殼、機構整合與機櫃級解決方案",
+          "confidence": 0.98,
+          "review_status": "verified_primary",
+          "sources": [
+            {
+              "title": "勤誠公司與機構解決方案概述",
+              "url": "https://www.chenbro.com/zh-TW/about",
+              "type": "company"
+            }
+          ]
         }
       ]
     },

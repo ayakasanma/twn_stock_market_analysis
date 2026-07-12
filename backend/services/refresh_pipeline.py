@@ -530,6 +530,12 @@ def run_refresh_pipeline(
                 result["segment_transmission"] = refresh_segment_metrics(db)
             except Exception as exc:
                 result["segment_transmission"] = {"status": "failed", "error": str(exc)[:300]}
+        else:
+            _report(progress_cb, "重算產業指標與資料庫訊號", 89)
+            try:
+                result["segment_transmission"] = refresh_segment_metrics(db, scan_news=False)
+            except Exception as exc:
+                result["segment_transmission"] = {"status": "failed", "error": str(exc)[:300]}
         if mode in {"daily", "full", "bootstrap"}:
             result["valuation_inputs"] = ensure_valuation_inputs(db, progress_cb=progress_cb)
         _report(progress_cb, "重建估值快照", 96)

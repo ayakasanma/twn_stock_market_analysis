@@ -1,6 +1,6 @@
 {
   "version": 2,
-  "updated_at": "2026-07-11",
+  "updated_at": "2026-07-12",
   "segments": [
     {
       "id": "semiconductor_foundry",
@@ -1256,6 +1256,40 @@
       ]
     },
     {
+      "id": "server_chassis",
+      "name": "伺服器機殼與機構件",
+      "stage": "中游",
+      "aliases": [
+        "伺服器機殼",
+        "伺服器機構件",
+        "機架式機殼",
+        "Server Chassis"
+      ],
+      "upstream": [
+        "metal_materials"
+      ],
+      "downstream": [
+        "server_odm"
+      ],
+      "pricing_power": "共同設計、驗證與機構整合驅動",
+      "pricing_logic": "高密度 AI 伺服器機構須配合主板、散熱、電源與機櫃共同設計；標準機殼競爭較高，客製化與整機櫃方案較有議價力。",
+      "chokepoint_notes": "高功率平台的承重、風道、液冷管路與快速維護設計會影響整機交付與認證時程。",
+      "leaders": [
+        {
+          "symbol": "SMCI",
+          "name": "Super Micro",
+          "market": "US",
+          "role": "伺服器機構與整機需求指標",
+          "news_query": "Super Micro server chassis"
+        }
+      ],
+      "pricing_power_level": "medium",
+      "topic_ids": [
+        "ai-infrastructure",
+        "networking-equipment"
+      ]
+    },
+    {
       "id": "server_odm",
       "name": "伺服器ODM",
       "stage": "下游",
@@ -1269,7 +1303,8 @@
         "dram",
         "hdi_pcb",
         "cooling_thermal",
-        "power_supply"
+        "power_supply",
+        "server_chassis"
       ],
       "downstream": [
         "consumer_electronics"
@@ -2921,6 +2956,20 @@
       "type": "input_to",
       "confidence": 0.7,
       "review_status": "curated_structure"
+    },
+    {
+      "source": "metal_materials",
+      "target": "server_chassis",
+      "type": "input_to",
+      "confidence": 0.9,
+      "review_status": "curated_structure"
+    },
+    {
+      "source": "server_chassis",
+      "target": "server_odm",
+      "type": "input_to",
+      "confidence": 0.95,
+      "review_status": "curated_primary_evidence"
     }
   ]
 }

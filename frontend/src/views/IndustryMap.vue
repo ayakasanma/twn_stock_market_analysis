@@ -39,9 +39,12 @@
         訊號
         <select v-model="signalFilter">
           <option value="all">全部</option>
+          <option value="bullish">綜合偏多</option>
+          <option value="bearish">綜合偏空</option>
+          <option value="capital_inflow">法人資金流入</option>
+          <option value="capital_outflow">法人資金流出</option>
           <option value="event">有近期事件</option>
-          <option value="bullish">海外趨勢偏多</option>
-          <option value="bearish">海外趨勢偏空</option>
+          <option value="insufficient">資料不足</option>
         </select>
       </label>
       <label class="check-filter"><input v-model="freshOnly" type="checkbox" />只看 30 日內事件</label>
@@ -54,7 +57,7 @@
       <div v-for="stage in ['上游', '中游', '下游']" :key="stage" class="stage-band">
         <h3>{{ stage }}</h3>
         <button v-for="segment in visibleSegments.filter((row) => row.stage === stage)" :key="segment.id" type="button" @click="selectSegment(segment.id)">
-          <strong>{{ segment.name }}</strong><span>{{ mapMode === "capital" ? money(segment.capital_flow?.institutional_net_million) : `${segment.stock_count || 0} 檔` }}</span>
+          <strong>{{ segment.name }}</strong><span>{{ mapMode === "capital" ? money(segment.capital_flow?.institutional_net_million) : signalLabel(segment.signal?.direction) }}</span>
         </button>
       </div>
     </section>
@@ -86,7 +89,7 @@
               <small v-if="mapMode === 'structure'">{{ data.segment.stock_count || 0 }} 檔 · {{ pricingLabel(data.segment.pricing_power_level) }}</small>
               <small v-else>{{ data.segment.stock_count || 0 }} 檔 · 強度 {{ fmtPct(data.segment.capital_flow?.flow_intensity_pct, 2) }}</small>
               <em v-if="mapMode === 'capital'" :class="tone(data.segment.capital_flow?.institutional_net_million)">{{ money(data.segment.capital_flow?.institutional_net_million) }}</em>
-              <em v-else-if="freshEvents(data.segment).length">{{ freshEvents(data.segment).length }} 則事件</em>
+              <em v-else :class="['signal-badge', signalClass(data.segment.signal?.direction)]">{{ signalLabel(data.segment.signal?.direction) }}</em>
             </div>
           </template>
         </VueFlow>
@@ -115,6 +118,21 @@
             <span>瓶頸：{{ selectedSegment.chokepoint_notes ? "有" : "待觀察" }}</span>
           </div>
           <p class="pricing-copy">{{ selectedSegment.pricing_logic || "尚無價格傳導說明。" }}</p>
+
+          <section :class="['signal-summary', signalClass(selectedSegment.signal?.direction)]">
+            <header>
+              <div><span>資料庫綜合訊號</span><strong>{{ signalLabel(selectedSegment.signal?.direction) }}</strong></div>
+              <div class="signal-score"><b>{{ selectedSegment.signal?.score == null ? "-" : Math.round(selectedSegment.signal.score) }}</b><small>信心 {{ pct(selectedSegment.signal?.confidence) }}</small></div>
+            </header>
+            <div v-if="selectedSegment.signal?.drivers?.length" class="signal-drivers">
+              <div v-for="driver in selectedSegment.signal.drivers.slice(0, 4)" :key="driver.id">
+                <span>{{ driver.label }}</span>
+                <strong :class="tone(driver.contribution)">{{ driverValue(driver) }}</strong>
+              </div>
+            </div>
+            <p v-else>目前可用資料不足，尚未產生方向判斷。</p>
+            <small>訊號由法人資金、價格動能、營收、海外龍頭與供需事件合成，只代表資料方向，不是投資建議。</small>
+          </section>
 
           <div class="metric-grid">
             <div><span>營收 YoY 中位數</span><strong :class="tone(selectedSegment.metrics?.revenue_yoy_median)">{{ fmtPct(selectedSegment.metrics?.revenue_yoy_median) }}</strong></div>
@@ -237,9 +255,9 @@ const visibleSegments = computed(() => {
     if (!q && topic && !(segment.topic_ids || []).includes(topic.id)) return false;
     if (stageFilter.value !== "all" && segment.stage !== stageFilter.value) return false;
     if (freshOnly.value && !freshEvents(segment).length) return false;
-    if (signalFilter.value === "event" && !freshEvents(segment).length) return false;
-    if (signalFilter.value === "bullish" && segment.metrics?.leader_trend_summary !== "bullish") return false;
-    if (signalFilter.value === "bearish" && segment.metrics?.leader_trend_summary !== "bearish") return false;
+    if (signalFilter.value === "event" && !(segment.signal?.types || []).includes("recent_event")) return false;
+    if (["bullish", "bearish", "insufficient"].includes(signalFilter.value) && segment.signal?.direction !== signalFilter.value) return false;
+    if (["capital_inflow", "capital_outflow"].includes(signalFilter.value) && !(segment.signal?.types || []).includes(signalFilter.value)) return false;
     if (!q) return true;
     const hay = [segment.id, segment.name, ...(segment.stocks || []).flatMap((stock) => [stock.stock_id, stock.name])].join(" ").toLowerCase();
     return hay.includes(q);
@@ -301,6 +319,8 @@ function pricingLabel(value) { return ({ strong: "議價力強", medium: "議價
 function relationTypeLabel(value) { return ({ input_to: "供應投入", demand_to: "需求傳導", substitute: "替代關係" }[value] || "產業關係"); }
 function eventLabel(value) { return ({ price_increase: "漲價", price_decrease: "降價", shortage: "缺貨", capacity_expansion: "擴產", inventory_adjustment: "庫存", demand_signal: "需求" }[value] || "事件"); }
 function trendLabel(value) { return ({ bullish: "偏多", bearish: "偏空", neutral: "中性", pending: "待更新" }[value] || "資料不足"); }
+function signalLabel(value) { return ({ bullish: "綜合偏多", bearish: "綜合偏空", mixed: "多空分歧", neutral: "方向中性", insufficient: "資料不足" }[value] || "資料不足"); }
+function signalClass(value) { return `signal-${value || "insufficient"}`; }
 function segmentName(id) { return segmentIndex.value[id]?.name || id || ""; }
 function tone(value) { return Number(value) > 0 ? "positive" : Number(value) < 0 ? "negative" : ""; }
 function fmtPct(value, digits = 1) { return value == null ? "-" : `${Number(value) >= 0 ? "+" : ""}${Number(value).toFixed(digits)}%`; }
@@ -329,6 +349,14 @@ function themeStatusLabel(value) {
   }[value] || "觀察題材");
 }
 function themeStatusClass(value) { return value === "qualification_and_ramp_watch" ? "watch" : "confirmed"; }
+function driverValue(driver) {
+  const value = driver?.value;
+  if (driver?.id === "institutional_flow" || driver?.id === "price_momentum" || driver?.id === "revenue_yoy" || driver?.id === "revenue_acceleration") {
+    return fmtPct(value, 1);
+  }
+  if (driver?.id === "overseas_leader") return trendLabel(value);
+  return String(value ?? "-");
+}
 
 watch(visibleSegments, (rows) => {
   if (!rows.some((row) => row.id === selectedSegmentId.value)) selectedSegmentId.value = rows[0]?.id || "";
@@ -395,6 +423,7 @@ onBeforeUnmount(() => window.removeEventListener("resize", syncViewport));
 .segment-node { width: 190px; min-height: 88px; display: grid; gap: 0.24rem; padding: 0.65rem; border: 1px solid; border-radius: 6px; background: #fff; box-shadow: 0 2px 9px rgba(0,0,0,0.06); }
 .segment-node span { font-size: 0.62rem; font-weight: 800; }.segment-node strong { font-size: 0.86rem; }.segment-node small { color: var(--muted); font-size: 0.66rem; }
 .segment-node em { justify-self: start; padding: 0.1rem 0.3rem; border-radius: 3px; background: var(--warn-weak); color: var(--warn); font-size: 0.6rem; font-style: normal; }
+.segment-node em.signal-badge.signal-bullish { background: #f8dedb; color: #a82e2a; }.segment-node em.signal-badge.signal-bearish { background: #dceee9; color: #187663; }.segment-node em.signal-badge.signal-mixed { background: #faead0; color: #8f570d; }.segment-node em.signal-badge.signal-neutral, .segment-node em.signal-badge.signal-insufficient { background: #ececea; color: #707276; }
 .segment-node.upstream { border-color: #52a875; }.segment-node.midstream { border-color: #669bd2; }.segment-node.downstream { border-color: #ce985f; }
 .segment-node.capital-node { border-color: var(--node-flow-border); background: var(--node-flow-bg); }
 .segment-node.capital-node em { background: rgba(255,255,255,0.62); color: var(--text-2); }.segment-node.capital-node em.positive { color: #ad322d; }.segment-node.capital-node em.negative { color: #187862; }
@@ -404,6 +433,9 @@ onBeforeUnmount(() => window.removeEventListener("resize", syncViewport));
 .close-detail { position: absolute; right: 0.7rem; top: 0.7rem; width: 1.7rem; height: 1.7rem; padding: 0; border-radius: 4px; background: var(--panel); color: var(--text); }
 .segment-meta { display: flex; gap: 0.35rem; flex-wrap: wrap; }.segment-meta span, .relation-type { padding: 0.2rem 0.4rem; border-radius: 4px; background: var(--panel); color: var(--text-2); font-size: 0.7rem; }
 .pricing-copy { margin: 0.75rem 0; color: var(--text-2); font-size: 0.8rem; line-height: 1.55; }
+.signal-summary { margin: 0.75rem 0; padding: 0.7rem; border: 1px solid var(--border); border-left: 4px solid #92979a; border-radius: 5px; background: #f7f7f5; }.signal-summary.signal-bullish { border-left-color: #c8443d; background: #fff7f6; }.signal-summary.signal-bearish { border-left-color: #23836e; background: #f4fbf9; }.signal-summary.signal-mixed { border-left-color: #c28125; background: #fffaf2; }
+.signal-summary header { display: flex; justify-content: space-between; align-items: center; gap: 0.6rem; }.signal-summary header > div:first-child { display: grid; gap: 0.15rem; }.signal-summary header span { color: var(--muted); font-size: 0.6rem; }.signal-summary header strong { font-size: 0.88rem; }.signal-score { display: grid; justify-items: end; }.signal-score b { font-size: 1.15rem; }.signal-score small, .signal-summary > small { color: var(--muted); font-size: 0.58rem; }
+.signal-drivers { display: grid; grid-template-columns: 1fr 1fr; gap: 0.35rem; margin: 0.55rem 0; }.signal-drivers div { display: grid; gap: 0.12rem; padding-top: 0.35rem; border-top: 1px solid var(--border); }.signal-drivers span { color: var(--muted); font-size: 0.57rem; }.signal-drivers strong { font-size: 0.68rem; }.signal-summary > p { margin: 0.5rem 0; color: var(--muted); font-size: 0.68rem; }
 .metric-grid { display: grid; grid-template-columns: 1fr 1fr; border-block: 1px solid var(--border); }
 .metric-grid div { display: grid; gap: 0.2rem; padding: 0.65rem 0.35rem; }.metric-grid span { color: var(--muted); font-size: 0.64rem; }.metric-grid strong { font-size: 0.82rem; }
 .detail-section { padding-top: 0.9rem; }.detail-section h4 { margin: 0 0 0.5rem; font-size: 0.82rem; }
