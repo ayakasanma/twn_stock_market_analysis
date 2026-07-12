@@ -522,7 +522,10 @@ def run_refresh_pipeline(
         if mode in {"daily", "full", "bootstrap"}:
             _report(progress_cb, "更新海外產業指標", 88)
             try:
-                result["global_indicators"] = refresh_global_indicators(db)
+                result["global_indicators"] = refresh_global_indicators(
+                    db,
+                    full_history=mode in {"full", "bootstrap"},
+                )
             except Exception as exc:
                 result["global_indicators"] = {"status": "failed", "error": str(exc)[:300]}
             _report(progress_cb, "重算族群價格傳導指標", 89)

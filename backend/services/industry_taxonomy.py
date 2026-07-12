@@ -724,19 +724,52 @@ def stock_search_index(db: Session) -> dict[str, Any]:
             """
         )
     ).fetchall()
+    items = [
+        {
+            "stock_id": str(row[0]),
+            "name": str(row[1] or ""),
+            "market": str(row[2] or ""),
+            "industry": str(row[3] or ""),
+            "precise_group": str(row[4] or ""),
+            "is_global": False,
+        }
+        for row in rows
+    ]
+    inspector = inspect(db.get_bind())
+    if inspector.has_table("global_indicator_kline"):
+        columns = {str(col["name"]) for col in inspector.get_columns("global_indicator_kline")}
+        if {"name", "market"}.issubset(columns):
+            global_rows = db.execute(
+                text(
+                    """
+                    SELECT g.symbol, COALESCE(g.name, ''), COALESCE(g.market, 'GLOBAL')
+                    FROM global_indicator_kline g
+                    JOIN (
+                      SELECT symbol, MAX(date) AS max_date
+                      FROM global_indicator_kline
+                      GROUP BY symbol
+                    ) latest ON latest.symbol=g.symbol AND latest.max_date=g.date
+                    WHERE UPPER(COALESCE(g.market, '')) NOT IN ('TW', 'COMEX')
+                    ORDER BY UPPER(g.symbol)
+                    """
+                )
+            ).fetchall()
+            items.extend(
+                {
+                    "stock_id": str(row[0] or "").upper(),
+                    "name": str(row[1] or ""),
+                    "market": str(row[2] or "GLOBAL").upper(),
+                    "industry": "海外產業領先股",
+                    "precise_group": "海外產業指標",
+                    "is_global": True,
+                }
+                for row in global_rows
+                if row[0]
+            )
     return {
         "generated_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
-        "count": len(rows),
-        "items": [
-            {
-                "stock_id": str(row[0]),
-                "name": str(row[1] or ""),
-                "market": str(row[2] or ""),
-                "industry": str(row[3] or ""),
-                "precise_group": str(row[4] or ""),
-            }
-            for row in rows
-        ],
+        "count": len(items),
+        "items": items,
     }
 
 

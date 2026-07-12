@@ -53,7 +53,7 @@ from backend.services.branch_classifier import (
 from backend.services.chip_strength import chip_strength_summary, chip_strength_series
 from backend.services.backtest import backtest_strong_buy
 from backend.services.alert_check import run_alert_check
-from backend.services.kline_read import get_kline_series, get_stock_name
+from backend.services.kline_read import get_kline_metadata, get_kline_series, get_stock_name
 from backend.services.chart_ai import openai_chart_analysis
 from backend.services.ai_availability import ai_availability_summary
 from backend.services.pattern_catalog import get_catalog as pattern_catalog_all
@@ -1602,20 +1602,25 @@ def api_stock_kline(
     """讀取 DB 內技術 K 線。tf=D/W/M，週/月線由日線聚合產生。"""
     bars = get_kline_series(db, stock_id, start=start, end=end, limit=limit, tf=tf)
     name = get_stock_name(db, stock_id)
+    metadata = get_kline_metadata(db, stock_id)
     if not bars:
         raise HTTPException(status_code=404, detail="查無 K 線資料，請先載入該股 K 線")
-    try:
-        theme = get_stock_theme(db, stock_id)
-    except ValueError:
-        theme = None
-    val_row = db.execute(
-        text("SELECT tier FROM valuation_snapshot WHERE stock_id=:sid"),
-        {"sid": stock_id},
-    ).fetchone()
-    valuation_tier = str(val_row[0]) if val_row and val_row[0] else None
+    theme = None
+    valuation_tier = None
+    if not metadata["is_global"]:
+        try:
+            theme = get_stock_theme(db, stock_id)
+        except ValueError:
+            theme = None
+        val_row = db.execute(
+            text("SELECT tier FROM valuation_snapshot WHERE stock_id=:sid"),
+            {"sid": stock_id},
+        ).fetchone()
+        valuation_tier = str(val_row[0]) if val_row and val_row[0] else None
     return {
-        "stock_id": stock_id,
+        "stock_id": stock_id.upper() if metadata["is_global"] else stock_id,
         "name": name,
+        **metadata,
         "tf": tf.upper(),
         "count": len(bars),
         "theme": theme,

@@ -1,9 +1,27 @@
 {
   "version": 2,
-  "updated_at": "2026-07-12",
-  "notes": "Curated electronics-only mappings. Every entry must be individually verifiable. Non-electronics companies must never be mapped; correctness over coverage. Unmapped stocks fall back to stock_theme_cache keywords. TPEx value-chain pages may be used for manual spot checks only and are never an automated source.",
+  "updated_at": "2026-07-13",
+  "notes": "Curated electronics-only mappings. Every entry must be individually verifiable. Non-electronics companies must never be mapped; correctness over coverage. Unmapped stocks fall back to stock_theme_cache keywords. AI Stock Map and TPEx value-chain data may be used for manual candidate discovery only; neither is an automated source or a valid replacement for primary evidence.",
   "stocks": {
     "1303": {
+      "profile": {
+        "summary": "南亞塑膠的電子材料產品涵蓋銅箔基板、電子級玻璃纖維布與相關樹脂；玻纖布是多元產品組合之一，不應視為純玻纖布公司。",
+        "products": [
+          "銅箔基板",
+          "電子級玻璃纖維布",
+          "電子材料用樹脂"
+        ],
+        "positioning": "電子材料與塑化材料綜合供應商",
+        "status": "company_confirmed_diversified",
+        "reviewed_at": "2026-07-13",
+        "sources": [
+          {
+            "title": "南亞電子級玻纖布產品",
+            "url": "https://www.npc.com.tw/j2npc/zhcn/prod/Electronic%20Glass%20Fabrics",
+            "type": "company_product"
+          }
+        ]
+      },
       "segments": [
         {
           "id": "ccl",
@@ -11,7 +29,17 @@
         },
         {
           "id": "glass_fiber",
-          "is_primary": false
+          "is_primary": false,
+          "product_role": "電子級玻璃纖維布，供 IC 載板、HDI、通訊與車用板材使用",
+          "confidence": 0.96,
+          "review_status": "verified_primary",
+          "sources": [
+            {
+              "title": "南亞電子級玻纖布產品",
+              "url": "https://www.npc.com.tw/j2npc/zhcn/prod/Electronic%20Glass%20Fabrics",
+              "type": "company_product"
+            }
+          ]
         },
         {
           "id": "resin_materials",
@@ -36,18 +64,66 @@
       ]
     },
     "1802": {
+      "profile": {
+        "summary": "台玻除平板玻璃外，也透過玻纖事業生產電子級與低介電玻璃纖維布，供印刷電路板材料使用。",
+        "products": ["電子級玻璃纖維布", "低介電玻璃纖維布", "玻璃纖維紗"],
+        "positioning": "多元玻璃製造商的電子玻纖材料事業",
+        "status": "company_confirmed_diversified",
+        "reviewed_at": "2026-07-13",
+        "sources": [
+          {
+            "title": "台玻電子級玻璃纖維布產品與廠區",
+            "url": "https://www.taiwanglass.com/factory_detail.php?id=243&sid=88",
+            "type": "company_product"
+          }
+        ]
+      },
       "segments": [
         {
           "id": "glass_fiber",
-          "is_primary": true
+          "is_primary": true,
+          "product_role": "電子級與低介電玻璃纖維布",
+          "confidence": 0.96,
+          "review_status": "verified_primary",
+          "sources": [
+            {
+              "title": "台玻電子級玻璃纖維布產品與廠區",
+              "url": "https://www.taiwanglass.com/factory_detail.php?id=243&sid=88",
+              "type": "company_product"
+            }
+          ]
         }
       ]
     },
     "1815": {
+      "profile": {
+        "summary": "富喬垂直整合電子級玻璃纖維紗與玻璃纖維布，產品涵蓋標準布、薄布與高階 PCB／HDI 用特殊布種。",
+        "products": ["電子級玻璃纖維紗", "電子級玻璃纖維布", "薄布與特殊布種"],
+        "positioning": "電子級玻纖紗布垂直整合供應商",
+        "status": "company_confirmed",
+        "reviewed_at": "2026-07-13",
+        "sources": [
+          {
+            "title": "富喬玻璃纖維布產品",
+            "url": "https://www.ffg.com.tw/product2.asp",
+            "type": "company_product"
+          }
+        ]
+      },
       "segments": [
         {
           "id": "glass_fiber",
-          "is_primary": true
+          "is_primary": true,
+          "product_role": "電子級玻璃纖維布與 PCB／HDI 用特殊布種",
+          "confidence": 0.99,
+          "review_status": "verified_primary",
+          "sources": [
+            {
+              "title": "富喬玻璃纖維布產品",
+              "url": "https://www.ffg.com.tw/product2.asp",
+              "type": "company_product"
+            }
+          ]
         }
       ]
     },
@@ -348,6 +424,38 @@
         {
           "id": "ic_distribution",
           "is_primary": true
+        }
+      ]
+    },
+    "2351": {
+      "profile": {
+        "summary": "順德以精密沖壓、蝕刻與電鍍能力生產功率分離式元件及積體電路導線架；文具為另一事業，不能與半導體營收混為一談。",
+        "products": ["功率分離式元件導線架", "積體電路導線架", "車用功率導線架"],
+        "positioning": "功率半導體與 IC 導線架供應商",
+        "status": "company_confirmed_diversified",
+        "reviewed_at": "2026-07-13",
+        "sources": [
+          {
+            "title": "順德電子導線架產品",
+            "url": "https://www.sdi.com.tw/products/leadframe",
+            "type": "company_product"
+          }
+        ]
+      },
+      "segments": [
+        {
+          "id": "wire_bonding",
+          "is_primary": true,
+          "product_role": "功率分離式元件與積體電路導線架",
+          "confidence": 0.99,
+          "review_status": "verified_primary",
+          "sources": [
+            {
+              "title": "順德電子導線架產品",
+              "url": "https://www.sdi.com.tw/products/leadframe",
+              "type": "company_product"
+            }
+          ]
         }
       ]
     },
@@ -843,6 +951,38 @@
         }
       ]
     },
+    "3016": {
+      "profile": {
+        "summary": "嘉晶是專業磊晶製程與磊晶晶圓供應商，產品以矽磊晶為主，並延伸至 SiC、GaN 化合物半導體磊晶。",
+        "products": ["矽磊晶圓", "埋藏層磊晶圓", "SiC 磊晶", "GaN 磊晶"],
+        "positioning": "功率與類比半導體用磊晶晶圓供應商",
+        "status": "company_confirmed",
+        "reviewed_at": "2026-07-13",
+        "sources": [
+          {
+            "title": "嘉晶公司與磊晶服務概述",
+            "url": "https://www.epi.episil.com/Default/Company_Profile",
+            "type": "company"
+          }
+        ]
+      },
+      "segments": [
+        {
+          "id": "silicon_wafer",
+          "is_primary": true,
+          "product_role": "矽磊晶圓與埋藏層磊晶製程",
+          "confidence": 0.98,
+          "review_status": "verified_primary",
+          "sources": [
+            {
+              "title": "嘉晶公司與磊晶服務概述",
+              "url": "https://www.epi.episil.com/Default/Company_Profile",
+              "type": "company"
+            }
+          ]
+        }
+      ]
+    },
     "3017": {
       "segments": [
         {
@@ -1124,14 +1264,48 @@
       ]
     },
     "3189": {
+      "profile": {
+        "summary": "景碩專注 IC 封裝載板，產品包含 FCBGA、FCCSP、SiP 與 PBGA；FCBGA 對應高腳數處理器與圖形晶片所需的高階 ABF 載板。",
+        "products": ["FCBGA 載板", "FCCSP 載板", "SiP 載板", "PBGA 載板"],
+        "positioning": "高階 IC 封裝載板供應商",
+        "status": "company_confirmed",
+        "reviewed_at": "2026-07-13",
+        "sources": [
+          {
+            "title": "景碩 IC 封裝載板產品",
+            "url": "https://www.kinsus.com.tw/zh-TW/Product/product",
+            "type": "company_product"
+          }
+        ]
+      },
       "segments": [
         {
           "id": "abf_substrate",
-          "is_primary": true
+          "is_primary": true,
+          "product_role": "FCBGA 等高階覆晶 IC 封裝載板",
+          "confidence": 0.97,
+          "review_status": "verified_primary",
+          "sources": [
+            {
+              "title": "景碩 IC 封裝載板產品",
+              "url": "https://www.kinsus.com.tw/zh-TW/Product/product",
+              "type": "company_product"
+            }
+          ]
         },
         {
           "id": "bt_substrate",
-          "is_primary": false
+          "is_primary": false,
+          "product_role": "PBGA、CSP、RF 模組與 SiP 載板",
+          "confidence": 0.92,
+          "review_status": "verified_primary",
+          "sources": [
+            {
+              "title": "景碩 IC 封裝載板產品",
+              "url": "https://www.kinsus.com.tw/zh-TW/Product/product",
+              "type": "company_product"
+            }
+          ]
         }
       ]
     },
@@ -1430,10 +1604,34 @@
       ]
     },
     "3532": {
+      "profile": {
+        "summary": "台勝科製造超高純度半導體矽晶圓，產品以 8 吋與 12 吋晶圓為核心，屬晶圓製造上游材料。",
+        "products": ["8 吋半導體矽晶圓", "12 吋半導體矽晶圓"],
+        "positioning": "高純度半導體矽晶圓製造商",
+        "status": "company_confirmed",
+        "reviewed_at": "2026-07-13",
+        "sources": [
+          {
+            "title": "台勝科半導體矽晶圓製造概述",
+            "url": "https://www.fstech.com.tw/FPC_Fstech_Web/fstech.html",
+            "type": "company"
+          }
+        ]
+      },
       "segments": [
         {
           "id": "silicon_wafer",
-          "is_primary": true
+          "is_primary": true,
+          "product_role": "8 吋與 12 吋高純度半導體矽晶圓",
+          "confidence": 0.99,
+          "review_status": "verified_primary",
+          "sources": [
+            {
+              "title": "台勝科半導體矽晶圓製造概述",
+              "url": "https://www.fstech.com.tw/FPC_Fstech_Web/fstech.html",
+              "type": "company"
+            }
+          ]
         }
       ]
     },
@@ -1752,6 +1950,70 @@
         }
       ]
     },
+    "5285": {
+      "profile": {
+        "summary": "界霖主要研發與製造功率半導體封裝用導線架，涵蓋分離式元件、TO、高功率與功率模組導線架。",
+        "products": ["功率分離式元件導線架", "TO 導線架", "功率模組導線架", "IC 導線架"],
+        "positioning": "功率半導體導線架專業供應商",
+        "status": "company_confirmed",
+        "reviewed_at": "2026-07-13",
+        "sources": [
+          {
+            "title": "界霖導線架產品",
+            "url": "https://www.jihlin.com.tw/product_list?tid=8",
+            "type": "company_product"
+          }
+        ]
+      },
+      "segments": [
+        {
+          "id": "wire_bonding",
+          "is_primary": true,
+          "product_role": "分離式功率元件、TO 與功率模組導線架",
+          "confidence": 0.99,
+          "review_status": "verified_primary",
+          "sources": [
+            {
+              "title": "界霖導線架產品",
+              "url": "https://www.jihlin.com.tw/product_list?tid=8",
+              "type": "company_product"
+            }
+          ]
+        }
+      ]
+    },
+    "5340": {
+      "profile": {
+        "summary": "建榮是電子級玻璃纖維布製造商，產品供應銅箔基板與印刷電路板材料鏈。",
+        "products": ["電子級玻璃纖維布"],
+        "positioning": "電子級玻纖布供應商",
+        "status": "company_confirmed",
+        "reviewed_at": "2026-07-13",
+        "sources": [
+          {
+            "title": "建榮電子級玻纖布產品",
+            "url": "https://www.baotek.com.tw/?lang=tw",
+            "type": "company_product"
+          }
+        ]
+      },
+      "segments": [
+        {
+          "id": "glass_fiber",
+          "is_primary": true,
+          "product_role": "電子級玻璃纖維布",
+          "confidence": 0.98,
+          "review_status": "verified_primary",
+          "sources": [
+            {
+              "title": "建榮電子級玻纖布產品",
+              "url": "https://www.baotek.com.tw/?lang=tw",
+              "type": "company_product"
+            }
+          ]
+        }
+      ]
+    },
     "5347": {
       "segments": [
         {
@@ -1789,18 +2051,66 @@
       ]
     },
     "5475": {
+      "profile": {
+        "summary": "德宏生產電子級玻璃纖維布及石英纖維材料，玻纖布涵蓋標準、超薄與多層銅箔基板應用。",
+        "products": ["電子級玻璃纖維布", "低介電玻纖布", "石英纖維紗布"],
+        "positioning": "電子級與高階玻纖布供應商",
+        "status": "company_confirmed",
+        "reviewed_at": "2026-07-13",
+        "sources": [
+          {
+            "title": "德宏玻璃纖維布產品",
+            "url": "https://www.glotechgf.com/Products/Products",
+            "type": "company_product"
+          }
+        ]
+      },
       "segments": [
         {
           "id": "glass_fiber",
-          "is_primary": true
+          "is_primary": true,
+          "product_role": "電子級、超薄與低介電玻璃纖維布",
+          "confidence": 0.99,
+          "review_status": "verified_primary",
+          "sources": [
+            {
+              "title": "德宏玻璃纖維布產品",
+              "url": "https://www.glotechgf.com/Products/Products",
+              "type": "company_product"
+            }
+          ]
         }
       ]
     },
     "5483": {
+      "profile": {
+        "summary": "中美晶於 2011 年將半導體矽晶圓事業分割成立環球晶；目前 5483 對矽晶圓屬集團持股曝險，而不是直接營運主體，因此不納入正式矽晶圓資金訊號。",
+        "products": ["太陽能產品", "環球晶集團投資曝險"],
+        "positioning": "太陽能事業與半導體材料集團控股",
+        "status": "holding_exposure_only",
+        "reviewed_at": "2026-07-13",
+        "sources": [
+          {
+            "title": "中美晶半導體事業分割成立環球晶",
+            "url": "https://www.saswafer.com/about/",
+            "type": "company"
+          }
+        ]
+      },
       "segments": [
         {
           "id": "silicon_wafer",
-          "is_primary": true
+          "is_primary": false,
+          "product_role": "持有環球晶的集團投資曝險，非直接矽晶圓營運主體",
+          "confidence": 0.78,
+          "review_status": "verified_secondary",
+          "sources": [
+            {
+              "title": "中美晶半導體事業分割成立環球晶",
+              "url": "https://www.saswafer.com/about/",
+              "type": "company"
+            }
+          ]
         }
       ]
     },
@@ -1890,10 +2200,34 @@
       ]
     },
     "6182": {
+      "profile": {
+        "summary": "合晶生產半導體級矽晶圓，產品包含拋光、磊晶、SOI 與客製化晶圓，並持續擴充 12 吋矽晶圓能力。",
+        "products": ["拋光晶圓", "磊晶晶圓", "SOI 晶圓", "客製化矽晶圓"],
+        "positioning": "半導體級矽晶圓材料供應商",
+        "status": "company_confirmed",
+        "reviewed_at": "2026-07-13",
+        "sources": [
+          {
+            "title": "合晶半導體矽晶圓產品",
+            "url": "https://www.waferworks.com/tw/",
+            "type": "company_product"
+          }
+        ]
+      },
       "segments": [
         {
           "id": "silicon_wafer",
-          "is_primary": true
+          "is_primary": true,
+          "product_role": "拋光、磊晶、SOI 與客製化半導體矽晶圓",
+          "confidence": 0.99,
+          "review_status": "verified_primary",
+          "sources": [
+            {
+              "title": "合晶半導體矽晶圓產品",
+              "url": "https://www.waferworks.com/tw/",
+              "type": "company_product"
+            }
+          ]
         }
       ]
     },
@@ -2153,10 +2487,34 @@
       ]
     },
     "6488": {
+      "profile": {
+        "summary": "環球晶提供拋光、磊晶及其他特殊半導體晶圓，是中美晶分割出的直接矽晶圓營運主體。",
+        "products": ["拋光矽晶圓", "磊晶矽晶圓", "特殊半導體晶圓"],
+        "positioning": "全球半導體矽晶圓供應商",
+        "status": "company_confirmed",
+        "reviewed_at": "2026-07-13",
+        "sources": [
+          {
+            "title": "環球晶磊晶片產品",
+            "url": "https://www.sas-globalwafers.com/products/epitaxial-wafer-tw/",
+            "type": "company_product"
+          }
+        ]
+      },
       "segments": [
         {
           "id": "silicon_wafer",
-          "is_primary": true
+          "is_primary": true,
+          "product_role": "拋光、磊晶與特殊半導體矽晶圓",
+          "confidence": 0.99,
+          "review_status": "verified_primary",
+          "sources": [
+            {
+              "title": "環球晶磊晶片產品",
+              "url": "https://www.sas-globalwafers.com/products/epitaxial-wafer-tw/",
+              "type": "company_product"
+            }
+          ]
         }
       ]
     },
@@ -2173,6 +2531,38 @@
         {
           "id": "memory_ic_design",
           "is_primary": true
+        }
+      ]
+    },
+    "6548": {
+      "profile": {
+        "summary": "長科製造 IC、Pre-Mold 與 LED 導線架，提供多引腳與矩陣設計產品，屬半導體封裝材料供應商。",
+        "products": ["IC 導線架", "Pre-Mold 導線架", "LED 導線架"],
+        "positioning": "IC 與高階封裝導線架供應商",
+        "status": "company_confirmed",
+        "reviewed_at": "2026-07-13",
+        "sources": [
+          {
+            "title": "長科導線架產品",
+            "url": "https://www.cwei.com.tw/products/web-intro-product-3/1uG1Jo0fg9CLM6z1/Zv1pv3g3hAOwDp5f",
+            "type": "company_product"
+          }
+        ]
+      },
+      "segments": [
+        {
+          "id": "wire_bonding",
+          "is_primary": true,
+          "product_role": "IC、Pre-Mold 與 LED 導線架",
+          "confidence": 0.99,
+          "review_status": "verified_primary",
+          "sources": [
+            {
+              "title": "長科導線架產品",
+              "url": "https://www.cwei.com.tw/products/web-intro-product-3/1uG1Jo0fg9CLM6z1/Zv1pv3g3hAOwDp5f",
+              "type": "company_product"
+            }
+          ]
         }
       ]
     },
@@ -2281,14 +2671,48 @@
       ]
     },
     "8046": {
+      "profile": {
+        "summary": "南亞電路板生產 ABF、PP 等 IC 封裝載板，以及一般 PCB、HDI 與軟硬複合板；ABF 載板是公司明確揭露的主要產品線。",
+        "products": ["ABF 載板", "PP 載板", "HDI", "軟硬複合板", "一般 PCB"],
+        "positioning": "ABF／PP IC 載板與高階 PCB 供應商",
+        "status": "company_confirmed",
+        "reviewed_at": "2026-07-13",
+        "sources": [
+          {
+            "title": "南亞電路板公司與 ABF／PP 載板產品",
+            "url": "https://www.nanyapcb.com.tw/nypcb/chinese/AboutNanYaPCB/CompanyProfile/Company",
+            "type": "company"
+          }
+        ]
+      },
       "segments": [
         {
           "id": "abf_substrate",
-          "is_primary": true
+          "is_primary": true,
+          "product_role": "ABF 高階 IC 封裝載板",
+          "confidence": 0.99,
+          "review_status": "verified_primary",
+          "sources": [
+            {
+              "title": "南亞電路板公司與 ABF／PP 載板產品",
+              "url": "https://www.nanyapcb.com.tw/nypcb/chinese/AboutNanYaPCB/CompanyProfile/Company",
+              "type": "company"
+            }
+          ]
         },
         {
           "id": "bt_substrate",
-          "is_primary": false
+          "is_primary": false,
+          "product_role": "PP／打線與其他 IC 封裝載板",
+          "confidence": 0.96,
+          "review_status": "verified_primary",
+          "sources": [
+            {
+              "title": "南亞電路板公司與 ABF／PP 載板產品",
+              "url": "https://www.nanyapcb.com.tw/nypcb/chinese/AboutNanYaPCB/CompanyProfile/Company",
+              "type": "company"
+            }
+          ]
         }
       ]
     },
