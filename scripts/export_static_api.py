@@ -47,7 +47,7 @@ from backend.services.screening_engine import (
 from backend.services.stock_theme import get_stock_theme, list_stock_themes
 from backend.services.entry_signal import build_entry_signals
 from backend.services.stock_analysis import stock_analysis_payload
-from backend.services.industry_taxonomy import stock_search_index, supply_chain_map_payload
+from backend.services.industry_taxonomy import listed_global_leader_symbols, stock_search_index, supply_chain_map_payload
 from backend.services.sql_compat import FOUR_DIGIT_STOCK_SQL
 from backend.services.valuation_engine import list_valuations, valuation_detail_index
 from backend.services.valuation_inputs import valuation_review_queue
@@ -232,7 +232,8 @@ def all_global_stock_symbols(db) -> list[str]:
             """
         )
     ).fetchall()
-    return [str(row[0]).upper() for row in rows if row and row[0]]
+    allowed = listed_global_leader_symbols()
+    return [str(row[0]).upper() for row in rows if row and row[0] and str(row[0]).lower() in allowed]
 
 
 def export_static_api(out_dir: Path, refresh_mode: str, skip_refresh: bool) -> dict[str, Any]:
