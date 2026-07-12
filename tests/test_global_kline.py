@@ -6,7 +6,7 @@ from sqlalchemy.orm import Session
 
 from backend.services.kline_read import get_kline_metadata, get_kline_series, get_stock_name
 from backend.services.industry_taxonomy import stock_search_index
-from backend.services.supply_chain_intelligence import refresh_global_indicators
+from backend.services.supply_chain_intelligence import _all_leaders, refresh_global_indicators
 
 
 class GlobalKlineReadTests(unittest.TestCase):
@@ -25,6 +25,15 @@ class GlobalKlineReadTests(unittest.TestCase):
                       consecutive_down_weeks INTEGER, trend TEXT, updated_at TEXT,
                       PRIMARY KEY(symbol, date)
                     )
+                    """
+                )
+            )
+            conn.execute(
+                text(
+                    """
+                    INSERT INTO global_indicator_kline(
+                      symbol, date, name, market, currency, open, high, low, close, volume
+                    ) VALUES ('hg=f', '2026-07-13', '', 'GLOBAL', 'USD', 5, 6, 4, 5.5, 100)
                     """
                 )
             )
@@ -61,6 +70,13 @@ class GlobalKlineReadTests(unittest.TestCase):
             self.assertEqual(row["name"], "NVIDIA")
             self.assertEqual(row["market"], "US")
             self.assertTrue(row["is_global"])
+            self.assertFalse(any(item["stock_id"] == "HG=F" for item in payload["items"]))
+
+    def test_taiwan_leaders_are_not_fetched_as_global_indicators(self):
+        symbols = {row[0] for row in _all_leaders()}
+        self.assertNotIn("delta", symbols)
+        self.assertNotIn("3037.tw", symbols)
+        self.assertIn("nvda", symbols)
 
 
 class GlobalKlineRefreshTests(unittest.TestCase):

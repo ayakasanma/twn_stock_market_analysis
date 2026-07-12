@@ -754,6 +754,7 @@ def stock_search_index(db: Session) -> dict[str, Any]:
                     """
                 )
             ).fetchall()
+            allowed_symbols = listed_global_leader_symbols()
             items.extend(
                 {
                     "stock_id": str(row[0] or "").upper(),
@@ -764,13 +765,25 @@ def stock_search_index(db: Session) -> dict[str, Any]:
                     "is_global": True,
                 }
                 for row in global_rows
-                if row[0]
+                if row[0] and str(row[0]).lower() in allowed_symbols
             )
     return {
         "generated_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
         "count": len(items),
         "items": items,
     }
+
+
+def listed_global_leader_symbols() -> set[str]:
+    """Listed overseas company symbols; excludes Taiwan duplicates and non-equity indicators."""
+    symbols: set[str] = set()
+    for segment in load_industry_chain().get("segments") or []:
+        for leader in segment.get("leaders") or []:
+            symbol = str(leader.get("symbol") or "").strip().lower()
+            market = str(leader.get("market") or "").strip().upper()
+            if symbol and market not in {"TW", "COMEX"}:
+                symbols.add(symbol)
+    return symbols
 
 
 def audit_industry_taxonomy(db: Session) -> dict[str, Any]:
