@@ -52,10 +52,39 @@
       ]
     },
     "2059": {
+      "profile": {
+        "summary": "川湖以伺服器導軌、機構件與高階功能性滑軌為核心，產品直接服務伺服器與資料中心設備；公司不是連接器廠。",
+        "products": [
+          "伺服器導軌",
+          "伺服器機構件",
+          "理線架",
+          "高階功能性滑軌"
+        ],
+        "positioning": "伺服器導軌與機構件供應商",
+        "status": "company_confirmed",
+        "reviewed_at": "2026-07-12",
+        "sources": [
+          {
+            "title": "川湖公司與主要業務概述",
+            "url": "https://www.kingslide.com/investor_stockholderservice_basicinfo?___from_store=default&___store=taiwan",
+            "type": "company"
+          }
+        ]
+      },
       "segments": [
         {
-          "id": "connector",
-          "is_primary": true
+          "id": "server_chassis",
+          "is_primary": true,
+          "product_role": "伺服器導軌與機構件",
+          "confidence": 0.98,
+          "review_status": "verified_primary",
+          "sources": [
+            {
+              "title": "川湖公司與主要業務概述",
+              "url": "https://www.kingslide.com/investor_stockholderservice_basicinfo?___from_store=default&___store=taiwan",
+              "type": "company"
+            }
+          ]
         }
       ]
     },
@@ -380,10 +409,39 @@
       ]
     },
     "2397": {
+      "profile": {
+        "summary": "友通提供嵌入式主機板、系統與工業電腦平台，聚焦邊緣運算、工業自動化與垂直應用；公司不是連接器廠。",
+        "products": [
+          "嵌入式主機板",
+          "工業電腦系統",
+          "邊緣運算平台",
+          "工業自動化解決方案"
+        ],
+        "positioning": "嵌入式與工業電腦平台供應商",
+        "status": "company_confirmed",
+        "reviewed_at": "2026-07-12",
+        "sources": [
+          {
+            "title": "友通公司與產品概述",
+            "url": "https://www.dfi.com/",
+            "type": "company"
+          }
+        ]
+      },
       "segments": [
         {
-          "id": "connector",
-          "is_primary": true
+          "id": "industrial_pc",
+          "is_primary": true,
+          "product_role": "嵌入式主機板與工業電腦平台",
+          "confidence": 0.97,
+          "review_status": "verified_primary",
+          "sources": [
+            {
+              "title": "友通公司與產品概述",
+              "url": "https://www.dfi.com/",
+              "type": "company"
+            }
+          ]
         }
       ]
     },
@@ -420,10 +478,53 @@
       ]
     },
     "2413": {
+      "profile": {
+        "summary": "環科主要產品包含電磁被動元件、電源產品、毫米波雷達與感測器，以及電動車與電池充電器；公司不是連接器廠。",
+        "products": [
+          "電磁被動元件",
+          "AC/DC 與 DC/DC 電源",
+          "FMCW 毫米波雷達與感測器",
+          "電動車與電池充電器"
+        ],
+        "positioning": "磁性元件與客製電源方案供應商",
+        "status": "company_confirmed",
+        "reviewed_at": "2026-07-12",
+        "sources": [
+          {
+            "title": "環隆科技公司介紹與主要產品",
+            "url": "https://www.umec.com.tw/Company",
+            "type": "company"
+          }
+        ]
+      },
       "segments": [
         {
-          "id": "connector",
-          "is_primary": true
+          "id": "inductor",
+          "is_primary": true,
+          "product_role": "電磁被動元件與電感元件",
+          "confidence": 0.95,
+          "review_status": "verified_primary",
+          "sources": [
+            {
+              "title": "環隆科技公司介紹與主要產品",
+              "url": "https://www.umec.com.tw/Company",
+              "type": "company"
+            }
+          ]
+        },
+        {
+          "id": "power_supply",
+          "is_primary": false,
+          "product_role": "伺服器、網通與工業用電源產品",
+          "confidence": 0.9,
+          "review_status": "verified_primary",
+          "sources": [
+            {
+              "title": "環隆科技公司介紹與主要產品",
+              "url": "https://www.umec.com.tw/Company",
+              "type": "company"
+            }
+          ]
         }
       ]
     },
@@ -624,10 +725,39 @@
       ]
     },
     "3023": {
+      "profile": {
+        "summary": "信邦提供客製線束、精密連接器與整合互連方案，應用涵蓋工業、醫療、車用、綠能與通訊。",
+        "products": [
+          "客製線束",
+          "精密連接器組件",
+          "M 系列防水連接器",
+          "整合互連方案"
+        ],
+        "positioning": "客製線束與精密連接器供應商",
+        "status": "company_confirmed",
+        "reviewed_at": "2026-07-12",
+        "sources": [
+          {
+            "title": "信邦客製線束與連接器概述",
+            "url": "https://www.sinbon.com/tw/",
+            "type": "company"
+          }
+        ]
+      },
       "segments": [
         {
           "id": "connector",
-          "is_primary": true
+          "is_primary": true,
+          "product_role": "客製線束與精密連接器組件",
+          "confidence": 0.98,
+          "review_status": "verified_primary",
+          "sources": [
+            {
+              "title": "信邦客製線束與連接器概述",
+              "url": "https://www.sinbon.com/tw/",
+              "type": "company"
+            }
+          ]
         }
       ]
     },
@@ -1414,10 +1544,39 @@
       ]
     },
     "6139": {
+      "profile": {
+        "summary": "亞翔提供高科技廠房的機電系統整合、電子業無塵室與製程管線設計建造；公司不是連接器廠。",
+        "products": [
+          "高科技廠房機電整合",
+          "電子業無塵室",
+          "製程管線",
+          "整廠工程與驗證"
+        ],
+        "positioning": "半導體與高科技廠務工程服務商",
+        "status": "company_confirmed",
+        "reviewed_at": "2026-07-12",
+        "sources": [
+          {
+            "title": "亞翔無塵室與整廠工程沿革",
+            "url": "https://www.lkeng.com.tw/tw/about/milestone",
+            "type": "company"
+          }
+        ]
+      },
       "segments": [
         {
-          "id": "connector",
-          "is_primary": true
+          "id": "cleanroom_facility_engineering",
+          "is_primary": true,
+          "product_role": "半導體廠務、無塵室與機電製程整合",
+          "confidence": 0.98,
+          "review_status": "verified_primary",
+          "sources": [
+            {
+              "title": "亞翔無塵室與整廠工程沿革",
+              "url": "https://www.lkeng.com.tw/tw/about/milestone",
+              "type": "company"
+            }
+          ]
         }
       ]
     },
@@ -1592,10 +1751,39 @@
       ]
     },
     "6277": {
+      "profile": {
+        "summary": "宏正以 KVM、KVM over IP、遠端管理、專業影音與智慧電源管理方案為核心；公司不是連接器廠。",
+        "products": [
+          "KVM 與 KVM over IP",
+          "資料中心遠端管理",
+          "專業影音切換與延伸",
+          "智慧型電源分配器"
+        ],
+        "positioning": "KVM 與資料中心遠端管理方案供應商",
+        "status": "company_confirmed",
+        "reviewed_at": "2026-07-12",
+        "sources": [
+          {
+            "title": "宏正 2024 年報產品與研發概述",
+            "url": "https://assets.aten.com/webpage/shared/Investor_Relations/Financial_Information/TW/%E5%AE%8F%E6%AD%A3113%E5%B9%B4%E5%B9%B4%E5%A0%B1.pdf",
+            "type": "company_ir"
+          }
+        ]
+      },
       "segments": [
         {
-          "id": "connector",
-          "is_primary": true
+          "id": "kvm_datacenter_management",
+          "is_primary": true,
+          "product_role": "KVM、遠端存取與資料中心管理",
+          "confidence": 0.98,
+          "review_status": "verified_primary",
+          "sources": [
+            {
+              "title": "宏正 2024 年報產品與研發概述",
+              "url": "https://assets.aten.com/webpage/shared/Investor_Relations/Financial_Information/TW/%E5%AE%8F%E6%AD%A3113%E5%B9%B4%E5%B9%B4%E5%A0%B1.pdf",
+              "type": "company_ir"
+            }
+          ]
         }
       ]
     },

@@ -1290,6 +1290,66 @@
       ]
     },
     {
+      "id": "cleanroom_facility_engineering",
+      "name": "半導體廠務與無塵室工程",
+      "stage": "上游",
+      "aliases": [
+        "半導體廠務",
+        "無塵室工程",
+        "高科技廠房工程",
+        "Cleanroom Engineering"
+      ],
+      "upstream": [],
+      "downstream": [
+        "semiconductor_foundry",
+        "advanced_packaging"
+      ],
+      "pricing_power": "專案能力與認證實績驅動",
+      "pricing_logic": "大型晶圓廠與封裝廠擴建需要跨機電、空調、潔淨與製程管線整合，具大型專案實績者較有議價力。",
+      "chokepoint_notes": "工程人力、交期、在地施工能力與廠務驗證會直接影響新產能開出時程。",
+      "leaders": [
+        {
+          "symbol": "J",
+          "name": "Jacobs Solutions",
+          "market": "US",
+          "role": "高科技廠房工程指標",
+          "news_query": "Jacobs semiconductor facility engineering"
+        }
+      ],
+      "pricing_power_level": "medium",
+      "topic_ids": [
+        "semiconductor",
+        "ai-infrastructure"
+      ]
+    },
+    {
+      "id": "kvm_datacenter_management",
+      "name": "KVM與資料中心管理",
+      "stage": "下游",
+      "aliases": [
+        "KVM",
+        "KVM over IP",
+        "資料中心遠端管理",
+        "機房管理"
+      ],
+      "upstream": [
+        "networking_equipment",
+        "connector",
+        "power_supply"
+      ],
+      "downstream": [],
+      "pricing_power": "軟硬整合與資安認證驅動",
+      "pricing_logic": "企業級 KVM、遠端存取與智慧電源管理需長期相容性、可靠度與資安認證，整合方案議價力高於一般周邊。",
+      "chokepoint_notes": "高密度資料中心的遠端維運、權限控管與不中斷存取需求，會提高管理設備與軟體的重要性。",
+      "leaders": [],
+      "pricing_power_level": "medium",
+      "topic_ids": [
+        "ai-infrastructure",
+        "networking-equipment",
+        "edge-electronics"
+      ]
+    },
+    {
       "id": "server_odm",
       "name": "伺服器ODM",
       "stage": "下游",
@@ -2970,6 +3030,41 @@
       "type": "input_to",
       "confidence": 0.95,
       "review_status": "curated_primary_evidence"
+    },
+    {
+      "source": "cleanroom_facility_engineering",
+      "target": "semiconductor_foundry",
+      "type": "capacity_enabler",
+      "confidence": 0.95,
+      "review_status": "curated_primary_evidence"
+    },
+    {
+      "source": "cleanroom_facility_engineering",
+      "target": "advanced_packaging",
+      "type": "capacity_enabler",
+      "confidence": 0.9,
+      "review_status": "curated_primary_evidence"
+    },
+    {
+      "source": "networking_equipment",
+      "target": "kvm_datacenter_management",
+      "type": "input_to",
+      "confidence": 0.85,
+      "review_status": "curated_structure"
+    },
+    {
+      "source": "connector",
+      "target": "kvm_datacenter_management",
+      "type": "input_to",
+      "confidence": 0.8,
+      "review_status": "curated_structure"
+    },
+    {
+      "source": "power_supply",
+      "target": "kvm_datacenter_management",
+      "type": "input_to",
+      "confidence": 0.8,
+      "review_status": "curated_structure"
     }
   ]
 }
