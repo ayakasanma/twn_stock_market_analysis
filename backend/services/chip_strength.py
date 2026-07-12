@@ -144,7 +144,9 @@ def profit_ratio(db: Session, stock_id: str, as_of: date, lookback: int = 20) ->
     rows = db.execute(
         text("""
             SELECT date, open, high, low, close, volume FROM kline_technical
-            WHERE stock_id = :sid AND date <= :ed ORDER BY date DESC LIMIT :n
+            WHERE stock_id = :sid AND date <= :ed
+              AND high IS NOT NULL AND low IS NOT NULL AND close IS NOT NULL
+            ORDER BY date DESC LIMIT :n
         """),
         {"sid": stock_id, "ed": as_of, "n": lookback},
     ).fetchall()
