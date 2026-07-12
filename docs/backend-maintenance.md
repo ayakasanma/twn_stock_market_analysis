@@ -115,7 +115,7 @@
 
 `backend/services/supply_chain_intelligence.py` 與 `backend/services/price_transmission.py` 提供產業定位、上下游、海外龍頭趨勢、價格傳導與咽喉分數。資料來源與契約：
 
-- `backend/data/industry_chain.json` v2：6 個電子／AI topics、55 個 segment、102 條有向 relation、明確 `pricing_power_level`、議價邏輯、瓶頸說明與海外龍頭。2026-07-12 新增光纖元件、化合物半導體晶圓代工、玻璃基板／TGV、伺服器機殼與機構件，避免把供應零件、晶圓代工、機構件與 IC／PCB 混在同一層。
+- `backend/data/industry_chain.json` v2：6 個電子／AI topics、57 個 segment、107 條有向 relation、明確 `pricing_power_level`、議價邏輯、瓶頸說明與海外龍頭。2026-07-12 新增光纖元件、化合物半導體晶圓代工、玻璃基板／TGV、伺服器機殼與機構件、半導體廠務工程、KVM 與資料中心管理，避免把供應零件、晶圓代工、廠務、機構件與 IC／PCB 混在同一層。
 - `backend/data/stock_segments.json`：個股多標籤歸屬。新資料可填 `product_role`、`confidence`、`review_status`、`sources[]`；正式 curated 歸屬至少需一個 MOPS、交易所開放資料或公司公告等第一方來源。可另加 `profile{summary,products,positioning,status,reviewed_at,sources}` 與 `themes[{name,status,confidence,note,sources}]`，但必須把既有本業、已確認產品曝險與尚在驗證／放量觀察的題材分開。
 - 舊 curated 資料沒有偽造來源，預設 `confidence=0.65`、`needs_primary_evidence`；keyword fallback 為 `0.35`、`automatic_unverified`。`audit_industry_taxonomy()` 會產生待覆核清單。
 - `industry_event`：漲價、降價、缺貨、擴產、庫存與需求事件，保存方向、來源、發布日、信心與新鮮度；超過 30 日仍可顯示但標為過期。
@@ -130,7 +130,7 @@
 
 前端首頁直接讀 `/api/market/supply-chain-map` 顯示五日法人資金／20 日動能熱力圖，並與 `/api/dashboard` 組合今日訊號；不要另建首頁專用快取。`/industry-map` 桌面使用 Vue Flow + Dagre，節點是 segment，不是公司，並可切換供應鏈／資金熱度；右側公司詳情顯示 profile、題材成熟度與來源。手機不掛載 Vue Flow，改用上中下游清單，避免隱藏畫布仍初始化造成警告。K 線、關鍵分點、自選股、估值與 ETF 個股查詢共用 `StockSearch.vue`，實際 API 與 route 一律仍傳股票代號。
 
-分類覆核範例：`3163` 波若威主分類為 `fiber_optic_components`，不是 `networking_ic`；`3558` 神準為 `networking_equipment`；`8086` 宏捷科為 `compound_semiconductor_foundry`；`3228` 金麗科回到 `semiconductor_fabless`；`6217` 中探針是 `connector`，不是 PCB；`8210` 勤誠是 `server_chassis`，不是 PCB。`3481` 群創保留 `display_panel` 主分類，FOPLP／先進封裝與 TGV 玻璃基板為次分類，TGV 標記 `qualification_and_ramp_watch`，不可直接寫成已貢獻主要營收。櫃買產業價值鏈只可人工抽樣對照，不得加到排程抓取。
+分類覆核範例：`3163` 波若威主分類為 `fiber_optic_components`，不是 `networking_ic`；`3558` 神準為 `networking_equipment`；`8086` 宏捷科為 `compound_semiconductor_foundry`；`3228` 金麗科回到 `semiconductor_fabless`；`6217` 中探針是 `connector`，不是 PCB；`8210` 勤誠與 `2059` 川湖是 `server_chassis`；`2397` 友通是 `industrial_pc`；`2413` 環科是 `inductor`／`power_supply`；`6139` 亞翔是 `cleanroom_facility_engineering`；`6277` 宏正是 `kvm_datacenter_management`，以上皆不得塞入連接器。`3481` 群創保留 `display_panel` 主分類，FOPLP／先進封裝與 TGV 玻璃基板為次分類，TGV 標記 `qualification_and_ramp_watch`，不可直接寫成已貢獻主要營收。櫃買產業價值鏈只可人工抽樣對照，不得加到排程抓取。
 
 ## 主題標籤
 

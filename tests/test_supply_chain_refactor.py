@@ -52,7 +52,7 @@ class TaxonomyLoadingTests(unittest.TestCase):
     def test_v2_topics_relations_and_pricing_levels_are_valid(self):
         self.assertGreaterEqual(len(industry_topics()), 5)
         relations = normalized_relations()
-        self.assertEqual(len(relations), 102)
+        self.assertEqual(len(relations), 107)
         segment_ids = set(segment_by_id())
         self.assertTrue(all(row["source"] in segment_ids and row["target"] in segment_ids for row in relations))
         self.assertTrue(all(row["source"] != row["target"] for row in relations))
@@ -70,6 +70,12 @@ class TaxonomyLoadingTests(unittest.TestCase):
         self.assertEqual(stocks["8086"]["segments"][0]["id"], "compound_semiconductor_foundry")
         self.assertEqual(stocks["6217"]["segments"][0]["id"], "connector")
         self.assertEqual(stocks["8210"]["segments"][0]["id"], "server_chassis")
+        self.assertEqual(stocks["2059"]["segments"][0]["id"], "server_chassis")
+        self.assertEqual(stocks["2397"]["segments"][0]["id"], "industrial_pc")
+        self.assertEqual([row["id"] for row in stocks["2413"]["segments"]], ["inductor", "power_supply"])
+        self.assertEqual(stocks["6139"]["segments"][0]["id"], "cleanroom_facility_engineering")
+        self.assertEqual(stocks["6277"]["segments"][0]["id"], "kvm_datacenter_management")
+        self.assertTrue(all(stocks[stock_id].get("profile") for stock_id in ("2059", "2397", "2413", "3023", "6139", "6217", "6277", "8210")))
         self.assertEqual(
             [row["id"] for row in stocks["3481"]["segments"]],
             ["display_panel", "advanced_packaging", "glass_substrate_packaging"],
@@ -379,7 +385,7 @@ class SegmentSignalTests(unittest.TestCase):
         with Session(engine) as db:
             result = refresh_segment_signals(db, snapshot_date="2026-07-05")
             signal = latest_segment_signal(db, "ccl")
-        self.assertGreaterEqual(result["signals_upserted"], 55)
+        self.assertGreaterEqual(result["signals_upserted"], 57)
         self.assertEqual(signal["direction"], "bullish")
         self.assertIn("capital_inflow", signal["types"])
         self.assertGreater(signal["score"], 18)
