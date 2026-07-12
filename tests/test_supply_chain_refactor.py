@@ -19,8 +19,11 @@ from backend.services.industry_taxonomy import (
 )
 from backend.services.industry_sources import automation_source_allowed, is_forbidden_automation_source
 from backend.services.price_transmission import (
+    _leader_trend_summary,
     compute_chokepoint_score,
     compute_transmission,
+    latest_segment_signal,
+    refresh_segment_signals,
 )
 from backend.services.supply_chain_intelligence import classify_trend
 
@@ -49,7 +52,7 @@ class TaxonomyLoadingTests(unittest.TestCase):
     def test_v2_topics_relations_and_pricing_levels_are_valid(self):
         self.assertGreaterEqual(len(industry_topics()), 5)
         relations = normalized_relations()
-        self.assertEqual(len(relations), 100)
+        self.assertEqual(len(relations), 102)
         segment_ids = set(segment_by_id())
         self.assertTrue(all(row["source"] in segment_ids and row["target"] in segment_ids for row in relations))
         self.assertTrue(all(row["source"] != row["target"] for row in relations))
@@ -65,6 +68,8 @@ class TaxonomyLoadingTests(unittest.TestCase):
         self.assertEqual(stocks["3228"]["segments"][0]["id"], "semiconductor_fabless")
         self.assertEqual(stocks["3558"]["segments"][0]["id"], "networking_equipment")
         self.assertEqual(stocks["8086"]["segments"][0]["id"], "compound_semiconductor_foundry")
+        self.assertEqual(stocks["6217"]["segments"][0]["id"], "connector")
+        self.assertEqual(stocks["8210"]["segments"][0]["id"], "server_chassis")
         self.assertEqual(
             [row["id"] for row in stocks["3481"]["segments"]],
             ["display_panel", "advanced_packaging", "glass_substrate_packaging"],
@@ -308,6 +313,77 @@ class SegmentCapitalFlowTests(unittest.TestCase):
             result = segment_capital_flows(db, days=3)["dram"]
         self.assertAlmostEqual(result["turnover_million"], 300.0)
         self.assertEqual(result["flow_intensity_pct"], 0.0)
+
+
+class SegmentSignalTests(unittest.TestCase):
+    def test_overseas_leader_join_uses_unambiguous_columns(self):
+        engine = create_engine("sqlite+pysqlite:///:memory:")
+        with engine.begin() as conn:
+            conn.execute(
+                text(
+                    """
+                    CREATE TABLE global_indicator_kline (
+                      symbol TEXT, date TEXT, trend TEXT,
+                      PRIMARY KEY(symbol, date)
+                    )
+                    """
+                )
+            )
+            conn.execute(
+                text(
+                    """
+                    INSERT INTO global_indicator_kline VALUES
+                      ('tsm', '2026-07-10', 'strong_up'),
+                      ('005930.ks', '2026-07-10', 'up')
+                    """
+                )
+            )
+        with Session(engine) as db:
+            self.assertEqual(_leader_trend_summary(db, "semiconductor_foundry"), "bullish")
+
+    def test_database_signal_combines_capital_momentum_revenue_and_leader(self):
+        engine = create_engine("sqlite+pysqlite:///:memory:")
+        with engine.begin() as conn:
+            conn.execute(text("CREATE TABLE stock_segment_map (stock_id TEXT, segment_id TEXT, source TEXT)"))
+            conn.execute(text("CREATE TABLE kline_technical (date TEXT, stock_id TEXT, close REAL, volume INTEGER)"))
+            conn.execute(text("CREATE TABLE institutional_daily (date TEXT, stock_id TEXT, name TEXT, buy INTEGER, sell INTEGER)"))
+            conn.execute(
+                text(
+                    """
+                    CREATE TABLE segment_metrics (
+                      segment_id TEXT, date TEXT, revenue_yoy_median REAL, revenue_yoy_accel REAL,
+                      tw_momentum_20d REAL, leader_trend_summary TEXT, updated_at TEXT,
+                      PRIMARY KEY(segment_id, date)
+                    )
+                    """
+                )
+            )
+            conn.execute(text("INSERT INTO stock_segment_map VALUES ('2383', 'ccl', 'curated')"))
+            for day in range(1, 6):
+                conn.execute(
+                    text("INSERT INTO kline_technical VALUES (:date, '2383', 100, 1000)"),
+                    {"date": f"2026-07-0{day}"},
+                )
+                conn.execute(
+                    text("INSERT INTO institutional_daily VALUES (:date, '2383', 'Foreign_Investor', 12000, 2000)"),
+                    {"date": f"2026-07-0{day}"},
+                )
+            conn.execute(
+                text(
+                    """
+                    INSERT INTO segment_metrics VALUES
+                      ('ccl', '2026-07-05', 30, 10, 12, 'bullish', '2026-07-05')
+                    """
+                )
+            )
+        with Session(engine) as db:
+            result = refresh_segment_signals(db, snapshot_date="2026-07-05")
+            signal = latest_segment_signal(db, "ccl")
+        self.assertGreaterEqual(result["signals_upserted"], 55)
+        self.assertEqual(signal["direction"], "bullish")
+        self.assertIn("capital_inflow", signal["types"])
+        self.assertGreater(signal["score"], 18)
+        self.assertGreaterEqual(len(signal["drivers"]), 4)
 
 
 if __name__ == "__main__":

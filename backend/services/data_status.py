@@ -71,19 +71,22 @@ def _sqlite_storage_bytes(db: Session) -> dict[str, Any]:
 
 
 def _coverage_counts(db: Session, table: str, stock_col: str, date_col: str) -> dict[str, Any]:
-    row = db.execute(
-        text(
-            f"""
-            SELECT
-              COUNT(*) AS rows_n,
-              COUNT(DISTINCT {stock_col}) AS stock_n,
-              MIN({date_col}) AS first_date,
-              MAX({date_col}) AS latest_date,
-              COUNT(DISTINCT {date_col}) AS date_n
-            FROM {table}
-            """
-        )
-    ).fetchone()
+    try:
+        row = db.execute(
+            text(
+                f"""
+                SELECT
+                  COUNT(*) AS rows_n,
+                  COUNT(DISTINCT {stock_col}) AS stock_n,
+                  MIN({date_col}) AS first_date,
+                  MAX({date_col}) AS latest_date,
+                  COUNT(DISTINCT {date_col}) AS date_n
+                FROM {table}
+                """
+            )
+        ).fetchone()
+    except Exception:
+        row = None
     return {
         "rows": int(row[0] or 0) if row else 0,
         "stocks": int(row[1] or 0) if row else 0,
@@ -109,6 +112,7 @@ def database_status(db: Session) -> dict[str, Any]:
     warrants = _coverage_counts(db, "warrant_flow_snapshot", "stock_id", "date")
     global_indicators = _coverage_counts(db, "global_indicator_snapshot", "symbol", "date")
     industry_events = _coverage_counts(db, "industry_event", "segment_id", "published_at")
+    industry_signals = _coverage_counts(db, "segment_signal_snapshot", "segment_id", "date")
     etf_basic = _table_summary(db, "etf_basic")
     quality = latest_kline_quality_audit(db)
 
@@ -195,6 +199,7 @@ def database_status(db: Session) -> dict[str, Any]:
         {"key": "warrant_flows", "label": "權證活動代理", "group": "derivatives", **warrants},
         {"key": "global_indicators", "label": "海外指標股", "group": "supply_chain", **global_indicators},
         {"key": "industry_events", "label": "產業傳導事件", "group": "supply_chain", **industry_events},
+        {"key": "industry_signals", "label": "產業綜合訊號", "group": "supply_chain", **industry_signals},
         {"key": "valuation_snapshot", "label": "估值快照", "group": "analysis", **_table_summary(db, "valuation_snapshot")},
         {"key": "screen_result_cache", "label": "篩選快取", "group": "analysis", **_table_summary(db, "screen_result_cache")},
         {
@@ -240,6 +245,7 @@ def database_status(db: Session) -> dict[str, Any]:
             "stock_futures": stock_futures,
             "warrant_flows": warrants,
             "global_indicators": global_indicators,
+            "industry_signals": industry_signals,
             "data_quality": quality,
         },
         "categories": categories,
