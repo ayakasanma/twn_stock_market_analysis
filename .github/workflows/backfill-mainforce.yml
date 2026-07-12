@@ -52,4 +52,4 @@ jobs:
           INPUT_LIMIT: ${{ github.event.inputs.stock_limit }}
         run: |
           set -euo pipefail
-          python scripts/backfill_mainforce.py --limit "${INPUT_LIMIT:-240}" --history-days 45 --min-days 24
+          python scripts/backfill_mainforce.py --limit "${INPUT_LIMIT:-240}" --history-days 45 --min-days 45

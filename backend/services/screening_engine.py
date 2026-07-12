@@ -14,6 +14,10 @@ from backend.services.screening_bulk import (
     bulk_price_change_pct,
     bulk_foreign_trust_series,
     bulk_kd_cross,
+    bulk_branch_nets,
+    bulk_branch_factors,
+    bulk_trust_metrics,
+    bulk_custodian_structure,
 )
 
 
@@ -88,7 +92,7 @@ def _get_institutional_net(db: Session, stock_id: str, as_of: date, lookback: in
     if not rows:
         return None
     df = pd.DataFrame(rows, columns=["date", "name", "buy", "sell"])
-    df["net"] = df["buy"] - df["sell"]
+    df["net"] = (df["buy"] - df["sell"]) / 1000.0
     # 只算外資+投信
     df = df[df["name"].isin([FOREIGN, TRUST])]
     if df.empty:
@@ -186,7 +190,7 @@ def screening_rising_storm(
     db: Session,
     as_of: date,
     min_volume: int = 1000,
-    use_branch_for_main: bool = False,
+    use_branch_for_main: bool = True,
 ) -> List[dict]:
     """
     飆風向上股：主力短多 + 成交量 > min_volume + 籌碼集中（集保戶數減少為佳）。
@@ -197,18 +201,12 @@ def screening_rising_storm(
         return []
     stock_meta = _load_stock_meta(db)
     theme_cache = _load_theme_cache_map(db)
-    if use_branch_for_main:
-        inst_nets: dict[str, dict[int, float | None]] = {}
-        for (stock_id,) in kdf[["stock_id"]].drop_duplicates().itertuples(index=False):
-            sid = str(stock_id)
-            inst_nets[sid] = {
-                1: _main_force_net_from_chips(db, sid, as_of, 1),
-                5: _main_force_net_from_chips(db, sid, as_of, 5),
-                10: _main_force_net_from_chips(db, sid, as_of, 10),
-            }
-    else:
-        inst_nets = bulk_institutional_nets(db, as_of, (1, 5, 10))
+    branch_nets = bulk_branch_nets(db, as_of, (1, 5, 10)) if use_branch_for_main else {}
+    inst_nets = bulk_institutional_nets(db, as_of, (1, 5, 10))
+    branch_factors = bulk_branch_factors(db, as_of) if use_branch_for_main else {}
+    trust_metrics = bulk_trust_metrics(db, as_of)
     cust_map = bulk_custodian_change(db, as_of)
+    custodian_structure = bulk_custodian_structure(db, as_of)
     result = []
     for _, row in kdf.iterrows():
         stock_id = str(row["stock_id"])
@@ -216,7 +214,10 @@ def screening_rising_storm(
         if vol is None or pd.isna(vol) or int(vol) < min_volume:
             continue
         vol = int(vol)
-        nets = inst_nets.get(stock_id, {})
+        branch_values = branch_nets.get(stock_id, {})
+        branch_complete = all(branch_values.get(lb) is not None for lb in (1, 5, 10))
+        nets = branch_values if branch_complete else inst_nets.get(stock_id, {})
+        main_source = "broker_branch" if branch_complete else "institutional_proxy"
         main_1 = nets.get(1)
         main_5 = nets.get(5)
         main_10 = nets.get(10)
@@ -224,6 +225,21 @@ def screening_rising_storm(
             continue
         if main_1 <= 0 or main_5 <= 0 or main_10 <= 0:
             continue
+        branch_factor = branch_factors.get(stock_id, {})
+        trust = trust_metrics.get(stock_id, {})
+        top1_ok = (
+            branch_factor.get("max_side") == "buy"
+            and branch_factor.get("max_ratio") is not None
+            and float(branch_factor["max_ratio"]) >= 0.20
+        )
+        top10_ratio = branch_factor.get("top10_balance_ratio")
+        top10_ok = top10_ratio is not None and float(top10_ratio) >= 1.0
+        trust_ratio = trust.get("ratio_2d_pct")
+        trust_ratio_ok = trust_ratio is not None and float(trust_ratio) >= 10.0
+        trust_two_day_ok = bool(trust.get("two_day_buy"))
+        retail = custodian_structure.get(stock_id, {})
+        retail_people_change = retail.get("small_people_change") if retail.get("available") else None
+        retail_sell_ok = retail_people_change is not None and float(retail_people_change) < 0
         cust = cust_map.get(stock_id, {})
         cust_delta = cust.get("delta")
         cust_people = cust.get("people")
@@ -240,14 +256,35 @@ def screening_rising_storm(
             precise_group=precise_group,
             trust_recent3_net=main_1,
         )
-        main_strength = _safe_pos(main_1) * 1.0 + _safe_pos(main_5) * 0.7 + _safe_pos(main_10) * 0.5
-        momentum_bonus = max(0.0, _safe_pos(main_1) - (_safe_pos(main_5) / 5.0)) * 0.8
-        volume_score = max(0.0, float(vol - min_volume)) * 0.03
-        cust_focus_bonus = max(0.0, float(-(cust_delta or 0))) * 0.2
-        ranking_score = round(main_strength + momentum_bonus + volume_score + cust_focus_bonus, 2)
+        confirmation_values = [
+            top1_ok,
+            top10_ok,
+            trust_ratio_ok,
+            trust_two_day_ok,
+            retail_sell_ok,
+            bool(cust_delta is not None and cust_delta < 0),
+        ]
+        confirmation_pass = sum(1 for value in confirmation_values if value)
+        available_confirmation = (
+            int(bool(branch_factor)) * 2
+            + int(trust_ratio is not None)
+            + int(bool(trust.get("available")))
+            + int(retail_people_change is not None)
+            + int(cust_delta is not None)
+        )
+        # The public method calls for several independent confirmations. Do not
+        # lower the bar when data is missing; disclose proxy/coverage instead.
+        if available_confirmation >= 2 and confirmation_pass < 2:
+            continue
+        scale = max(float(vol), 1.0)
+        main_strength = min(40.0, (_safe_pos(main_1) / scale * 18.0) + (_safe_pos(main_5) / scale * 8.0) + (_safe_pos(main_10) / scale * 4.0))
+        confirmation_score = confirmation_pass * 8.0
+        coverage_penalty = 0.0 if main_source == "broker_branch" else 12.0
+        ranking_score = round(max(0.0, min(100.0, 32.0 + main_strength + confirmation_score - coverage_penalty)), 2)
+        trust_ratio_text = f"{trust_ratio:.1f}%" if trust_ratio is not None else "缺資料"
         ranking_reason = (
-            f"主力強度={main_strength:.1f}、主力加速={momentum_bonus:.1f}、"
-            f"量能加分={volume_score:.1f}、籌碼集中={cust_focus_bonus:.1f}"
+            f"主力來源={'分點' if main_source == 'broker_branch' else '法人代理'}、"
+            f"確認={confirmation_pass}/{max(available_confirmation, 1)}、投量比={trust_ratio_text}"
         )
         result.append({
             "stock_id": stock_id,
@@ -259,10 +296,30 @@ def screening_rising_storm(
             "main_1": main_1,
             "main_5": main_5,
             "main_10": main_10,
+            "main_source": main_source,
+            "main_is_proxy": main_source != "broker_branch",
+            "top_branch_ratio": branch_factor.get("max_ratio"),
+            "top10_balance_ratio": top10_ratio,
+            "trust_ratio_2d_pct": trust_ratio,
+            "trust_consecutive_buy_days": trust.get("consecutive_buy_days"),
+            "retail_people_change": retail_people_change,
             "custodian_change": cust_delta,
             "custodian_people": cust_people,
             "ranking_score": ranking_score,
             "ranking_reason": ranking_reason,
+            "factor_states": [
+                {"id": "main_1d_buy", "state": "pass", "value": main_1, "source": main_source},
+                {"id": "main_5d_buy", "state": "pass", "value": main_5, "source": main_source},
+                {"id": "main_10d_buy", "state": "pass", "value": main_10, "source": main_source},
+                {"id": "top_branch_20pct", "state": "pass" if top1_ok else ("fail" if branch_factor else "unknown"), "value": branch_factor.get("max_ratio")},
+                {"id": "top10_buy_balance", "state": "pass" if top10_ok else ("fail" if branch_factor else "unknown"), "value": top10_ratio},
+                {"id": "trust_volume_ratio_10pct", "state": "pass" if trust_ratio_ok else ("fail" if trust_ratio is not None else "unknown"), "value": trust_ratio},
+                {"id": "trust_two_day_buy", "state": "pass" if trust_two_day_ok else ("fail" if trust.get("available") else "unknown"), "value": trust.get("consecutive_buy_days")},
+                {"id": "retail_selling", "state": "pass" if retail_sell_ok else ("fail" if retail_people_change is not None else "unknown"), "value": retail_people_change},
+                {"id": "custodian_concentration", "state": "pass" if cust_delta is not None and cust_delta < 0 else ("fail" if cust_delta is not None else "unknown"), "value": cust_delta},
+            ],
+            "factor_pass_count": 3 + confirmation_pass,
+            "factor_available_count": 3 + available_confirmation,
         })
     result.sort(
         key=lambda x: (
@@ -283,28 +340,20 @@ def screening_high_risk(
     lookback_short: int = 5,
     rise_threshold_pct: float = 20.0,
     min_volume: int = 1000,
-    use_branch_for_main: bool = False,
+    use_branch_for_main: bool = True,
 ) -> List[dict]:
     """
     高危險出貨股：四特徵中至少三項。
-    1. 短線漲幅過大  2. 主力持續賣超  3. 散戶持續買超（暫用融資或略過）  4. 集保戶數大增
+    1. 短線漲幅過大  2. 主力持續賣超  3. TDCC 小額級距散戶增加  4. 集保總戶數增加
     """
     kdf = bulk_kline_on_date(db, as_of)
     if kdf.empty:
         return []
     stock_meta = _load_stock_meta(db)
     theme_cache = _load_theme_cache_map(db)
-    if use_branch_for_main:
-        inst_nets: dict[str, dict[int, float | None]] = {}
-        for sid in kdf["stock_id"].unique():
-            sid = str(sid)
-            inst_nets[sid] = {
-                1: _main_force_net_from_chips(db, sid, as_of, 1),
-                5: _main_force_net_from_chips(db, sid, as_of, 5),
-                10: _main_force_net_from_chips(db, sid, as_of, 10),
-            }
-    else:
-        inst_nets = bulk_institutional_nets(db, as_of, (1, 5, 10))
+    branch_nets = bulk_branch_nets(db, as_of, (1, 5, 10)) if use_branch_for_main else {}
+    inst_nets = bulk_institutional_nets(db, as_of, (1, 5, 10))
+    custodian_structure = bulk_custodian_structure(db, as_of)
     cust_map = bulk_custodian_change(db, as_of)
     rise_map = bulk_price_change_pct(db, as_of, lookback_short)
     result = []
@@ -314,25 +363,37 @@ def screening_high_risk(
         if vol is None or pd.isna(vol) or int(vol) < min_volume:
             continue
         vol = int(vol)
-        nets = inst_nets.get(stock_id, {})
+        branch_values = branch_nets.get(stock_id, {})
+        branch_complete = all(branch_values.get(lb) is not None for lb in (1, 5, 10))
+        nets = branch_values if branch_complete else inst_nets.get(stock_id, {})
+        main_source = "broker_branch" if branch_complete else "institutional_proxy"
         main_1 = nets.get(1)
         main_5 = nets.get(5)
         main_10 = nets.get(10)
         rise = rise_map.get(stock_id)
-        cond_rise = rise is not None and rise >= rise_threshold_pct
+        cond_rise = None if rise is None else bool(rise >= rise_threshold_pct)
+        main_available = all(value is not None for value in (main_1, main_5, main_10))
         cond_main_sell = (
-            main_1 is not None and main_5 is not None and main_10 is not None
-            and main_1 < 0 and main_5 < 0 and main_10 < 0
+            None
+            if not main_available
+            else bool(main_1 < 0 and main_5 < 0 and main_10 < 0)
         )
-        cond_retail_buy = None
+        structure = custodian_structure.get(stock_id, {})
+        retail_people_change = structure.get("small_people_change")
+        retail_percent_change = structure.get("small_percent_change")
+        cond_retail_buy = (
+            None
+            if not structure.get("available")
+            else bool((retail_people_change or 0) > 0 or (retail_percent_change or 0) > 0)
+        )
         cust = cust_map.get(stock_id, {})
         cust_delta = cust.get("delta")
         cond_cust_up = None if cust_delta is None else (cust_delta > 0)
         checks = [cond_rise, cond_main_sell, cond_retail_buy, cond_cust_up]
         available = [x for x in checks if x is not None]
         score = sum(1 for x in available if x)
-        need = 3 if len(available) >= 4 else max(1, int((len(available) * 2 + 2) // 3))
-        if score >= need:
+        need = 3
+        if len(available) >= 3 and score >= need:
             cust_people = cust.get("people")
             name = stock_meta.get(stock_id, {}).get("name", "")
             industry = stock_meta.get(stock_id, {}).get("industry", "未知")
@@ -372,15 +433,27 @@ def screening_high_risk(
                 "main_1": main_1,
                 "main_5": main_5,
                 "main_10": main_10,
+                "main_source": main_source,
+                "main_is_proxy": main_source != "broker_branch",
                 "custodian_change": cust_delta,
                 "custodian_people": cust_people,
+                "retail_people_change": retail_people_change,
+                "retail_percent_change": retail_percent_change,
                 "score": score,
                 "required": need,
-                "cond_rise": bool(cond_rise),
-                "cond_main_sell": bool(cond_main_sell),
+                "available_factor_count": len(available),
+                "cond_rise": (None if cond_rise is None else bool(cond_rise)),
+                "cond_main_sell": (None if cond_main_sell is None else bool(cond_main_sell)),
+                "cond_retail_buy": (None if cond_retail_buy is None else bool(cond_retail_buy)),
                 "cond_cust_up": (None if cond_cust_up is None else bool(cond_cust_up)),
                 "ranking_score": ranking_score,
                 "ranking_reason": ranking_reason,
+                "factor_states": [
+                    {"id": "price_runup", "state": "pass" if cond_rise else ("fail" if cond_rise is not None else "unknown"), "value": rise},
+                    {"id": "main_force_selling", "state": "pass" if cond_main_sell else ("fail" if cond_main_sell is not None else "unknown"), "value": main_5, "source": main_source},
+                    {"id": "retail_buying", "state": "pass" if cond_retail_buy else ("fail" if cond_retail_buy is not None else "unknown"), "value": retail_people_change},
+                    {"id": "custodian_accounts_rising", "state": "pass" if cond_cust_up else ("fail" if cond_cust_up is not None else "unknown"), "value": cust_delta},
+                ],
             })
     result.sort(
         key=lambda x: (
@@ -411,7 +484,7 @@ def _foreign_trust_series(db: Session, stock_id: str, as_of: date, n_days: int) 
     if not rows:
         return None, None
     df = pd.DataFrame(rows, columns=["date", "name", "buy", "sell"])
-    df["net"] = df["buy"] - df["sell"]
+    df["net"] = (df["buy"] - df["sell"]) / 1000.0
     f = df[df["name"] == FOREIGN].groupby("date")["net"].sum()
     t = df[df["name"] == TRUST].groupby("date")["net"].sum()
     return f.reindex(sorted(f.index)), t.reindex(sorted(t.index))
@@ -491,7 +564,7 @@ def screening_seven_factors(
     as_of: date,
     min_volume: int = 1000,
     consecutive_days: int = 3,
-    use_branch: bool = False,
+    use_branch: bool = True,
 ) -> List[dict]:
     """
     七因子篩選：每檔股票回傳 7 個因子的多空符合與計數。
@@ -503,6 +576,7 @@ def screening_seven_factors(
     stock_meta = _load_stock_meta(db)
     fdf, tdf = bulk_foreign_trust_series(db, as_of, 15)
     kd_map = bulk_kd_cross(db, as_of)
+    branch_factor_map = bulk_branch_factors(db, as_of) if use_branch else {}
     result = []
     for _, row in kdf.iterrows():
         stock_id = str(row["stock_id"])
@@ -549,23 +623,21 @@ def screening_seven_factors(
             if (prev_tail > 0).all() and last < 0:
                 t_turn_sell = True
         kd = kd_map.get(stock_id)
+        branch_factor = branch_factor_map.get(stock_id)
         f1_bull, f1_bear = False, False
         f2_bull, f2_bear = False, False
-        if use_branch:
-            r = _max_branch_ratio(db, stock_id, as_of)
-            if r:
-                ratio, side = r
-                if side == "buy" and ratio >= 0.2:
-                    f1_bull = True
-                elif side == "sell" and ratio >= 0.2:
-                    f1_bear = True
-            top = _top10_main_force(db, stock_id, as_of)
-            if top:
-                buy_t, sell_t = top
-                if buy_t > abs(sell_t) * 1.5:
-                    f2_bull = True
-                elif abs(sell_t) > buy_t * 1.5:
-                    f2_bear = True
+        if branch_factor:
+            ratio = branch_factor.get("max_ratio")
+            side = branch_factor.get("max_side")
+            if ratio is not None and float(ratio) >= 0.2:
+                f1_bull = side == "buy"
+                f1_bear = side == "sell"
+            buy_t = float(branch_factor.get("top10_buy_net") or 0.0)
+            sell_t = float(branch_factor.get("top10_sell_net") or 0.0)
+            if sell_t < 0 and buy_t > abs(sell_t) * 1.5:
+                f2_bull = True
+            elif sell_t < 0 and abs(sell_t) > buy_t * 1.5:
+                f2_bear = True
         f3_bull = f_consec_buy >= consecutive_days
         f3_bear = f_consec_sell >= consecutive_days
         f4_bull = t_consec_buy >= consecutive_days
@@ -578,6 +650,15 @@ def screening_seven_factors(
         f7_bear = kd == "death"
         factors_bull = [f1_bull, f2_bull, f3_bull, f4_bull, f5_bull, f6_bull, f7_bull]
         factors_bear = [f1_bear, f2_bear, f3_bear, f4_bear, f5_bear, f6_bear, f7_bear]
+        factor_available = [
+            branch_factor is not None,
+            branch_factor is not None,
+            f_series is not None and len(f_series) >= consecutive_days,
+            t_series is not None and len(t_series) >= consecutive_days,
+            f_series is not None and len(f_series) >= consecutive_days + 1,
+            t_series is not None and len(t_series) >= consecutive_days + 1,
+            kd is not None,
+        ]
         count_bull = sum(factors_bull)
         count_bear = sum(factors_bear)
         result.append({
@@ -586,11 +667,27 @@ def screening_seven_factors(
             "volume": vol,
             "factors_bull": factors_bull,
             "factors_bear": factors_bear,
+            "factor_available": factor_available,
             "count_bull": count_bull,
             "count_bear": count_bear,
+            "available_count": sum(factor_available),
             "f3_f_consec": f_consec_buy or -f_consec_sell,
             "f4_t_consec": t_consec_buy or -t_consec_sell,
+            "f5_f_turn": "buy" if f_turn_buy else "sell" if f_turn_sell else "neutral",
+            "f6_t_turn": "buy" if t_turn_buy else "sell" if t_turn_sell else "neutral",
+            "top_branch_ratio": branch_factor.get("max_ratio") if branch_factor else None,
+            "top_branch_side": branch_factor.get("max_side") if branch_factor else None,
+            "top10_balance_ratio": branch_factor.get("top10_balance_ratio") if branch_factor else None,
             "kd": kd,
+            "factor_states": [
+                {
+                    "id": factor_id,
+                    "state": "unknown" if not factor_available[idx] else "pass" if factors_bull[idx] else "bear" if factors_bear[idx] else "neutral",
+                }
+                for idx, factor_id in enumerate(
+                    ["max_branch", "top10_branch", "foreign_consecutive", "trust_consecutive", "foreign_turn", "trust_turn", "kd_cross"]
+                )
+            ],
         })
     return result
 
@@ -812,7 +909,8 @@ def screening_triple_confirmation(
         idf["date"] = pd.to_datetime(idf["date"])
         idf["buy"] = pd.to_numeric(idf["buy"], errors="coerce").fillna(0.0)
         idf["sell"] = pd.to_numeric(idf["sell"], errors="coerce").fillna(0.0)
-        idf["net"] = idf["buy"] - idf["sell"]
+        # institutional_daily uses shares; the strategy and UI use board lots.
+        idf["net"] = (idf["buy"] - idf["sell"]) / 1000.0
 
     # 先算每檔「技術熱度」供產業廣度使用
     stock_hot: dict[str, bool] = {}

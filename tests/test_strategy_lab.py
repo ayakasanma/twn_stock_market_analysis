@@ -1,0 +1,380 @@
+from __future__ import annotations
+
+import math
+import unittest
+from datetime import date, timedelta
+from unittest.mock import patch
+
+import numpy as np
+import pandas as pd
+from pandas.testing import assert_frame_equal
+from sqlalchemy import create_engine, text
+from sqlalchemy.orm import Session
+
+from backend.services.strategy_lab import (
+    ROUND_TRIP_COST_PCT,
+    SLIPPAGE_BPS_PER_SIDE,
+    STRATEGIES,
+    _managed_exit,
+    _net_long_return,
+    _apply_current_chip_confirmations,
+    _stock_decision_rows,
+    build_kline_features,
+    evaluate_strategy_records,
+    get_strategy_lab_snapshot,
+    strategy_masks,
+    summarize_trades,
+    walk_forward_family,
+    wilson_interval,
+)
+
+
+def _raw_kline(days: int = 340, *, start: str = "2024-01-02") -> pd.DataFrame:
+    dates = pd.bdate_range(start, periods=days)
+    rows = []
+    for stock_no, stock_id in enumerate(("2330", "2317")):
+        for idx, trade_date in enumerate(dates):
+            close = 100.0 + stock_no * 12.0 + idx * 0.035 + math.sin(idx / 9.0)
+            rows.append(
+                {
+                    "stock_id": stock_id,
+                    "date": trade_date,
+                    "open": close - 0.2,
+                    "high": close + 0.8,
+                    "low": close - 0.9,
+                    "close": close,
+                    "volume": 800 + (idx % 11) * 37,
+                }
+            )
+    return pd.DataFrame(rows)
+
+
+def _trade_rows(strategy_id: str, family: str, year: int, values: list[float]) -> list[dict]:
+    rows = []
+    for idx, value in enumerate(values):
+        exit_day = date(year, 1, 1) + timedelta(days=idx)
+        rows.append(
+            {
+                "strategy_id": strategy_id,
+                "family": family,
+                "stock_id": f"{1000 + idx:04d}",
+                "year": year,
+                "exit_date": exit_day.isoformat(),
+                "return_pct": value,
+                "mfe_pct": max(value, 0.0) + 1.0,
+                "mae_pct": min(value, 0.0) - 1.0,
+            }
+        )
+    return rows
+
+
+class StrategyPointInTimeTests(unittest.TestCase):
+    def test_zero_volume_placeholders_are_excluded_from_features(self):
+        raw = _raw_kline(days=80)
+        raw.loc[raw.index[25], "volume"] = 0
+
+        features, _ = build_kline_features(raw)
+
+        self.assertEqual(len(features), len(raw) - 1)
+        self.assertTrue((features["volume"] > 0).all())
+
+    def test_recent_chip_overlay_requires_all_three_entry_confirmations(self):
+        base = {
+            "stock_id": "2330",
+            "decision": "buy_on_confirmation",
+            "chase": "chase_allowed",
+        }
+        with patch("backend.services.strategy_lab.bulk_branch_nets", return_value={"2330": {5: 120.0}}), patch(
+            "backend.services.strategy_lab.bulk_custodian_structure",
+            return_value={"2330": {"available": True, "small_people_change": -15}},
+        ), patch(
+            "backend.services.strategy_lab.bulk_custodian_change",
+            return_value={"2330": {"delta": -20}},
+        ), patch(
+            "backend.services.strategy_lab.bulk_trust_metrics",
+            return_value={"2330": {"net_2d_lots": 50.0}},
+        ):
+            passed = _apply_current_chip_confirmations(None, date(2026, 7, 10), [base])[0]
+        self.assertEqual(passed["decision"], "buy_on_confirmation")
+        self.assertEqual(passed["chip_confirmation"]["status"], "pass")
+
+        with patch("backend.services.strategy_lab.bulk_branch_nets", return_value={}), patch(
+            "backend.services.strategy_lab.bulk_custodian_structure",
+            return_value={"2330": {"available": True, "small_people_change": -15}},
+        ), patch(
+            "backend.services.strategy_lab.bulk_custodian_change",
+            return_value={"2330": {"delta": -20}},
+        ), patch("backend.services.strategy_lab.bulk_trust_metrics", return_value={}):
+            waiting = _apply_current_chip_confirmations(None, date(2026, 7, 10), [base])[0]
+        self.assertEqual(waiting["decision"], "wait_chip_confirmation")
+        self.assertEqual(waiting["chase"], "do_not_chase")
+        self.assertEqual(waiting["chip_confirmation"]["available_count"], 2)
+
+    def test_recent_main_and_trust_selling_sets_exit_alert(self):
+        with patch("backend.services.strategy_lab.bulk_branch_nets", return_value={"2330": {5: -120.0}}), patch(
+            "backend.services.strategy_lab.bulk_custodian_structure", return_value={}
+        ), patch("backend.services.strategy_lab.bulk_custodian_change", return_value={}), patch(
+            "backend.services.strategy_lab.bulk_trust_metrics",
+            return_value={"2330": {"net_2d_lots": -30.0}},
+        ):
+            result = _apply_current_chip_confirmations(
+                None,
+                date(2026, 7, 10),
+                [{"stock_id": "2330", "decision": "wait_for_signal", "chase": "do_not_chase"}],
+            )[0]
+        self.assertTrue(result["exit_alert"]["triggered"])
+
+    def test_every_covered_stock_gets_one_explicit_wait_decision_when_no_signal_is_active(self):
+        features, _ = build_kline_features(_raw_kline())
+        empty_trades = pd.DataFrame(columns=["stock_id", "family", "optimized", "return_pct"])
+        families = {
+            family: {"metrics": summarize_trades(pd.DataFrame())}
+            for family in {item.family for item in STRATEGIES}
+        }
+
+        decisions = _stock_decision_rows(
+            features,
+            [],
+            empty_trades,
+            families,
+            {"2330": "台積電", "2317": "鴻海"},
+        )
+
+        self.assertEqual({row["stock_id"] for row in decisions}, {"2330", "2317"})
+        self.assertTrue(all(row["decision"] == "wait_for_signal" for row in decisions))
+        self.assertTrue(all(row["is_active_signal"] is False for row in decisions))
+        self.assertTrue(all(row["entry"]["range"] == [] for row in decisions))
+
+    def test_appending_future_prices_does_not_change_historical_features_or_signals(self):
+        raw = _raw_kline()
+        base_features, _ = build_kline_features(raw)
+        base_masks = strategy_masks(base_features)
+
+        last_date = pd.Timestamp(raw["date"].max())
+        future_rows = []
+        for stock_id in ("2330", "2317"):
+            for idx, trade_date in enumerate(pd.bdate_range(last_date + pd.Timedelta(days=1), periods=25)):
+                # Deliberately extreme future observations make leakage easy to detect.
+                close = 1000.0 + idx * 100.0 if stock_id == "2330" else 1.0 + idx * 0.01
+                future_rows.append(
+                    {
+                        "stock_id": stock_id,
+                        "date": trade_date,
+                        "open": close,
+                        "high": close * 1.1,
+                        "low": close * 0.9,
+                        "close": close,
+                        "volume": 10_000_000,
+                    }
+                )
+        expanded_features, _ = build_kline_features(pd.concat([raw, pd.DataFrame(future_rows)], ignore_index=True))
+        expanded_masks = strategy_masks(expanded_features)
+
+        feature_columns = [
+            "stock_id",
+            "date",
+            "ma20",
+            "ma60",
+            "prior60_high",
+            "avg20_volume",
+            "boll_width_pct",
+            "ma_gap_q10",
+            "regime",
+        ]
+        historical_expanded = expanded_features[expanded_features["date"] <= last_date]
+        assert_frame_equal(
+            base_features[feature_columns].reset_index(drop=True),
+            historical_expanded[feature_columns].reset_index(drop=True),
+            check_dtype=False,
+        )
+        for strategy_id in base_masks:
+            self.assertEqual(
+                base_masks[strategy_id].fillna(False).tolist(),
+                expanded_masks[strategy_id].loc[historical_expanded.index].fillna(False).tolist(),
+                strategy_id,
+            )
+
+    def test_evaluation_enters_next_open_and_uses_stop_first_on_same_bar(self):
+        dates = pd.bdate_range("2025-01-02", periods=25)
+        features = pd.DataFrame(
+            {
+                "stock_id": ["2330"] * len(dates),
+                "date": dates,
+                "open": [100.0] + [102.0] + [103.0] * 23,
+                "high": [101.0] + [115.0] + [104.0] * 23,
+                "low": [99.0] + [90.0] + [102.0] * 23,
+                "close": [100.0] + [104.0] + [103.0] * 23,
+                "volume": [1000] * len(dates),
+                "regime": ["bull_normal_vol"] * len(dates),
+            }
+        )
+        masks = {
+            definition.id: pd.Series(False, index=features.index)
+            for definition in STRATEGIES
+        }
+        masks["breakout_base"].iloc[0] = True
+
+        with patch("backend.services.strategy_lab.strategy_masks", return_value=masks):
+            trades, skipped = evaluate_strategy_records(features)
+
+        self.assertEqual(len(trades), 1)
+        trade = trades.iloc[0]
+        self.assertEqual(trade["signal_date"], str(dates[0].date()))
+        self.assertEqual(trade["entry_date"], str(dates[1].date()))
+        self.assertEqual(trade["exit_reason"], "stop_first_same_bar")
+        expected_stop = 102.0 * (1.0 - 0.06)
+        self.assertAlmostEqual(trade["return_pct"], _net_long_return(102.0, expected_stop), places=10)
+        self.assertEqual(skipped, {"insufficient_future": 0, "invalid_entry": 0, "limit_locked": 0})
+
+    def test_round_trip_return_includes_commission_tax_and_two_sided_slippage(self):
+        flat_return = _net_long_return(100.0, 100.0)
+        slippage = SLIPPAGE_BPS_PER_SIDE / 10_000.0
+        expected = ((1.0 - slippage) / (1.0 + slippage) - 1.0) * 100.0 - ROUND_TRIP_COST_PCT
+        self.assertAlmostEqual(flat_return, expected, places=12)
+        self.assertLess(flat_return, -0.78)
+
+    def test_managed_exit_is_conservative_when_stop_and_target_touch_together(self):
+        definition = next(item for item in STRATEGIES if item.id == "breakout_base")
+        bars = pd.DataFrame(
+            [
+                {"date": "2025-01-03", "open": 100.0, "high": 113.0, "low": 93.0, "close": 105.0},
+                {"date": "2025-01-06", "open": 105.0, "high": 106.0, "low": 103.0, "close": 104.0},
+            ]
+        )
+        exit_price, exit_date, reason, mfe, mae = _managed_exit(bars, 100.0, definition)
+        self.assertEqual((exit_price, exit_date, reason), (94.0, "2025-01-03", "stop_first_same_bar"))
+        self.assertAlmostEqual(mfe, 13.0)
+        self.assertAlmostEqual(mae, -7.0)
+
+
+class StrategyStatisticsTests(unittest.TestCase):
+    def test_wilson_interval_and_summary_expose_uncertainty_and_risk(self):
+        lower, upper = wilson_interval(50, 100)
+        self.assertAlmostEqual(lower, 0.4038, places=4)
+        self.assertAlmostEqual(upper, 0.5962, places=4)
+
+        rows = []
+        for year in range(2021, 2025):
+            rows.extend(
+                _trade_rows(
+                    "breakout_base",
+                    "breakout",
+                    year,
+                    [
+                        2.0 if (idx + year - 2021) % 2 == 0 else -1.0
+                        for idx in range(25)
+                    ],
+                )
+            )
+        metrics = summarize_trades(pd.DataFrame(rows))
+        self.assertEqual(metrics["sample_count"], 100)
+        self.assertEqual(metrics["win_rate_pct"], 50.0)
+        self.assertEqual(metrics["win_rate_ci95"], [40.38, 59.62])
+        self.assertEqual(metrics["profit_factor"], 2.0)
+        self.assertEqual(metrics["years_tested"], 4)
+        self.assertEqual(metrics["positive_years"], 4)
+        self.assertLess(metrics["max_drawdown_pct"], 0)
+        self.assertEqual(metrics["status"], "ready")
+
+    def test_walk_forward_selects_only_from_years_before_test_year(self):
+        rows = []
+        rows += _trade_rows("breakout_base", "breakout", 2021, [1.0] * 40)
+        rows += _trade_rows("breakout_no_chase", "breakout", 2021, [-1.0] * 40)
+        # The 2022 winner is deliberately the opposite of what 2021 training selects.
+        rows += _trade_rows("breakout_base", "breakout", 2022, [-10.0] * 40)
+        rows += _trade_rows("breakout_no_chase", "breakout", 2022, [10.0] * 40)
+        rows += _trade_rows("breakout_base", "breakout", 2023, [-2.0] * 40)
+        rows += _trade_rows("breakout_no_chase", "breakout", 2023, [2.0] * 40)
+
+        result = walk_forward_family(pd.DataFrame(rows), "breakout")
+        selections = {row["test_year"]: row for row in result["selections"]}
+        self.assertEqual(selections[2022]["selected_strategy_id"], "breakout_base")
+        self.assertEqual(selections[2022]["test"]["avg_return_pct"], -10.0)
+        self.assertEqual(selections[2023]["selected_strategy_id"], "breakout_no_chase")
+        self.assertEqual(result["selection_rule"], "expanding_window_select_then_test_next_calendar_year")
+
+    def test_walk_forward_excludes_cross_year_trade_until_exit_is_observable(self):
+        rows = []
+        rows += _trade_rows("breakout_base", "breakout", 2021, [1.0] * 30)
+        rows += _trade_rows("breakout_no_chase", "breakout", 2021, [0.9] * 30)
+        rows.append(
+            {
+                "strategy_id": "breakout_base",
+                "family": "breakout",
+                "stock_id": "9999",
+                "year": 2021,
+                "signal_date": "2021-12-31",
+                "exit_date": "2022-01-03",
+                "return_pct": -100.0,
+                "mfe_pct": 0.0,
+                "mae_pct": -100.0,
+            }
+        )
+        rows += _trade_rows("breakout_base", "breakout", 2022, [-2.0] * 30)
+        rows += _trade_rows("breakout_no_chase", "breakout", 2022, [2.0] * 30)
+
+        result = walk_forward_family(pd.DataFrame(rows), "breakout")
+        selection = next(item for item in result["selections"] if item["test_year"] == 2022)
+
+        self.assertEqual(selection["selected_strategy_id"], "breakout_base")
+        self.assertEqual(selection["training"]["sample_count"], 30)
+
+
+class StrategySnapshotTests(unittest.TestCase):
+    def test_sqlite_snapshot_is_reused_without_rebuilding(self):
+        engine = create_engine("sqlite+pysqlite:///:memory:")
+        with engine.begin() as conn:
+            conn.execute(
+                text(
+                    """
+                    CREATE TABLE kline_technical (
+                      date DATE, stock_id TEXT, open REAL, high REAL, low REAL, close REAL, volume INTEGER
+                    )
+                    """
+                )
+            )
+            conn.execute(
+                text(
+                    """
+                    INSERT INTO kline_technical(date, stock_id, open, high, low, close, volume)
+                    VALUES('2026-07-10', '2330', 100, 101, 99, 100, 1000)
+                    """
+                )
+            )
+        payload = {"status": "ready", "as_of": "2026-07-10", "variants": [], "current_signals": []}
+        with Session(engine) as db, patch(
+            "backend.services.strategy_lab.build_strategy_lab_payload", return_value=payload
+        ) as build:
+            first = get_strategy_lab_snapshot(db)
+            second = get_strategy_lab_snapshot(db)
+            stored = db.execute(text("SELECT COUNT(*) FROM strategy_lab_snapshot")).scalar_one()
+
+        self.assertEqual(first["status"], payload["status"])
+        self.assertEqual(second, first)
+        self.assertEqual(first["source_watermark"]["kline_technical"]["rows"], 1)
+        self.assertEqual(build.call_count, 1)
+        self.assertEqual(stored, 1)
+
+    def test_same_kline_date_in_place_overlay_change_invalidates_snapshot(self):
+        engine = create_engine("sqlite+pysqlite:///:memory:")
+        with engine.begin() as conn:
+            conn.execute(text("CREATE TABLE kline_technical(date DATE, stock_id TEXT, open REAL, high REAL, low REAL, close REAL, volume INTEGER)"))
+            conn.execute(text("CREATE TABLE daily_chip(date DATE, stock_id TEXT, price REAL, buy INTEGER, sell INTEGER)"))
+            conn.execute(text("INSERT INTO kline_technical VALUES('2026-07-10','2330',100,101,99,100,1000)"))
+            conn.execute(text("INSERT INTO daily_chip VALUES('2026-07-10','2330',100,10,2)"))
+        payload = {"status": "ready", "as_of": "2026-07-10"}
+        with Session(engine) as db, patch(
+            "backend.services.strategy_lab.build_strategy_lab_payload", return_value=payload
+        ) as build:
+            get_strategy_lab_snapshot(db)
+            db.execute(text("UPDATE daily_chip SET buy=11 WHERE stock_id='2330'"))
+            db.commit()
+            refreshed = get_strategy_lab_snapshot(db)
+
+        self.assertEqual(build.call_count, 2)
+        self.assertEqual(refreshed["source_watermark"]["daily_chip"]["rows"], 1)
+        self.assertEqual(refreshed["source_watermark"]["daily_chip"]["value_sums"]["buy"], 11.0)
+
+
+if __name__ == "__main__":
+    unittest.main()

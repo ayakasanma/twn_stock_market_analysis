@@ -98,7 +98,11 @@ from backend.services.valuation_engine import (
     valuation_detail_index,
 )
 from backend.services.valuation_inputs import valuation_review_queue
-from backend.services.entry_signal import build_entry_signals
+from backend.services.entry_signal import build_entry_signals, integrate_strategy_decision
+from backend.services.strategy_lab import (
+    get_cached_strategy_decision,
+    get_strategy_lab_snapshot,
+)
 from backend.services.industry_taxonomy import stock_search_index, supply_chain_map_payload
 from backend.services.stock_analysis import stock_analysis_payload
 from backend.services.screen_cache import cached_screen, invalidate_as_of
@@ -1393,7 +1397,7 @@ def api_load_sinotrade_mainforce_history(
 def api_screen_rising(
     as_of: date | None = Query(None, description="as of date (default: latest)"),
     min_volume: int = Query(1000, ge=0),
-    use_branch: bool = Query(False, description="use branch chip data for main force"),
+    use_branch: bool = Query(True, description="use branch chip data for main force"),
     db: Session = Depends(get_db),
 ):
     if as_of is None:
@@ -1417,7 +1421,7 @@ def api_screen_high_risk(
     lookback: int = Query(5, ge=1),
     rise_threshold: float = Query(20.0, ge=0),
     min_volume: int = Query(1000, ge=0),
-    use_branch: bool = Query(False),
+    use_branch: bool = Query(True),
     db: Session = Depends(get_db),
 ):
     if as_of is None:
@@ -1526,7 +1530,7 @@ def api_screen_seven_factors(
     as_of: date | None = Query(None),
     min_volume: int = Query(1000, ge=0),
     consecutive_days: int = Query(3, ge=1),
-    use_branch: bool = Query(False),
+    use_branch: bool = Query(True),
     min_bull: int = Query(0, ge=0, le=7),
     db: Session = Depends(get_db),
 ):
@@ -1569,16 +1573,16 @@ def api_signal(
         db,
         "seven_factors",
         as_of,
-        {"min_volume": 0, "consecutive_days": 3, "use_branch": False, "min_bull": 0},
-        lambda: screening_seven_factors(db, as_of, min_volume=0),
+        {"min_volume": 0, "consecutive_days": 3, "use_branch": True, "min_bull": 0},
+        lambda: screening_seven_factors(db, as_of, min_volume=0, use_branch=True),
     )
     seven_result = next((x for x in seven_items if x["stock_id"] == stock_id), None)
     high_items = cached_screen(
         db,
         "high_risk",
         as_of,
-        {"lookback": 5, "rise_threshold": 20.0, "min_volume": 0, "use_branch": False},
-        lambda: screening_high_risk(db, as_of, min_volume=0),
+        {"lookback": 5, "rise_threshold": 20.0, "min_volume": 0, "use_branch": True},
+        lambda: screening_high_risk(db, as_of, min_volume=0, use_branch_for_main=True),
     )
     high_risk_result = next((x for x in high_items if x["stock_id"] == stock_id), None)
     sig = generate_signal(
@@ -1638,7 +1642,22 @@ def api_patterns_catalog():
 @app.get("/api/stocks/{stock_id}/analysis")
 def api_stock_analysis(stock_id: str, db: Session = Depends(get_db)):
     """個股完整分析：估值、籌碼、集保、型態、分點與衍生商品。"""
-    return stock_analysis_payload(db, stock_id)
+    decision = get_cached_strategy_decision(db, stock_id)
+    if decision:
+        try:
+            entry_payload = build_entry_signals(
+                db,
+                stock_ids=[stock_id],
+                limit=1,
+                strategy_decisions={str(stock_id): decision},
+            )
+            entry_item = next(iter(entry_payload.get("items") or []), None)
+            decision = integrate_strategy_decision(decision, entry_item)
+        except Exception:
+            # The integrated card is optional; a valuation/table regression must
+            # not hide the rest of a stock's already-computed analysis payload.
+            pass
+    return stock_analysis_payload(db, stock_id, strategy_decision=decision)
 
 
 @app.post("/api/stocks/{stock_id}/patterns")
@@ -1828,7 +1847,28 @@ def api_market_entry_signals(
     db: Session = Depends(get_db),
 ):
     ids = [s.strip() for s in (stock_ids or "").split(",") if s.strip()] or None
-    return build_entry_signals(db, stock_ids=ids, as_of=as_of, limit=limit)
+    cached_lab = get_strategy_lab_snapshot(db)
+    decisions = {
+        str(item.get("stock_id")): item
+        for item in (cached_lab.get("stock_decisions") or cached_lab.get("current_signals") or [])
+        if item.get("stock_id")
+    }
+    return build_entry_signals(
+        db,
+        stock_ids=ids,
+        as_of=as_of,
+        limit=limit,
+        strategy_decisions=decisions,
+    )
+
+
+@app.get("/api/market/strategy-lab")
+def api_market_strategy_lab(
+    force: bool = Query(False, description="rebuild the five-year strategy snapshot"),
+    db: Session = Depends(get_db),
+):
+    """Cost-aware technical baselines with annual/regime walk-forward validation."""
+    return get_strategy_lab_snapshot(db, force=force)
 
 
 @app.get("/api/market/supply-chain-map")
@@ -1854,12 +1894,19 @@ def api_watchlist_build_candidates(
     ids = [s.strip() for s in (stock_ids or "").split(",") if s.strip()]
     if not ids:
         raise HTTPException(status_code=400, detail="stock_ids 不可為空")
+    lab = get_strategy_lab_snapshot(db)
+    decisions = {
+        str(item.get("stock_id")): item
+        for item in (lab.get("stock_decisions") or lab.get("current_signals") or [])
+        if item.get("stock_id")
+    }
     return scan_watchlist_build_candidates(
         db,
         stock_ids=ids,
         as_of=as_of,
         lookback_days=lookback_days,
         limit=limit,
+        strategy_decisions=decisions,
     )
 
 
@@ -1966,18 +2013,18 @@ def api_dashboard(
     if as_of is None:
         as_of = _latest_common_kline_institutional_date(db)
     rising = cached_screen(
-        db, "rising", as_of, {"min_volume": 1000, "use_branch": False},
-        lambda: screening_rising_storm(db, as_of, min_volume=1000),
+        db, "rising", as_of, {"min_volume": 1000, "use_branch": True},
+        lambda: screening_rising_storm(db, as_of, min_volume=1000, use_branch_for_main=True),
     )[:20]
     high_risk = cached_screen(
         db, "high_risk", as_of,
-        {"lookback": 5, "rise_threshold": 20.0, "min_volume": 1000, "use_branch": False},
-        lambda: screening_high_risk(db, as_of, min_volume=1000),
+        {"lookback": 5, "rise_threshold": 20.0, "min_volume": 1000, "use_branch": True},
+        lambda: screening_high_risk(db, as_of, min_volume=1000, use_branch_for_main=True),
     )[:20]
     seven = cached_screen(
         db, "seven_factors", as_of,
-        {"min_volume": 1000, "consecutive_days": 3, "use_branch": False, "min_bull": 0},
-        lambda: screening_seven_factors(db, as_of, min_volume=1000),
+        {"min_volume": 1000, "consecutive_days": 3, "use_branch": True, "min_bull": 0},
+        lambda: screening_seven_factors(db, as_of, min_volume=1000, use_branch=True),
     )
     seven_top = sorted(seven, key=lambda x: x.get("count_bull", 0), reverse=True)[:15]
     pressure = next_day_pressure_stocks(db, as_of, min_net_buy=300)[:15]

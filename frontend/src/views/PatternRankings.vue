@@ -1,5 +1,10 @@
 <template>
   <div class="pattern-rankings">
+    <StrategyEvidence
+      family="boll_squeeze"
+      title="技術型態：布林收斂突破證據"
+      note="正式站顯示每日五年成本後回測與 walk-forward 樣本外結果；下方型態排行仍是當日掃描，不代表所有型態共享相同勝率。"
+    />
     <div class="card">
       <h2>技術型態篩選排行</h2>
       <p class="muted">
@@ -170,9 +175,10 @@
             <tr>
               <th>排名</th>
               <th>代碼</th>
-              <th>名稱</th>
-              <th>符合分數</th>
-              <th>信賴度</th>
+               <th>名稱</th>
+               <th>符合分數</th>
+               <th>資料狀態</th>
+               <th>信賴度</th>
               <th>型態日期</th>
               <th>收盤</th>
               <th>成交量</th>
@@ -187,9 +193,10 @@
             <tr v-for="r in s.items" :key="`${s.pattern_id}-${r.stock_id}`">
               <td>{{ r.rank_no }}</td>
               <td>{{ r.stock_id }}</td>
-              <td><router-link class="stock-link" :to="`/chart?stock_id=${r.stock_id}&tf=${s.timeframe}&auto=1`">{{ r.name || "-" }}</router-link></td>
-              <td class="score">{{ pct(r.score) }}</td>
-              <td>{{ pct(r.confidence) }}</td>
+               <td><router-link class="stock-link" :to="`/chart?stock_id=${r.stock_id}&tf=${s.timeframe}&auto=1`">{{ r.name || "-" }}</router-link></td>
+               <td class="score">{{ pct(r.score) }}</td>
+               <td><FactorStateBadges :items="patternStates(r)" /></td>
+               <td>{{ pct(r.confidence) }}</td>
               <td>{{ r.last_anchor_date || "-" }}</td>
               <td>{{ fmt(r.close_price) }}</td>
               <td>{{ fmtInt(r.volume) }}</td>
@@ -213,6 +220,8 @@
 <script setup>
 import { computed, ref, watch } from "vue";
 import { cachedFetch, fetchJson, isStaticApiMode } from "../stores/apiCache";
+import FactorStateBadges from "../components/FactorStateBadges.vue";
+import StrategyEvidence from "../components/StrategyEvidence.vue";
 
 const FILTER_KEY = "patternRankings:filters";
 const loading = ref(false);
@@ -285,6 +294,15 @@ function chartTf(tf) {
 function patternSummary(items) {
   if (!items?.length) return "-";
   return items.map((p) => `${tfLabel(p.timeframe)} ${p.name_zh || p.pattern_id}(${scoreFmt(p.score)})`).join(" / ");
+}
+
+function patternStates(row) {
+  const plan = [row.entry_price, row.target_price, row.stop_loss];
+  return [
+    { id: "pattern_match", state: row.score == null ? "unknown" : "pass", value: row.score },
+    { id: "trade_plan", state: plan.every((value) => value != null) ? "pass" : "unknown" },
+    { id: "volume_confirmation", state: row.volume_ratio == null ? "unknown" : row.volume_confirmed ? "pass" : "fail", value: row.volume_ratio },
+  ];
 }
 
 function loadSavedFilters() {

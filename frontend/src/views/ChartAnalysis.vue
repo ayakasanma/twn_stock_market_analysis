@@ -106,6 +106,60 @@
       </div>
     </section>
 
+    <section
+      v-if="!isGlobal && analysis?.strategy_decision"
+      :class="['card', 'strategy-decision-card', strategyDecisionClass(analysis.strategy_decision.final_decision || analysis.strategy_decision.decision)]"
+    >
+      <div class="strategy-decision-head">
+        <div>
+          <p class="eyebrow">BACKTESTED DECISION</p>
+          <h3>{{ strategyDecisionLabel(analysis.strategy_decision.final_decision || analysis.strategy_decision.decision) }}</h3>
+          <p>{{ strategyFamilyLabel(analysis.strategy_decision.family) }} · {{ analysis.strategy_decision.signal_date ? `訊號日 ${analysis.strategy_decision.signal_date}` : "目前未觸發" }} · {{ strategyRegimeLabel(analysis.strategy_decision.regime) }}</p>
+        </div>
+        <div class="strategy-decision-action">
+          <strong>{{ strategyChaseLabel(analysis.strategy_decision.integrated?.chase || analysis.strategy_decision.chase) }}</strong>
+          <small v-if="analysis.strategy_decision.integrated">{{ analysis.strategy_decision.integrated.action }}</small>
+          <router-link :to="{ path: '/strategies', query: { family: analysis.strategy_decision.family } }">查看完整回測</router-link>
+        </div>
+      </div>
+      <div class="strategy-decision-grid">
+        <div>
+          <span>{{ (analysis.strategy_decision.final_decision || analysis.strategy_decision.decision) === "buy_on_confirmation" ? "建議進場區" : "條件觀察區" }}</span>
+          <strong>{{ strategyRange(analysis.strategy_decision.entry?.range) }}</strong>
+          <small>有效 {{ analysis.strategy_decision.entry?.valid_bars ?? "-" }} 根 K</small>
+        </div>
+        <div>
+          <span>防守 / 時間停損</span>
+          <strong>{{ fmtNumber(analysis.strategy_decision.exit?.stop, 2) }}</strong>
+          <small>{{ analysis.strategy_decision.exit?.time_stop_days ?? "-" }} 日 · 移動停利 {{ fmtPct(analysis.strategy_decision.exit?.trailing_stop_pct) }}</small>
+        </div>
+        <div>
+          <span>目標價</span>
+          <strong>{{ strategyTargets(analysis.strategy_decision.exit?.targets) }}</strong>
+          <small>風險報酬比 {{ fmtNumber(analysis.strategy_decision.risk_reward, 2) }}</small>
+        </div>
+        <div>
+          <span>市場樣本外證據</span>
+          <strong :class="metricTone(analysis.strategy_decision.backtest?.walk_forward_market?.avg_return_pct)">{{ analysis.strategy_decision.family === "distribution_warning" ? "避跌效益" : "淨平均" }} {{ fmtPct(analysis.strategy_decision.backtest?.walk_forward_market?.avg_return_pct) }}</strong>
+          <small>勝率 {{ fmtPct(analysis.strategy_decision.backtest?.walk_forward_market?.win_rate_pct) }} · n={{ formatInteger(analysis.strategy_decision.backtest?.walk_forward_market?.sample_count) }}</small>
+        </div>
+      </div>
+      <div v-if="analysis.strategy_decision.chip_confirmation" class="strategy-chip-confirmation">
+        <FactorStateBadges :items="analysis.strategy_decision.chip_confirmation.factors" />
+        <small>近期籌碼通過 {{ analysis.strategy_decision.chip_confirmation.pass_count }}/{{ analysis.strategy_decision.chip_confirmation.required_count }}；缺資料不算通過，也不納入五年技術勝率。</small>
+      </div>
+      <div v-if="analysis.strategy_decision.exit_alert?.triggered" class="strategy-exit-alert">
+        <strong>主力與投信同步轉賣：避開新倉，持股檢查減碼／出場</strong>
+        <FactorStateBadges :items="analysis.strategy_decision.exit_alert.factors" />
+      </div>
+      <div v-if="analysis.strategy_decision.integrated" class="strategy-integrated-line">
+        <span>綜合分數 {{ fmtNumber(analysis.strategy_decision.integrated.setup_score, 0) }}</span>
+        <span>估值 {{ analysis.strategy_decision.integrated.valuation_tier || "未知" }}</span>
+        <span v-if="analysis.strategy_decision.integrated.risk_flags?.length">風險：{{ analysis.strategy_decision.integrated.risk_flags.join("、") }}</span>
+      </div>
+      <p class="strategy-decision-note">訊號在收盤後成立、下一交易日開盤進場，已計交易成本；分點與集保仍只依其實際覆蓋期判讀。若目前未觸發，本卡只顯示等待條件，不製造進場價。</p>
+    </section>
+
     <div class="card chart-wrap analysis-chart-card">
       <div class="chart-card-head">
         <div>
@@ -568,6 +622,7 @@ import { useRoute } from "vue-router";
 import { createChart, ColorType, LineStyle } from "lightweight-charts";
 import { cachedFetch, fetchJson, isStaticApiMode } from "../stores/apiCache";
 import StockSearch from "../components/StockSearch.vue";
+import FactorStateBadges from "../components/FactorStateBadges.vue";
 
 const route = useRoute();
 const stockId = ref("2330");
@@ -736,6 +791,34 @@ function fmtPct(v) {
 function fmtNumber(v, digits = 2) {
   if (v == null || Number.isNaN(Number(v))) return "—";
   return Number(v).toLocaleString("zh-TW", { minimumFractionDigits: digits, maximumFractionDigits: digits });
+}
+
+function strategyDecisionLabel(value) {
+  return ({ buy_on_confirmation: "確認後分批買進", wait_pullback: "等待回檔，不追價", wait_chip_confirmation: "等待籌碼確認", wait_integrated_confirmation: "等待綜合條件確認", avoid_or_reduce: "避開／減碼", wait_for_signal: "等待策略觸發" })[value] || "策略觀察";
+}
+
+function strategyChaseLabel(value) {
+  return ({ chase_allowed: "突破初段可追", pullback_only: "只等回檔", do_not_chase: "禁止追價" })[value] || "等待確認";
+}
+
+function strategyFamilyLabel(value) {
+  return ({ breakout: "量價突破", boll_squeeze: "布林收斂突破", ma20_pullback: "月線回檔", floor_reversal: "地板反轉", distribution_warning: "出貨警示" })[value] || value || "策略";
+}
+
+function strategyRegimeLabel(value) {
+  return ({ bull_normal_vol: "多頭／常態波動", bull_high_vol: "多頭／高波動", range_normal_vol: "區間／常態波動", range_high_vol: "區間／高波動", bear_normal_vol: "空頭／常態波動", bear_high_vol: "空頭／高波動" })[value] || value || "盤勢未知";
+}
+
+function strategyRange(values) {
+  return Array.isArray(values) && values.length === 2 ? `${fmtNumber(values[0], 2)}–${fmtNumber(values[1], 2)}` : "不提供進場價";
+}
+
+function strategyTargets(values) {
+  return Array.isArray(values) && values.length ? values.map((value) => fmtNumber(value, 2)).join(" / ") : "不適用";
+}
+
+function strategyDecisionClass(value) {
+  return ({ buy_on_confirmation: "decision-buy", wait_pullback: "decision-wait", wait_chip_confirmation: "decision-wait", wait_integrated_confirmation: "decision-wait", avoid_or_reduce: "decision-avoid", wait_for_signal: "decision-wait" })[value] || "";
 }
 
 function formatInteger(v) {
@@ -2353,6 +2436,28 @@ onUnmounted(() => {
 .analysis-strip span { display: block; color: var(--muted); font-size: 0.7rem; }
 .analysis-strip strong { display: block; margin-top: 0.2rem; font-size: 1rem; overflow-wrap: anywhere; }
 .analysis-strip em { display: block; margin-top: 0.15rem; color: var(--muted); font-size: 0.7rem; font-style: normal; line-height: 1.3; }
+.strategy-decision-card { margin-top: 1rem; margin-bottom: 0; border-top: 4px solid var(--border-strong); border-radius: 8px; }
+.strategy-decision-card.decision-buy { border-top-color: var(--positive); }
+.strategy-decision-card.decision-wait { border-top-color: var(--warn); }
+.strategy-decision-card.decision-avoid { border-top-color: var(--negative); }
+.strategy-decision-head { display: flex; justify-content: space-between; gap: 1rem; align-items: flex-start; }
+.strategy-decision-head h3 { margin: 0; font-size: 1.05rem; }
+.strategy-decision-head p:not(.eyebrow) { margin: .2rem 0 0; color: var(--muted); font-size: .72rem; }
+.strategy-decision-action { text-align: right; }
+.strategy-decision-action strong { display: block; }
+.strategy-decision-action small { display: block; margin-top: .15rem; color: var(--muted); font-size: .68rem; }
+.strategy-decision-action a { display: inline-block; margin-top: .2rem; color: var(--accent); text-decoration: none; font-size: .72rem; font-weight: 700; }
+.strategy-decision-grid { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); margin-top: .8rem; border: 1px solid var(--border); border-radius: 8px; overflow: hidden; }
+.strategy-decision-grid > div { min-width: 0; padding: .7rem; border-right: 1px solid var(--border); }
+.strategy-decision-grid > div:last-child { border-right: 0; }
+.strategy-decision-grid span, .strategy-decision-grid small { display: block; color: var(--muted); font-size: .66rem; line-height: 1.4; }
+.strategy-decision-grid strong { display: block; margin: .18rem 0; font-size: .86rem; overflow-wrap: anywhere; }
+.strategy-decision-note { margin: .65rem 0 0; color: var(--muted); font-size: .68rem; line-height: 1.45; }
+.strategy-chip-confirmation { margin-top: .7rem; }
+.strategy-chip-confirmation small { display: block; margin-top: .3rem; color: var(--muted); font-size: .68rem; line-height: 1.4; }
+.strategy-integrated-line { display: flex; flex-wrap: wrap; gap: .35rem .8rem; margin-top: .55rem; color: var(--muted); font-size: .68rem; line-height: 1.4; }
+.strategy-exit-alert { margin-top: .7rem; padding: .55rem .65rem; border-radius: 8px; background: var(--negative-weak); color: var(--negative); }
+.strategy-exit-alert strong { display: block; margin-bottom: .35rem; font-size: .76rem; }
 .tone-neutral { color: var(--text-2); }
 .analysis-chart-card { padding: 0; overflow: hidden; }
 .chart-card-head { display: flex; justify-content: space-between; gap: 1rem; align-items: flex-start; padding: 0.9rem 1rem 0; }
@@ -2491,6 +2596,9 @@ onUnmounted(() => {
   .analysis-grid .derivatives-block { grid-column: span 12; }
   .chart-card-head { flex-direction: column; }
   .valuation-legend { max-width: 100%; justify-content: flex-start; }
+  .strategy-decision-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .strategy-decision-grid > div:nth-child(2) { border-right: 0; }
+  .strategy-decision-grid > div:nth-child(-n+2) { border-bottom: 1px solid var(--border); }
 }
 
 @media (max-width: 640px) {
@@ -2520,5 +2628,10 @@ onUnmounted(() => {
   .branch-overlay-toolbar > label:first-child { align-items: stretch; flex-direction: column; width: 100%; }
   .branch-overlay-toolbar select { width: 100%; }
   .pattern-list { grid-template-columns: 1fr; }
+  .strategy-decision-head { display: block; }
+  .strategy-decision-action { margin-top: .55rem; text-align: left; }
+  .strategy-decision-grid { grid-template-columns: 1fr; }
+  .strategy-decision-grid > div { border-right: 0; border-bottom: 1px solid var(--border); }
+  .strategy-decision-grid > div:last-child { border-bottom: 0; }
 }
 </style>

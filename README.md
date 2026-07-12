@@ -41,6 +41,8 @@ npm run dev
 
 K 線成交量統一以「張」保存。每日更新會重抓最近區間並執行全市場品質稽核，自動修復高度確定的股／張 1000 倍混用列；稽核結果可在資料庫管理頁查看。個股 K 線可選關鍵分點，疊加最近 60 筆買賣歷史，並以量能占比、回測關鍵度、樣本信心與資料覆蓋率比較近 5 日買賣方強度。K 線分析頁亦顯示 curated 產業定位（多 segment 標籤）、上下游個股連結、海外龍頭趨勢、價格傳導結論卡與咽喉分數；全市場 segment 總表見 `/api/market/supply-chain-map`。
 
+「策略實驗室」把公開的籌碼／量價觀念轉成可重現的獨立規則，提供突破、布林窄帶、月線拉回、地板反轉與高檔轉弱五類基線及禁追等優化版。回測一律用訊號隔日開盤、扣完整手續費／證交稅／滑價，並顯示樣本數、Wilson 勝率區間、淨期望值、Profit Factor、最大回撤、逐年／景氣與 walk-forward 樣本外結果。個股頁會直接標示買進確認、等待回檔、避開／減碼或等待訊號，連同追價限制、停損、目標與個股樣本；這是公開資料的研究輔助，不是文章作者授權或獲利保證。方法與限制見 `docs/strategy-backtest.md`。
+
 首頁以最近 5 個交易日三大法人淨買金額與成交額強度呈現產業熱力圖，也可切換 20 日價格動能。產業地圖可在供應鏈與資金熱度間切換，並顯示公司業務概述、產品角色、題材成熟度與第一方證據；「公司已揭露技術」和「已形成主要營收」會分開標示。
 
 產業地圖的多空、資金與事件篩選讀取資料庫 `segment_signal_snapshot`，不是前端臨時猜測。每筆訊號保存分數、信心與驅動因子；即使不掃新聞的 warm 部署也會依現有法人、動能、營收與海外資料重算。
@@ -65,7 +67,8 @@ K 線成交量統一以「張」保存。每日更新會重抓最近區間並執
 分點：`GET /api/branch/list`、`GET /api/branch/explore/{id}`。  
 大戶搜密：`GET /api/screen/next-day-pressure`、`GET /api/screen/swing-main`。  
 籌碼強弱：`GET /api/chip-strength/{stock_id}`。  
-回測：`GET /api/backtest/strong-buy?start=...&end=...&hold_days=5`。  
+策略實驗室：`GET /api/market/strategy-lab`（正式站使用每日預算好的單一全市場靜態資產）。
+舊版簡易回測：`GET /api/backtest/strong-buy?start=...&end=...&hold_days=5`；只供相容，不應取代策略實驗室的成本與樣本外驗證。
 告警：`POST /api/alerts/check`、`GET /api/alerts/recent`。
 
 ## 櫃買分點（免費）每日匯入自動化
@@ -122,6 +125,8 @@ Invoke-RestMethod -Method Post -Uri "http://127.0.0.1:8000/api/data/load-sinotra
 ```powershell
 Invoke-RestMethod -Method Post -Uri "http://127.0.0.1:8000/api/data/load-sinotrade-mainforce-history?stock_ids=1303,2330&start=2026-01-01&end=2026-04-22"
 ```
+
+正式 pipeline 以 45 個有效 K 線交易日（約兩個月）為分點歷史目標，只請求個股實際有交易的日期並跳過已有資料；全市場五年 K 線則由 `full/bootstrap` 補至約 1280 根，後續每日維持更新。
 
 ## 專案結構
 

@@ -1,8 +1,13 @@
 <template>
   <div class="rising">
+    <StrategyEvidence
+      family="breakout"
+      title="飆風向上股：五年技術基線"
+      note="此處驗證量價突破的可還原技術基線；下方主力、投信、分點與集保確認只依實際覆蓋期使用，缺資料會明確標示。"
+    />
     <div class="card">
       <h2>飆風向上股</h2>
-      <p class="muted">條件：主力 1/5/10 日籌碼均為正、成交量 &gt; {{ minVolume }} 張。</p>
+      <p class="muted">條件：主力 1/5/10 日籌碼均為正、成交量 &gt; {{ minVolume }} 張，並檢查最大分點、前十大、投信量比／連買與集保集中。缺資料不會自動當作通過。</p>
       <button :disabled="loading" @click="fetchData(true)">{{ loading ? "載入中…" : "重新載入" }}</button>
       <p v-if="error" class="error">{{ error }}</p>
       <p v-else-if="asOf" class="muted">基準日：{{ asOf }}</p>
@@ -12,6 +17,8 @@
             <th>代碼</th>
             <th>名稱</th>
             <th>機會分數</th>
+            <th>因子完整性</th>
+            <th>主力來源</th>
             <th>排序依據說明</th>
             <th>精細族群</th>
             <th>熱門標籤</th>
@@ -30,6 +37,14 @@
               <router-link :to="`/chart?stock_id=${r.stock_id}&auto=1`" class="stock-link">{{ r.name }}</router-link>
             </td>
             <td class="score">{{ r.ranking_score != null ? Number(r.ranking_score).toLocaleString() : "-" }}</td>
+            <td>
+              <FactorStateBadges :items="r.factor_states" />
+              <small class="coverage">通過 {{ r.factor_pass_count ?? "-" }} / 可用 {{ r.factor_available_count ?? "-" }}</small>
+            </td>
+            <td>
+              <span :class="['source-badge', r.main_is_proxy && 'proxy']">{{ sourceLabel(r.main_source) }}</span>
+              <small v-if="r.main_is_proxy" class="coverage">分點不足，改用外資＋投信</small>
+            </td>
             <td class="reason">{{ r.ranking_reason || "-" }}</td>
             <td>{{ r.precise_group || r.industry || "-" }}</td>
             <td class="reason">{{ (r.hot_tags && r.hot_tags.length) ? r.hot_tags.join(" / ") : "-" }}</td>
@@ -52,6 +67,8 @@
 <script setup>
 import { ref, onMounted } from "vue";
 import { cachedFetch, fetchJson } from "../stores/apiCache";
+import FactorStateBadges from "../components/FactorStateBadges.vue";
+import StrategyEvidence from "../components/StrategyEvidence.vue";
 
 const loading = ref(false);
 const error = ref("");
@@ -59,6 +76,10 @@ const asOf = ref("");
 const items = ref([]);
 const minVolume = 1000;
 const cacheKey = `rising?min_volume=${minVolume}`;
+
+function sourceLabel(value) {
+  return value === "broker_branch" ? "分點主力" : value === "institutional_proxy" ? "法人代理" : "來源不明";
+}
 
 async function fetchData(force = false) {
   loading.value = true;
@@ -84,4 +105,9 @@ onMounted(() => fetchData(false));
 
 <style scoped>
 .reason { max-width: 340px; }
+.rising > .card:last-child { overflow-x: auto; }
+table { min-width: 1500px; }
+.coverage { display: block; margin-top: .3rem; color: var(--muted); font-size: .68rem; line-height: 1.35; }
+.source-badge { display: inline-block; padding: .18rem .45rem; border-radius: 999px; background: var(--positive-weak); color: var(--positive); font-size: .7rem; font-weight: 700; white-space: nowrap; }
+.source-badge.proxy { background: var(--warn-weak); color: var(--warn); }
 </style>

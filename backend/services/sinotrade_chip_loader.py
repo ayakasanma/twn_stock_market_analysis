@@ -8,6 +8,7 @@ from urllib.parse import urlparse, parse_qs
 import requests
 from lxml import html
 from sqlalchemy.orm import Session
+from sqlalchemy import text as sql_text
 from urllib3.exceptions import InsecureRequestWarning
 import urllib3
 
@@ -210,17 +211,58 @@ def load_sinotrade_daily_chip_history(
     details: list[dict] = []
     tasks: list[tuple[date, str]] = []
 
-    d = start_date
-    while d <= end_date:
-        if weekdays_only and d.weekday() >= 5:
+    ids = list(dict.fromkeys(str(sid).strip() for sid in stock_ids if str(sid).strip()))
+    existing: set[tuple[str, date]] = set()
+    trading_pairs: list[tuple[str, date]] = []
+    if ids:
+        placeholders = ",".join(f":sid{i}" for i in range(len(ids)))
+        params = {"start": start_date, "end": end_date, **{f"sid{i}": sid for i, sid in enumerate(ids)}}
+        # Use each stock's actual valid K-line sessions. This avoids weekend and
+        # holiday HTTP calls, and it naturally skips dates before a recent IPO.
+        trading_rows = db.execute(
+            sql_text(
+                f"""
+                SELECT stock_id, date
+                FROM kline_technical
+                WHERE stock_id IN ({placeholders})
+                  AND date BETWEEN :start AND :end
+                  AND open IS NOT NULL AND high IS NOT NULL
+                  AND low IS NOT NULL AND close IS NOT NULL
+                  AND open>0 AND high>0 AND low>0 AND close>0
+                  AND volume IS NOT NULL AND volume>0
+                ORDER BY stock_id, date
+                """
+            ),
+            params,
+        ).fetchall()
+        def _db_date(value: object) -> date:
+            return value if isinstance(value, date) else date.fromisoformat(str(value)[:10])
+
+        trading_pairs = [(str(row[0]), _db_date(row[1])) for row in trading_rows]
+        existing_rows = db.execute(
+            sql_text(
+                f"""
+                SELECT DISTINCT stock_id, date
+                FROM daily_chip
+                WHERE stock_id IN ({placeholders})
+                  AND date BETWEEN :start AND :end
+                """
+            ),
+            params,
+        ).fetchall()
+        existing = {(str(row[0]), _db_date(row[1])) for row in existing_rows}
+
+    if trading_pairs:
+        tasks = [(d, sid) for sid, d in trading_pairs if (sid, d) not in existing]
+        day_count = len({d for _, d in trading_pairs})
+    else:
+        # Schema-light local callers may not have K-lines; keep a bounded fallback.
+        d = start_date
+        while d <= end_date:
+            if not weekdays_only or d.weekday() < 5:
+                day_count += 1
+                tasks.extend((d, sid) for sid in ids if (sid, d) not in existing)
             d += timedelta(days=1)
-            continue
-        day_count += 1
-        for sid in stock_ids:
-            sid = str(sid).strip()
-            if sid:
-                tasks.append((d, sid))
-        d += timedelta(days=1)
 
     def _fetch_one(task: tuple[date, str]) -> dict:
         d, sid = task
@@ -262,4 +304,11 @@ def load_sinotrade_daily_chip_history(
             loaded_total += n
             details.append({"stock_id": sid, "date": res["date"], "loaded": n})
 
-    return {"loaded_total": loaded_total, "days": day_count, "items": details}
+    return {
+        "loaded_total": loaded_total,
+        "days": day_count,
+        "stocks": len(ids),
+        "tasks_planned": len(tasks),
+        "tasks_skipped_existing": len(existing),
+        "items": details,
+    }

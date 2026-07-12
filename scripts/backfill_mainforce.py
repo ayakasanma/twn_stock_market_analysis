@@ -14,7 +14,7 @@ if str(ROOT) not in sys.path:
 from sqlalchemy import text
 
 from backend.database import SessionLocal, init_database_schema
-from backend.services.refresh_pipeline import latest_kline_date
+from backend.services.refresh_pipeline import latest_kline_date, mainforce_history_coverage
 from backend.services.sinotrade_chip_loader import load_sinotrade_daily_chip_history
 from backend.services.sql_compat import FOUR_DIGIT_STOCK_SQL
 
@@ -23,7 +23,7 @@ def main() -> None:
     parser = argparse.ArgumentParser(description="Progressively backfill all-market broker branch history.")
     parser.add_argument("--limit", type=int, default=240)
     parser.add_argument("--history-days", type=int, default=45)
-    parser.add_argument("--min-days", type=int, default=24)
+    parser.add_argument("--min-days", type=int, default=45)
     args = parser.parse_args()
 
     init_database_schema()
@@ -35,29 +35,32 @@ def main() -> None:
         rows = db.execute(
             text(
                 f"""
-                SELECT s.stock_id, COALESCE(d.days_n, 0) AS days_n
+                SELECT s.stock_id
                 FROM stock_basic s
-                LEFT JOIN (
-                  SELECT stock_id, COUNT(DISTINCT date) AS days_n
-                  FROM daily_chip
-                  WHERE date>=:start
-                  GROUP BY stock_id
-                ) d ON d.stock_id=s.stock_id
                 WHERE {FOUR_DIGIT_STOCK_SQL.replace('stock_id', 's.stock_id')}
-                  AND COALESCE(d.days_n, 0)<:min_days
-                ORDER BY COALESCE(d.days_n, 0),
-                         ((CAST(s.stock_id AS INTEGER) + :rotation) % 10000)
-                LIMIT :limit
                 """
-            ),
-            {
-                "start": str(start),
-                "min_days": max(1, args.min_days),
-                "rotation": rotation,
-                "limit": max(1, args.limit),
-            },
+            )
         ).fetchall()
-        stock_ids = [str(row[0]) for row in rows]
+        all_stock_ids = [str(row[0]) for row in rows]
+        coverage = mainforce_history_coverage(
+            db,
+            all_stock_ids,
+            start=start,
+            target_days=max(1, args.min_days),
+        )
+        candidates = [
+            sid
+            for sid in all_stock_ids
+            if coverage[sid]["target_days"] > 0
+            and coverage[sid]["covered_days"] < coverage[sid]["target_days"]
+        ]
+        candidates.sort(
+            key=lambda sid: (
+                -(coverage[sid]["target_days"] - coverage[sid]["covered_days"]),
+                (int(sid) + rotation) % 10000,
+            )
+        )
+        stock_ids = candidates[: max(1, args.limit)]
         if not stock_ids:
             result = {"status": "already_ready", "as_of": str(as_of), "stocks": 0}
         else:
