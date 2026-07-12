@@ -117,6 +117,7 @@
 
 - `backend/data/industry_chain.json` v2：6 個電子／AI topics、70 個 segment、147 條有向 relation、明確 `pricing_power_level`、議價邏輯、瓶頸說明與海外龍頭。2026-07-12 將泛用 IC 設計改為不可掛股票的抽象總覽，新增 ASIC 設計服務、矽智財、MCU、消費／連結 SoC、高速介面、感測 HMI、RF、音訊、電源管理、分離式功率半導體、功率晶圓製造、影像感測晶圓服務與檢量測設備。精材歸先進封裝／封測，晶彩科歸檢量測設備；不得再用 `semiconductor_fabless` 代替細分類。
 - `backend/data/stock_segments.json`：個股多標籤歸屬。新資料可填 `product_role`、`confidence`、`review_status`、`sources[]`；正式 curated 歸屬至少需一個 MOPS、交易所開放資料或公司公告等第一方來源。可另加 `profile{summary,products,positioning,status,reviewed_at,sources}` 與 `themes[{name,status,confidence,note,sources}]`，但必須把既有本業、已確認產品曝險與尚在驗證／放量觀察的題材分開。
+- `backend/data/bottleneck_profiles.json`：高影響環節的結構瓶頸覆核檔。每筆必須完整提供供應集中度、認證／驗證摩擦、擴產時間與替代難度四項 ordinal 因子、覆核日期、信心與可點擊第一方證據；分數只使用固定級距，避免小數假精準。`load_industry_chain()` 會把它合併到 segment，API 同時回傳方法與來源。
 - 舊 curated 資料沒有偽造來源，預設 `confidence=0.65`、`needs_primary_evidence`；keyword fallback 為 `0.35`、`automatic_unverified`。`audit_industry_taxonomy()` 會產生待覆核清單。
 - `industry_event`：漲價、降價、缺貨、擴產、庫存與需求事件，保存方向、來源、發布日、信心與新鮮度；超過 30 日仍可顯示但標為過期。
 - `backend/services/industry_sources.py`：自動化來源白名單與禁止清單。財報狗、`ic.tpex.org.tw`、AI Stock Map 禁止排程爬取，只能人工抽樣比較；自動分類應使用 data.gov.tw、TWSE/TPEx OpenAPI、MOPS 與允許的公司公開資料。
@@ -125,13 +126,13 @@
 - `segment_metrics` / `segment_news_signal`：族群營收 YoY、台股 20 日動能、龍頭趨勢與新聞摘要；新聞事件另正規化寫入 `industry_event`。
 - `segment_capital_flows()`：從最近 5 個 K 線交易日計算各 curated segment 的法人淨買金額、成交額與資金強度。`institutional_daily.buy/sell` 單位是股，`kline_technical.volume` 單位是張；淨買金額為 `股數 × 收盤價`，成交額為 `張數 × 1000 × 收盤價`。首頁熱力圖的同一股票可重複出現在多個環節，畫面必須保留此限制說明。
 - `segment_signal_snapshot`：每個資料日、每個 segment 一筆綜合方向、分數、信心、訊號類型與驅動因子 JSON。來源是法人資金／成交額、20 日動能、營收 YoY／加速度、海外龍頭與 30 日內事件；少於兩個有效元件只能是 `insufficient`。`warm` 也會以 `scan_news=False` 重算並落庫，避免靜態部署的訊號永遠空白；`daily/full/bootstrap` 才額外掃描允許的新聞來源。
-- `bottleneck_factors`：瓶頸分數只使用供應集中度、認證／驗證摩擦、擴產時間與替代難度四個明確因子，再疊加 30 日內缺貨、漲降價、擴產、需求事件、營收加速與海外指標。`structural_score` 上限 60、`cyclical_score` 範圍 -20 到 40；沒有結構因子時回 `insufficient`，不可因自由文字備註直接加分。`price_outlook` 可為 `rising`、`easing`、`latent`、`balanced` 或 `insufficient`。
+- `bottleneck_factors`：瓶頸分數只使用供應集中度、認證／驗證摩擦、擴產時間與替代難度四個明確因子，再疊加 30 日內缺貨、漲降價、擴產、需求事件、營收加速與海外指標。`structural_score` 上限 60、`cyclical_score` 範圍 -20 到 40；沒有結構因子時回 `insufficient`，不可因自由文字備註直接加分。`price_outlook` 可為 `rising`、`easing`、`latent`、`balanced` 或 `insufficient`。`audit_industry_taxonomy().bottleneck_coverage` 會列出 eligible、calibrated、evidenced、fully evidenced 與逐環節證據缺口；2026-07-12 基準是 69 個可呈現環節、39 個有結構因子、25 個有第一方瓶頸證據、15 個四因子均有來源支持，後續只能提高覆蓋率，不可用無來源推論填滿。API 的 `evidence_coverage` 會折減信心。
 
 排程：`refresh_stock_themes()` 會 build taxonomy 並執行 audit；`daily/full/bootstrap` 另跑海外指標、segment metrics 與事件更新。平日 17:10 及週六 09:30 都會輸出 audit，外部來源失敗保留既有快照。靜態匯出只新增 `/api/market/supply-chain-map` 與 `/api/market/stock-index` 兩個市場資產；每檔 `/analysis` 仍內嵌個股 supply chain，不建立每題材／每關係檔案。
 
 前端首頁直接讀 `/api/market/supply-chain-map` 顯示五日法人資金／20 日動能熱力圖，並與 `/api/dashboard` 組合今日訊號；不要另建首頁專用快取。`/industry-map` 桌面使用 Vue Flow + Dagre，節點是可操作的細分 segment，不是公司或抽象總覽，並可切換供應鏈／資金熱度；右側顯示公司 profile、題材成熟度、來源、瓶頸分數、四項結構因子與價格展望。手機不掛載 Vue Flow，改用上中下游清單，避免隱藏畫布仍初始化造成警告。K 線、關鍵分點、自選股、估值與 ETF 個股查詢共用 `StockSearch.vue`，實際 API 與 route 一律仍傳股票代號。
 
-分類覆核範例：`3163` 波若威主分類為 `fiber_optic_components`，不是 `networking_ic`；`3558` 神準為 `networking_equipment`；`8086` 宏捷科為 `compound_semiconductor_foundry`；`3228` 金麗科回到 `semiconductor_fabless`；`6217` 中探針是 `connector`，不是 PCB；`8210` 勤誠與 `2059` 川湖是 `server_chassis`；`2397` 友通是 `industrial_pc`；`2413` 環科是 `inductor`／`power_supply`；`6139` 亞翔是 `cleanroom_facility_engineering`；`6277` 宏正是 `kvm_datacenter_management`，以上皆不得塞入連接器。`3481` 群創保留 `display_panel` 主分類，FOPLP／先進封裝與 TGV 玻璃基板為次分類，TGV 標記 `qualification_and_ramp_watch`，不可直接寫成已貢獻主要營收。櫃買產業價值鏈只可人工抽樣對照，不得加到排程抓取。
+分類覆核範例：`3163` 波若威主分類為 `fiber_optic_components`，不是 `networking_ic`；`3558` 神準為 `networking_equipment`；`8086` 宏捷科為 `compound_semiconductor_foundry`；`3228` 金麗科為 `mcu_embedded_ic`，不可掛在抽象 `semiconductor_fabless`；`6217` 中探針是 `connector`，不是 PCB；`8210` 勤誠與 `2059` 川湖是 `server_chassis`；`3044` 健鼎是 `pcb`／`hdi_pcb`，不是 EMI 遮蔽；`2397` 友通是 `industrial_pc`；`2413` 環科是 `inductor`／`power_supply`；`6139` 亞翔是 `cleanroom_facility_engineering`；`6277` 宏正是 `kvm_datacenter_management`，以上皆不得塞入連接器。`3481` 群創保留 `display_panel` 主分類，FOPLP／先進封裝與 TGV 玻璃基板為次分類，TGV 標記 `qualification_and_ramp_watch`，不可直接寫成已貢獻主要營收。櫃買產業價值鏈只可人工抽樣對照，不得加到排程抓取。
 
 ## 主題標籤
 
@@ -233,6 +234,7 @@ SCHEDULER_ENABLED=false ./venv/bin/uvicorn backend.main:app --host 0.0.0.0 --por
 | 海外指標空白 | 檢查 Yahoo chart 與 Google News RSS；失敗不應阻斷正式部署 |
 | 產業地圖沒有公司 | 先查 `stock_segment_map` 是否在 theme rebuild 後重建，再看 `/api/market/supply-chain-map` 的 `quality.review_queue_count` |
 | 產業事件全空 | 查 `industry_event`、Google News RSS 回應與 `segment_transmission.events_upserted`；無事件應顯示資料不足而非中性 |
+| 瓶頸卡顯示資料不足 | 查 `backend/data/bottleneck_profiles.json` 是否有完整四因子與第一方證據，再看 `quality.bottleneck_coverage`；不可用自由文字或股價漲跌補結構分數 |
 | 股票名稱搜尋查不到 | 確認 exporter 已產生 `/api/market/stock-index`，以及前端 static slug 與 API URL 完全一致 |
 
 ## 注意事項

@@ -16,6 +16,7 @@ from backend.services.industry_sources import is_forbidden_automation_source, so
 
 _CHAIN_FILE = Path(__file__).resolve().parent.parent / "data" / "industry_chain.json"
 _SEGMENTS_FILE = Path(__file__).resolve().parent.parent / "data" / "stock_segments.json"
+_BOTTLENECK_FILE = Path(__file__).resolve().parent.parent / "data" / "bottleneck_profiles.json"
 _FALLBACK_EXCLUDED_STOCK_IDS = {"2412", "3045", "4904"}
 
 
@@ -24,7 +25,24 @@ def load_industry_chain() -> dict[str, Any]:
     if not _CHAIN_FILE.exists():
         return {"segments": []}
     try:
-        return json.loads(_CHAIN_FILE.read_text(encoding="utf-8"))
+        payload = json.loads(_CHAIN_FILE.read_text(encoding="utf-8"))
+        bottleneck_payload: dict[str, Any] = {}
+        if _BOTTLENECK_FILE.exists():
+            bottleneck_payload = json.loads(_BOTTLENECK_FILE.read_text(encoding="utf-8"))
+        profiles = bottleneck_payload.get("profiles") or {}
+        for segment in payload.get("segments") or []:
+            profile = profiles.get(str(segment.get("id") or "")) or {}
+            if not profile:
+                continue
+            if profile.get("factors"):
+                segment["bottleneck_factors"] = dict(profile["factors"])
+            segment["bottleneck_reviewed_at"] = profile.get("reviewed_at") or segment.get("bottleneck_reviewed_at")
+            segment["bottleneck_review_confidence"] = profile.get("review_confidence")
+            segment["bottleneck_evidence"] = list(profile.get("evidence") or [])
+            segment["bottleneck_method"] = str((bottleneck_payload.get("method") or {}).get("id") or "")
+        payload["bottleneck_method"] = bottleneck_payload.get("method") or {}
+        payload["bottleneck_profile_version"] = int(bottleneck_payload.get("version") or 0)
+        return payload
     except Exception:
         return {"segments": []}
 
@@ -736,6 +754,55 @@ def audit_industry_taxonomy(db: Session) -> dict[str, Any]:
         if relation_key in relation_keys:
             errors.append(f"duplicate relation {relation_key[0]} -> {relation_key[1]} ({relation_key[2]})")
         relation_keys.add(relation_key)
+    factor_ids = {"supplier_concentration", "qualification_barrier", "capacity_expansion_lead_time", "substitution_difficulty"}
+    non_abstract = [segment for segment in segment_map.values() if not segment.get("is_abstract")]
+    calibrated_segment_ids: list[str] = []
+    evidenced_segment_ids: list[str] = []
+    fully_evidenced_segment_ids: list[str] = []
+    missing_factor_segment_ids: list[str] = []
+    missing_evidence_segment_ids: list[str] = []
+    missing_factor_evidence: dict[str, list[str]] = {}
+    bottleneck_forbidden_refs: list[dict[str, str]] = []
+    for segment in non_abstract:
+        segment_id = str(segment.get("id") or "")
+        factors = segment.get("bottleneck_factors") or {}
+        if set(factors) != factor_ids:
+            missing_factor_segment_ids.append(segment_id)
+        else:
+            calibrated_segment_ids.append(segment_id)
+            for factor_id, raw_value in factors.items():
+                try:
+                    value = float(raw_value)
+                except (TypeError, ValueError):
+                    errors.append(f"invalid bottleneck factor {segment_id}.{factor_id}")
+                    continue
+                if not 0 <= value <= 1:
+                    errors.append(f"out-of-range bottleneck factor {segment_id}.{factor_id}")
+        evidence = segment.get("bottleneck_evidence") or []
+        if evidence:
+            evidenced_segment_ids.append(segment_id)
+        elif factors:
+            missing_evidence_segment_ids.append(segment_id)
+        supported_factor_ids: set[str] = set()
+        for source in evidence:
+            url = str(source.get("url") or "") if isinstance(source, dict) else ""
+            supports = (source.get("supports") or []) if isinstance(source, dict) else []
+            for supported_id in supports:
+                if supported_id not in factor_ids:
+                    errors.append(f"invalid bottleneck evidence support {segment_id}.{supported_id}")
+                else:
+                    supported_factor_ids.add(str(supported_id))
+            if not url:
+                errors.append(f"bottleneck evidence without URL for {segment_id}")
+            elif is_forbidden_automation_source(url):
+                bottleneck_forbidden_refs.append({"segment_id": segment_id, "url": url})
+        if set(factors) == factor_ids and evidence:
+            unsupported = sorted(factor_ids - supported_factor_ids)
+            if unsupported:
+                missing_factor_evidence[segment_id] = unsupported
+            else:
+                fully_evidenced_segment_ids.append(segment_id)
+
     rows = db.execute(
         text(
             """
@@ -770,10 +837,23 @@ def audit_industry_taxonomy(db: Session) -> dict[str, Any]:
                     "reason": "missing_primary_evidence" if not refs else "low_confidence_or_automatic",
                 }
             )
+    all_forbidden_refs = [*forbidden_refs, *bottleneck_forbidden_refs]
     return {
-        "ok": not errors and not forbidden_refs,
+        "ok": not errors and not all_forbidden_refs,
         "errors": errors,
-        "forbidden_source_refs": forbidden_refs,
+        "forbidden_source_refs": all_forbidden_refs,
+        "bottleneck_coverage": {
+            "eligible_segments": len(non_abstract),
+            "calibrated_segments": len(calibrated_segment_ids),
+            "evidenced_segments": len(evidenced_segment_ids),
+            "fully_evidenced_segments": len(fully_evidenced_segment_ids),
+            "calibrated_pct": round(len(calibrated_segment_ids) / max(1, len(non_abstract)) * 100, 1),
+            "evidenced_pct": round(len(evidenced_segment_ids) / max(1, len(non_abstract)) * 100, 1),
+            "fully_evidenced_pct": round(len(fully_evidenced_segment_ids) / max(1, len(non_abstract)) * 100, 1),
+            "missing_factor_segment_ids": missing_factor_segment_ids,
+            "missing_evidence_segment_ids": missing_evidence_segment_ids,
+            "missing_factor_evidence": missing_factor_evidence,
+        },
         "review_queue_count": len(review_queue),
         "review_queue": review_queue[:200],
     }

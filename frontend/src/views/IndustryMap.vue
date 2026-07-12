@@ -128,10 +128,14 @@
                 <span>{{ factor.label }}</span><i><b :style="{ width: `${Math.round(Number(factor.value || 0) * 100)}%` }"></b></i><strong>{{ Math.round(Number(factor.value || 0) * 100) }}</strong>
               </div>
             </div>
+            <p v-if="selectedSegment.chokepoint?.factor_count" class="evidence-coverage">第一方證據覆蓋 {{ selectedSegment.chokepoint.supported_factor_count }}/{{ selectedSegment.chokepoint.factor_count }} 項結構因子</p>
             <div v-if="selectedSegment.chokepoint?.evidence?.length" class="choke-evidence">
               <p v-for="item in selectedSegment.chokepoint.evidence.slice(0, 3)" :key="item">{{ item }}</p>
             </div>
             <p v-else class="muted small">缺少結構化瓶頸因子或近期供需證據，暫不給分。</p>
+            <div v-if="selectedSegment.chokepoint?.sources?.length" class="choke-sources">
+              <a v-for="source in selectedSegment.chokepoint.sources.slice(0, 3)" :key="source.url" :href="source.url" target="_blank" rel="noopener noreferrer"><ExternalLink :size="12" />{{ source.title }}</a>
+            </div>
           </section>
 
           <section :class="['signal-summary', signalClass(selectedSegment.signal?.direction)]">
@@ -487,7 +491,9 @@ onBeforeUnmount(() => window.removeEventListener("resize", syncViewport));
 .choke-score { display: grid; justify-items: end; }.choke-score b { font-size: 1.15rem; }.choke-score small { color: var(--muted); font-size: 0.58rem; }
 .choke-components { display: grid; grid-template-columns: repeat(3, 1fr); gap: 0.35rem; margin: 0.55rem 0; }.choke-components span { display: grid; gap: 0.12rem; padding-top: 0.35rem; border-top: 1px solid #ddd7ca; color: var(--muted); font-size: 0.58rem; }.choke-components strong { color: var(--text); font-size: 0.68rem; }
 .factor-list { display: grid; gap: 0.32rem; }.factor-list > div { display: grid; grid-template-columns: 108px 1fr 22px; align-items: center; gap: 0.4rem; }.factor-list span, .factor-list strong { font-size: 0.6rem; }.factor-list span { color: var(--text-2); }.factor-list strong { text-align: right; }.factor-list i { height: 5px; overflow: hidden; border-radius: 3px; background: #e4e0d7; }.factor-list b { display: block; height: 100%; border-radius: inherit; background: #b07a2e; }
+.evidence-coverage { margin: 0.5rem 0 0; color: var(--muted); font-size: 0.58rem; }
 .choke-evidence { display: grid; gap: 0.25rem; margin-top: 0.55rem; padding-top: 0.5rem; border-top: 1px solid #ddd7ca; }.choke-evidence p { margin: 0; color: var(--text-2); font-size: 0.62rem; line-height: 1.45; }.choke-evidence p::before { content: "· "; color: #9a681f; }
+.choke-sources { display: grid; gap: 0.28rem; margin-top: 0.55rem; padding-top: 0.5rem; border-top: 1px solid #ddd7ca; }.choke-sources a { display: flex; align-items: flex-start; gap: 0.28rem; color: var(--accent); font-size: 0.6rem; line-height: 1.35; text-decoration: none; }
 .signal-summary { margin: 0.75rem 0; padding: 0.7rem; border: 1px solid var(--border); border-left: 4px solid #92979a; border-radius: 5px; background: #f7f7f5; }.signal-summary.signal-bullish { border-left-color: #c8443d; background: #fff7f6; }.signal-summary.signal-bearish { border-left-color: #23836e; background: #f4fbf9; }.signal-summary.signal-mixed { border-left-color: #c28125; background: #fffaf2; }
 .signal-summary header { display: flex; justify-content: space-between; align-items: center; gap: 0.6rem; }.signal-summary header > div:first-child { display: grid; gap: 0.15rem; }.signal-summary header span { color: var(--muted); font-size: 0.6rem; }.signal-summary header strong { font-size: 0.88rem; }.signal-score { display: grid; justify-items: end; }.signal-score b { font-size: 1.15rem; }.signal-score small, .signal-summary > small { color: var(--muted); font-size: 0.58rem; }
 .signal-drivers { display: grid; grid-template-columns: 1fr 1fr; gap: 0.35rem; margin: 0.55rem 0; }.signal-drivers div { display: grid; gap: 0.12rem; padding-top: 0.35rem; border-top: 1px solid var(--border); }.signal-drivers span { color: var(--muted); font-size: 0.57rem; }.signal-drivers strong { font-size: 0.68rem; }.signal-summary > p { margin: 0.5rem 0; color: var(--muted); font-size: 0.68rem; }
