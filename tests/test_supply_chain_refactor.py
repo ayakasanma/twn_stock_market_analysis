@@ -9,6 +9,7 @@ from sqlalchemy.orm import Session
 
 from backend.services.industry_taxonomy import (
     alias_to_segment_id,
+    audit_industry_taxonomy,
     build_stock_segment_map,
     industry_topics,
     load_industry_chain,
@@ -58,6 +59,45 @@ class TaxonomyLoadingTests(unittest.TestCase):
         self.assertTrue(all(row["source"] != row["target"] for row in relations))
         self.assertTrue(all(seg.get("pricing_power_level") in {"strong", "medium", "weak"} for seg in segment_by_id().values()))
 
+    def test_high_impact_bottleneck_profiles_are_calibrated_and_sourced(self):
+        segments = segment_by_id()
+        required = {
+            "semiconductor_foundry", "semiconductor_equipment", "advanced_packaging",
+            "abf_substrate", "dram", "nand_flash", "glass_fiber", "ccl",
+            "hdi_pcb", "optical_transceiver", "cpo_optical", "networking_ic",
+        }
+        factor_ids = {"supplier_concentration", "qualification_barrier", "capacity_expansion_lead_time", "substitution_difficulty"}
+        for segment_id in required:
+            segment = segments[segment_id]
+            self.assertEqual(set(segment.get("bottleneck_factors") or {}), factor_ids)
+            self.assertTrue(segment.get("bottleneck_evidence"), segment_id)
+            self.assertTrue(all(source.get("url") for source in segment["bottleneck_evidence"]))
+            self.assertEqual(segment.get("bottleneck_method"), "structural_bottleneck_ordinal_v1")
+
+    def test_taxonomy_audit_reports_bottleneck_coverage(self):
+        engine = create_engine("sqlite+pysqlite:///:memory:")
+        with engine.begin() as conn:
+            conn.execute(
+                text(
+                    """
+                    CREATE TABLE stock_segment_map (
+                      stock_id TEXT, segment_id TEXT, source TEXT, confidence REAL,
+                      review_status TEXT, sources_json TEXT
+                    )
+                    """
+                )
+            )
+        with Session(engine) as db:
+            result = audit_industry_taxonomy(db)
+        coverage = result["bottleneck_coverage"]
+        self.assertTrue(result["ok"])
+        self.assertEqual(coverage["eligible_segments"], 69)
+        self.assertGreaterEqual(coverage["calibrated_segments"], 39)
+        self.assertGreaterEqual(coverage["evidenced_segments"], 25)
+        self.assertGreaterEqual(coverage["fully_evidenced_segments"], 15)
+        self.assertIn("mlcc", coverage["missing_factor_segment_ids"])
+        self.assertIn("supplier_concentration", coverage["missing_factor_evidence"]["semiconductor_osat"])
+
     def test_known_multi_segment_examples_remain_curated(self):
         stocks = load_stock_segments().get("stocks") or {}
         self.assertEqual([row["id"] for row in stocks["1303"]["segments"]], ["ccl", "glass_fiber", "resin_materials"])
@@ -86,6 +126,8 @@ class TaxonomyLoadingTests(unittest.TestCase):
         self.assertEqual(stocks["2455"]["segments"][0]["id"], "led_epitaxy")
         self.assertEqual(stocks["6442"]["segments"][0]["id"], "optical_transceiver")
         self.assertEqual([row["id"] for row in stocks["3374"]["segments"]], ["advanced_packaging", "semiconductor_osat"])
+        self.assertEqual([row["id"] for row in stocks["3044"]["segments"]], ["pcb", "hdi_pcb"])
+        self.assertNotIn("emi_shielding", [row["id"] for row in stocks["3044"]["segments"]])
         self.assertEqual(stocks["3535"]["segments"][0]["id"], "inspection_metrology_equipment")
         self.assertEqual(stocks["2302"]["segments"][0]["id"], "discrete_power_semiconductor")
         self.assertEqual(stocks["2342"]["segments"][0]["id"], "power_semiconductor_foundry")
@@ -97,6 +139,29 @@ class TaxonomyLoadingTests(unittest.TestCase):
         self.assertFalse(any(row["id"] == "semiconductor_fabless" for stock in stocks.values() for row in stock.get("segments", [])))
         camera_stocks = {stock_id for stock_id, stock in stocks.items() if any(row["id"] == "camera_optics" for row in stock.get("segments", []))}
         self.assertEqual(camera_stocks, {"3008", "3406"})
+
+    def test_high_impact_legacy_mappings_have_traceable_sources(self):
+        stocks = load_stock_segments().get("stocks") or {}
+        expected = {
+            "2303": ["semiconductor_foundry"],
+            "2308": ["power_supply"],
+            "2317": ["server_odm"],
+            "2327": ["mlcc", "chip_resistor"],
+            "2330": ["semiconductor_foundry", "advanced_packaging"],
+            "2408": ["dram"],
+            "3044": ["pcb", "hdi_pcb"],
+            "3711": ["semiconductor_osat", "advanced_packaging"],
+            "4958": ["pcb", "hdi_pcb"],
+        }
+        for stock_id, segment_ids in expected.items():
+            stock = stocks[stock_id]
+            self.assertEqual([row["id"] for row in stock["segments"]], segment_ids)
+            self.assertTrue(stock.get("profile", {}).get("sources"), stock_id)
+            for segment in stock["segments"]:
+                self.assertEqual(segment.get("review_status"), "verified_primary", stock_id)
+                self.assertGreaterEqual(segment.get("confidence", 0), 0.95, stock_id)
+                self.assertTrue(segment.get("product_role"), stock_id)
+                self.assertTrue(segment.get("sources"), stock_id)
 
     def test_automation_source_policy_blocks_reference_sites(self):
         self.assertTrue(is_forbidden_automation_source("https://statementdog.com/taiex"))
@@ -211,10 +276,14 @@ class TransmissionRulesTests(unittest.TestCase):
 
     def test_chokepoint_score_bounded(self):
         with Session(self.engine) as db:
-            score = compute_chokepoint_score(db, ["asic_design_service"])
+            score = compute_chokepoint_score(db, ["advanced_packaging"])
         self.assertGreaterEqual(score["score"], 0)
         self.assertLessEqual(score["score"], 100)
         self.assertTrue(score["evidence"])
+        self.assertTrue(score["sources"])
+        self.assertEqual(score["method"], "structural_bottleneck_ordinal_v1")
+        self.assertEqual(score["evidence_coverage"], 1.0)
+        self.assertEqual(score["supported_factor_count"], 4)
 
 
 class TaxonomyBuildTests(unittest.TestCase):

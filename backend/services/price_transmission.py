@@ -727,6 +727,22 @@ def compute_segment_chokepoint(db: Session, segment_id: str) -> dict[str, Any]:
     """Score a bottleneck from explicit structure plus fresh supply/demand evidence."""
     seg = segment_by_id().get(str(segment_id), {})
     raw_factors = seg.get("bottleneck_factors") or {}
+    source_rows = [
+        {
+            "title": str(source.get("title") or "瓶頸校準來源"),
+            "url": str(source.get("url") or ""),
+            "type": str(source.get("type") or ""),
+            "supports": list(source.get("supports") or []),
+        }
+        for source in (seg.get("bottleneck_evidence") or [])
+        if isinstance(source, dict) and source.get("url")
+    ]
+    supported_factor_ids = {
+        str(factor_id)
+        for source in source_rows
+        for factor_id in source.get("supports") or []
+        if str(factor_id) in _BOTTLENECK_FACTOR_META
+    }
     factors: list[dict[str, Any]] = []
     weighted = 0.0
     weight_seen = 0.0
@@ -750,6 +766,11 @@ def compute_segment_chokepoint(db: Session, segment_id: str) -> dict[str, Any]:
             "confidence": 0.0,
             "factors": [],
             "evidence": [],
+            "sources": source_rows,
+            "method": str(seg.get("bottleneck_method") or ""),
+            "evidence_coverage": 0.0,
+            "supported_factor_count": 0,
+            "factor_count": 0,
             "as_of": None,
         }
 
@@ -809,7 +830,12 @@ def compute_segment_chokepoint(db: Session, segment_id: str) -> dict[str, Any]:
     notes = str(seg.get("chokepoint_notes") or "").strip()
     if notes:
         evidence.insert(0, notes)
-    confidence = min(0.95, 0.35 + len(factors) * 0.1 + (0.12 if events else 0.0) + (0.08 if yoy is not None else 0.0))
+    factor_ids = {str(factor.get("id") or "") for factor in factors}
+    supported_factor_count = len(factor_ids & supported_factor_ids)
+    evidence_coverage = supported_factor_count / max(1, len(factor_ids))
+    structural_confidence = float(seg.get("bottleneck_review_confidence") or (0.55 if not source_rows else 0.7))
+    structural_confidence *= 0.7 + 0.3 * evidence_coverage
+    confidence = min(0.95, structural_confidence + (0.08 if events else 0.0) + (0.04 if yoy is not None else 0.0))
     return {
         "segment_id": str(segment_id),
         "score": score,
@@ -820,6 +846,11 @@ def compute_segment_chokepoint(db: Session, segment_id: str) -> dict[str, Any]:
         "confidence": round(confidence, 2),
         "factors": factors,
         "evidence": list(dict.fromkeys(evidence))[:8],
+        "sources": source_rows,
+        "method": str(seg.get("bottleneck_method") or ""),
+        "evidence_coverage": round(evidence_coverage, 2),
+        "supported_factor_count": supported_factor_count,
+        "factor_count": len(factor_ids),
         "as_of": str(as_of or "") or None,
     }
 

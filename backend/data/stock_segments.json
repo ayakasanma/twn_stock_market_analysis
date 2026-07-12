@@ -117,18 +117,42 @@
       ]
     },
     "2303": {
+      "profile": {
+        "summary": "聯電是純晶圓代工公司，提供邏輯與特殊製程晶圓製造服務，並非 IC 設計商。",
+        "products": ["邏輯晶圓代工", "特殊製程", "車用與工控製程", "成熟製程平台"],
+        "positioning": "成熟製程與特殊製程晶圓代工商",
+        "status": "company_confirmed",
+        "reviewed_at": "2026-07-12",
+        "sources": [{"title": "聯電公司概述", "url": "https://www.umc.com/zh-TW/About/about_overview", "type": "company"}]
+      },
       "segments": [
         {
           "id": "semiconductor_foundry",
-          "is_primary": true
+          "is_primary": true,
+          "product_role": "成熟製程與特殊製程晶圓代工",
+          "confidence": 0.99,
+          "review_status": "verified_primary",
+          "sources": [{"title": "聯電公司概述", "url": "https://www.umc.com/zh-TW/About/about_overview", "type": "company"}]
         }
       ]
     },
     "2308": {
+      "profile": {
+        "summary": "台達電提供伺服器電源、備援電源與資料中心能源管理方案，核心定位是電源與能源管理，不是伺服器 ODM。",
+        "products": ["伺服器電源供應器", "備援電源", "資料中心電源", "能源管理系統"],
+        "positioning": "資料中心與伺服器電源方案供應商",
+        "status": "company_confirmed",
+        "reviewed_at": "2026-07-12",
+        "sources": [{"title": "台達伺服器電源產品", "url": "https://landing.deltaww.com/zh-TW/products/Server-Power/ALL/", "type": "company_product"}]
+      },
       "segments": [
         {
           "id": "power_supply",
-          "is_primary": true
+          "is_primary": true,
+          "product_role": "伺服器與資料中心電源及能源管理",
+          "confidence": 0.99,
+          "review_status": "verified_primary",
+          "sources": [{"title": "台達伺服器電源產品", "url": "https://landing.deltaww.com/zh-TW/products/Server-Power/ALL/", "type": "company_product"}]
         }
       ]
     },
@@ -161,10 +185,22 @@
       ]
     },
     "2317": {
+      "profile": {
+        "summary": "鴻海提供雲端伺服器與資料中心系統的設計製造服務，是大型電子製造服務商；此地圖僅取其伺服器 ODM 角色。",
+        "products": ["雲端伺服器", "AI 伺服器", "資料中心系統", "電子製造服務"],
+        "positioning": "大型雲端與 AI 伺服器設計製造服務商",
+        "status": "platform_confirmed",
+        "reviewed_at": "2026-07-12",
+        "sources": [{"title": "NVIDIA 與鴻海等 OEM 推進 HGX AI 雲端伺服器", "url": "https://www.nvidia.com/zh-tw/about-nvidia/press-releases/2017/nvidia-partners-oem-to-advance-ai-cloud-computing-20170531/", "type": "platform_partner"}]
+      },
       "segments": [
         {
           "id": "server_odm",
-          "is_primary": true
+          "is_primary": true,
+          "product_role": "雲端與 AI 伺服器設計製造服務",
+          "confidence": 0.96,
+          "review_status": "verified_primary",
+          "sources": [{"title": "NVIDIA 與鴻海等 OEM 推進 HGX AI 雲端伺服器", "url": "https://www.nvidia.com/zh-tw/about-nvidia/press-releases/2017/nvidia-partners-oem-to-advance-ai-cloud-computing-20170531/", "type": "platform_partner"}]
         }
       ]
     },
@@ -177,14 +213,30 @@
       ]
     },
     "2327": {
+      "profile": {
+        "summary": "國巨集團產品涵蓋積層陶瓷電容與晶片電阻；主分類採 MLCC，晶片電阻保留為可比較的次環節。",
+        "products": ["MLCC 積層陶瓷電容", "晶片電阻", "鉭質電容", "磁性元件"],
+        "positioning": "全球被動元件與 MLCC 供應商",
+        "status": "company_confirmed",
+        "reviewed_at": "2026-07-12",
+        "sources": [{"title": "國巨集團 ESG 報告產品組合", "url": "https://yageogroup.com/content/Resource%20Library/Compliance%20Report/YAGEO_ESG2024_tw.pdf", "type": "company_report"}]
+      },
       "segments": [
         {
           "id": "mlcc",
-          "is_primary": true
+          "is_primary": true,
+          "product_role": "積層陶瓷電容（MLCC）",
+          "confidence": 0.99,
+          "review_status": "verified_primary",
+          "sources": [{"title": "國巨集團 ESG 報告產品組合", "url": "https://yageogroup.com/content/Resource%20Library/Compliance%20Report/YAGEO_ESG2024_tw.pdf", "type": "company_report"}]
         },
         {
           "id": "chip_resistor",
-          "is_primary": false
+          "is_primary": false,
+          "product_role": "厚膜與薄膜晶片電阻",
+          "confidence": 0.98,
+          "review_status": "verified_primary",
+          "sources": [{"title": "國巨集團 ESG 報告產品組合", "url": "https://yageogroup.com/content/Resource%20Library/Compliance%20Report/YAGEO_ESG2024_tw.pdf", "type": "company_report"}]
         }
       ]
     },
@@ -197,14 +249,33 @@
       ]
     },
     "2330": {
+      "profile": {
+        "summary": "台積電以專業積體電路晶圓製造服務為核心，並提供 CoWoS 等先進封裝；地圖同時保留晶圓代工主環節與先進封裝次環節。",
+        "products": ["先進與成熟製程晶圓代工", "CoWoS", "InFO", "SoIC"],
+        "positioning": "專業晶圓代工與先進封裝平台",
+        "status": "company_confirmed",
+        "reviewed_at": "2026-07-12",
+        "sources": [
+          {"title": "台積公司 2025 年報", "url": "https://investor.tsmc.com/static/annualReports/2025/english/index.html", "type": "company_report"},
+          {"title": "台積公司先進封裝服務", "url": "https://www.tsmc.com/chinese/dedicatedFoundry/services/advanced-packaging", "type": "company_product"}
+        ]
+      },
       "segments": [
         {
           "id": "semiconductor_foundry",
-          "is_primary": true
+          "is_primary": true,
+          "product_role": "專業積體電路晶圓製造服務",
+          "confidence": 0.99,
+          "review_status": "verified_primary",
+          "sources": [{"title": "台積公司 2025 年報", "url": "https://investor.tsmc.com/static/annualReports/2025/english/index.html", "type": "company_report"}]
         },
         {
           "id": "advanced_packaging",
-          "is_primary": false
+          "is_primary": false,
+          "product_role": "CoWoS、InFO 與 SoIC 先進封裝平台",
+          "confidence": 0.99,
+          "review_status": "verified_primary",
+          "sources": [{"title": "台積公司先進封裝服務", "url": "https://www.tsmc.com/chinese/dedicatedFoundry/services/advanced-packaging", "type": "company_product"}]
         }
       ]
     },
@@ -494,10 +565,22 @@
       ]
     },
     "2408": {
+      "profile": {
+        "summary": "南亞科技專注 DRAM 設計、研發、製造與銷售，產品涵蓋標準型與低功耗 DRAM。",
+        "products": ["標準型 DRAM", "低功耗 DRAM", "利基型 DRAM", "DRAM 晶圓與顆粒"],
+        "positioning": "DRAM 設計與製造商",
+        "status": "company_confirmed",
+        "reviewed_at": "2026-07-12",
+        "sources": [{"title": "南亞科技公司簡介", "url": "https://www.nanya.com/en/About", "type": "company"}]
+      },
       "segments": [
         {
           "id": "dram",
-          "is_primary": true
+          "is_primary": true,
+          "product_role": "標準型、低功耗與利基型 DRAM",
+          "confidence": 0.99,
+          "review_status": "verified_primary",
+          "sources": [{"title": "南亞科技公司簡介", "url": "https://www.nanya.com/en/About", "type": "company"}]
         }
       ]
     },
@@ -894,10 +977,30 @@
       ]
     },
     "3044": {
+      "profile": {
+        "summary": "健鼎科技是印刷電路板製造商，產品能力包含多層板與 HDI；原 EMI 遮蔽分類是錯誤映射。",
+        "products": ["多層印刷電路板", "HDI 高密度互連板", "汽車與伺服器用 PCB", "儲存裝置用 PCB"],
+        "positioning": "多層 PCB 與 HDI 製造商",
+        "status": "company_confirmed",
+        "reviewed_at": "2026-07-12",
+        "sources": [{"title": "健鼎公司與 PCB／HDI 產品說明", "url": "https://www.tripod-tech.com/storage/photos/6a01701877106.pdf", "type": "company_report"}]
+      },
       "segments": [
         {
-          "id": "emi_shielding",
-          "is_primary": true
+          "id": "pcb",
+          "is_primary": true,
+          "product_role": "多層印刷電路板",
+          "confidence": 0.99,
+          "review_status": "verified_primary",
+          "sources": [{"title": "健鼎公司與 PCB／HDI 產品說明", "url": "https://www.tripod-tech.com/storage/photos/6a01701877106.pdf", "type": "company_report"}]
+        },
+        {
+          "id": "hdi_pcb",
+          "is_primary": false,
+          "product_role": "HDI 高密度互連印刷電路板",
+          "confidence": 0.98,
+          "review_status": "verified_primary",
+          "sources": [{"title": "健鼎公司與 PCB／HDI 產品說明", "url": "https://www.tripod-tech.com/storage/photos/6a01701877106.pdf", "type": "company_report"}]
         }
       ]
     },
@@ -1488,14 +1591,33 @@
       ]
     },
     "3711": {
+      "profile": {
+        "summary": "日月光投控旗下封測業務提供半導體封裝與測試，並以 VIPack 整合先進封裝平台支援異質整合。",
+        "products": ["半導體封裝", "半導體測試", "VIPack", "異質整合"],
+        "positioning": "半導體封裝測試與先進封裝平台",
+        "status": "company_confirmed",
+        "reviewed_at": "2026-07-12",
+        "sources": [
+          {"title": "日月光封裝測試業務概述", "url": "https://ase.aseglobal.com/about-ase/", "type": "company"},
+          {"title": "日月光 VIPack 先進封裝平台", "url": "https://ase.aseglobal.com/press-room/vipack/", "type": "company_product"}
+        ]
+      },
       "segments": [
         {
           "id": "semiconductor_osat",
-          "is_primary": true
+          "is_primary": true,
+          "product_role": "半導體封裝與測試服務",
+          "confidence": 0.99,
+          "review_status": "verified_primary",
+          "sources": [{"title": "日月光封裝測試業務概述", "url": "https://ase.aseglobal.com/about-ase/", "type": "company"}]
         },
         {
           "id": "advanced_packaging",
-          "is_primary": false
+          "is_primary": false,
+          "product_role": "VIPack 異質整合先進封裝平台",
+          "confidence": 0.98,
+          "review_status": "verified_primary",
+          "sources": [{"title": "日月光 VIPack 先進封裝平台", "url": "https://ase.aseglobal.com/press-room/vipack/", "type": "company_product"}]
         }
       ]
     },
@@ -1528,14 +1650,33 @@
       ]
     },
     "4958": {
+      "profile": {
+        "summary": "臻鼎科技提供完整 PCB 產品組合，包含 HDI、FPC、SLP、剛性板與 IC 載板；主分類採 PCB，HDI 為精細次環節。",
+        "products": ["HDI", "FPC", "SLP", "剛性 PCB", "IC 載板"],
+        "positioning": "全產品組合 PCB 與高階 HDI 製造商",
+        "status": "company_confirmed",
+        "reviewed_at": "2026-07-12",
+        "sources": [
+          {"title": "臻鼎科技公司與產品組合", "url": "https://www.zdtco.com/public/index.php/en/about", "type": "company"},
+          {"title": "臻鼎 HDI 產品說明", "url": "https://www.zdtco.com/en/product/HDI", "type": "company_product"}
+        ]
+      },
       "segments": [
         {
           "id": "pcb",
-          "is_primary": true
+          "is_primary": true,
+          "product_role": "完整 PCB 產品組合與製造服務",
+          "confidence": 0.99,
+          "review_status": "verified_primary",
+          "sources": [{"title": "臻鼎科技公司與產品組合", "url": "https://www.zdtco.com/public/index.php/en/about", "type": "company"}]
         },
         {
           "id": "hdi_pcb",
-          "is_primary": false
+          "is_primary": false,
+          "product_role": "高密度互連印刷電路板",
+          "confidence": 0.99,
+          "review_status": "verified_primary",
+          "sources": [{"title": "臻鼎 HDI 產品說明", "url": "https://www.zdtco.com/en/product/HDI", "type": "company_product"}]
         }
       ]
     },

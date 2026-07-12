@@ -1,0 +1,237 @@
+{
+  "version": 1,
+  "updated_at": "2026-07-12",
+  "method": {
+    "id": "structural_bottleneck_ordinal_v1",
+    "scale": {
+      "0.2": "低",
+      "0.4": "中低",
+      "0.6": "中",
+      "0.8": "高",
+      "0.95": "極高"
+    },
+    "notes": "因子是以第一方技術與公司資料校準的離散結構評級，不是市占率或預測機率。近期事件另由資料庫計算 cyclical_score。"
+  },
+  "profiles": {
+    "semiconductor_foundry": {
+      "factors": {"supplier_concentration": 0.8, "qualification_barrier": 0.95, "capacity_expansion_lead_time": 0.95, "substitution_difficulty": 0.8},
+      "review_confidence": 0.9,
+      "reviewed_at": "2026-07-12",
+      "evidence": [
+        {"title": "TSMC 2025 Annual Report", "url": "https://investor.tsmc.com/static/annualReports/2025/english/index.html", "type": "company_annual_report", "supports": ["qualification_barrier", "capacity_expansion_lead_time", "substitution_difficulty"]},
+        {"title": "ASML EUV lithography systems", "url": "https://www.asml.com/en/en/products/euv-lithography-systems", "type": "supplier_technical", "supports": ["supplier_concentration", "capacity_expansion_lead_time"]}
+      ]
+    },
+    "semiconductor_osat": {
+      "factors": {"supplier_concentration": 0.6, "qualification_barrier": 0.8, "capacity_expansion_lead_time": 0.8, "substitution_difficulty": 0.6},
+      "review_confidence": 0.82,
+      "reviewed_at": "2026-07-12",
+      "evidence": [
+        {"title": "Intel Foundry advanced packaging and test", "url": "https://www.intel.com/content/www/us/en/foundry/packaging.html", "type": "manufacturer_technical", "supports": ["qualification_barrier", "capacity_expansion_lead_time", "substitution_difficulty"]},
+        {"title": "TSMC advanced packaging solutions", "url": "https://www.tsmc.com/chinese/dedicatedFoundry/services/advanced-packaging", "type": "manufacturer_technical", "supports": ["qualification_barrier", "substitution_difficulty"]}
+      ]
+    },
+    "semiconductor_equipment": {
+      "factors": {"supplier_concentration": 0.95, "qualification_barrier": 0.95, "capacity_expansion_lead_time": 0.95, "substitution_difficulty": 0.95},
+      "review_confidence": 0.95,
+      "reviewed_at": "2026-07-12",
+      "evidence": [
+        {"title": "ASML EUV lithography systems", "url": "https://www.asml.com/en/en/products/euv-lithography-systems", "type": "supplier_technical", "supports": ["supplier_concentration", "qualification_barrier", "capacity_expansion_lead_time", "substitution_difficulty"]},
+        {"title": "ASML supplier innovation ecosystem", "url": "https://www.asml.com/en/technology/how-we-innovate", "type": "supplier_technical", "supports": ["capacity_expansion_lead_time", "substitution_difficulty"]}
+      ]
+    },
+    "semiconductor_materials": {
+      "factors": {"supplier_concentration": 0.6, "qualification_barrier": 0.8, "capacity_expansion_lead_time": 0.6, "substitution_difficulty": 0.8},
+      "review_confidence": 0.78,
+      "reviewed_at": "2026-07-12",
+      "evidence": [
+        {"title": "TSMC 2025 Annual Report", "url": "https://investor.tsmc.com/static/annualReports/2025/english/index.html", "type": "customer_annual_report", "supports": ["qualification_barrier", "substitution_difficulty"]},
+        {"title": "ASML supplier innovation ecosystem", "url": "https://www.asml.com/en/technology/how-we-innovate", "type": "equipment_supplier_technical", "supports": ["capacity_expansion_lead_time"]}
+      ]
+    },
+    "silicon_wafer": {
+      "factors": {"supplier_concentration": 0.8, "qualification_barrier": 0.8, "capacity_expansion_lead_time": 0.8, "substitution_difficulty": 0.8},
+      "review_confidence": 0.82,
+      "reviewed_at": "2026-07-12",
+      "evidence": [
+        {"title": "SUMCO silicon wafer products", "url": "https://www.sumcosi.com/english/products/", "type": "supplier_technical", "supports": ["qualification_barrier", "capacity_expansion_lead_time", "substitution_difficulty"]},
+        {"title": "TSMC 2025 Annual Report", "url": "https://investor.tsmc.com/static/annualReports/2025/english/index.html", "type": "customer_annual_report", "supports": ["capacity_expansion_lead_time"]}
+      ]
+    },
+    "abf_substrate": {
+      "factors": {"supplier_concentration": 0.95, "qualification_barrier": 0.8, "capacity_expansion_lead_time": 0.8, "substitution_difficulty": 0.95},
+      "review_confidence": 0.95,
+      "reviewed_at": "2026-07-12",
+      "evidence": [
+        {"title": "Ajinomoto ABF electronic materials technology", "url": "https://www.ajinomoto.com/innovation/rd-organizations-and-facilities/bioscience_chemicals/technology", "type": "supplier_technical", "supports": ["supplier_concentration", "qualification_barrier", "substitution_difficulty"]},
+        {"title": "Ajinomoto ABF business overview", "url": "https://www.ajinomoto.com/business/healthcare-and-others", "type": "supplier_business", "supports": ["capacity_expansion_lead_time"]}
+      ]
+    },
+    "bt_substrate": {
+      "factors": {"supplier_concentration": 0.6, "qualification_barrier": 0.6, "capacity_expansion_lead_time": 0.6, "substitution_difficulty": 0.6},
+      "review_confidence": 0.7,
+      "reviewed_at": "2026-07-12",
+      "evidence": [
+        {"title": "Ibiden Integrated Report 2025", "url": "https://www.ibiden.com/ir/items/IntegratedReport2025_en.pdf", "type": "supplier_annual_report", "supports": ["supplier_concentration", "qualification_barrier", "capacity_expansion_lead_time"]}
+      ]
+    },
+    "dram": {
+      "factors": {"supplier_concentration": 0.95, "qualification_barrier": 0.6, "capacity_expansion_lead_time": 0.8, "substitution_difficulty": 0.8},
+      "review_confidence": 0.88,
+      "reviewed_at": "2026-07-12",
+      "evidence": [
+        {"title": "Micron memory and storage portfolio", "url": "https://www.micron.com/products/memory", "type": "manufacturer_technical", "supports": ["qualification_barrier", "substitution_difficulty"]},
+        {"title": "Micron 2026 Sustainability Report", "url": "https://jp.micron.com/content/dam/micron/global/public/programs/sustainability/documents/micron-technology-2026-sustainability-report.pdf", "type": "manufacturer_report", "supports": ["capacity_expansion_lead_time", "supplier_concentration"]}
+      ]
+    },
+    "nand_flash": {
+      "factors": {"supplier_concentration": 0.8, "qualification_barrier": 0.6, "capacity_expansion_lead_time": 0.8, "substitution_difficulty": 0.6},
+      "review_confidence": 0.82,
+      "reviewed_at": "2026-07-12",
+      "evidence": [
+        {"title": "Micron memory and storage portfolio", "url": "https://www.micron.com/products/memory", "type": "manufacturer_technical", "supports": ["qualification_barrier", "substitution_difficulty"]},
+        {"title": "Micron 2026 Sustainability Report", "url": "https://jp.micron.com/content/dam/micron/global/public/programs/sustainability/documents/micron-technology-2026-sustainability-report.pdf", "type": "manufacturer_report", "supports": ["capacity_expansion_lead_time", "supplier_concentration"]}
+      ]
+    },
+    "nor_flash": {
+      "factors": {"supplier_concentration": 0.6, "qualification_barrier": 0.8, "capacity_expansion_lead_time": 0.6, "substitution_difficulty": 0.8},
+      "review_confidence": 0.78,
+      "reviewed_at": "2026-07-12",
+      "evidence": [
+        {"title": "Winbond Serial NOR Flash", "url": "https://www.winbond.com/hq/product/code-storage-flash-memory/serial-nor-flash/", "type": "manufacturer_technical", "supports": ["qualification_barrier", "substitution_difficulty"]},
+        {"title": "Micron memory and storage portfolio", "url": "https://www.micron.com/products/memory", "type": "manufacturer_technical", "supports": ["supplier_concentration", "capacity_expansion_lead_time"]}
+      ]
+    },
+    "memory_module": {
+      "factors": {"supplier_concentration": 0.4, "qualification_barrier": 0.4, "capacity_expansion_lead_time": 0.2, "substitution_difficulty": 0.4},
+      "review_confidence": 0.72,
+      "reviewed_at": "2026-07-12",
+      "evidence": [
+        {"title": "Micron memory modules", "url": "https://www.micron.com/products/memory/dram-modules", "type": "upstream_manufacturer_technical", "supports": ["qualification_barrier", "substitution_difficulty", "capacity_expansion_lead_time"]}
+      ]
+    },
+    "memory_ic_design": {
+      "factors": {"supplier_concentration": 0.6, "qualification_barrier": 0.8, "capacity_expansion_lead_time": 0.6, "substitution_difficulty": 0.8},
+      "review_confidence": 0.78,
+      "reviewed_at": "2026-07-12",
+      "evidence": [
+        {"title": "TSMC CoWoS technology", "url": "https://3dfabric.tsmc.com/english/dedicatedFoundry/technology/cowos.htm", "type": "foundry_technical", "supports": ["qualification_barrier", "substitution_difficulty"]},
+        {"title": "Micron memory and storage portfolio", "url": "https://www.micron.com/products/memory", "type": "manufacturer_technical", "supports": ["supplier_concentration", "capacity_expansion_lead_time"]}
+      ]
+    },
+    "copper_foil": {
+      "factors": {"supplier_concentration": 0.6, "qualification_barrier": 0.8, "capacity_expansion_lead_time": 0.6, "substitution_difficulty": 0.8},
+      "review_confidence": 0.74,
+      "reviewed_at": "2026-07-12",
+      "evidence": [
+        {"title": "Nittobo electronic materials for high-speed substrates", "url": "https://www.nittobo.co.jp/eng/business/electronicmaterials/index.htm", "type": "adjacent_material_supplier", "supports": ["qualification_barrier", "substitution_difficulty"]},
+        {"title": "Ibiden Integrated Report 2025", "url": "https://www.ibiden.com/ir/items/IntegratedReport2025_en.pdf", "type": "substrate_customer_report", "supports": ["capacity_expansion_lead_time"]}
+      ]
+    },
+    "glass_fiber": {
+      "factors": {"supplier_concentration": 0.95, "qualification_barrier": 0.8, "capacity_expansion_lead_time": 0.8, "substitution_difficulty": 0.95},
+      "review_confidence": 0.93,
+      "reviewed_at": "2026-07-12",
+      "evidence": [
+        {"title": "Nittobo electronic materials business", "url": "https://www.nittobo.co.jp/eng/business/electronicmaterials/index.htm", "type": "supplier_technical", "supports": ["supplier_concentration", "qualification_barrier", "substitution_difficulty"]},
+        {"title": "Nittobo NE-glass properties", "url": "https://www.nittobo.co.jp/eng/business/electronicmaterials/ne-glass.htm", "type": "supplier_technical", "supports": ["qualification_barrier", "substitution_difficulty"]}
+      ]
+    },
+    "ccl": {
+      "factors": {"supplier_concentration": 0.6, "qualification_barrier": 0.8, "capacity_expansion_lead_time": 0.6, "substitution_difficulty": 0.8},
+      "review_confidence": 0.78,
+      "reviewed_at": "2026-07-12",
+      "evidence": [
+        {"title": "Nittobo NE-glass properties", "url": "https://www.nittobo.co.jp/eng/business/electronicmaterials/ne-glass.htm", "type": "upstream_supplier_technical", "supports": ["qualification_barrier", "substitution_difficulty"]},
+        {"title": "Ibiden Integrated Report 2025", "url": "https://www.ibiden.com/ir/items/IntegratedReport2025_en.pdf", "type": "substrate_industry_report", "supports": ["capacity_expansion_lead_time", "supplier_concentration"]}
+      ]
+    },
+    "pcb": {
+      "factors": {"supplier_concentration": 0.4, "qualification_barrier": 0.6, "capacity_expansion_lead_time": 0.6, "substitution_difficulty": 0.6},
+      "review_confidence": 0.7,
+      "reviewed_at": "2026-07-12",
+      "evidence": [
+        {"title": "Nittobo electronic materials business", "url": "https://www.nittobo.co.jp/eng/business/electronicmaterials/index.htm", "type": "upstream_supplier_technical", "supports": ["qualification_barrier", "substitution_difficulty"]},
+        {"title": "Ibiden Integrated Report 2025", "url": "https://www.ibiden.com/ir/items/IntegratedReport2025_en.pdf", "type": "substrate_industry_report", "supports": ["capacity_expansion_lead_time"]}
+      ]
+    },
+    "hdi_pcb": {
+      "factors": {"supplier_concentration": 0.6, "qualification_barrier": 0.8, "capacity_expansion_lead_time": 0.8, "substitution_difficulty": 0.8},
+      "review_confidence": 0.8,
+      "reviewed_at": "2026-07-12",
+      "evidence": [
+        {"title": "Nittobo electronic materials business", "url": "https://www.nittobo.co.jp/eng/business/electronicmaterials/index.htm", "type": "upstream_supplier_technical", "supports": ["qualification_barrier", "substitution_difficulty"]},
+        {"title": "Ibiden Integrated Report 2025", "url": "https://www.ibiden.com/ir/items/IntegratedReport2025_en.pdf", "type": "substrate_industry_report", "supports": ["capacity_expansion_lead_time", "supplier_concentration"]}
+      ]
+    },
+    "fiber_optic_components": {
+      "factors": {"supplier_concentration": 0.6, "qualification_barrier": 0.8, "capacity_expansion_lead_time": 0.6, "substitution_difficulty": 0.8},
+      "review_confidence": 0.78,
+      "reviewed_at": "2026-07-12",
+      "evidence": [
+        {"title": "Coherent datacom roadmap", "url": "https://www.coherent.com/news/blog/faster-datacom", "type": "supplier_technical", "supports": ["qualification_barrier", "capacity_expansion_lead_time", "substitution_difficulty"]}
+      ]
+    },
+    "optical_transceiver": {
+      "factors": {"supplier_concentration": 0.6, "qualification_barrier": 0.95, "capacity_expansion_lead_time": 0.8, "substitution_difficulty": 0.8},
+      "review_confidence": 0.88,
+      "reviewed_at": "2026-07-12",
+      "evidence": [
+        {"title": "Coherent 800G and 1.6T datacom roadmap", "url": "https://www.coherent.com/news/blog/faster-datacom", "type": "supplier_technical", "supports": ["qualification_barrier", "capacity_expansion_lead_time", "substitution_difficulty"]},
+        {"title": "Broadcom Tomahawk 5 production platform", "url": "https://www.broadcom.com/company/news/product-releases/60456", "type": "platform_supplier", "supports": ["supplier_concentration"]}
+      ]
+    },
+    "cpo_optical": {
+      "factors": {"supplier_concentration": 0.8, "qualification_barrier": 0.95, "capacity_expansion_lead_time": 0.8, "substitution_difficulty": 0.95},
+      "review_confidence": 0.92,
+      "reviewed_at": "2026-07-12",
+      "evidence": [
+        {"title": "Broadcom scaling optical interconnect with CPO", "url": "https://www.broadcom.com/blog/how-to-scale-the-optical-interconnect-using-co-packaged-optics-cpo", "type": "platform_supplier_technical", "supports": ["supplier_concentration", "qualification_barrier", "capacity_expansion_lead_time", "substitution_difficulty"]},
+        {"title": "Broadcom CPO manufacturing integration", "url": "https://www.broadcom.com/blog/broadcoms-persistent-cadence-copackaged-optics-innovation", "type": "platform_supplier_technical", "supports": ["qualification_barrier", "capacity_expansion_lead_time"]}
+      ]
+    },
+    "compound_semiconductor_foundry": {
+      "factors": {"supplier_concentration": 0.6, "qualification_barrier": 0.95, "capacity_expansion_lead_time": 0.8, "substitution_difficulty": 0.8},
+      "review_confidence": 0.86,
+      "reviewed_at": "2026-07-12",
+      "evidence": [
+        {"title": "WIN Semiconductors foundry services", "url": "https://www.winfoundry.com/zh-TW/", "type": "foundry_technical", "supports": ["supplier_concentration", "qualification_barrier", "capacity_expansion_lead_time", "substitution_difficulty"]}
+      ]
+    },
+    "glass_substrate_packaging": {
+      "factors": {"supplier_concentration": 0.8, "qualification_barrier": 0.95, "capacity_expansion_lead_time": 0.8, "substitution_difficulty": 0.95},
+      "review_confidence": 0.92,
+      "reviewed_at": "2026-07-12",
+      "evidence": [
+        {"title": "Intel glass substrates for advanced packaging", "url": "https://newsroom.intel.com/artificial-intelligence/intel-unveils-industry-leading-glass-substrates", "type": "manufacturer_technical", "supports": ["supplier_concentration", "qualification_barrier", "capacity_expansion_lead_time", "substitution_difficulty"]},
+        {"title": "Intel panel-scale heterogeneous integration research", "url": "https://www.intel.com/content/www/us/en/research/panel-scale.html", "type": "manufacturer_research", "supports": ["qualification_barrier", "capacity_expansion_lead_time"]}
+      ]
+    },
+    "networking_ic": {
+      "factors": {"supplier_concentration": 0.8, "qualification_barrier": 0.8, "capacity_expansion_lead_time": 0.8, "substitution_difficulty": 0.8},
+      "review_confidence": 0.9,
+      "reviewed_at": "2026-07-12",
+      "evidence": [
+        {"title": "Broadcom Tomahawk 5 switch silicon", "url": "https://www.broadcom.com/company/news/product-releases/60456", "type": "supplier_technical", "supports": ["supplier_concentration", "qualification_barrier", "capacity_expansion_lead_time", "substitution_difficulty"]}
+      ]
+    },
+    "networking_equipment": {
+      "factors": {"supplier_concentration": 0.4, "qualification_barrier": 0.6, "capacity_expansion_lead_time": 0.4, "substitution_difficulty": 0.6},
+      "review_confidence": 0.74,
+      "reviewed_at": "2026-07-12",
+      "evidence": [
+        {"title": "Broadcom Tomahawk 5 switch ecosystem", "url": "https://www.broadcom.com/company/news/product-releases/60456", "type": "upstream_platform_supplier", "supports": ["qualification_barrier", "substitution_difficulty"]},
+        {"title": "Broadcom optical and copper connectivity", "url": "https://www.broadcom.com/blog/broadcom-switches-provide-unrivaled-flexibility-for-copper-and-optical-connectivity", "type": "upstream_platform_supplier", "supports": ["capacity_expansion_lead_time"]}
+      ]
+    },
+    "advanced_packaging": {
+      "factors": {"supplier_concentration": 0.95, "qualification_barrier": 0.95, "capacity_expansion_lead_time": 0.95, "substitution_difficulty": 0.95},
+      "review_confidence": 0.95,
+      "reviewed_at": "2026-07-12",
+      "evidence": [
+        {"title": "TSMC CoWoS technology", "url": "https://3dfabric.tsmc.com/english/dedicatedFoundry/technology/cowos.htm", "type": "manufacturer_technical", "supports": ["supplier_concentration", "qualification_barrier", "substitution_difficulty"]},
+        {"title": "TSMC 2025 Annual Report", "url": "https://investor.tsmc.com/static/annualReports/2025/english/index.html", "type": "manufacturer_annual_report", "supports": ["capacity_expansion_lead_time", "supplier_concentration"]}
+      ]
+    }
+  }
+}
