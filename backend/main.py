@@ -1333,7 +1333,7 @@ def api_import_tpex_broker_csv_folder(
 @app.post("/api/data/load-sinotrade-mainforce")
 def api_load_sinotrade_mainforce(
     stock_ids: str = Query(..., description="逗號分隔股票代號，例如 1303,2330"),
-    trade_date: date | None = Query(None, description="可選：強制指定交易日"),
+    trade_date: date | None = Query(None, description="可選：要求來源頁符合指定交易日"),
     db: Session = Depends(get_db),
 ):
     """
@@ -1342,7 +1342,12 @@ def api_load_sinotrade_mainforce(
     ids = [s.strip() for s in (stock_ids or "").split(",") if s.strip()]
     if not ids:
         raise HTTPException(status_code=400, detail="stock_ids 不可為空")
-    return load_sinotrade_daily_chip(db, ids, trade_date_override=trade_date)
+    return load_sinotrade_daily_chip(
+        db,
+        ids,
+        trade_date_override=trade_date,
+        expected_trade_date=trade_date,
+    )
 
 
 @app.post("/api/data/load-sinotrade-mainforce-latest")
@@ -1351,7 +1356,7 @@ def api_load_sinotrade_mainforce_latest(
     use_page_pool: bool = Query(True, description="stock_ids 空值時，是否優先用其他頁面股票池"),
     min_volume: int = Query(1000, ge=0, description="自動選股時的成交量門檻"),
     limit: int = Query(200, ge=1, le=2000, description="自動選股時的最多檔數"),
-    trade_date: date | None = Query(None, description="可選：強制指定交易日"),
+    trade_date: date | None = Query(None, description="可選：要求來源頁符合指定交易日"),
     db: Session = Depends(get_db),
 ):
     """
@@ -1365,7 +1370,12 @@ def api_load_sinotrade_mainforce_latest(
             ids = select_active_stock_ids(db, min_volume=min_volume, limit=limit)
     if not ids:
         raise HTTPException(status_code=400, detail="找不到可抓取的股票清單")
-    return load_sinotrade_daily_chip(db, ids, trade_date_override=trade_date)
+    return load_sinotrade_daily_chip(
+        db,
+        ids,
+        trade_date_override=trade_date,
+        expected_trade_date=trade_date,
+    )
 
 
 @app.post("/api/data/load-sinotrade-mainforce-history")

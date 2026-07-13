@@ -8,7 +8,10 @@ from sqlalchemy import create_engine, text
 from sqlalchemy.orm import Session
 
 from backend.services.sinotrade_chip_loader import (
+    SNAPSHOT_ROW_FLOOR_POLICY,
+    _parse_mainforce_html,
     load_sinotrade_daily_chip,
+    minimum_snapshot_rows_for_volume,
     purge_low_density_daily_chip_snapshots,
 )
 
@@ -100,6 +103,8 @@ class SinotradeDailyChipLoaderTests(unittest.TestCase):
         self.assertEqual(result["source_date_counts"], {"2026-07-13": 1})
         self.assertEqual(result["trade_dates"], ["2026-07-13"])
         self.assertEqual(result["stocks_empty_or_untrusted"], 0)
+        self.assertEqual(result["full_density_stocks"], 1)
+        self.assertEqual(result["sparse_valid_stocks"], 0)
         self.assertEqual(result["skipped_count"], 0)
         self.assertEqual(result["skipped"], [])
         self.assertEqual(len(replaced), 8)
@@ -242,6 +247,142 @@ class SinotradeDailyChipLoaderTests(unittest.TestCase):
             [("OLD", 50, 10), ("STALE", 20, 5)],
         )
 
+    def test_volume_aware_floor_accepts_feasible_thin_snapshot(self):
+        for value in (None, float("nan"), float("inf"), float("-inf"), -1, 0):
+            with self.subTest(value=value):
+                self.assertEqual(minimum_snapshot_rows_for_volume(value), 8)
+        self.assertEqual(minimum_snapshot_rows_for_volume(0.5), 1)
+        self.assertEqual(minimum_snapshot_rows_for_volume(1), 1)
+        self.assertEqual(minimum_snapshot_rows_for_volume(7.9), 7)
+        self.assertEqual(minimum_snapshot_rows_for_volume(8), 8)
+        self.assertEqual(minimum_snapshot_rows_for_volume(100), 8)
+
+        fetched = self._valid_rows(count=2)
+        with Session(self.engine) as db, patch(
+            "backend.services.sinotrade_chip_loader._fetch_sinotrade_mainforce",
+            return_value=(self.trade_date, fetched),
+        ):
+            result = load_sinotrade_daily_chip(
+                db,
+                ["2330"],
+                max_workers=1,
+                minimum_rows_by_stock={"2330": 2},
+            )
+
+        self.assertEqual(result["stocks_loaded"], 1)
+        self.assertEqual(result["loaded_total"], 2)
+        self.assertEqual(result["min_loaded_rows"], 2)
+        self.assertEqual(result["stocks_with_adaptive_floor"], 1)
+        self.assertEqual(result["stocks_below_required_rows"], 0)
+        self.assertEqual(result["row_floor_policy"], SNAPSHOT_ROW_FLOOR_POLICY)
+        self.assertEqual(result["row_floor_counts"], {"2": 1})
+        self.assertEqual(result["full_density_stocks"], 0)
+        self.assertEqual(result["sparse_valid_stocks"], 1)
+
+    def test_expected_date_rejects_stale_source_without_replacing_snapshot(self):
+        stale_date = date(2026, 7, 10)
+        with Session(self.engine) as db, patch(
+            "backend.services.sinotrade_chip_loader._fetch_sinotrade_mainforce",
+            return_value=(stale_date, self._valid_rows()),
+        ):
+            result = load_sinotrade_daily_chip(
+                db,
+                ["2330"],
+                trade_date_override=self.trade_date,
+                expected_trade_date=self.trade_date,
+                max_workers=1,
+            )
+            stored = self._snapshot(db)
+
+        self.assertEqual(
+            [tuple(row) for row in stored],
+            [("OLD", 50, 10), ("STALE", 20, 5)],
+        )
+        self.assertEqual(result["stocks_loaded"], 0)
+        self.assertEqual(result["source_date_counts"], {})
+        self.assertEqual(result["stocks_empty_or_untrusted"], 1)
+        self.assertEqual(result["skipped"][0]["skipped"], "untrusted_snapshot_wrong_date")
+        self.assertEqual(result["skipped"][0]["source_trade_date"], "2026-07-10")
+        self.assertEqual(result["skipped"][0]["expected_trade_date"], "2026-07-13")
+
+    def test_manual_latest_endpoints_do_not_use_override_without_date_validation(self):
+        from backend import main as api_main
+
+        endpoints = (
+            lambda db: api_main.api_load_sinotrade_mainforce(
+                stock_ids="2330",
+                trade_date=self.trade_date,
+                db=db,
+            ),
+            lambda db: api_main.api_load_sinotrade_mainforce_latest(
+                stock_ids="2330",
+                use_page_pool=False,
+                min_volume=0,
+                limit=1,
+                trade_date=self.trade_date,
+                db=db,
+            ),
+        )
+        for endpoint in endpoints:
+            with self.subTest(endpoint=endpoint), patch(
+                "backend.main.load_sinotrade_daily_chip",
+                return_value={"stocks_loaded": 0},
+            ) as loader:
+                db = object()
+                endpoint(db)
+                self.assertIs(loader.call_args.args[0], db)
+                self.assertEqual(loader.call_args.args[1], ["2330"])
+                self.assertEqual(
+                    loader.call_args.kwargs["trade_date_override"], self.trade_date
+                )
+                self.assertEqual(
+                    loader.call_args.kwargs["expected_trade_date"], self.trade_date
+                )
+
+    def test_parser_rejects_missing_or_truncated_ranking_structure(self):
+        with self.assertRaisesRegex(ValueError, "table is missing"):
+            _parse_mainforce_html("<html><body>maintenance</body></html>")
+        malformed = (
+            "最後更新日：2026/07/13"
+            "<table id='oMainTable'><tr><td class='t4t1'>only one</td></tr></table>"
+        )
+        with self.assertRaisesRegex(ValueError, "fewer than 10 columns"):
+            _parse_mainforce_html(malformed)
+        unknown_four_cell = (
+            "最後更新日：2026/07/13<table id='oMainTable'><tr>"
+            "<td class='t4t1'>unexpected</td><td>1</td><td>shape</td><td>2</td>"
+            "</tr></table>"
+        )
+        with self.assertRaisesRegex(ValueError, "fewer than 10 columns"):
+            _parse_mainforce_html(unknown_four_cell)
+
+        live_shape = (
+            "最後更新日：2026/07/13<table id='oMainTable'>"
+            "<tr><td class='t4t1'>買方</td><td>2</td><td>0</td><td>2</td><td>50%</td>"
+            "<td>賣方</td><td>0</td><td>1</td><td>1</td><td>25%</td></tr>"
+            "<tr><td class='t4t1'>合計買超張數</td><td>2</td>"
+            "<td>合計賣超張數</td><td>1</td></tr></table>"
+        )
+        parsed_date, parsed_rows = _parse_mainforce_html(live_shape)
+        self.assertEqual(parsed_date, self.trade_date)
+        self.assertEqual(len(parsed_rows), 2)
+
+    def test_adaptive_floor_with_eight_rows_is_reported_as_full_density(self):
+        with Session(self.engine) as db, patch(
+            "backend.services.sinotrade_chip_loader._fetch_sinotrade_mainforce",
+            return_value=(self.trade_date, self._valid_rows()),
+        ):
+            result = load_sinotrade_daily_chip(
+                db,
+                ["2330"],
+                max_workers=1,
+                minimum_rows_by_stock={"2330": 1},
+            )
+
+        self.assertEqual(result["stocks_with_adaptive_floor"], 1)
+        self.assertEqual(result["full_density_stocks"], 1)
+        self.assertEqual(result["sparse_valid_stocks"], 0)
+
     def test_legacy_low_density_cleanup_keeps_complete_and_prior_snapshots(self):
         with Session(self.engine) as db:
             for index in range(8):
@@ -297,6 +438,37 @@ class SinotradeDailyChipLoaderTests(unittest.TestCase):
         self.assertEqual(complete_count, 8)
         self.assertEqual(prior_count, 1)
         self.assertEqual(padded_count, 0)
+
+    def test_cleanup_preserves_snapshot_that_meets_volume_aware_floor(self):
+        with Session(self.engine) as db:
+            for index in range(2):
+                db.execute(
+                    text(
+                        "INSERT INTO daily_chip("
+                        "date,stock_id,securities_trader_id,securities_trader,price,buy,sell"
+                        ") VALUES (:date,'2604',:branch,:name,NULL,10,1)"
+                    ),
+                    {
+                        "date": self.trade_date,
+                        "branch": f"THIN{index:02d}",
+                        "name": f"低量有效分點 {index}",
+                    },
+                )
+            result = purge_low_density_daily_chip_snapshots(
+                db,
+                self.trade_date,
+                minimum_rows_by_stock={"2604": 2},
+            )
+            thin_count = db.execute(
+                text(
+                    "SELECT COUNT(*) FROM daily_chip "
+                    "WHERE stock_id='2604' AND date='2026-07-13'"
+                )
+            ).scalar()
+
+        self.assertEqual(result["stocks_removed"], 2)
+        self.assertEqual(result["rows_removed"], 3)
+        self.assertEqual(thin_count, 2)
 
 
 if __name__ == "__main__":

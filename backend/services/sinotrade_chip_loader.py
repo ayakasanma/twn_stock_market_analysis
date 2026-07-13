@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import math
 import re
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import date, timedelta
@@ -19,6 +20,7 @@ SINO_ZCO_URL = "https://stockchannelnew.sinotrade.com.tw/z/zc/zco/zco_{stock_id}
 SINO_ZCO_RANGE_URL = "https://stockchannelnew.sinotrade.com.tw/z/zc/zco/zco.djhtm?a={stock_id}&e={start}&f={end}"
 _HEADERS = {"User-Agent": "Mozilla/5.0 stock-analysis-mainforce-loader"}
 LATEST_SNAPSHOT_MIN_ROWS = 8
+SNAPSHOT_ROW_FLOOR_POLICY = "min(8,max(1,floor(kline_volume_lots)))"
 urllib3.disable_warnings(InsecureRequestWarning)
 
 
@@ -30,6 +32,27 @@ def _to_int(v: str | None) -> int:
         return int(float(s))
     except Exception:
         return 0
+
+
+def minimum_snapshot_rows_for_volume(
+    volume_lots: object,
+    *,
+    default_rows: int = LATEST_SNAPSHOT_MIN_ROWS,
+) -> int:
+    """Return a feasible meaningful-branch floor for a stock's traded volume.
+
+    Eight meaningful branches remain the normal anti-regression floor. A stock
+    that traded fewer than eight board lots cannot reliably expose eight active
+    branch rows, so its floor is bounded by the observed positive lot volume.
+    """
+    default = max(1, int(default_rows or 1))
+    try:
+        volume = float(volume_lots)
+    except (TypeError, ValueError):
+        return default
+    if not math.isfinite(volume) or volume <= 0:
+        return default
+    return min(default, max(1, math.floor(volume)))
 
 
 def _extract_bhid(href: str | None) -> str:
@@ -54,13 +77,28 @@ def _parse_mainforce_html(text: str) -> tuple[date | None, list[dict]]:
         trade_date = date(int(m.group(1)), int(m.group(2)), int(m.group(3)))
 
     tree = html.fromstring(text)
+    tables = tree.xpath("//table[@id='oMainTable']")
+    if not tables:
+        raise ValueError("Sinotrade mainforce table is missing")
     # 每列同時包含「買超券商」與「賣超券商」
-    tr_nodes = tree.xpath("//table[@id='oMainTable']//tr[td[@class='t4t1']]")
+    tr_nodes = tables[0].xpath(".//tr[td[@class='t4t1']]")
     agg: dict[str, dict] = {}
     for tr in tr_nodes:
         tds = tr.xpath("./td")
         if len(tds) < 10:
-            continue
+            # The live table ends with two four-cell total/cost summary rows
+            # that reuse the t4t1 class. They are not branch rankings.
+            if len(tds) == 4:
+                labels = (
+                    tds[0].text_content().strip(),
+                    tds[2].text_content().strip(),
+                )
+                if labels in {
+                    ("合計買超張數", "合計賣超張數"),
+                    ("平均買超成本", "平均賣超成本"),
+                }:
+                    continue
+            raise ValueError("Sinotrade mainforce row has fewer than 10 columns")
         # 第一組（買超券商）
         a1 = tds[0].xpath(".//a")
         n1 = (a1[0].text_content().strip() if a1 else tds[0].text_content().strip())
@@ -184,19 +222,42 @@ def load_sinotrade_daily_chip(
     trade_date_override: date | None = None,
     max_workers: int = 10,
     include_details: bool = True,
+    minimum_rows_by_stock: dict[str, int] | None = None,
+    expected_trade_date: date | None = None,
 ) -> dict:
     """
     從永豐主力進出頁抓取多檔分點並寫入 daily_chip。
     """
     ids = [str(sid).strip() for sid in stock_ids if str(sid).strip()]
+    row_floors = {
+        str(stock_id): max(1, min(LATEST_SNAPSHOT_MIN_ROWS, int(value or 1)))
+        for stock_id, value in (minimum_rows_by_stock or {}).items()
+    }
 
     def fetch_one(sid: str) -> dict:
         try:
             trade_date, items = _fetch_sinotrade_mainforce(sid)
+            source_trade_date = str(trade_date) if trade_date is not None else None
+            if expected_trade_date is not None and trade_date != expected_trade_date:
+                return {
+                    "stock_id": sid,
+                    "loaded": 0,
+                    "skipped": "untrusted_snapshot_wrong_date",
+                    "source_trade_date": source_trade_date,
+                    "expected_trade_date": expected_trade_date.isoformat(),
+                    "received_rows": len(items),
+                    "items": [],
+                }
             d = trade_date_override or trade_date
             if d is None:
                 return {"stock_id": sid, "loaded": 0, "error": "無法解析交易日", "items": []}
-            return {"stock_id": sid, "trade_date": str(d), "loaded": len(items), "items": items}
+            return {
+                "stock_id": sid,
+                "trade_date": str(d),
+                "source_trade_date": source_trade_date,
+                "loaded": len(items),
+                "items": items,
+            }
         except Exception as exc:
             return {"stock_id": sid, "loaded": 0, "error": str(exc), "items": []}
 
@@ -210,12 +271,33 @@ def load_sinotrade_daily_chip(
     details: list[dict] = []
     for result in fetched:
         sid = result["stock_id"]
+        minimum_rows = row_floors.get(sid, LATEST_SNAPSHOT_MIN_ROWS)
         if result.get("error"):
-            details.append({"stock_id": sid, "loaded": 0, "error": result["error"]})
+            details.append(
+                {
+                    "stock_id": sid,
+                    "loaded": 0,
+                    "error": result["error"],
+                    "minimum_rows": minimum_rows,
+                }
+            )
+            continue
+        if result.get("skipped"):
+            details.append(
+                {
+                    "stock_id": sid,
+                    "loaded": 0,
+                    "skipped": result["skipped"],
+                    "source_trade_date": result.get("source_trade_date"),
+                    "expected_trade_date": result.get("expected_trade_date"),
+                    "received_rows": int(result.get("received_rows") or 0),
+                    "minimum_rows": minimum_rows,
+                }
+            )
             continue
         items, snapshot_issue = _validated_snapshot_items(
             result.get("items"),
-            min_rows=LATEST_SNAPSHOT_MIN_ROWS,
+            min_rows=minimum_rows,
         )
         if snapshot_issue:
             details.append(
@@ -225,7 +307,7 @@ def load_sinotrade_daily_chip(
                     "loaded": 0,
                     "skipped": snapshot_issue,
                     "received_rows": len(result.get("items") or []),
-                    "minimum_rows": LATEST_SNAPSHOT_MIN_ROWS,
+                    "minimum_rows": minimum_rows,
                 }
             )
             continue
@@ -252,7 +334,15 @@ def load_sinotrade_daily_chip(
                 n += 1
             db.commit()
             loaded_total += n
-            details.append({"stock_id": sid, "trade_date": str(d), "loaded": n})
+            details.append(
+                {
+                    "stock_id": sid,
+                    "trade_date": str(d),
+                    "source_trade_date": result.get("source_trade_date"),
+                    "loaded": n,
+                    "minimum_rows": minimum_rows,
+                }
+            )
         except Exception as exc:
             db.rollback()
             details.append({"stock_id": sid, "loaded": 0, "error": str(exc)})
@@ -267,9 +357,10 @@ def load_sinotrade_daily_chip(
     )
     source_date_counts: dict[str, int] = {}
     for row in details:
-        if int(row.get("loaded") or 0) <= 0 or not row.get("trade_date"):
+        source_trade_date = row.get("source_trade_date") or row.get("trade_date")
+        if int(row.get("loaded") or 0) <= 0 or not source_trade_date:
             continue
-        source_date = str(row["trade_date"])
+        source_date = str(source_trade_date)
         source_date_counts[source_date] = source_date_counts.get(source_date, 0) + 1
     source_date_counts = dict(sorted(source_date_counts.items()))
     loaded_counts = [
@@ -277,12 +368,57 @@ def load_sinotrade_daily_chip(
         for row in details
         if int(row.get("loaded") or 0) > 0
     ]
+    loaded_details = [row for row in details if int(row.get("loaded") or 0) > 0]
+    row_floor_counts = {
+        str(floor): sum(
+            1
+            for sid in ids
+            if row_floors.get(sid, LATEST_SNAPSHOT_MIN_ROWS) == floor
+        )
+        for floor in range(1, LATEST_SNAPSHOT_MIN_ROWS + 1)
+    }
+    row_floor_counts = {key: value for key, value in row_floor_counts.items() if value}
     output = {
         "loaded_total": loaded_total,
         "stocks_requested": len(ids),
         "stocks_loaded": sum(1 for row in details if int(row.get("loaded") or 0) > 0),
         "min_loaded_rows": min(loaded_counts) if loaded_counts else 0,
         "minimum_snapshot_rows": LATEST_SNAPSHOT_MIN_ROWS,
+        "row_floor_policy": SNAPSHOT_ROW_FLOOR_POLICY,
+        "stocks_with_adaptive_floor": sum(
+            1
+            for sid in ids
+            if row_floors.get(sid, LATEST_SNAPSHOT_MIN_ROWS) < LATEST_SNAPSHOT_MIN_ROWS
+        ),
+        "row_floor_counts": row_floor_counts,
+        "full_density_stocks": sum(
+            1
+            for row in loaded_details
+            if int(row.get("loaded") or 0) >= LATEST_SNAPSHOT_MIN_ROWS
+        ),
+        "sparse_valid_stocks": sum(
+            1
+            for row in loaded_details
+            if 0 < int(row.get("loaded") or 0) < LATEST_SNAPSHOT_MIN_ROWS
+        ),
+        "untrusted_default_floor_stocks": sum(
+            1
+            for row in skipped
+            if int(row.get("minimum_rows") or LATEST_SNAPSHOT_MIN_ROWS)
+            >= LATEST_SNAPSHOT_MIN_ROWS
+        ),
+        "untrusted_adaptive_floor_stocks": sum(
+            1
+            for row in skipped
+            if int(row.get("minimum_rows") or LATEST_SNAPSHOT_MIN_ROWS)
+            < LATEST_SNAPSHOT_MIN_ROWS
+        ),
+        "stocks_below_required_rows": sum(
+            1
+            for row in details
+            if int(row.get("loaded") or 0) > 0
+            and int(row.get("loaded") or 0) < int(row.get("minimum_rows") or 1)
+        ),
         "source_date_counts": source_date_counts,
         "trade_dates": list(source_date_counts),
         "stocks_empty_or_untrusted": len(skipped),
@@ -301,6 +437,7 @@ def purge_low_density_daily_chip_snapshots(
     snapshot_date: date,
     *,
     min_rows: int = LATEST_SNAPSHOT_MIN_ROWS,
+    minimum_rows_by_stock: dict[str, int] | None = None,
 ) -> dict:
     """Remove legacy partial snapshots so they remain unknown, not trusted coverage.
 
@@ -331,8 +468,17 @@ def purge_low_density_daily_chip_snapshots(
         ),
         {"snapshot_date": snapshot_date, "min_rows": threshold},
     ).fetchall()
-    stock_ids = [str(row[0]) for row in rows]
-    removed_rows = sum(int(row[1] or 0) for row in rows)
+    row_floors = {
+        str(stock_id): max(1, min(threshold, int(value or 1)))
+        for stock_id, value in (minimum_rows_by_stock or {}).items()
+    }
+    rejected_rows = [
+        row
+        for row in rows
+        if int(row[2] or 0) < row_floors.get(str(row[0]), threshold)
+    ]
+    stock_ids = [str(row[0]) for row in rejected_rows]
+    removed_rows = sum(int(row[1] or 0) for row in rejected_rows)
     if stock_ids:
         db.execute(
             delete(DailyChip).where(
@@ -344,6 +490,7 @@ def purge_low_density_daily_chip_snapshots(
     return {
         "date": snapshot_date.isoformat(),
         "minimum_rows": threshold,
+        "row_floor_policy": SNAPSHOT_ROW_FLOOR_POLICY,
         "stocks_removed": len(stock_ids),
         "rows_removed": removed_rows,
     }

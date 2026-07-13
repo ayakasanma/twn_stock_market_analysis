@@ -9,6 +9,7 @@ from sqlalchemy import create_engine, text
 from sqlalchemy.orm import Session
 
 from backend.services.public_data_loader import select_active_stock_ids
+from backend.services.sinotrade_chip_loader import SNAPSHOT_ROW_FLOOR_POLICY
 from backend.services.scheduled_refresh import (
     market_session_from_calendar_rows,
     resolve_scheduled_target,
@@ -136,7 +137,9 @@ class ScheduledRefreshValidationTests(unittest.TestCase):
             "stocks_loaded": 1938,
             "failed_count": 33,
             "loaded_total": 33000,
-            "min_loaded_rows": 8,
+            "min_loaded_rows": 1,
+            "row_floor_policy": SNAPSHOT_ROW_FLOOR_POLICY,
+            "stocks_below_required_rows": 0,
             "source_date_counts": {"2026-07-13": 1938},
         }
         self.assertTrue(validate_market_close_snapshot(snapshot)["ok"])
@@ -148,12 +151,18 @@ class ScheduledRefreshValidationTests(unittest.TestCase):
         self.assertFalse(result["ok"])
         self.assertTrue(any("source-date" in error for error in result["errors"]))
 
+        wrong_policy = dict(good_run)
+        wrong_policy["row_floor_policy"] = "legacy-fixed-eight"
+        result = validate_mainforce_snapshot(snapshot, current_run=wrong_policy)
+        self.assertFalse(result["ok"])
+        self.assertTrue(any("row-floor policy" in error for error in result["errors"]))
+
     def test_single_low_density_stock_cannot_hide_behind_market_average(self):
         snapshot = self._snapshot()
         snapshot["target_mainforce_low_density_stocks"] = 1
         result = validate_mainforce_snapshot(snapshot)
         self.assertFalse(result["ok"])
-        self.assertTrue(any("stocks below 8 rows" in error for error in result["errors"]))
+        self.assertTrue(any("volume-aware row floor" in error for error in result["errors"]))
 
         current_run = {
             "stocks_requested": 1800,
@@ -162,12 +171,14 @@ class ScheduledRefreshValidationTests(unittest.TestCase):
             "stocks_empty_or_untrusted": 50,
             "loaded_total": 25000,
             "min_loaded_rows": 1,
+            "row_floor_policy": SNAPSHOT_ROW_FLOOR_POLICY,
+            "stocks_below_required_rows": 1,
             "source_date_counts": {"2026-07-13": 1750},
         }
         snapshot["target_mainforce_low_density_stocks"] = 0
         result = validate_mainforce_snapshot(snapshot, current_run=current_run)
         self.assertFalse(result["ok"])
-        self.assertTrue(any("minimum row density" in error for error in result["errors"]))
+        self.assertTrue(any("required row floor" in error for error in result["errors"]))
 
     def test_early_close_gate_records_but_does_not_require_institutional_release(self):
         snapshot = self._snapshot()
@@ -201,14 +212,15 @@ class ScheduledRefreshValidationTests(unittest.TestCase):
             conn.execute(
                 text(
                     "INSERT INTO stock_basic(stock_id) VALUES "
-                    "('2330'),('2454'),('8358'),('NVDA')"
+                    "('2330'),('2454'),('2603'),('8358'),('NVDA')"
                 )
             )
             conn.execute(
                 text(
                     "INSERT INTO kline_technical VALUES "
                     "('2330','2026-07-13',100,101,99,100,1000),"
-                    "('2454','2026-07-13',100,101,99,100,1000),"
+                    "('2454','2026-07-13',100,101,99,100,1),"
+                    "('2603','2026-07-13',100,101,99,100,100),"
                     "('8358','2026-07-13',10,10,10,10,0),"
                     "('9999','2026-07-13',10,10,10,10,100),"
                     "('NVDA','2026-07-13',10,10,10,10,100)"
@@ -225,7 +237,11 @@ class ScheduledRefreshValidationTests(unittest.TestCase):
                     "('2454','2026-07-13',10,1),('2454','2026-07-13',0,0),"
                     "('2454','2026-07-13',0,0),('2454','2026-07-13',0,0),"
                     "('2454','2026-07-13',0,0),('2454','2026-07-13',0,0),"
-                    "('2454','2026-07-13',0,0),('2454','2026-07-13',0,0)"
+                    "('2454','2026-07-13',0,0),('2454','2026-07-13',0,0),"
+                    "('2603','2026-07-13',10,1),('2603','2026-07-13',0,0),"
+                    "('2603','2026-07-13',0,0),('2603','2026-07-13',0,0),"
+                    "('2603','2026-07-13',0,0),('2603','2026-07-13',0,0),"
+                    "('2603','2026-07-13',0,0),('2603','2026-07-13',0,0)"
                 )
             )
 
@@ -238,13 +254,16 @@ class ScheduledRefreshValidationTests(unittest.TestCase):
                 as_of=date(2026, 7, 13),
             )
 
-        self.assertEqual(snapshot["stock_count"], 3)
-        self.assertEqual(snapshot["target_kline_stocks"], 2)
+        self.assertEqual(snapshot["stock_count"], 4)
+        self.assertEqual(snapshot["target_kline_stocks"], 3)
         self.assertEqual(snapshot["target_institutional_stocks"], 1)
-        self.assertEqual(snapshot["target_mainforce_stocks"], 1)
-        self.assertEqual(snapshot["target_mainforce_rows"], 8)
+        self.assertEqual(snapshot["target_mainforce_stocks"], 2)
+        self.assertEqual(snapshot["target_mainforce_rows"], 9)
+        self.assertEqual(snapshot["target_mainforce_full_density_stocks"], 1)
+        self.assertEqual(snapshot["target_mainforce_sparse_valid_stocks"], 1)
         self.assertEqual(snapshot["target_mainforce_low_density_stocks"], 1)
-        self.assertEqual(selected, ["2330", "2454"])
+        self.assertEqual(snapshot["target_mainforce_below_required_stocks"], 1)
+        self.assertEqual(selected, ["2330", "2603", "2454"])
         self.assertEqual(snapshot["target_kline_stocks"], len(selected))
 
 
