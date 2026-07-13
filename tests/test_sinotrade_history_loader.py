@@ -9,7 +9,11 @@ from sqlalchemy import create_engine, text
 from sqlalchemy.orm import Session
 
 from backend.services.sinotrade_chip_loader import load_sinotrade_daily_chip_history
-from backend.services.refresh_pipeline import refresh_mainforce, refresh_mainforce_latest
+from backend.services.refresh_pipeline import (
+    _latest_mainforce_worker_count,
+    refresh_mainforce,
+    refresh_mainforce_latest,
+)
 
 
 class SinotradeHistoryLoaderTests(unittest.TestCase):
@@ -27,6 +31,7 @@ class SinotradeHistoryLoaderTests(unittest.TestCase):
                     """
                 )
             )
+
             conn.execute(
                 text(
                     """
@@ -38,6 +43,12 @@ class SinotradeHistoryLoaderTests(unittest.TestCase):
                     """
                 )
             )
+
+    def test_latest_worker_count_respects_configuration_and_caps_at_six(self):
+        self.assertEqual(_latest_mainforce_worker_count(4), 4)
+        self.assertEqual(_latest_mainforce_worker_count(6), 6)
+        self.assertEqual(_latest_mainforce_worker_count(12), 6)
+        self.assertEqual(_latest_mainforce_worker_count(0), 1)
 
     def test_fetches_only_valid_kline_sessions_not_already_loaded(self):
         monday = date(2026, 7, 6)
@@ -221,6 +232,7 @@ class SinotradeHistoryLoaderTests(unittest.TestCase):
         self.assertEqual(
             latest_loader.call_args.kwargs["expected_trade_date"], as_of
         )
+        self.assertEqual(latest_loader.call_args.kwargs["max_workers"], 4)
 
 
 if __name__ == "__main__":

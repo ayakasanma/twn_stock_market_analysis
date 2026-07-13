@@ -693,6 +693,9 @@ def export_static_api(
                         "full_density_stocks",
                         "sparse_valid_stocks",
                         "stocks_below_required_rows",
+                        "stocks_retried",
+                        "retry_recovered_stocks",
+                        "retry_failed_stocks",
                     )
                 }
                 if current_mainforce_run is not None
