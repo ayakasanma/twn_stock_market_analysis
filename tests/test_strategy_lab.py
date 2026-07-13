@@ -18,6 +18,9 @@ from backend.services.strategy_lab import (
     _managed_exit,
     _net_long_return,
     _apply_current_chip_confirmations,
+    _current_signal_rows,
+    _decision_definitions,
+    _family_evidence_gate,
     _stock_decision_rows,
     build_kline_features,
     evaluate_strategy_records,
@@ -69,6 +72,80 @@ def _trade_rows(strategy_id: str, family: str, year: int, values: list[float]) -
 
 
 class StrategyPointInTimeTests(unittest.TestCase):
+    def test_walk_forward_evidence_veto_blocks_negative_expectancy_signal(self):
+        trade_date = pd.Timestamp("2026-07-10")
+        features = pd.DataFrame(
+            [
+                {
+                    "stock_id": "2330",
+                    "date": trade_date,
+                    "close": 100.0,
+                    "ma20": 98.0,
+                    "atr14": 2.0,
+                    "ma20_gap_pct": 2.04,
+                    "day_return_pct": 1.0,
+                    "prior60_high": 99.0,
+                    "volume_ratio": 1.8,
+                    "regime": "bull_normal_vol",
+                }
+            ]
+        )
+        masks = {definition.id: pd.Series(False, index=features.index) for definition in STRATEGIES}
+        masks["breakout_no_chase"].iloc[0] = True
+        trades = pd.DataFrame(columns=["stock_id", "strategy_id", "return_pct"])
+        family_payloads = {
+            "breakout": {
+                "direction": "long",
+                "status": "ready",
+                "selections": [{"test_year": 2025, "selected_strategy_id": "breakout_no_chase"}],
+                "metrics": {
+                    "status": "ready",
+                    "sample_count": 120,
+                    "avg_return_pct": -0.4,
+                    "profit_factor": 0.8,
+                    "win_rate_pct": 48.0,
+                },
+            }
+        }
+
+        rows = _current_signal_rows(features, masks, trades, family_payloads, {"2330": "台積電"})
+
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(rows[0]["technical_decision"], "buy_on_confirmation")
+        self.assertEqual(rows[0]["decision"], "wait_backtest_evidence")
+        self.assertEqual(rows[0]["entry"]["range"], [])
+        self.assertFalse(rows[0]["evidence_gate"]["actionable"])
+
+    def test_positive_walk_forward_expectancy_can_pass_evidence_gate(self):
+        gate = _family_evidence_gate(
+            {
+                "status": "ready",
+                "metrics": {
+                    "status": "ready",
+                    "sample_count": 80,
+                    "avg_return_pct": 0.6,
+                    "profit_factor": 1.2,
+                    "win_rate_pct": 52.0,
+                },
+            },
+            "long",
+        )
+        self.assertTrue(gate["actionable"])
+        self.assertEqual(gate["status"], "pass")
+
+    def test_current_decision_uses_latest_walk_forward_selected_variant(self):
+        selected = _decision_definitions(
+            {
+                "breakout": {
+                    "selections": [
+                        {"test_year": 2024, "selected_strategy_id": "breakout_no_chase"},
+                        {"test_year": 2025, "selected_strategy_id": "breakout_base"},
+                    ]
+                }
+            }
+        )
+        self.assertEqual(selected["breakout"].id, "breakout_base")
+
     def test_zero_volume_placeholders_are_excluded_from_features(self):
         raw = _raw_kline(days=80)
         raw.loc[raw.index[25], "volume"] = 0
@@ -126,7 +203,7 @@ class StrategyPointInTimeTests(unittest.TestCase):
 
     def test_every_covered_stock_gets_one_explicit_wait_decision_when_no_signal_is_active(self):
         features, _ = build_kline_features(_raw_kline())
-        empty_trades = pd.DataFrame(columns=["stock_id", "family", "optimized", "return_pct"])
+        empty_trades = pd.DataFrame(columns=["stock_id", "strategy_id", "family", "optimized", "return_pct"])
         families = {
             family: {"metrics": summarize_trades(pd.DataFrame())}
             for family in {item.family for item in STRATEGIES}

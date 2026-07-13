@@ -25,7 +25,7 @@ from backend.services.screening_bulk import (
 )
 
 
-MODEL_VERSION = "warrant-brother-open-data-v2"
+MODEL_VERSION = "warrant-brother-open-data-v3"
 HORIZONS = (1, 3, 5, 10, 20)
 BUY_COMMISSION_PCT = 0.1425
 SELL_COMMISSION_PCT = 0.1425
@@ -630,6 +630,68 @@ def _variant_payload(trades: pd.DataFrame, definition: StrategyDefinition, as_of
     }
 
 
+def _decision_definitions(
+    family_payloads: dict[str, dict[str, Any]],
+) -> dict[str, StrategyDefinition]:
+    """Use the most recently walk-forward-selected variant for each family."""
+    by_id = {definition.id: definition for definition in STRATEGIES}
+    by_family: dict[str, list[StrategyDefinition]] = {}
+    for definition in STRATEGIES:
+        by_family.setdefault(definition.family, []).append(definition)
+    selected: dict[str, StrategyDefinition] = {}
+    for family, definitions in by_family.items():
+        selected_id = next(
+            (
+                str(item.get("selected_strategy_id"))
+                for item in reversed((family_payloads.get(family) or {}).get("selections") or [])
+                if item.get("selected_strategy_id") in by_id
+            ),
+            None,
+        )
+        fallback = next((item for item in reversed(definitions) if item.optimized), definitions[0])
+        selected[family] = by_id.get(selected_id) or fallback
+    return selected
+
+
+def _family_evidence_gate(
+    family_payload: dict[str, Any] | None,
+    direction: str,
+) -> dict[str, Any]:
+    """Block actionable advice when net out-of-sample evidence is not positive."""
+    metrics = (family_payload or {}).get("metrics") or {}
+    sample_count = int(metrics.get("sample_count") or 0)
+    avg_return = _finite(metrics.get("avg_return_pct"), 4)
+    profit_factor = _finite(metrics.get("profit_factor"), 4)
+    win_rate = _finite(metrics.get("win_rate_pct"), 4)
+    sample_ok = str(metrics.get("status") or (family_payload or {}).get("status") or "") == "ready" and sample_count >= 30
+    expectancy_ok = avg_return is not None and avg_return > 0
+    profit_factor_ok = bool(
+        (profit_factor is not None and profit_factor > 1.0)
+        or (profit_factor is None and win_rate is not None and win_rate >= 100.0)
+    )
+    passed = sample_ok and expectancy_ok and profit_factor_ok
+    reasons: list[str] = []
+    if not sample_ok:
+        reasons.append("out_of_sample_sample_insufficient")
+    if not expectancy_ok:
+        reasons.append("out_of_sample_net_expectancy_not_positive")
+    if not profit_factor_ok:
+        reasons.append("out_of_sample_profit_factor_not_above_one")
+    return {
+        "status": "pass" if passed else "fail",
+        "actionable": passed,
+        "direction": direction,
+        "sample_count": sample_count,
+        "avg_return_pct": avg_return,
+        "profit_factor": profit_factor,
+        "minimum_sample_count": 30,
+        "minimum_avg_return_pct_exclusive": 0.0,
+        "minimum_profit_factor_exclusive": 1.0,
+        "reason_codes": reasons,
+        "note": "樣本外淨期望與 PF 未同時為正時，只保留研究訊號，不提供買進或技術減碼建議。",
+    }
+
+
 def _current_signal_rows(
     features: pd.DataFrame,
     masks: dict[str, pd.Series],
@@ -637,7 +699,10 @@ def _current_signal_rows(
     family_payloads: dict[str, dict[str, Any]],
     names: dict[str, str],
 ) -> list[dict[str, Any]]:
-    definitions = {definition.id: definition for definition in STRATEGIES if definition.optimized}
+    definitions = {
+        definition.id: definition
+        for definition in _decision_definitions(family_payloads).values()
+    }
     current: list[dict[str, Any]] = []
     for stock_id, original in features.groupby("stock_id", sort=False):
         original = original.sort_values("date")
@@ -684,10 +749,21 @@ def _current_signal_rows(
                 targets = [entry_mid * (1.0 + definition.target_pct / 100.0)]
                 entry_range = [entry_low, entry_high]
                 risk_reward = definition.target_pct / max(definition.stop_pct, 1e-9)
+            technical_decision = decision
+            evidence_gate = _family_evidence_gate(
+                family_payloads.get(definition.family),
+                definition.direction,
+            )
+            if not evidence_gate["actionable"]:
+                decision = "wait_backtest_evidence"
+                chase = "do_not_chase"
+                entry_range = []
+                stop = None
+                targets = []
+                risk_reward = None
             stock_history = trades[
                 (trades["stock_id"] == str(stock_id))
-                & (trades["family"] == definition.family)
-                & (trades["optimized"] == True)  # noqa: E712
+                & (trades["strategy_id"] == definition.id)
             ]
             current.append(
                 {
@@ -701,16 +777,21 @@ def _current_signal_rows(
                     "close": _finite(close, 2),
                     "regime": str(row.get("regime") or "unknown"),
                     "decision": decision,
+                    "technical_decision": technical_decision,
                     "chase": chase,
-                    "entry": {"range": [_finite(value, 2) for value in entry_range], "valid_bars": 3},
+                    "entry": {
+                        "range": [_finite(value, 2) for value in entry_range],
+                        "valid_bars": 3 if evidence_gate["actionable"] else 0,
+                    },
                     "exit": {
                         "stop": _finite(stop, 2),
                         "targets": [_finite(value, 2) for value in targets],
-                        "time_stop_days": definition.primary_horizon,
-                        "trailing_stop_pct": 7.0,
+                        "time_stop_days": definition.primary_horizon if evidence_gate["actionable"] else None,
+                        "trailing_stop_pct": 7.0 if evidence_gate["actionable"] else None,
                         "backtest_rule_aligned": True,
                     },
                     "risk_reward": _finite(risk_reward, 2),
+                    "evidence_gate": evidence_gate,
                     "is_active_signal": True,
                     "technical": {
                         "ma20": ma20,
@@ -753,11 +834,7 @@ def _stock_decision_rows(
     for item in current_signals:
         active_by_stock.setdefault(str(item.get("stock_id") or ""), []).append(item)
 
-    optimized_by_family = {
-        definition.family: definition
-        for definition in STRATEGIES
-        if definition.optimized
-    }
+    decision_by_family = _decision_definitions(family_payloads)
     decisions: list[dict[str, Any]] = []
     for stock_id, group in features.groupby("stock_id", sort=False):
         sid = str(stock_id)
@@ -781,12 +858,12 @@ def _stock_decision_rows(
         latest = group.sort_values("date").iloc[-1]
         trend = str(latest.get("trend_regime") or "range")
         family = "floor_reversal" if trend == "bear" else "ma20_pullback" if trend == "range" else "breakout"
-        definition = optimized_by_family[family]
+        definition = decision_by_family[family]
         stock_history = trades[
             (trades["stock_id"] == sid)
-            & (trades["family"] == family)
-            & (trades["optimized"] == True)  # noqa: E712
+            & (trades["strategy_id"] == definition.id)
         ]
+        evidence_gate = _family_evidence_gate(family_payloads.get(family), definition.direction)
         decisions.append(
             {
                 "stock_id": sid,
@@ -814,6 +891,7 @@ def _stock_decision_rows(
                     "backtest_rule_aligned": True,
                 },
                 "risk_reward": None,
+                "evidence_gate": evidence_gate,
                 "technical": {
                     "ma20": _finite(latest.get("ma20"), 4),
                     "ma20_gap_pct": _finite(latest.get("ma20_gap_pct"), 3),
@@ -968,6 +1046,10 @@ def build_strategy_lab_payload(db: Session, as_of: date | None = None) -> dict[s
     variants = [_variant_payload(trades, definition, as_of) for definition in STRATEGIES]
     families = {definition.family for definition in STRATEGIES}
     family_payloads = {family: walk_forward_family(trades, family) for family in sorted(families)}
+    family_evidence_gates = {
+        family: _family_evidence_gate(payload, str(payload.get("direction") or "long"))
+        for family, payload in family_payloads.items()
+    }
     masks = strategy_masks(features)
     current = _current_signal_rows(features, masks, trades, family_payloads, names)
     stock_decisions = _stock_decision_rows(features, current, trades, family_payloads, names)
@@ -1015,6 +1097,12 @@ def build_strategy_lab_payload(db: Session, as_of: date | None = None) -> dict[s
         "generated_at": datetime.now().isoformat(timespec="seconds"),
         "as_of": str(as_of),
         "decision_use": "作為入場／出場研究輔助，不是獲利保證",
+        "evidence_policy": {
+            "rule": "actionable_only_when_walk_forward_net_expectancy_positive_and_profit_factor_above_one",
+            "actionable_family_count": sum(1 for item in family_evidence_gates.values() if item["actionable"]),
+            "family_count": len(family_evidence_gates),
+            "family_gates": family_evidence_gates,
+        },
         "regime": _json_ready(recent_market[0]) if recent_market else {},
         "methodology": {
             "signal_timing": "day_t_after_close",

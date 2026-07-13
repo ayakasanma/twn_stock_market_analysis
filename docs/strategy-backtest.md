@@ -55,8 +55,11 @@
 - `avoid_or_reduce`：出現高檔轉弱 veto，優先於多方訊號。
 - `wait_for_signal`：目前沒有有效訊號；不製造買點，`entry.range=[]`。
 - `wait_chip_confirmation`：技術訊號存在，但近 5 日分點主力續買、TDCC 小額級距戶數下降、TDCC 總戶數下降未全數可用且通過；三項必須全過才可升級為買進。
+- `wait_backtest_evidence`：技術訊號存在，但同家族 walk-forward 樣本外淨期望不大於 0、Profit Factor 不大於 1，或樣本少於 30。此狀態不得顯示進場區、停損或目標，也不得由高建倉分數覆蓋。
 
-`current_signals` 只列目前有效觸發，可能一檔多策略；`stock_decisions` 則每檔最多一筆，供 entry signals 與個股 analysis 使用。`backtest.stock` 只有該家族在該股實際觸發的五年樣本；樣本不足必須顯示不足，不可用全市場勝率冒充個股勝率。
+`current_signals` 只列目前有效觸發，可能一檔多策略；每個家族的今日規則必須使用最近一個 walk-forward fold 實際選出的 variant，不得固定挑「優化版」或事後最好看的版本。`stock_decisions` 每檔最多一筆，供 entry signals 與個股 analysis 使用。`backtest.stock` 只計該 selected variant 在該股的實際樣本。
+
+「樣本可評估」與「可執行」是兩件事。`evidence_policy` 只有在樣本外 `sample_count>=30`、扣成本 `avg_return_pct>0` 且 `profit_factor>1` 時才讓該家族產生技術買進／減碼建議；否則保留研究訊號但套用 `wait_backtest_evidence`。分點＋投信同步賣出的近期 exit veto 仍可獨立成立。
 
 entry signals 會再把估值、價格位置、法人、ETF 與分點分數合併為 `integrated` 判斷。即使技術＋近期籌碼通過，若綜合建倉分數低於 62 或估值為昂貴／瘋狂，最終仍是等待，不可讓技術卡覆蓋風險 veto。
 
