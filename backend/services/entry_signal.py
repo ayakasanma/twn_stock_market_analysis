@@ -75,6 +75,25 @@ def _entry_plan(close: float, ma20: float | None, score: float, day_chg: float |
     }
 
 
+def _apply_evidence_veto_to_plan(
+    plan: dict[str, Any],
+    exit_plan: dict[str, Any],
+    decision: str,
+) -> tuple[dict[str, Any], dict[str, Any]]:
+    """Ensure a failed OOS gate cannot leak generic actionable prices."""
+    if decision != "wait_backtest_evidence":
+        return plan, exit_plan
+    return (
+        {**plan, "buy_range": [], "tranches": [], "risk_stop": None},
+        {
+            "stop": None,
+            "targets": [],
+            "time_stop_days": None,
+            "trailing_stop_pct": None,
+        },
+    )
+
+
 def build_entry_signals(
     db: Session,
     *,
@@ -342,19 +361,26 @@ def build_entry_signals(
                 "time_stop_days": validated_exit.get("time_stop_days"),
                 "trailing_stop_pct": validated_exit.get("trailing_stop_pct"),
             }
+            validation_decision = str(validation.get("decision") or "")
+            plan, exit_plan = _apply_evidence_veto_to_plan(
+                plan,
+                exit_plan,
+                validation_decision,
+            )
             action = {
                 "buy_on_confirmation": "確認後分批建倉",
                 "wait_pullback": "等待回檔",
                 "wait_chip_confirmation": "等待籌碼確認",
+                "wait_backtest_evidence": "樣本外證據不支持進場",
                 "avoid_or_reduce": "避開／減碼",
                 "wait_for_signal": "等待策略觸發",
-            }.get(str(validation.get("decision") or ""), action)
+            }.get(validation_decision, action)
             exit_alert_triggered = bool((validation.get("exit_alert") or {}).get("triggered"))
             if exit_alert_triggered:
                 action = "避開／減碼"
                 chase = "do_not_chase"
                 risks.append("近 5 日分點主力與近 2 日投信同步轉賣")
-            if not exit_alert_triggered and str(validation.get("decision") or "") == "buy_on_confirmation":
+            if not exit_alert_triggered and validation_decision == "buy_on_confirmation":
                 integrated_blockers = []
                 if setup_score < 62:
                     integrated_blockers.append("綜合建倉分數尚未達 62")
@@ -434,6 +460,8 @@ def integrate_strategy_decision(
         final_decision = "wait_for_signal"
     elif raw_decision == "wait_chip_confirmation":
         final_decision = "wait_chip_confirmation"
+    elif raw_decision == "wait_backtest_evidence":
+        final_decision = "wait_backtest_evidence"
     elif raw_decision == "buy_on_confirmation" and action == "確認後分批建倉":
         final_decision = "buy_on_confirmation"
     else:
