@@ -45,6 +45,9 @@ jobs:
             static-market-db-
           fail-on-cache-miss: true
 
+      - name: Install backend dependencies
+        run: pip install -r requirements.txt
+
       - name: Refresh official post-close market data
         run: |
           set -euo pipefail
