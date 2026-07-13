@@ -37,6 +37,7 @@ from backend.services.financial_loader import load_latest_monthly_revenue
 from backend.services.sinotrade_chip_loader import (
     load_sinotrade_daily_chip,
     load_sinotrade_daily_chip_history,
+    minimum_snapshot_rows_for_volume,
     purge_low_density_daily_chip_snapshots,
 )
 from backend.services.sinotrade_market_loader import bootstrap_free_data, load_sinotrade_kline, load_stock_list_free
@@ -283,7 +284,7 @@ def refresh_mainforce(
     history_days = max(min_days, int(settings.data_refresh_mainforce_history_days or 60))
     history_start = as_of - timedelta(days=history_days * 2)
     # The latest loader is the sole authority for the current session because it
-    # applies the stricter eight-row snapshot contract. Historical catch-up keeps
+    # applies the volume-aware current-snapshot contract. Historical catch-up keeps
     # its thin-page tolerance, so it must never reinsert a rejected current page.
     history_end = as_of - timedelta(days=1)
     coverage = mainforce_history_coverage(
@@ -314,6 +315,7 @@ def refresh_mainforce(
     return {
         "latest": latest,
         "history": backfill,
+        "low_density_cleanup": low_density_cleanup,
         "universe_stocks": len(ids),
         "history_target_days": min_days,
         "history_end_date": history_end.isoformat(),
@@ -341,16 +343,37 @@ def refresh_mainforce_latest(
     if not ids:
         return {"status": "skipped", "reason": "no_active_stock_ids"}
     target_date = as_of or latest_kline_date(db) or date.today()
-    low_density_cleanup = purge_low_density_daily_chip_snapshots(db, target_date)
+    id_set = set(ids)
+    volume_rows = db.execute(
+        text(
+            """
+            SELECT stock_id, volume
+            FROM kline_technical
+            WHERE date=:target_date AND volume IS NOT NULL AND volume>0
+            """
+        ),
+        {"target_date": target_date},
+    ).fetchall()
+    minimum_rows_by_stock = {
+        str(row[0]): minimum_snapshot_rows_for_volume(row[1])
+        for row in volume_rows
+        if str(row[0]) in id_set
+    }
+    low_density_cleanup = purge_low_density_daily_chip_snapshots(
+        db,
+        target_date,
+        minimum_rows_by_stock=minimum_rows_by_stock,
+    )
     latest = load_sinotrade_daily_chip(
         db,
         ids,
         max_workers=max(6, settings.data_refresh_max_workers * 2),
         include_details=False,
+        minimum_rows_by_stock=minimum_rows_by_stock,
+        expected_trade_date=target_date,
     )
     return {
         "latest": latest,
-        "low_density_cleanup": low_density_cleanup,
         "low_density_cleanup": low_density_cleanup,
         "universe_stocks": len(ids),
         # Kept private to the caller so refresh_mainforce() can reuse the exact

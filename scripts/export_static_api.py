@@ -688,6 +688,11 @@ def export_static_api(
                         "stocks_empty_or_untrusted",
                         "source_date_counts",
                         "loaded_total",
+                        "row_floor_policy",
+                        "row_floor_counts",
+                        "full_density_stocks",
+                        "sparse_valid_stocks",
+                        "stocks_below_required_rows",
                     )
                 }
                 if current_mainforce_run is not None

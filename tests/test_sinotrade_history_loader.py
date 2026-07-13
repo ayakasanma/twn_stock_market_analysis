@@ -9,7 +9,7 @@ from sqlalchemy import create_engine, text
 from sqlalchemy.orm import Session
 
 from backend.services.sinotrade_chip_loader import load_sinotrade_daily_chip_history
-from backend.services.refresh_pipeline import refresh_mainforce
+from backend.services.refresh_pipeline import refresh_mainforce, refresh_mainforce_latest
 
 
 class SinotradeHistoryLoaderTests(unittest.TestCase):
@@ -181,6 +181,46 @@ class SinotradeHistoryLoaderTests(unittest.TestCase):
 
         self.assertEqual(result["history_end_date"], "2026-07-12")
         self.assertLess(history_loader.call_args.kwargs["end_date"], as_of)
+
+    def test_latest_refresh_passes_volume_aware_floor_to_cleanup_and_loader(self):
+        as_of = date(2026, 7, 13)
+        with self.engine.begin() as conn:
+            conn.execute(
+                text(
+                    "INSERT INTO kline_technical(date,stock_id,open,high,low,close,volume) "
+                    "VALUES (:date,'2330',10,10,10,10,1),"
+                    "(:date,'2454',10,10,10,10,100)"
+                ),
+                {"date": as_of},
+            )
+        settings = SimpleNamespace(
+            data_refresh_mainforce_min_volume=0,
+            data_refresh_mainforce_limit=0,
+            data_refresh_max_workers=4,
+        )
+        with Session(self.engine) as db, patch(
+            "backend.services.refresh_pipeline.get_settings",
+            return_value=settings,
+        ), patch(
+            "backend.services.refresh_pipeline.select_active_stock_ids",
+            return_value=["2330", "2454"],
+        ), patch(
+            "backend.services.refresh_pipeline.purge_low_density_daily_chip_snapshots",
+            return_value={"stocks_removed": 0},
+        ) as cleanup, patch(
+            "backend.services.refresh_pipeline.load_sinotrade_daily_chip",
+            return_value={"stocks_requested": 2},
+        ) as latest_loader:
+            refresh_mainforce_latest(db, as_of=as_of)
+
+        expected = {"2330": 1, "2454": 8}
+        self.assertEqual(cleanup.call_args.kwargs["minimum_rows_by_stock"], expected)
+        self.assertEqual(
+            latest_loader.call_args.kwargs["minimum_rows_by_stock"], expected
+        )
+        self.assertEqual(
+            latest_loader.call_args.kwargs["expected_trade_date"], as_of
+        )
 
 
 if __name__ == "__main__":
