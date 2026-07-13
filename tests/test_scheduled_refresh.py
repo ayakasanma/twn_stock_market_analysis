@@ -36,6 +36,20 @@ class ScheduledRefreshCalendarTests(unittest.TestCase):
         self.assertTrue(result["is_trading_day"])
         self.assertEqual(result["reason"], "official_open")
 
+    def test_official_makeup_holiday_is_closed(self):
+        result = market_session_from_calendar_rows(
+            date(2026, 2, 27),
+            [
+                {
+                    "Date": "1150227",
+                    "Name": "和平紀念日",
+                    "Description": "和平紀念日於2月27日（星期五）補假",
+                }
+            ],
+        )
+        self.assertFalse(result["is_trading_day"])
+        self.assertEqual(result["reason"], "official_closed")
+
     def test_unlisted_weekday_and_weekend_have_deterministic_fallback(self):
         self.assertTrue(
             market_session_from_calendar_rows(date(2026, 7, 13), [])["is_trading_day"]
@@ -79,6 +93,7 @@ class ScheduledRefreshValidationTests(unittest.TestCase):
             "latest_mainforce_date": "2026-07-13",
             "target_mainforce_stocks": 1750,
             "target_mainforce_rows": 25000,
+            "target_mainforce_low_density_stocks": 0,
         }
 
     def test_market_and_mainforce_validators_accept_current_broad_coverage(self):
@@ -121,6 +136,7 @@ class ScheduledRefreshValidationTests(unittest.TestCase):
             "stocks_loaded": 1938,
             "failed_count": 33,
             "loaded_total": 33000,
+            "min_loaded_rows": 8,
             "source_date_counts": {"2026-07-13": 1938},
         }
         self.assertTrue(validate_market_close_snapshot(snapshot)["ok"])
@@ -131,6 +147,27 @@ class ScheduledRefreshValidationTests(unittest.TestCase):
         result = validate_mainforce_snapshot(snapshot, current_run=lagged)
         self.assertFalse(result["ok"])
         self.assertTrue(any("source-date" in error for error in result["errors"]))
+
+    def test_single_low_density_stock_cannot_hide_behind_market_average(self):
+        snapshot = self._snapshot()
+        snapshot["target_mainforce_low_density_stocks"] = 1
+        result = validate_mainforce_snapshot(snapshot)
+        self.assertFalse(result["ok"])
+        self.assertTrue(any("stocks below 8 rows" in error for error in result["errors"]))
+
+        current_run = {
+            "stocks_requested": 1800,
+            "stocks_loaded": 1750,
+            "failed_count": 0,
+            "stocks_empty_or_untrusted": 50,
+            "loaded_total": 25000,
+            "min_loaded_rows": 1,
+            "source_date_counts": {"2026-07-13": 1750},
+        }
+        snapshot["target_mainforce_low_density_stocks"] = 0
+        result = validate_mainforce_snapshot(snapshot, current_run=current_run)
+        self.assertFalse(result["ok"])
+        self.assertTrue(any("minimum row density" in error for error in result["errors"]))
 
     def test_early_close_gate_records_but_does_not_require_institutional_release(self):
         snapshot = self._snapshot()
@@ -155,14 +192,23 @@ class ScheduledRefreshValidationTests(unittest.TestCase):
                 )
             )
             conn.execute(text("CREATE TABLE institutional_daily(stock_id TEXT,date TEXT)"))
-            conn.execute(text("CREATE TABLE daily_chip(stock_id TEXT,date TEXT)"))
             conn.execute(
-                text("INSERT INTO stock_basic(stock_id) VALUES ('2330'),('8358'),('NVDA')")
+                text(
+                    "CREATE TABLE daily_chip("
+                    "stock_id TEXT,date TEXT,buy INTEGER,sell INTEGER)"
+                )
+            )
+            conn.execute(
+                text(
+                    "INSERT INTO stock_basic(stock_id) VALUES "
+                    "('2330'),('2454'),('8358'),('NVDA')"
+                )
             )
             conn.execute(
                 text(
                     "INSERT INTO kline_technical VALUES "
                     "('2330','2026-07-13',100,101,99,100,1000),"
+                    "('2454','2026-07-13',100,101,99,100,1000),"
                     "('8358','2026-07-13',10,10,10,10,0),"
                     "('9999','2026-07-13',10,10,10,10,100),"
                     "('NVDA','2026-07-13',10,10,10,10,100)"
@@ -172,7 +218,14 @@ class ScheduledRefreshValidationTests(unittest.TestCase):
             conn.execute(
                 text(
                     "INSERT INTO daily_chip VALUES "
-                    "('2330','2026-07-13'),('2330','2026-07-13')"
+                    "('2330','2026-07-13',10,1),('2330','2026-07-13',10,1),"
+                    "('2330','2026-07-13',10,1),('2330','2026-07-13',10,1),"
+                    "('2330','2026-07-13',10,1),('2330','2026-07-13',10,1),"
+                    "('2330','2026-07-13',10,1),('2330','2026-07-13',10,1),"
+                    "('2454','2026-07-13',10,1),('2454','2026-07-13',0,0),"
+                    "('2454','2026-07-13',0,0),('2454','2026-07-13',0,0),"
+                    "('2454','2026-07-13',0,0),('2454','2026-07-13',0,0),"
+                    "('2454','2026-07-13',0,0),('2454','2026-07-13',0,0)"
                 )
             )
 
@@ -185,12 +238,13 @@ class ScheduledRefreshValidationTests(unittest.TestCase):
                 as_of=date(2026, 7, 13),
             )
 
-        self.assertEqual(snapshot["stock_count"], 2)
-        self.assertEqual(snapshot["target_kline_stocks"], 1)
+        self.assertEqual(snapshot["stock_count"], 3)
+        self.assertEqual(snapshot["target_kline_stocks"], 2)
         self.assertEqual(snapshot["target_institutional_stocks"], 1)
         self.assertEqual(snapshot["target_mainforce_stocks"], 1)
-        self.assertEqual(snapshot["target_mainforce_rows"], 2)
-        self.assertEqual(selected, ["2330"])
+        self.assertEqual(snapshot["target_mainforce_rows"], 8)
+        self.assertEqual(snapshot["target_mainforce_low_density_stocks"], 1)
+        self.assertEqual(selected, ["2330", "2454"])
         self.assertEqual(snapshot["target_kline_stocks"], len(selected))
 
 
@@ -225,6 +279,7 @@ class ScheduledRefreshWorkflowContractTests(unittest.TestCase):
                 self.assertIn("Retain recent market database caches", body)
                 self.assertIn("continue-on-error: true", body)
                 self.assertIn("Upload refresh diagnostics", body)
+                self.assertIn("pip install -r requirements.txt", body)
                 self.assertGreaterEqual(body.count("continue-on-error: true"), 2)
                 self.assertIn("--attempts 2", body)
                 self.assertIn("--retry-seconds 600", body)

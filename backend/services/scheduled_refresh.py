@@ -13,7 +13,7 @@ from sqlalchemy.orm import Session
 
 TAIPEI_TZ = ZoneInfo("Asia/Taipei")
 TWSE_HOLIDAY_SCHEDULE_URL = "https://openapi.twse.com.tw/v1/holidaySchedule/holidaySchedule"
-_CLOSED_MARKERS = ("休市", "無交易", "放假", "停止交易")
+_CLOSED_MARKERS = ("休市", "無交易", "放假", "補假", "停止交易")
 
 
 def taipei_today(now: datetime | None = None) -> date:
@@ -153,27 +153,34 @@ def scheduled_data_snapshot(db: Session, reference: date) -> dict[str, Any]:
     baseline_dates = [str(row[0])[:10] for row in previous_market_rows]
     baseline_kline_counts = [int(row[1] or 0) for row in previous_market_rows]
 
-    def coverage_by_dates(table_name: str) -> list[int]:
+    def coverage_by_dates(table_name: str, *, minimum_rows: int = 1) -> list[int]:
         if not baseline_dates:
             return []
         placeholders = ",".join(f":d{idx}" for idx in range(len(baseline_dates)))
         params = {f"d{idx}": value for idx, value in enumerate(baseline_dates)}
+        params["minimum_rows"] = max(1, int(minimum_rows or 1))
         rows = db.execute(
             text(
                 f"""
-                SELECT t.date, COUNT(DISTINCT t.stock_id)
-                FROM {table_name} t
-                JOIN kline_technical k
-                  ON k.stock_id=t.stock_id AND k.date=t.date
-                JOIN stock_basic s ON s.stock_id=t.stock_id
-                WHERE t.date IN ({placeholders})
-                  AND LENGTH(s.stock_id)=4
-                  AND s.stock_id GLOB '[0-9][0-9][0-9][0-9]'
-                  AND k.open IS NOT NULL AND k.high IS NOT NULL
-                  AND k.low IS NOT NULL AND k.close IS NOT NULL
-                  AND k.volume IS NOT NULL
-                  AND k.open>0 AND k.high>0 AND k.low>0 AND k.close>0 AND k.volume>0
-                GROUP BY t.date
+                SELECT trusted.date, COUNT(*)
+                FROM (
+                  SELECT t.date, t.stock_id
+                  FROM {table_name} t
+                  JOIN kline_technical k
+                    ON k.stock_id=t.stock_id AND k.date=t.date
+                  JOIN stock_basic s ON s.stock_id=t.stock_id
+                  WHERE t.date IN ({placeholders})
+                    AND LENGTH(s.stock_id)=4
+                    AND s.stock_id GLOB '[0-9][0-9][0-9][0-9]'
+                    AND k.open IS NOT NULL AND k.high IS NOT NULL
+                    AND k.low IS NOT NULL AND k.close IS NOT NULL
+                    AND k.volume IS NOT NULL
+                    AND k.open>0 AND k.high>0 AND k.low>0 AND k.close>0 AND k.volume>0
+                    {"AND (COALESCE(t.buy,0)>0 OR COALESCE(t.sell,0)>0)" if table_name == "daily_chip" else ""}
+                  GROUP BY t.date, t.stock_id
+                  HAVING COUNT(*) >= :minimum_rows
+                ) trusted
+                GROUP BY trusted.date
                 """
             ),
             params,
@@ -182,7 +189,7 @@ def scheduled_data_snapshot(db: Session, reference: date) -> dict[str, Any]:
         return [by_date.get(value, 0) for value in baseline_dates]
 
     baseline_institutional_counts = coverage_by_dates("institutional_daily")
-    baseline_mainforce_counts = coverage_by_dates("daily_chip")
+    baseline_mainforce_counts = coverage_by_dates("daily_chip", minimum_rows=8)
 
     return {
         "target_date": target,
@@ -254,33 +261,45 @@ def scheduled_data_snapshot(db: Session, reference: date) -> dict[str, Any]:
         "latest_mainforce_date": _scalar(
             db,
             """
-            SELECT MAX(d.date)
-            FROM daily_chip d
-            JOIN kline_technical k ON k.stock_id=d.stock_id AND k.date=d.date
-            JOIN stock_basic s ON s.stock_id=d.stock_id
-            WHERE LENGTH(s.stock_id)=4
-              AND s.stock_id GLOB '[0-9][0-9][0-9][0-9]'
-              AND k.open IS NOT NULL AND k.high IS NOT NULL
-              AND k.low IS NOT NULL AND k.close IS NOT NULL
-              AND k.volume IS NOT NULL
-              AND k.open>0 AND k.high>0 AND k.low>0 AND k.close>0 AND k.volume>0
+            SELECT MAX(trusted.date)
+            FROM (
+              SELECT d.date, d.stock_id
+              FROM daily_chip d
+              JOIN kline_technical k ON k.stock_id=d.stock_id AND k.date=d.date
+              JOIN stock_basic s ON s.stock_id=d.stock_id
+              WHERE LENGTH(s.stock_id)=4
+                AND s.stock_id GLOB '[0-9][0-9][0-9][0-9]'
+                AND k.open IS NOT NULL AND k.high IS NOT NULL
+                AND k.low IS NOT NULL AND k.close IS NOT NULL
+                AND k.volume IS NOT NULL
+                AND k.open>0 AND k.high>0 AND k.low>0 AND k.close>0 AND k.volume>0
+                AND (COALESCE(d.buy,0)>0 OR COALESCE(d.sell,0)>0)
+              GROUP BY d.date, d.stock_id
+              HAVING COUNT(*) >= 8
+            ) trusted
             """,
         ),
         "target_mainforce_stocks": int(
             _scalar(
                 db,
                 """
-                SELECT COUNT(DISTINCT d.stock_id)
-                FROM daily_chip d
-                JOIN kline_technical k ON k.stock_id=d.stock_id AND k.date=d.date
-                JOIN stock_basic s ON s.stock_id=d.stock_id
-                WHERE d.date=:d
-                  AND LENGTH(s.stock_id)=4
-                  AND s.stock_id GLOB '[0-9][0-9][0-9][0-9]'
-                  AND k.open IS NOT NULL AND k.high IS NOT NULL
-                  AND k.low IS NOT NULL AND k.close IS NOT NULL
-                  AND k.volume IS NOT NULL
-                  AND k.open>0 AND k.high>0 AND k.low>0 AND k.close>0 AND k.volume>0
+                SELECT COUNT(*)
+                FROM (
+                  SELECT d.stock_id
+                  FROM daily_chip d
+                  JOIN kline_technical k ON k.stock_id=d.stock_id AND k.date=d.date
+                  JOIN stock_basic s ON s.stock_id=d.stock_id
+                  WHERE d.date=:d
+                    AND LENGTH(s.stock_id)=4
+                    AND s.stock_id GLOB '[0-9][0-9][0-9][0-9]'
+                    AND k.open IS NOT NULL AND k.high IS NOT NULL
+                    AND k.low IS NOT NULL AND k.close IS NOT NULL
+                    AND k.volume IS NOT NULL
+                    AND k.open>0 AND k.high>0 AND k.low>0 AND k.close>0 AND k.volume>0
+                    AND (COALESCE(d.buy,0)>0 OR COALESCE(d.sell,0)>0)
+                  GROUP BY d.stock_id
+                  HAVING COUNT(*) >= 8
+                ) trusted
                 """,
                 {"d": target},
             )
@@ -290,17 +309,51 @@ def scheduled_data_snapshot(db: Session, reference: date) -> dict[str, Any]:
             _scalar(
                 db,
                 """
+                SELECT COALESCE(SUM(trusted.rows_n), 0)
+                FROM (
+                  SELECT d.stock_id, COUNT(*) AS rows_n
+                  FROM daily_chip d
+                  JOIN kline_technical k ON k.stock_id=d.stock_id AND k.date=d.date
+                  JOIN stock_basic s ON s.stock_id=d.stock_id
+                  WHERE d.date=:d
+                    AND LENGTH(s.stock_id)=4
+                    AND s.stock_id GLOB '[0-9][0-9][0-9][0-9]'
+                    AND k.open IS NOT NULL AND k.high IS NOT NULL
+                    AND k.low IS NOT NULL AND k.close IS NOT NULL
+                    AND k.volume IS NOT NULL
+                    AND k.open>0 AND k.high>0 AND k.low>0 AND k.close>0 AND k.volume>0
+                    AND (COALESCE(d.buy,0)>0 OR COALESCE(d.sell,0)>0)
+                  GROUP BY d.stock_id
+                  HAVING COUNT(*) >= 8
+                ) trusted
+                """,
+                {"d": target},
+            )
+            or 0
+        ),
+        "target_mainforce_low_density_stocks": int(
+            _scalar(
+                db,
+                """
                 SELECT COUNT(*)
-                FROM daily_chip d
-                JOIN kline_technical k ON k.stock_id=d.stock_id AND k.date=d.date
-                JOIN stock_basic s ON s.stock_id=d.stock_id
-                WHERE d.date=:d
-                  AND LENGTH(s.stock_id)=4
-                  AND s.stock_id GLOB '[0-9][0-9][0-9][0-9]'
-                  AND k.open IS NOT NULL AND k.high IS NOT NULL
-                  AND k.low IS NOT NULL AND k.close IS NOT NULL
-                  AND k.volume IS NOT NULL
-                  AND k.open>0 AND k.high>0 AND k.low>0 AND k.close>0 AND k.volume>0
+                FROM (
+                  SELECT d.stock_id
+                  FROM daily_chip d
+                  JOIN kline_technical k ON k.stock_id=d.stock_id AND k.date=d.date
+                  JOIN stock_basic s ON s.stock_id=d.stock_id
+                  WHERE d.date=:d
+                    AND LENGTH(s.stock_id)=4
+                    AND s.stock_id GLOB '[0-9][0-9][0-9][0-9]'
+                    AND k.open IS NOT NULL AND k.high IS NOT NULL
+                    AND k.low IS NOT NULL AND k.close IS NOT NULL
+                    AND k.volume IS NOT NULL
+                    AND k.open>0 AND k.high>0 AND k.low>0 AND k.close>0 AND k.volume>0
+                  GROUP BY d.stock_id
+                  HAVING SUM(
+                    CASE WHEN COALESCE(d.buy,0)>0 OR COALESCE(d.sell,0)>0
+                         THEN 1 ELSE 0 END
+                  ) < 8
+                ) low_density
                 """,
                 {"d": target},
             )
@@ -452,12 +505,16 @@ def validate_mainforce_snapshot(
             "stored mainforce row density "
             f"{target_mainforce_rows}/{target_mainforce_stocks} is below 8 rows per covered stock"
         )
+    low_density_stocks = int(snapshot.get("target_mainforce_low_density_stocks") or 0)
+    if low_density_stocks > 0:
+        errors.append(f"stored mainforce has {low_density_stocks} stocks below 8 rows")
     if current_run is not None:
         requested = int(current_run.get("stocks_requested") or 0)
         loaded = int(current_run.get("stocks_loaded") or 0)
         failed = int(current_run.get("failed_count") or 0)
         skipped = int(current_run.get("stocks_empty_or_untrusted") or 0)
         loaded_total = int(current_run.get("loaded_total") or 0)
+        min_loaded_rows = int(current_run.get("min_loaded_rows") or 0)
         source_counts = current_run.get("source_date_counts") or {}
         current_source_stocks = int(source_counts.get(target) or 0)
         if requested < active_count:
@@ -478,6 +535,10 @@ def validate_mainforce_snapshot(
             errors.append(
                 f"current run row density {loaded_total}/{loaded} is below 8 rows per loaded stock"
             )
+        if loaded > 0 and min_loaded_rows < 8:
+            errors.append(
+                f"current run minimum row density {min_loaded_rows} is below 8 rows"
+            )
     return {
         "ok": not errors,
         "errors": errors,
@@ -487,6 +548,7 @@ def validate_mainforce_snapshot(
             "baseline_mainforce_median": baseline or None,
             "min_mainforce_stocks": coverage_min,
             "min_mainforce_ratio": min_mainforce_ratio,
+            "minimum_rows_per_stock": 8,
         },
     }
 
