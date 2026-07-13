@@ -63,6 +63,15 @@ def _report(progress_cb: Progress | None, message: str, progress: int) -> None:
         progress_cb(message, max(0, min(100, int(progress))))
 
 
+def _latest_mainforce_worker_count(configured: object) -> int:
+    """Cap latest-page concurrency without forcing a higher configured value."""
+    try:
+        workers = int(configured or 1)
+    except (TypeError, ValueError):
+        workers = 1
+    return max(1, min(6, workers))
+
+
 def _table_count(db: Session, table_name: str) -> int:
     try:
         return int(db.execute(text(f"SELECT COUNT(*) FROM {table_name}")).scalar() or 0)
@@ -367,7 +376,7 @@ def refresh_mainforce_latest(
     latest = load_sinotrade_daily_chip(
         db,
         ids,
-        max_workers=max(6, settings.data_refresh_max_workers * 2),
+        max_workers=_latest_mainforce_worker_count(settings.data_refresh_max_workers),
         include_details=False,
         minimum_rows_by_stock=minimum_rows_by_stock,
         expected_trade_date=target_date,

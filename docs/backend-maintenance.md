@@ -51,7 +51,10 @@ Coverage 不是固定低比例放行，而是以 target 前五個有效市場日
 
 2026-07-10 的事故根因是 TWSE/TPEx 最近日資料把股數寫入以張為單位的欄位，正式 CDN 全市場掃描在 1,974 檔中找到 797 根高度確定的 1000 倍異常。修復需同時保留三層防線：來源轉換、最近區間重疊更新、資料庫稽核；不可只在前端把 `M` 改成 `K`。
 
-最新分點密度計算會先丟棄 `buy=0` 且 `sell=0` 的無訊號列，再套用上述 volume-aware 單檔門檻。2026-07-13 首次實跑共有 103 檔 empty/untrusted（5.27%），固定八列是其中的結構性因素：可檢視的前 50 檔中有 30 檔成交量低於八張（例如 1213 六張、2924 一張）。這些數字支持「低流動性需分層」，不證明所有 103 檔的單一根因，也不證明成交張數是分點數的數學上限。因此只加入保守的單檔低量例外，不改 95%／5% 全市場閘門。刷新前會刪除舊版 loader 曾寫入、且低於同一 volume-aware 門檻的同日殘缺快照；這些列改回 unknown。完整的既有快照仍會在上游空白、解析錯誤、錯日或低密度回應時保留。完整 `daily/full/bootstrap` 流程的歷史補抓只做到 `as_of` 前一日；當日快照只允許較嚴格的 latest loader 寫入，避免 history loader 把剛拒絕的當日頁重新插回。
+最新分點密度計算會先丟棄 `buy=0` 且 `sell=0` 的無訊號列，再套用上述 volume-aware 單檔門檻。2026-07-13 首次實跑共有 103 檔 empty/untrusted（5.27%），固定八列是其中的結構性因素：可檢視的前 50 檔中有 30 檔成交量低於八張（例如 1213 六張、2924 一張）。
+這些數字支持「低流動性需分層」，不證明所有 103 檔的單一根因，也不證明成交張數是分點數的數學上限。因此只加入保守的單檔低量例外，不改 95%／5% 全市場閘門。
+後續實跑 run `29275478965` 兩輪各有 68／64 檔 Sinotrade 30 秒 read timeout，前 50 檔失敗樣本完全不重疊，而合併後 persisted 快照為 1,903 檔（97.29%）、低於列門檻 0；這與逐檔瞬時網路波動一致，因此不應降低 coverage。latest loader 使用未加倍且上限 6 的設定 worker 數，完成全市場首輪後，只將 `requests.RequestException` 的個股以最多 4 workers 批次重送一次；錯日、空頁、解析錯誤或低密度頁不得靠 retry 變成有效。
+刷新前會刪除舊版 loader 曾寫入、且低於同一 volume-aware 門檻的同日殘缺快照；這些列改回 unknown。完整的既有快照仍會在上游空白、解析錯誤、錯日或低密度回應時保留。完整 `daily/full/bootstrap` 流程的歷史補抓只做到 `as_of` 前一日；當日快照只允許較嚴格的 latest loader 寫入，避免 history loader 把剛拒絕的當日頁重新插回。
 
 ## 估值資料
 
@@ -276,7 +279,7 @@ SCHEDULER_ENABLED=false ./venv/bin/uvicorn backend.main:app --host 0.0.0.0 --por
 | 靜態輸出仍超過 15 分鐘 | 查 log 的 `[static-export] Taiwan stocks ... avg=...s/stock`；確認每股只產 D/W/M+analysis 四檔、沒有重新加入 ETF/chip 三檔，且 `_stock_decision_rows()` 未退回逐股掃全 trades。K 線 D/W/M 必須由單次 2,880 根日線讀取衍生 |
 | Actions cache 接近 10GB／反覆 eviction | 確認 deploy、兩個輕量 refresh、mainforce backfill 與 K-line backfill 五個 workflows 都有 `Retain recent market database caches`，成功後只留約 8 份；不要把 `gh cache delete` 權限降成只讀 |
 | 14:20／16:20 排程沒有準點啟動 | GitHub schedule 不保證準點；先看 workflow 是否延後 queued。target 由台北 cutoff 與官方休市日解析，不會因跨夜才啟動就要求尚未收盤的今天；若整個 run 未出現，可手動 dispatch 相同 workflow，後續一日分點缺口會由 16:20 limited catch-up／週日輪替補齊 |
-| 輕量 refresh 或 production freshness gate 失敗 | 下載該 run 的 `market-close-refresh-*`／`mainforce-refresh-*` JSON artifact，先比 `target_date`、`latest_*_date`、前五日中位 coverage、`source_date_counts`、failed/empty、`row_floor_policy`、`row_floor_counts`、`full_density_stocks`／`sparse_valid_stocks`，以及 `target_mainforce_below_required_stocks`。錯日頁面必須留在 untrusted；不可降低 95%／5% 門檻掩蓋 TWSE/TPEx 單邊遺失或永豐 parser 退化 |
+| 輕量 refresh 或 production freshness gate 失敗 | 下載該 run 的 `market-close-refresh-*`／`mainforce-refresh-*` JSON artifact，先比 `target_date`、`latest_*_date`、前五日中位 coverage、`source_date_counts`、failed/empty、`row_floor_policy`、`row_floor_counts`、`full_density_stocks`／`sparse_valid_stocks`、`stocks_retried`／`retry_recovered_stocks`，以及 `target_mainforce_below_required_stocks`。錯日頁面必須留在 untrusted；不可降低 95%／5% 門檻掩蓋 TWSE/TPEx 單邊遺失或永豐 parser 退化 |
 | 十年 K 線回補一直失敗或只回部分 | 查 `kline_history_backfill.status`、`requested_limit/effective_limit` 與 FinMind 當前帳號額度；沒有 `FINMIND_TOKEN` 時腳本硬限制有效批次不超過 240。候選先跑未嘗試股票，再重試最舊的 partial/failed；再比對有效 K 棒數與市場交易日密度，只有首尾日期但中間極稀疏時維持 `partial_retry`，不可假裝完整區間或近期上市。`Trading_Volume` 必須除以 1,000 後寫入 |
 | 上櫃股法人空白 | 檢查 TPEx `dailyTrade` 回傳與 `_fetch_tpex_institutional()` 欄位位置 |
 | 成交量突然放大約 1000 倍 | 先查 `/api/data/status` 的 `coverage.data_quality`；確認 TWSE/TPEx 來源有除以 1000，再跑 `audit-kline-job`。不要只改圖表格式 |

@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import math
 import re
+import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import date, timedelta
 from urllib.parse import urlparse, parse_qs
@@ -224,6 +225,7 @@ def load_sinotrade_daily_chip(
     include_details: bool = True,
     minimum_rows_by_stock: dict[str, int] | None = None,
     expected_trade_date: date | None = None,
+    network_attempts: int = 2,
 ) -> dict:
     """
     從永豐主力進出頁抓取多檔分點並寫入 daily_chip。
@@ -233,8 +235,9 @@ def load_sinotrade_daily_chip(
         str(stock_id): max(1, min(LATEST_SNAPSHOT_MIN_ROWS, int(value or 1)))
         for stock_id, value in (minimum_rows_by_stock or {}).items()
     }
+    request_attempt_limit = max(1, min(int(network_attempts or 1), 2))
 
-    def fetch_one(sid: str) -> dict:
+    def fetch_one(sid: str, request_attempt: int) -> dict:
         try:
             trade_date, items = _fetch_sinotrade_mainforce(sid)
             source_trade_date = str(trade_date) if trade_date is not None else None
@@ -246,26 +249,76 @@ def load_sinotrade_daily_chip(
                     "source_trade_date": source_trade_date,
                     "expected_trade_date": expected_trade_date.isoformat(),
                     "received_rows": len(items),
+                    "request_attempts": request_attempt,
                     "items": [],
                 }
             d = trade_date_override or trade_date
             if d is None:
-                return {"stock_id": sid, "loaded": 0, "error": "無法解析交易日", "items": []}
+                return {
+                    "stock_id": sid,
+                    "loaded": 0,
+                    "error": "無法解析交易日",
+                    "request_attempts": request_attempt,
+                    "items": [],
+                }
             return {
                 "stock_id": sid,
                 "trade_date": str(d),
                 "source_trade_date": source_trade_date,
                 "loaded": len(items),
+                "request_attempts": request_attempt,
                 "items": items,
             }
+        except requests.RequestException as exc:
+            return {
+                "stock_id": sid,
+                "loaded": 0,
+                "error": str(exc),
+                "request_attempts": request_attempt,
+                "retryable_transport_error": True,
+                "items": [],
+            }
         except Exception as exc:
-            return {"stock_id": sid, "loaded": 0, "error": str(exc), "items": []}
+            return {
+                "stock_id": sid,
+                "loaded": 0,
+                "error": str(exc),
+                "request_attempts": request_attempt,
+                "items": [],
+            }
 
-    fetched: list[dict] = []
-    with ThreadPoolExecutor(max_workers=max(1, min(int(max_workers or 1), 12))) as pool:
-        futures = [pool.submit(fetch_one, sid) for sid in ids]
-        for future in as_completed(futures):
-            fetched.append(future.result())
+    def fetch_batch(batch_ids: list[str], *, workers: int, request_attempt: int) -> list[dict]:
+        batch_results: list[dict] = []
+        with ThreadPoolExecutor(max_workers=max(1, min(int(workers or 1), 12))) as pool:
+            futures = [pool.submit(fetch_one, sid, request_attempt) for sid in batch_ids]
+            for future in as_completed(futures):
+                batch_results.append(future.result())
+        return batch_results
+
+    initial_workers = max(1, min(int(max_workers or 1), 12))
+    fetched_by_stock = {
+        result["stock_id"]: result
+        for result in fetch_batch(ids, workers=initial_workers, request_attempt=1)
+    }
+    for request_attempt in range(2, request_attempt_limit + 1):
+        retry_ids = sorted(
+            sid
+            for sid, result in fetched_by_stock.items()
+            if result.get("retryable_transport_error")
+        )
+        if not retry_ids:
+            break
+        # Retry only transient transport failures after the first market-wide
+        # pass, at lower concurrency so the retry wave cannot starve untouched
+        # stocks or recreate the original synchronized timeout pressure.
+        time.sleep(float(request_attempt - 1))
+        for result in fetch_batch(
+            retry_ids,
+            workers=min(4, initial_workers),
+            request_attempt=request_attempt,
+        ):
+            fetched_by_stock[result["stock_id"]] = result
+    fetched = list(fetched_by_stock.values())
 
     loaded_total = 0
     details: list[dict] = []
@@ -279,6 +332,7 @@ def load_sinotrade_daily_chip(
                     "loaded": 0,
                     "error": result["error"],
                     "minimum_rows": minimum_rows,
+                    "request_attempts": int(result.get("request_attempts") or 1),
                 }
             )
             continue
@@ -292,6 +346,7 @@ def load_sinotrade_daily_chip(
                     "expected_trade_date": result.get("expected_trade_date"),
                     "received_rows": int(result.get("received_rows") or 0),
                     "minimum_rows": minimum_rows,
+                    "request_attempts": int(result.get("request_attempts") or 1),
                 }
             )
             continue
@@ -308,6 +363,7 @@ def load_sinotrade_daily_chip(
                     "skipped": snapshot_issue,
                     "received_rows": len(result.get("items") or []),
                     "minimum_rows": minimum_rows,
+                    "request_attempts": int(result.get("request_attempts") or 1),
                 }
             )
             continue
@@ -341,11 +397,20 @@ def load_sinotrade_daily_chip(
                     "source_trade_date": result.get("source_trade_date"),
                     "loaded": n,
                     "minimum_rows": minimum_rows,
+                    "request_attempts": int(result.get("request_attempts") or 1),
                 }
             )
         except Exception as exc:
             db.rollback()
-            details.append({"stock_id": sid, "loaded": 0, "error": str(exc)})
+            details.append(
+                {
+                    "stock_id": sid,
+                    "loaded": 0,
+                    "error": str(exc),
+                    "minimum_rows": minimum_rows,
+                    "request_attempts": int(result.get("request_attempts") or 1),
+                }
+            )
 
     failures = sorted(
         (row for row in details if row.get("error")),
@@ -384,6 +449,21 @@ def load_sinotrade_daily_chip(
         "stocks_loaded": sum(1 for row in details if int(row.get("loaded") or 0) > 0),
         "min_loaded_rows": min(loaded_counts) if loaded_counts else 0,
         "minimum_snapshot_rows": LATEST_SNAPSHOT_MIN_ROWS,
+        "maximum_network_attempts_per_stock": request_attempt_limit,
+        "stocks_retried": sum(
+            1 for row in details if int(row.get("request_attempts") or 1) > 1
+        ),
+        "retry_recovered_stocks": sum(
+            1
+            for row in loaded_details
+            if int(row.get("request_attempts") or 1) > 1
+        ),
+        "retry_failed_stocks": sum(
+            1
+            for row in details
+            if int(row.get("request_attempts") or 1) > 1
+            and int(row.get("loaded") or 0) <= 0
+        ),
         "row_floor_policy": SNAPSHOT_ROW_FLOOR_POLICY,
         "stocks_with_adaptive_floor": sum(
             1
