@@ -6,7 +6,7 @@ from sqlalchemy import create_engine, text
 from sqlalchemy.orm import Session
 
 from backend.services.chip_strength import profit_ratio
-from backend.services.kline_read import get_kline_metadata, get_kline_series, get_stock_name
+from backend.services.kline_read import aggregate_kline_bars, get_kline_metadata, get_kline_series, get_stock_name
 from backend.services.industry_taxonomy import stock_search_index
 from backend.services.supply_chain_intelligence import _all_leaders, _latest_leaders, refresh_global_indicators
 
@@ -78,7 +78,7 @@ class GlobalKlineReadTests(unittest.TestCase):
                 {"is_global": True, "market": "US", "currency": "USD"},
             )
 
-    def test_taiwan_kline_ignores_null_ohlc_placeholders_before_limit(self):
+    def test_taiwan_kline_ignores_null_zero_volume_and_nonpositive_placeholders_before_limit(self):
         with self.engine.begin() as conn:
             conn.execute(
                 text(
@@ -87,18 +87,59 @@ class GlobalKlineReadTests(unittest.TestCase):
                     VALUES
                       ('2026-07-08', '1213', 10, 11, 9, 10, 100),
                       ('2026-07-09', '1213', NULL, NULL, NULL, NULL, 0),
+                      ('2026-07-09', '1214', 10, 11, 9, 10, 0),
+                      ('2026-07-10', '1214', 0, 11, 9, 10, 100),
                       ('2026-07-10', '1213', 11, 13, 10, 12, 100)
                     """
                 )
             )
         with Session(self.engine) as db:
             daily = get_kline_series(db, "1213", limit=2, tf="D")
+            placeholders = get_kline_series(db, "1214", limit=2, tf="D")
             self.assertEqual([row["date"] for row in daily], ["2026-07-08", "2026-07-10"])
+            self.assertEqual(placeholders, [])
             self.assertAlmostEqual(
                 profit_ratio(db, "1213", date(2026, 7, 10), lookback=20),
                 10.7692,
                 places=3,
             )
+
+    def test_overseas_kline_ignores_zero_volume_placeholder(self):
+        with self.engine.begin() as conn:
+            conn.execute(
+                text(
+                    """
+                    INSERT INTO global_indicator_kline(
+                      symbol, date, name, market, currency, open, high, low, close, volume
+                    ) VALUES ('nvda', '2026-07-14', 'NVIDIA', 'US', 'USD', 170, 170, 170, 170, 0)
+                    """
+                )
+            )
+        with Session(self.engine) as db:
+            daily = get_kline_series(db, "NVDA", limit=1, tf="D")
+
+        self.assertEqual(daily[0]["date"], "2026-07-13")
+
+    def test_static_single_read_aggregation_matches_api_weekly_contract(self):
+        with self.engine.begin() as conn:
+            conn.execute(
+                text(
+                    """
+                    INSERT INTO kline_technical(date, stock_id, open, high, low, close, volume)
+                    VALUES
+                      ('2026-06-29', '2330', 10, 12, 9, 11, 100),
+                      ('2026-07-03', '2330', 11, 14, 10, 13, 200),
+                      ('2026-07-06', '2330', 13, 15, 12, 14, 300),
+                      ('2026-07-10', '2330', 14, 17, 13, 16, 400)
+                    """
+                )
+            )
+        with Session(self.engine) as db:
+            daily = get_kline_series(db, "2330", limit=100, tf="D")
+            direct = get_kline_series(db, "2330", limit=2, tf="W")
+            from_single_read = aggregate_kline_bars(daily, "W", limit=2)
+
+        self.assertEqual(from_single_read, direct)
 
     def test_stock_search_index_exposes_overseas_symbol(self):
         with Session(self.engine) as db:

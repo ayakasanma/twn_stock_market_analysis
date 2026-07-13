@@ -2,7 +2,7 @@
   <div class="rising">
     <StrategyEvidence
       family="breakout"
-      title="飆風向上股：五年技術基線"
+      title="飆風向上股：最長十年技術基線"
       note="此處驗證量價突破的可還原技術基線；下方主力、投信、分點與集保確認只依實際覆蓋期使用，缺資料會明確標示。"
     />
     <div class="card">

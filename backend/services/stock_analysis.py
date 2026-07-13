@@ -31,20 +31,19 @@ def stock_analysis_payload(
     db: Session,
     stock_id: str,
     strategy_decision: dict[str, Any] | None = None,
+    *,
+    bars: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
-    latest_row = db.execute(
-        text(
-            """
-            SELECT MAX(date) FROM kline_technical
-            WHERE stock_id=:sid
-              AND open IS NOT NULL AND high IS NOT NULL
-              AND low IS NOT NULL AND close IS NOT NULL
-            """
-        ),
-        {"sid": stock_id},
-    ).fetchone()
-    as_of = _as_date(latest_row[0] if latest_row else None)
-    bars = get_kline_series(db, stock_id, limit=240, tf="D")
+    if bars is None:
+        bars = get_kline_series(db, stock_id, limit=240, tf="D")
+    else:
+        bars = list(bars)[-240:]
+    if not bars:
+        # Zero-volume suspensions and non-positive placeholders are retained in
+        # SQLite for audit, but they cannot become an analysis date. Let the
+        # API/exporter report unavailable analysis instead of inventing today.
+        raise ValueError(f"no valid positive OHLCV candle for {stock_id}")
+    as_of = _as_date(bars[-1].get("date"))
     patterns = detect_patterns(bars, tf="D", use_ai=False) if len(bars) >= 40 else {"tf": "D", "patterns": []}
     chip = chip_strength_summary(db, stock_id, as_of)
     chip_series = chip_strength_series(db, stock_id, as_of, days=30)

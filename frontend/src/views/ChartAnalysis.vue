@@ -57,6 +57,7 @@
       <p v-else-if="loading" class="loading">載入中…</p>
       <p v-else-if="metaLine" class="muted">{{ metaLine }}</p>
       <p v-if="isGlobal && bars.length" class="data-note">海外產業領先股僅提供每日更新的價格與成交量 K 線；台股法人、分點、集保與本地估值欄位不適用。</p>
+      <p v-if="!isGlobal && analysisError" class="data-note error">{{ analysisError }}；K 線仍可正常查看，其他分析等待下次資料更新。</p>
       <div v-if="themeInfo" class="theme-box">
         <p class="muted small">
           精細族群：<b>{{ themeInfo.precise_group || themeInfo.industry || "—" }}</b>
@@ -112,28 +113,34 @@
     >
       <div class="strategy-decision-head">
         <div>
-          <p class="eyebrow">BACKTESTED DECISION</p>
-          <h3>{{ strategyDecisionLabel(analysis.strategy_decision.final_decision || analysis.strategy_decision.decision) }}</h3>
+          <p class="eyebrow">DIRECTIONAL VIEW · BACKTESTED EXECUTION</p>
+          <h3 v-if="strategyMarketView" :class="strategyMarketViewClass(strategyMarketView.stance)">{{ strategyMarketViewLabel(strategyMarketView.stance) }}</h3>
+          <h3 v-else>{{ strategyDecisionLabel(analysis.strategy_decision.final_decision || analysis.strategy_decision.decision) }}</h3>
+          <p v-if="strategyMarketView">
+            方向分數 {{ fmtNumber(strategyMarketView.score, 0) }} · {{ strategyMarketConfidenceLabel(strategyMarketView.confidence) }}
+            <template v-if="strategyMarketView.coverage_ratio != null"> · 資料覆蓋 {{ Math.round(Number(strategyMarketView.coverage_ratio) * 100) }}%</template>
+          </p>
           <p>{{ strategyFamilyLabel(analysis.strategy_decision.family) }} · {{ analysis.strategy_decision.signal_date ? `訊號日 ${analysis.strategy_decision.signal_date}` : "目前未觸發" }} · {{ strategyRegimeLabel(analysis.strategy_decision.regime) }}</p>
         </div>
         <div class="strategy-decision-action">
-          <strong>{{ strategyChaseLabel(analysis.strategy_decision.integrated?.chase || analysis.strategy_decision.chase) }}</strong>
-          <small v-if="analysis.strategy_decision.integrated">{{ analysis.strategy_decision.integrated.action }}</small>
+          <strong>{{ strategyDecisionLabel(analysis.strategy_decision.final_decision || analysis.strategy_decision.decision) }}</strong>
+          <small v-if="strategyExecutionActive">{{ strategyChaseLabel(analysis.strategy_decision.integrated?.chase || analysis.strategy_decision.chase) }}</small>
+          <small v-else>目前不提供進場、停損或目標價</small>
           <router-link :to="{ path: '/strategies', query: { family: analysis.strategy_decision.family } }">查看完整回測</router-link>
         </div>
       </div>
       <div class="strategy-decision-grid">
-        <div>
+        <div v-if="strategyExecutionActive">
           <span>{{ (analysis.strategy_decision.final_decision || analysis.strategy_decision.decision) === "buy_on_confirmation" ? "建議進場區" : "條件觀察區" }}</span>
           <strong>{{ strategyRange(analysis.strategy_decision.entry?.range) }}</strong>
           <small>有效 {{ analysis.strategy_decision.entry?.valid_bars ?? "-" }} 根 K</small>
         </div>
-        <div>
+        <div v-if="strategyExecutionActive">
           <span>防守 / 時間停損</span>
           <strong>{{ fmtNumber(analysis.strategy_decision.exit?.stop, 2) }}</strong>
           <small>{{ analysis.strategy_decision.exit?.time_stop_days ?? "-" }} 日 · 移動停利 {{ fmtPct(analysis.strategy_decision.exit?.trailing_stop_pct) }}</small>
         </div>
-        <div>
+        <div v-if="strategyExecutionActive">
           <span>目標價</span>
           <strong>{{ strategyTargets(analysis.strategy_decision.exit?.targets) }}</strong>
           <small>風險報酬比 {{ fmtNumber(analysis.strategy_decision.risk_reward, 2) }}</small>
@@ -150,7 +157,7 @@
       </div>
       <div v-if="analysis.strategy_decision.chip_confirmation" class="strategy-chip-confirmation">
         <FactorStateBadges :items="analysis.strategy_decision.chip_confirmation.factors" />
-        <small>近期籌碼通過 {{ analysis.strategy_decision.chip_confirmation.pass_count }}/{{ analysis.strategy_decision.chip_confirmation.required_count }}；缺資料不算通過，也不納入五年技術勝率。</small>
+        <small>近期籌碼通過 {{ analysis.strategy_decision.chip_confirmation.pass_count }}/{{ analysis.strategy_decision.chip_confirmation.required_count }}；缺資料不算通過，也不納入長期技術回測。</small>
       </div>
       <div v-if="analysis.strategy_decision.exit_alert?.triggered" class="strategy-exit-alert">
         <strong>主力與投信同步轉賣：避開新倉，持股檢查減碼／出場</strong>
@@ -327,6 +334,36 @@
         <div><p class="eyebrow">SUPPLY CHAIN</p><h3>產業定位與價格傳導</h3></div>
         <router-link :to="supplyChain.map_link || `/industry-map?segment=${selectedSegmentId}&stock_id=${stockId}`">開啟產業地圖</router-link>
       </div>
+      <section v-if="supplyChain.company_profile || supplyChain.themes?.length" class="company-profile-card">
+        <header>
+          <div>
+            <span :class="['profile-source-badge', profileSourceClass(supplyChain.profile_source_status)]">{{ profileSourceLabel(supplyChain.profile_source_status) }}</span>
+            <strong>{{ supplyChain.company_profile?.positioning || supplyChain.position || "業務定位待補" }}</strong>
+          </div>
+          <small v-if="supplyChain.company_profile?.reviewed_at">覆核 {{ supplyChain.company_profile.reviewed_at }}</small>
+        </header>
+        <p>{{ supplyChain.company_profile?.summary || "目前僅完成產業環節映射，公司業務概述仍待第一方資料覆核。" }}</p>
+        <div v-if="supplyChain.company_profile?.products?.length" class="company-product-tags">
+          <small>{{ profileProductsLabel(supplyChain.profile_source_status) }}</small>
+          <span v-for="product in supplyChain.company_profile.products" :key="product">{{ product }}</span>
+        </div>
+        <div v-if="supplyChain.themes?.length" class="company-theme-list">
+          <article v-for="theme in supplyChain.themes" :key="`${theme.name}-${theme.status}`" :class="themeStatusClass(theme.status)">
+            <div>
+              <span>{{ themeStatusLabel(theme.status) }}</span>
+              <strong>{{ theme.name }}</strong>
+              <em v-if="theme.confidence != null">信心 {{ Math.round(Number(theme.confidence) * 100) }}%</em>
+            </div>
+            <p>{{ theme.note || themeStatusNote(theme.status) }}</p>
+          </article>
+        </div>
+        <p v-if="hasSpeculativeThemes" class="theme-opportunity-note">
+          驗證、放量與市場敘事題材可列入機會觀察，但不等同已量產、已取得訂單或已形成營收；應另看公司揭露、價格動能與風險條件。
+        </p>
+        <div v-if="supplyChain.company_profile?.sources?.length" class="company-profile-sources">
+          <a v-for="source in supplyChain.company_profile.sources" :key="source.url" :href="source.url" target="_blank" rel="noopener noreferrer">{{ source.title || "公司資料來源" }}</a>
+        </div>
+      </section>
       <div class="position-line">
         <div><span>產業環節</span><strong>{{ activeSupplyView.stage }} · {{ activeSupplyView.position }}</strong></div>
         <div><span>議價能力</span><strong>{{ activeSupplyView.pricing_power }}</strong></div>
@@ -655,6 +692,7 @@ const chipChartCustEl = ref(null);
 const chipChartProfitEl = ref(null);
 let chipMiniCharts = [];
 const analysis = ref(null);
+const analysisError = ref("");
 const valuation = ref(null);
 const derivatives = ref(null);
 const institutional = ref(null);
@@ -662,6 +700,18 @@ const etfExposure = ref(null);
 const warrants = ref(null);
 const supplyChain = ref(null);
 const selectedSegmentId = ref("");
+const strategyMarketView = computed(() => analysis.value?.strategy_decision?.market_view || null);
+const strategyExecutionActive = computed(() => {
+  const decision = analysis.value?.strategy_decision;
+  if (!decision || decision.is_active_signal === false || decision.evidence_gate?.actionable === false) return false;
+  const finalDecision = decision.final_decision || decision.decision;
+  if (!["buy_on_confirmation", "wait_pullback"].includes(finalDecision)) return false;
+  const range = decision.entry?.range;
+  return Array.isArray(range) && range.length === 2 && range.every((value) => value != null && Number.isFinite(Number(value)));
+});
+const hasSpeculativeThemes = computed(() => (supplyChain.value?.themes || []).some((theme) =>
+  ["qualification_and_ramp_watch", "market_narrative_watch"].includes(theme?.status)
+));
 const activeSupplyView = computed(() => {
   const sc = supplyChain.value;
   if (!sc) {
@@ -802,11 +852,23 @@ function strategyDecisionLabel(value) {
 }
 
 function strategyChaseLabel(value) {
-  return ({ chase_allowed: "突破初段可追", pullback_only: "只等回檔", do_not_chase: "禁止追價" })[value] || "等待確認";
+  return ({ chase_allowed: "突破初段可追", pullback_only: "只等回檔", do_not_chase: "暫不追高，等待條件" })[value] || "等待確認";
+}
+
+function strategyMarketViewLabel(value) {
+  return value === "bullish" ? "偏多機會觀察" : value === "bearish" ? "偏空風險觀察" : "方向資料不足";
+}
+
+function strategyMarketViewClass(value) {
+  return value === "bullish" ? "strategy-view-bullish" : value === "bearish" ? "strategy-view-bearish" : "";
+}
+
+function strategyMarketConfidenceLabel(value) {
+  return ({ high: "高信心", medium: "中等信心", low: "低信心" })[value] || "信心待補";
 }
 
 function strategyFamilyLabel(value) {
-  return ({ breakout: "量價突破", boll_squeeze: "布林收斂突破", ma20_pullback: "月線回檔", floor_reversal: "地板反轉", distribution_warning: "出貨警示" })[value] || value || "策略";
+  return ({ breakout: "量價突破", boll_squeeze: "布林收斂突破", ma20_pullback: "月線回檔", floor_reversal: "地板反轉", distribution_warning: "出貨警示", persistent_momentum: "報酬持續性動能", signed_volume_continuation: "Signed-volume 量價延續" })[value] || value || "策略";
 }
 
 function strategyRegimeLabel(value) {
@@ -823,6 +885,44 @@ function strategyTargets(values) {
 
 function strategyDecisionClass(value) {
   return ({ buy_on_confirmation: "decision-buy", wait_pullback: "decision-wait", wait_chip_confirmation: "decision-wait", wait_backtest_evidence: "decision-wait", wait_integrated_confirmation: "decision-wait", avoid_or_reduce: "decision-avoid", wait_for_signal: "decision-wait" })[value] || "";
+}
+
+function profileSourceLabel(value) {
+  return ({
+    curated: "第一方證據已覆核",
+    official_website: "公司官網摘要",
+    reference: "公開資料待覆核",
+    taxonomy_fallback: "產業分類暫補",
+  })[value] || "來源待覆核";
+}
+
+function profileSourceClass(value) {
+  return value === "curated" ? "confirmed" : value === "official_website" ? "official" : "review";
+}
+
+function profileProductsLabel(value) {
+  return value === "curated" ? "已覆核產品／服務" : "產業映射項目";
+}
+
+function themeStatusLabel(value) {
+  return ({
+    company_disclosed: "公司已揭露",
+    confirmed_product_exposure: "產品曝險已確認",
+    qualification_and_ramp_watch: "驗證／放量觀察",
+    market_narrative_watch: "市場題材觀察",
+  })[value] || "題材待覆核";
+}
+
+function themeStatusClass(value) {
+  if (["company_disclosed", "confirmed_product_exposure"].includes(value)) return "confirmed";
+  if (value === "qualification_and_ramp_watch") return "ramp";
+  return "narrative";
+}
+
+function themeStatusNote(value) {
+  if (["company_disclosed", "confirmed_product_exposure"].includes(value)) return "公司或第一方資料已確認此項產品曝險。";
+  if (value === "qualification_and_ramp_watch") return "已進入驗證、送樣或放量觀察階段，尚未視為穩定營收。";
+  return "市場敘事可作機會觀察，仍需公司揭露與營運數據驗證。";
 }
 
 function formatInteger(v) {
@@ -1072,6 +1172,7 @@ async function loadStockAnalysis(force = false) {
   const id = stockId.value || "";
   if (!id) return;
   const url = `/api/stocks/${encodeURIComponent(id)}/analysis`;
+  analysisError.value = "";
   try {
     const payload = await cachedFetch(url, () => fetchJson(url), { force });
     analysis.value = payload || null;
@@ -1095,6 +1196,9 @@ async function loadStockAnalysis(force = false) {
     await nextTick();
     buildChipMiniCharts();
   } catch (e) {
+    analysisError.value = isStaticApiMode
+      ? "本次個股延伸分析資料更新未完成"
+      : (e.message || "個股延伸分析載入失敗");
     analysis.value = null;
     valuation.value = null;
     derivatives.value = null;
@@ -1106,8 +1210,7 @@ async function loadStockAnalysis(force = false) {
     kbResult.value = null;
     selectedBranchId.value = "";
     branchMarkers = [];
-    if (isStaticApiMode) throw e;
-    await Promise.all([loadChipStrength(force), loadChipSeries(force)]);
+    if (!isStaticApiMode) await Promise.all([loadChipStrength(force), loadChipSeries(force)]);
   }
 }
 
@@ -1670,8 +1773,13 @@ let loadedStockId = "";
 let loadedTf = "";
 const LAST_VIEW_KEY = "chartAnalysis:lastView";
 
+function normalizeStockId(value) {
+  const raw = String(value || "").trim();
+  return /^\d+$/.test(raw) ? raw : raw.toUpperCase();
+}
+
 function saveLastView() {
-  const sid = (stockId.value || "").trim();
+  const sid = normalizeStockId(stockId.value);
   if (!sid) return;
   const payload = { stock_id: sid, tf: tf.value || "D" };
   try {
@@ -1684,7 +1792,7 @@ function loadLastView() {
     const raw = localStorage.getItem(LAST_VIEW_KEY);
     if (!raw) return null;
     const obj = JSON.parse(raw);
-    const sid = String(obj?.stock_id || "").trim();
+    const sid = normalizeStockId(obj?.stock_id);
     const t = String(obj?.tf || "D").toUpperCase();
     if (!sid) return null;
     return { stock_id: sid, tf: ["D", "W", "M"].includes(t) ? t : "D" };
@@ -1696,12 +1804,13 @@ async function loadKline(force = false) {
   error.value = "";
   aiError.value = "";
   loading.value = true;
-  const id = stockId.value || "";
+  const id = normalizeStockId(stockId.value);
   if (!id) {
     error.value = "請輸入股票代號";
     loading.value = false;
     return;
   }
+  if (stockId.value !== id) stockId.value = id;
   if (id !== loadedStockId || tf.value !== loadedTf) {
     bars.value = [];
     metaLine.value = "";
@@ -1724,6 +1833,7 @@ async function loadKline(force = false) {
     selectedBranchId.value = "";
     branchMarkers = [];
     analysis.value = null;
+    analysisError.value = "";
     valuation.value = null;
     derivatives.value = null;
     institutional.value = null;
@@ -2077,7 +2187,7 @@ async function applyQuery() {
   const qid = route.query.stock_id;
   const auto = route.query.auto;
   if (qid && typeof qid === "string") {
-    stockId.value = qid;
+    stockId.value = normalizeStockId(qid);
     if (route.query.tf && typeof route.query.tf === "string") {
       const qtf = route.query.tf.toUpperCase();
       if (["D", "W", "M"].includes(qtf)) tf.value = qtf;
@@ -2091,7 +2201,7 @@ async function applyQuery() {
   }
   const last = loadLastView();
   if (last) {
-    stockId.value = last.stock_id;
+    stockId.value = normalizeStockId(last.stock_id);
     tf.value = last.tf;
     await loadKline(false);
   }
@@ -2446,6 +2556,8 @@ onUnmounted(() => {
 .strategy-decision-card.decision-avoid { border-top-color: var(--negative); }
 .strategy-decision-head { display: flex; justify-content: space-between; gap: 1rem; align-items: flex-start; }
 .strategy-decision-head h3 { margin: 0; font-size: 1.05rem; }
+.strategy-decision-head h3.strategy-view-bullish { color: var(--positive); }
+.strategy-decision-head h3.strategy-view-bearish { color: var(--negative); }
 .strategy-decision-head p:not(.eyebrow) { margin: .2rem 0 0; color: var(--muted); font-size: .72rem; }
 .strategy-decision-action { text-align: right; }
 .strategy-decision-action strong { display: block; }
@@ -2454,6 +2566,7 @@ onUnmounted(() => {
 .strategy-decision-grid { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); margin-top: .8rem; border: 1px solid var(--border); border-radius: 8px; overflow: hidden; }
 .strategy-decision-grid > div { min-width: 0; padding: .7rem; border-right: 1px solid var(--border); }
 .strategy-decision-grid > div:last-child { border-right: 0; }
+.strategy-decision-grid > div:only-child { grid-column: 1 / -1; }
 .strategy-decision-grid span, .strategy-decision-grid small { display: block; color: var(--muted); font-size: .66rem; line-height: 1.4; }
 .strategy-decision-grid strong { display: block; margin: .18rem 0; font-size: .86rem; overflow-wrap: anywhere; }
 .strategy-decision-note { margin: .65rem 0 0; color: var(--muted); font-size: .68rem; line-height: 1.45; }
@@ -2487,6 +2600,36 @@ onUnmounted(() => {
 .section-head h3 { margin: 0; font-size: 1rem; }
 .section-head a { color: var(--accent); font-size: 0.78rem; text-decoration: none; }
 .section-head a:hover { text-decoration: underline; }
+.company-profile-card { margin-bottom: .75rem; padding: .75rem; border: 1px solid var(--border); background: var(--panel); }
+.company-profile-card > header { display: flex; justify-content: space-between; gap: .75rem; align-items: flex-start; }
+.company-profile-card > header > div { display: flex; flex-wrap: wrap; align-items: center; gap: .4rem .6rem; }
+.company-profile-card > header strong { color: var(--text); font-size: .86rem; }
+.company-profile-card > header small { color: var(--muted); font-size: .64rem; white-space: nowrap; }
+.company-profile-card > p { margin: .55rem 0 0; color: var(--text-2); font-size: .74rem; line-height: 1.55; }
+.profile-source-badge { padding: .16rem .38rem; border-radius: 4px; background: var(--panel-2); color: var(--muted); font-size: .62rem; font-weight: 800; }
+.profile-source-badge.confirmed { background: var(--positive-weak); color: var(--positive); }
+.profile-source-badge.official { background: var(--accent-weak); color: var(--accent); }
+.profile-source-badge.review { background: var(--warn-weak); color: var(--warn); }
+.company-product-tags { display: flex; flex-wrap: wrap; align-items: center; gap: .3rem; margin-top: .55rem; }
+.company-product-tags small { flex: 0 0 100%; color: var(--muted); font-size: .6rem; }
+.company-product-tags span { padding: .18rem .4rem; border: 1px solid var(--border); background: var(--card); color: var(--text-2); font-size: .66rem; }
+.company-theme-list { display: grid; gap: .45rem; margin-top: .7rem; }
+.company-theme-list article { padding: .55rem .6rem; border-left: 3px solid var(--muted); background: var(--card); }
+.company-theme-list article.confirmed { border-left-color: var(--positive); }
+.company-theme-list article.ramp { border-left-color: var(--warn); }
+.company-theme-list article.narrative { border-left-color: var(--accent); }
+.company-theme-list article > div { display: flex; flex-wrap: wrap; align-items: center; gap: .3rem .45rem; }
+.company-theme-list article span { padding: .12rem .3rem; border-radius: 3px; background: var(--panel-2); color: var(--text-2); font-size: .58rem; font-weight: 800; }
+.company-theme-list article.confirmed span { background: var(--positive-weak); color: var(--positive); }
+.company-theme-list article.ramp span { background: var(--warn-weak); color: var(--warn); }
+.company-theme-list article.narrative span { background: var(--accent-weak); color: var(--accent); }
+.company-theme-list article strong { font-size: .72rem; }
+.company-theme-list article em { margin-left: auto; color: var(--muted); font-size: .6rem; font-style: normal; }
+.company-theme-list article p { margin: .28rem 0 0; color: var(--muted); font-size: .65rem; line-height: 1.45; }
+.company-profile-card > p.theme-opportunity-note { padding: .45rem .55rem; border-left: 3px solid var(--warn); background: var(--warn-weak); color: var(--text-2); font-size: .66rem; }
+.company-profile-sources { display: flex; flex-wrap: wrap; gap: .35rem .7rem; margin-top: .55rem; }
+.company-profile-sources a { color: var(--accent); font-size: .64rem; text-decoration: none; }
+.company-profile-sources a:hover { text-decoration: underline; }
 .source-badge { padding: 0.15rem 0.42rem; border-radius: 5px; background: var(--positive-weak); color: var(--positive); font-size: 0.7rem; font-weight: 700; }
 .data-note { margin: 0.65rem 0 0; padding: 0.48rem 0.6rem; border-left: 3px solid var(--warn); background: var(--warn-weak); color: var(--text-2); font-size: 0.74rem; line-height: 1.45; }
 .fundamental-metrics { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); border: 1px solid var(--border); }

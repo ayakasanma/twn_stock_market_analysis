@@ -2,7 +2,7 @@
 
 > **維護者請注意**：修改資料管線、靜態匯出、估值／分點／型態邏輯、排程、環境變數或排錯流程時，請**同步更新本文件**（以及 `AGENTS.md`／`README.md`／`docs/deployment.md` 中相關章節），讓後續 agent 能接手而不靠口頭傳承。細節請見 `AGENTS.md` 的「Handover documentation」一節。
 
-本專案正式站採「GitHub Actions 背景更新 SQLite cache，再匯出 Cloudflare Pages 靜態 JSON」架構。線上使用者開頁只讀 CDN 靜態檔，不會即時觸發抓資料。
+本專案正式站 <https://twn-stock-market-analysis.pages.dev/> 採「GitHub Actions 背景更新 SQLite cache，再匯出 Cloudflare Pages 靜態 JSON」架構。線上使用者開頁只讀 CDN 靜態檔，不會即時觸發抓資料。
 
 這是免費額度下的刻意選擇，不是忘了接資料庫。全市場約 2,000 檔、每檔多年 K 線與逐分點資料，不適合在每次頁面請求時用 Cloudflare D1 Free 掃描。D1 Free 的每日 row read/write 與 5 GB 帳戶儲存額度應留給精簡事件或使用者狀態；原始歷史與全市場運算由 GitHub Actions 的 SQLite 完成，結果再由 Pages CDN 提供。若未來改為付費動態 Worker，可把每日摘要表搬到 D1，但不要把逐筆歷史無條件全鏡像。
 
@@ -19,7 +19,7 @@
 
 排程預設台北時間平日 17:10，並在週六 09:30 補跑一次。後者專門避免 TDCC 週五較晚發布股權分散表時必須等到下週一。使用者開網頁不直接抓市場資料；資料更新由這個排程在背景完成，部署後前端會讀取最新 CDN 靜態 JSON。手動重新部署時，在 GitHub Actions 執行 `Deploy static site to Cloudflare Pages`，`refresh_mode` 可用：
 
-另有 `.github/workflows/backfill-mainforce.yml`，每週日 02:20（台北時間）輪替回補 240 檔、目標 45 個實際交易日（約兩個月）分點歷史並寫回共用 Actions cache。每日部署負責全市場最新一日，每週 workflow 負責逐步提高近期分點樣本，兩者使用同一個 concurrency group，避免同時寫 SQLite。
+另有兩個漸進回補 workflow：`.github/workflows/backfill-mainforce.yml` 每週日 02:20（台北）輪替 240 檔、目標 60 個實際交易日分點；`.github/workflows/backfill-kline-history.yml` 每週六 11:00 輪替 240 檔，使用 FinMind `TaiwanStockPrice` 把台股歷史往十年／約 2,520 根擴充。三個 workflow 共用 `market-database-writer` concurrency group，避免同時寫 SQLite。cache key 固定包含 `${{ github.run_id }}` 與 `${{ github.run_attempt }}`，所以同一 run 的 rerun 也不會撞 immutable key；以 `static-market-db-` prefix 還原最近快照。成功後的 best-effort 清理會先留 7 份舊 cache，post-save 後總數約 8 份；不要移除 `actions: write`、清理步驟或其 `continue-on-error`，否則每份目前約 250MB、且十年資料仍會成長的 cache 可能逼近 repo 10GB 配額。
 
 | mode | 用途 |
 | --- | --- |
@@ -47,10 +47,12 @@
 
 - `quarterly_eps`：單季 EPS，來源為永豐 DJ 季損益頁。
 - `monthly_revenue`：最新公告月營收與來源提供的 YoY，來源為 TWSE/TPEx OpenAPI。
-- `kline_technical`：日 K，正式 pipeline 目標為每檔 1280 根，約五年。
+- `kline_technical`：日 K；`full/bootstrap` 基線為每檔 1,280 根，獨立週回補再漸進擴至十年／約 2,520 根。
 - `monthly_pe`：月均價除以當時 TTM EPS。
 - `valuation_snapshot`：每檔最新估值快照。
 - `stock_theme_cache`：精細族群與熱門題材 tag。
+- `company_profile_cache`：每檔股票一筆 `profile_json`、`themes_json` 與來源狀態；固定 source chain 是 `curated` 第一方內容 → `official_website` 官網 metadata → `reference`（既有 Yahoo 公司摘要）→ `taxonomy_fallback`。這四個字串也是 API／UI 的 `profile_source_status` 合法值。
+- `kline_history_backfill`：FinMind 十年區間回補稽核，狀態為 `complete`、`full_range_complete`、`recent_listing_complete`、`partial_retry` 或 `failed`。候選先完成全市場未嘗試股票，再重試最舊的 partial/failed；已有完整區間或可證明近期上市的 cache，即使本輪 `loaded=0` 仍應標成相應 complete，而不是 failed。完成判定除首末日期外還要檢查有效交易日密度：20 檔以上的資料庫以每天至少涵蓋 `max(10, ceil(股票池 × 5%))` 檔的日期作為休市感知市場日曆，個股需覆蓋其中至少 80%；市場日曆太小、未橫跨完整區間或長區間本身過度稀疏時，退回至少 70% 平日的保守門檻。這不是強迫每股精確 2,520 根，但只有區間首尾少數幾根的 partial response 絕不可標為完成。
 - `forward_eps_estimate`：自動發現與人工覆核的逐機構前瞻 EPS。
 - `stock_capital_snapshot`：TWSE/TPEx MOPS OpenAPI 公開普通股數，供 P/S 與題材增量 EPS 使用。
 - `catalyst_scenario`：新產品／訂單低、中、高假設；永遠獨立於自動推薦。
@@ -99,9 +101,9 @@
 /api/valuation/review-queue
 ```
 
-前端在靜態模式用這兩包 JSON 做搜尋、估值帶排序、本益比排序與標籤篩選；打開個股時改讀 `/api/stocks/{stock_id}/analysis`，一次取得完整估值、籌碼、集保、型態、分點、策略決策與衍生商品。正式匯出會刻意包含全市場逐檔 K 線、籌碼與 ETF 個股反查，讓估值表、ETF 頁、自選股都可以點入任一股票的 K 線。這約為每檔 7 個 JSON，在目前全市場規模下低於 Cloudflare Pages Free 20,000 static assets 限制；策略回測只新增單一 `/api/market/strategy-lab` 全市場資產，不可改成每股 × 每策略檔案。
+前端在靜態模式用這些市場包做搜尋、估值帶排序、本益比排序與標籤篩選；打開個股時讀 `/api/stocks/{stock_id}/analysis`，一次取得估值、籌碼 summary/series、集保、型態、分點、ETF、公司介紹、題材、策略決策與衍生商品。每檔台股只匯出 D/W/M K 線及整合 analysis 四個 JSON；ETF 頁也從 analysis 取 `.etf`，不可再建立 `/api/etf/stock/{id}` 與兩個 `/api/chip-strength/{id}` 冗餘靜態檔。Exporter 對每個 symbol 只讀一次最多 2,880 根日 K，再用與 API 相同的 aggregation 衍生 D360/W200/M120。策略回測只新增單一 `/api/market/strategy-lab` 全市場資產，不可改成每股 × 每策略檔案。這項 7→4 檔／股變更把約 1,974 檔市場的逐股資產從約 13,818 降至約 7,896，並保留 Pages 20,000 asset 餘裕。
 
-`scripts/export_static_api.py` 會在 manifest 為每個 fallback URL 保存截短的 `error`，並對台股 `/analysis` 執行發布閘門：市場規模至少 100 檔時，fallback 不得超過 `max(5, ceil(股票數 × 1%))`，否則匯出直接失敗，保留上一個正式部署。2026-07-13 曾因 `_latest_leaders()` 新增 `:market` SQL bind 卻未傳參數，造成 446 檔 analysis 被空殼 fallback 蓋過；修正 bind 後閘門又抓到 36 檔含 NULL OHLC placeholder 的個股在型態運算失敗。不可移除此閘門或只依 workflow 綠燈判斷分析覆蓋率。
+`scripts/export_static_api.py` 會在 manifest 為每個 fallback URL 保存截短的 `error`。正式 workflow 必須傳 `--min-stock-count 1800 --required-stock-id 8358`，因此殘缺股票池或再次遺失 8358 會在上傳前失敗。`validate_required_stock_assets()` 另要求 8358 的 D/W/M K 線及 `/analysis` 四個 URL 全部為 `computed`，且三個 K 線都 nonempty；required stock 不得落入市場 1% 容錯。市場規模至少 100 檔時，其他台股 `/analysis` fallback 與受空白／fallback D/W/M K 線影響的台股數，各自不得超過 `max(5, ceil(股票數 × 1%))`。海外 expected universe 必須從 `industry_chain.json` 全部上市 leaders 取得，不能反過來以 SQLite 現有 symbols 當母體；`listed_global_leader_symbols()` 統一排除 `market=TW` 重複台股與 `market=COMEX` 商品期貨。正式／全市場匯出對缺少 cache row 與空白／fallback K 線分別套用 `max(1, ceil(設定海外代號數 × 2%))`，因此 cold cache 或大範圍 partial cache 會在上傳前失敗；不足 100 檔台股的本機 fixture 只在 manifest 回報缺口，不啟用正式閘門。manifest 會另記 configured/cached/missing counts 與 gate 是否啟用。2026-07-13 曾因 `_latest_leaders()` 新增 `:market` SQL bind 卻未傳參數，造成 446 檔 analysis 被空殼 fallback 蓋過；修正 bind 後閘門又抓到 36 檔含 NULL OHLC placeholder 的個股在型態運算失敗。不可移除這些閘門或只依 workflow 綠燈判斷分析覆蓋率。
 
 ## 集保與衍生商品
 
@@ -118,7 +120,7 @@
 
 `backend/services/supply_chain_intelligence.py` 與 `backend/services/price_transmission.py` 提供產業定位、上下游、海外龍頭趨勢、價格傳導與咽喉分數。資料來源與契約：
 
-- `backend/data/industry_chain.json` v2：6 個電子／AI topics、70 個 segment、147 條有向 relation、明確 `pricing_power_level`、議價邏輯、瓶頸說明與海外龍頭。2026-07-12 將泛用 IC 設計改為不可掛股票的抽象總覽，新增 ASIC 設計服務、矽智財、MCU、消費／連結 SoC、高速介面、感測 HMI、RF、音訊、電源管理、分離式功率半導體、功率晶圓製造、影像感測晶圓服務與檢量測設備。精材歸先進封裝／封測，晶彩科歸檢量測設備；不得再用 `semiconductor_fabless` 代替細分類。
+- `backend/data/industry_chain.json` v2：10 個 topics、79 個 segment、151 條有向 relation、明確 `pricing_power_level`、議價邏輯、瓶頸說明與海外龍頭。除既有電子／AI 鏈，新增金融、運輸、生技醫療、綠能環工、機械自動化、資訊服務與基礎材料的低信心分類入口，以及 `semiconductor_analysis_verification`、`silicon_photonics_test_metrology` 兩個可覆核細節節點。`semiconductor_fabless` 仍是不可掛股票的抽象總覽；不得拿它代替 ASIC、MCU、電源管理等細分類。
 - `backend/data/stock_segments.json`：個股多標籤歸屬。新資料可填 `product_role`、`confidence`、`review_status`、`sources[]`；正式 curated 歸屬至少需一個 MOPS、交易所開放資料或公司公告等第一方來源。可另加 `profile{summary,products,positioning,status,reviewed_at,sources}` 與 `themes[{name,status,confidence,note,sources}]`，但必須把既有本業、已確認產品曝險與尚在驗證／放量觀察的題材分開。
 - `backend/data/bottleneck_profiles.json`：高影響環節的結構瓶頸覆核檔。每筆必須完整提供供應集中度、認證／驗證摩擦、擴產時間與替代難度四項 ordinal 因子、覆核日期、信心與可點擊第一方證據；分數只使用固定級距，避免小數假精準。`load_industry_chain()` 會把它合併到 segment，API 同時回傳方法與來源。
 - 舊 curated 資料沒有偽造來源，預設 `confidence=0.65`、`needs_primary_evidence`；keyword fallback 為 `0.35`、`automatic_unverified`。`audit_industry_taxonomy()` 會產生待覆核清單。
@@ -129,13 +131,13 @@
 - `segment_metrics` / `segment_news_signal`：族群營收 YoY、台股 20 日動能、龍頭趨勢與新聞摘要；新聞事件另正規化寫入 `industry_event`。
 - `segment_capital_flows()`：從最近 5 個 K 線交易日計算各 curated segment 的法人淨買金額、成交額與資金強度。`institutional_daily.buy/sell` 單位是股，`kline_technical.volume` 單位是張；淨買金額為 `股數 × 收盤價`，成交額為 `張數 × 1000 × 收盤價`。首頁熱力圖的同一股票可重複出現在多個環節，畫面必須保留此限制說明。
 - `segment_signal_snapshot`：每個資料日、每個 segment 一筆綜合方向、分數、信心、訊號類型與驅動因子 JSON。來源是法人資金／成交額、20 日動能、營收 YoY／加速度、海外龍頭與 30 日內事件；少於兩個有效元件只能是 `insufficient`。`warm` 也會以 `scan_news=False` 重算並落庫，避免靜態部署的訊號永遠空白；`daily/full/bootstrap` 才額外掃描允許的新聞來源。
-- `bottleneck_factors`：瓶頸分數只使用供應集中度、認證／驗證摩擦、擴產時間與替代難度四個明確因子，再疊加 30 日內缺貨、漲降價、擴產、需求事件、營收加速與海外指標。`structural_score` 上限 60、`cyclical_score` 範圍 -20 到 40；沒有結構因子時回 `insufficient`，不可因自由文字備註直接加分。`price_outlook` 可為 `rising`、`easing`、`latent`、`balanced` 或 `insufficient`。`audit_industry_taxonomy().bottleneck_coverage` 會列出 eligible、calibrated、evidenced、fully evidenced 與逐環節證據缺口；2026-07-12 基準是 69 個可呈現環節、39 個有結構因子、25 個有第一方瓶頸證據、15 個四因子均有來源支持，後續只能提高覆蓋率，不可用無來源推論填滿。API 的 `evidence_coverage` 會折減信心。
+- `bottleneck_factors`：瓶頸分數只使用供應集中度、認證／驗證摩擦、擴產時間與替代難度四個明確因子，再疊加 30 日內缺貨、漲降價、擴產、需求事件、營收加速與海外指標。`structural_score` 上限 60、`cyclical_score` 範圍 -20 到 40；沒有結構因子時回 `insufficient`，不可因自由文字備註直接加分。`price_outlook` 可為 `rising`、`easing`、`latent`、`balanced` 或 `insufficient`。`audit_industry_taxonomy().bottleneck_coverage` 會列出 eligible、calibrated、evidenced、fully evidenced 與逐環節證據缺口；2026-07-13 基準是 78 個可呈現環節（79 個 segment 扣除 1 個 abstract）、39 個有結構因子、25 個有第一方瓶頸證據、15 個四因子均有來源支持，後續只能提高覆蓋率，不可用無來源推論填滿。API 的 `evidence_coverage` 會折減信心。
 
-排程：`refresh_stock_themes()` 會 build taxonomy 並執行 audit；`daily/full/bootstrap` 另跑海外指標、segment metrics 與事件更新。平日 17:10 及週六 09:30 都會輸出 audit，外部來源失敗保留既有快照。靜態匯出只新增 `/api/market/supply-chain-map` 與 `/api/market/stock-index` 兩個市場資產；每檔台股 `/analysis` 仍內嵌個股 supply chain，不建立每題材／每關係檔案。海外上市領先股（排除 `market=TW` 重複代號及 `COMEX` 期貨）各匯出 D/W/M 三個 `/api/stocks/{symbol}/kline` 檔，不匯出籌碼、ETF 或 `/analysis`，目前約增加 170 個資產，仍須連同台股七檔／股一起守住 Pages 20,000 檔上限。
+排程：`refresh_stock_themes()` 會 build taxonomy、重建 `company_profile_cache` 並執行 audit。公司網址的官方清單端點是 TWSE `https://openapi.twse.com.tw/v1/opendata/t187ap03_L`、`https://openapi.twse.com.tw/v1/opendata/t187ap03_P` 與 TPEx `https://www.tpex.org.tw/openapi/v1/mopsfin_t187ap03_O`；接著才抓各公司官網 title／description metadata。`daily` 最多處理 400 家，先選從未嘗試者，再按最舊失敗時間輪替；`full/bootstrap` 可刷新全部公司官網，`warm` 只用既有 cache 與 curated/reference/fallback。官網請求失敗不得清掉既有 title／description；完全沒有可信摘要時也必須回傳 `taxonomy_fallback`，不能讓個股介紹契約消失。`daily/full/bootstrap` 另跑海外指標、segment metrics 與事件更新。平日 17:10 及週六 09:30 都會輸出 audit，外部來源失敗保留既有快照。靜態匯出只有 `/api/market/supply-chain-map` 與 `/api/market/stock-index` 兩個市場地圖／搜尋資產；每檔台股 `/analysis` 內嵌個股 supply chain、profile 與 themes，不建立每題材／每關係檔案。海外上市領先股（排除 `market=TW` 重複代號及 `COMEX` 期貨）各匯出 D/W/M 三個 `/api/stocks/{symbol}/kline` 檔，不匯出籌碼、ETF 或 `/analysis`，仍須連同台股四檔／股守住 Pages 20,000 檔上限。
 
 前端首頁直接讀 `/api/market/supply-chain-map` 顯示五日法人資金／20 日動能熱力圖，並與 `/api/dashboard` 組合今日訊號；不要另建首頁專用快取。`/industry-map` 桌面使用 Vue Flow + Dagre，節點是可操作的細分 segment，不是公司或抽象總覽，並可切換供應鏈／資金熱度；右側顯示公司 profile、題材成熟度、來源、瓶頸分數、四項結構因子與價格展望。手機不掛載 Vue Flow，改用上中下游清單，避免隱藏畫布仍初始化造成警告。K 線、關鍵分點、自選股、估值與 ETF 個股查詢共用 `StockSearch.vue`，實際 API 與 route 一律仍傳股票代號。
 
-分類覆核範例：`3163` 波若威主分類為 `fiber_optic_components`，不是 `networking_ic`；`3558` 神準為 `networking_equipment`；`8086` 宏捷科為 `compound_semiconductor_foundry`；`3228` 金麗科為 `mcu_embedded_ic`，不可掛在抽象 `semiconductor_fabless`；`6217` 中探針是 `connector`，不是 PCB；`8210` 勤誠與 `2059` 川湖是 `server_chassis`；`3044` 健鼎是 `pcb`／`hdi_pcb`，不是 EMI 遮蔽；`2397` 友通是 `industrial_pc`；`2413` 環科是 `inductor`／`power_supply`；`6139` 亞翔是 `cleanroom_facility_engineering`；`6277` 宏正是 `kvm_datacenter_management`，以上皆不得塞入連接器。`3481` 群創保留 `display_panel` 主分類，FOPLP／先進封裝與 TGV 玻璃基板為次分類，TGV 標記 `qualification_and_ramp_watch`，不可直接寫成已貢獻主要營收。櫃買產業價值鏈只可人工抽樣對照，不得加到排程抓取。
+分類覆核範例：`3163` 波若威主分類為 `fiber_optic_components`，不是 `networking_ic`；`3558` 神準為 `networking_equipment`；`8086` 宏捷科為 `compound_semiconductor_foundry`；`3228` 金麗科為 `mcu_embedded_ic`，不可掛在抽象 `semiconductor_fabless`；`6217` 中探針是 `connector`，不是 PCB；`8210` 勤誠與 `2059` 川湖是 `server_chassis`；`3044` 健鼎是 `pcb`／`hdi_pcb`，不是 EMI 遮蔽；`2397` 友通是 `industrial_pc`；`2413` 環科是 `inductor`／`power_supply`；`6139` 亞翔是 `cleanroom_facility_engineering`；`6277` 宏正是 `kvm_datacenter_management`。`6830` 汎銓、`3289` 宜特、`3587` 閎康主分類為半導體分析驗證；汎銓與宜特另有矽光子/CPO 檢量測曝險，`6223` 旺矽與 `6515` 穎崴也有第一方 CPO 測試證據；`3363` 上詮的 CPO/FAU 為 `qualification_and_ramp_watch`，`3587` 沒有一手 CPO 證據所以不可硬掛。`3481` 群創保留 `display_panel` 主分類，FOPLP／先進封裝與 TGV 玻璃基板為次分類，TGV 也標記 `qualification_and_ramp_watch`；這些未實現題材可作機會觀察，但不可直接寫成已貢獻主要營收。櫃買產業價值鏈只可人工抽樣對照，不得加到排程抓取。
 
 2026-07-13 另以離線 AI 產業地圖與櫃買產業價值鏈匯出檔進行一次人工差異盤點；兩者只用來產生候選，AI 敘述、產業地位與原站文字均未複製進 repo，也未成為自動化來源。正式納入前逐檔改以公司產品頁、公司簡介或公開申報資料驗證，新增／補證：矽晶圓 `3016`、`3532`、`6182`、`6488`；玻纖布 `1303`、`1802`、`1815`、`5340`、`5475`；導線架 `2351`、`5285`、`6548`；載板 `3189`、`8046`。`5483` 中美晶已於 2011 年把半導體矽晶圓事業分割成立 `6488` 環球晶，因此只保留 `holding_exposure_only`、`confidence=0.78` 的集團持股曝險，不可納入 segment 資金流或綜合訊號。後續再使用類似離線資料時，仍須遵守「候選線索 → 角色拆分 → 第一方來源覆核 → 才能寫入 curated mapping」順序。
 
@@ -145,6 +147,7 @@
 
 - `rebuild_stock_theme_cache()`：用股票主檔與規則建立初始精細族群與 hot tags。
 - `secondary_refine_theme_cache()`：結合公司描述、外部分類與規則，把 `*-其他` 再細分。
+- `rebuild_company_profile_cache()`：為每檔股票輸出固定 profile/theme 契約；hot tag 只能標成 `market_narrative_watch`，技術突破／爆量等暫態訊號不當公司題材。
 - `ai_label_remaining_others()`：有 Gemini/OpenAI key 時才可選擇使用，不是正式部署必要條件。
 
 正式 pipeline 會先跑 deterministic rebuild/refine，再匯出估值表。熱門題材可放在：
@@ -159,13 +162,13 @@
 
 - `DATA_REFRESH_MAINFORCE_LIMIT`：每日分點股票池，正式預設 `0`（所有四碼股）。
 - `DATA_REFRESH_MAINFORCE_MIN_VOLUME`：每日股票池最低成交量，正式預設 `0`（不因量能排除）。
-- `DATA_REFRESH_MAINFORCE_HISTORY_DAYS`：回補區間的交易日目標，預設 `45`。
-- `DATA_REFRESH_MAINFORCE_MIN_HISTORY_DAYS`：個股達到這個有效覆蓋日數前會繼續排入回補，預設 `45`。
+- `DATA_REFRESH_MAINFORCE_HISTORY_DAYS`：回補區間的交易日目標，預設 `60`。
+- `DATA_REFRESH_MAINFORCE_MIN_HISTORY_DAYS`：個股達到這個有效覆蓋日數前會繼續排入回補，預設 `60`。
 - `DATA_REFRESH_MAINFORCE_BACKFILL_LIMIT`：每日每輪可回補幾檔，預設 `24`；`full` / `bootstrap` 會加速處理。獨立週日 workflow 的 CLI batch 是 `240`。
 
-免費來源是永豐主力頁的最新與指定日歷史頁。前端關鍵分點頁只把有覆蓋的結果當成訊號，並標示隔日沖與歷史不足；不能把沒有分點歷史誤讀成分點為中性。
+免費來源是永豐金證券公開的最新頁 `zco_{stock_id}.djhtm` 與指定日 `zco.djhtm?a={stock_id}&e=YYYY-MM-DD&f=YYYY-MM-DD`。它是第三方公開買超／賣超券商排行，不是 TWSE／TPEx 官方免費全量分點 feed，也沒有 API SLA；HTML 變更、排行不含全部分點或歷史頁缺資料都要明示 coverage。TPEx 人工券商 CSV 只作備援與交叉檢查，不得自動繞過人機驗證。前端關鍵分點頁只把有覆蓋的結果當成訊號，並標示隔日沖與歷史不足；不能把沒有分點歷史誤讀成分點為中性。
 
-回補達標日數是 `min(45, 該股在 90 個日曆日視窗內的有效 K 線交易日數)`。近期上市股沒有不存在的上市前歷史；若已覆蓋全部有效交易日就視為暫時完成，避免每輪重選並排擠其他股票。
+回補達標日數是 `min(60, 該股在回補日曆視窗內的有效 K 線交易日數)`。近期上市股沒有不存在的上市前歷史；若已覆蓋全部有效交易日就視為暫時完成，避免每輪重選並排擠其他股票。
 
 上市法人來自 TWSE，**上櫃法人必須同時由 TPEx `dailyTrade?type=Daily&sect=EW` 載入**。`public_data_loader._fetch_tpex_institutional()` 會拆成外資、投信、自營自行買賣與自營避險四列。若金居等上櫃股沒有法人，先檢查此 endpoint，不要只查 TWSE。
 
@@ -195,20 +198,21 @@ ETF 持倉由 `stock_etf_exposure()` 加入個股 `/analysis` payload，包含�
 
 ## 策略實驗室與回測快照
 
-`backend/services/strategy_lab.py` 以五年日 K 建立量價突破、布林窄帶、月線拉回、地板反轉與高檔轉弱五個家族，每個家族保留公開規則基線與預先定義的優化版。完整方法、成本與欄位契約見 `docs/strategy-backtest.md`。
+`backend/services/strategy_lab.py` 建立量價突破、布林窄帶、月線拉回、地板反轉、高檔轉弱、報酬持續性動能與 signed-volume 延續七個家族，每個家族保留公開規則基線與預先定義的優化版。完整方法、成本與欄位契約見 `docs/strategy-backtest.md`。
 
 規則參考只取自 payload `sources` 所列公開文章，交易成本則以 TWSE 與財政部官方頁為準；這些網頁不是每日自動抓取的市場資料來源。匯出階段會在 valuation/review queue 之後先建立 `/api/market/strategy-lab`，再把 `stock_decisions` 傳給 entry signals 與逐股 analysis，順序不可顛倒。
 
 - 訊號在 `t` 日收盤後成立，只能用 `t+1` 開盤成交；不可退回同日收盤回測。
 - 多單扣買賣各 0.1425% 手續費、賣出 0.3% 證交稅及每邊 10 bps 滑價；同根 K 棒停利停損採停損先發生。
 - 指標同時呈現 Wilson 95% 勝率區間、扣成本平均／中位報酬、Profit Factor、MDD、MFE/MAE、逐年、景氣 regime 與 expanding-window 下一年樣本外結果。每個測試年只能使用 1 月 1 日前已出場的交易選版本，跨年未完成交易不可洩漏到訓練集。
-- 五年結果只代表可由 K 線重建的技術基線。`daily_chip` 約 45 個交易日、法人與 TDCC 的實際覆蓋另列，缺資料是 unknown，絕不能用零或法人代理冒充分點歷史。
+- 多年結果只代表可由 K 線重建的技術基線。`daily_chip` 目標 60 個交易日、法人與 TDCC 的實際覆蓋另列，缺資料是 unknown，絕不能用零或法人代理冒充分點歷史。
+- 每檔 `stock_decisions` 都有 `market_view` 偏多／偏空方向。趨勢與 signed-volume 只按可用權重正規化；產業、籌碼、估值缺少時從分母移除。有來源的未實現題材不應只因尚未貢獻營收就被刪除；應按 confirmed／qualification-and-ramp／market-narrative 狀態保留，並只作最多 10% 的 current-context opportunity tilt。它不進歷史回測、不代表機率或已實現營收，也不能繞過 evidence/chip/integrated veto。
 - 多方技術訊號還要通過近 5 日分點淨買、TDCC 小額戶數下降、TDCC 總戶數下降三項近期閘門；必須三項全過，否則是 `wait_chip_confirmation`。布林窄帶基線保留公開條件：前一日帶寬 <5%、月線日斜率至少 0.4%、收盤突破上軌。
 - 近 5 日分點與近 2 日投信同時轉賣是出場 veto，entry signals 會改為避開／減碼。投信持股 >15% 因缺少可稽核長期持股比例 authority，必須維持 unavailable，不能從買賣超反推。
-- 今日訊號使用最近 walk-forward fold 選出的 variant，不是固定 optimized variant。只有樣本外至少 30 筆、扣成本淨期望 >0 且 PF>1 才可執行；否則 `wait_backtest_evidence`，不得輸出進場／停損／目標。這個 evidence veto 優先於建倉分數與近期籌碼通過。
+- 今日訊號使用最近 walk-forward fold 選出的 variant，不是固定 optimized variant。只有樣本外至少 30 筆、扣成本淨期望 >0 且 PF>1 才可執行；若沒有任何虧損交易，PF 以 null 表示無限大，只有 `win_rate_pct=100` 且其餘門檻都通過時才視為通過 PF 分支。否則 `wait_backtest_evidence`，不得輸出進場／停損／目標。這個 evidence veto 優先於建倉分數與近期籌碼通過。
 - `strategy_lab_snapshot` 以 `as_of`、`MODEL_VERSION` 與 K 線／分點／法人／TDCC `source_watermark` cache；watermark 包含列數、日期、rowid 及數值／加權總和，原列覆寫也會失效。靜態 exporter 在 refresh 後必須再以 `force=True` 重建一次，不可為省數分鐘移除。
 - canonical API／static URL 是 `/api/market/strategy-lab`。`stock_decisions` 每檔一筆，嵌入 entry signals 與既有 per-stock analysis；`current_signals` 只列當日有效觸發。
-- 發布閘門要求大型市場至少四個 ready variants、四個各自具有至少 30 筆樣本外證據的不同家族及 90% 個股決策覆蓋；重複／insufficient 家族不可湊數。
+- 發布閘門要求七個指定 family ID 全數存在，且大型市場至少四個 ready variants、四個各自具有至少 30 筆樣本的不同家族。`stock_decisions` 缺口與無效 `market_view` 缺口各自不得超過 `max(5, ceil(股票數 × 1%))`；重複／insufficient 家族不可湊數。
 
 公開文章只是可重現條件的研究參考。本系統是獨立實作，不得宣稱「權證小哥授權」或沿用文章案例的勝率；正式數字只能來自本機／Actions 回測。
 
@@ -222,7 +226,7 @@ SCHEDULER_ENABLED=false ./venv/bin/python -m compileall backend scripts
 SCHEDULER_ENABLED=false ./venv/bin/python -m unittest discover -s tests -v
 
 # 靜態匯出，不抓外部資料
-SCHEDULER_ENABLED=false ./venv/bin/python scripts/export_static_api.py --refresh-mode none --out frontend/public/static-api
+SCHEDULER_ENABLED=false ./venv/bin/python scripts/export_static_api.py --refresh-mode none --out frontend/public/static-api --min-stock-count 1800 --required-stock-id 8358
 
 # 前端正式靜態 build
 cd frontend
@@ -231,7 +235,10 @@ VITE_STATIC_API=true npm run build
 
 # 每週手動補一批分點歷史
 cd ..
-SCHEDULER_ENABLED=false ./venv/bin/python scripts/backfill_mainforce.py --limit 240 --history-days 45 --min-days 45
+SCHEDULER_ENABLED=false ./venv/bin/python scripts/backfill_mainforce.py --limit 240 --history-days 60 --min-days 60
+
+# 每週漸進補十年 K 線（匿名 FinMind 額度下每批不要超過 240）
+SCHEDULER_ENABLED=false ./venv/bin/python scripts/backfill_kline_history.py --limit 240 --target-bars 2520 --years 10
 ```
 
 本機動態後端：
@@ -250,16 +257,20 @@ SCHEDULER_ENABLED=false ./venv/bin/uvicorn backend.main:app --host 0.0.0.0 --por
 | 台積電未採次年度共識 | 查三筆核准來源是否在 180 日內、機構是否去重、目標年度是否為次年；再看 `/api/valuation/review-queue` |
 | EPS 精選太少 | 正式 workflow 是否跑到 `valuation_inputs.eps`，或永豐 DJ EPS 來源是否回空 |
 | 主題仍是粗分類 | `stock_theme_cache` 是否已 rebuild/refine，必要時補 `_TAG_KEYWORDS` 或 `_HOT_TOPIC_OVERRIDES` |
+| 個股頁有產業但公司介紹仍是分類暫補 | 查 `company_profile_cache.source_status`、`stock_profile` 的官方網址及 `stock_profile_web.meta_desc`；`daily` 每次只補 400 家，需等待輪替或以 `full` 完整刷新。禁止把 AI Stock Map 無來源文案直接塞入 cache |
 | 靜態頁 GET 404 | `scripts/export_static_api.py` 是否有匯出前端實際呼叫的 URL slug |
 | 個股 K 線存在但估值／籌碼／供應鏈全空 | 查 `_manifest.json` 對應 `/api/stocks/{id}/analysis` 是否為 `source=fallback` 及其 `error`；正式發布閘門應阻止 fallback 超過 1% |
 | GitHub Actions 超時 | 先跑 `refresh_mode=bootstrap` 補資料，再跑 `daily`；也可暫降 `DATA_REFRESH_MAX_WORKERS` |
+| 靜態輸出仍超過 15 分鐘 | 查 log 的 `[static-export] Taiwan stocks ... avg=...s/stock`；確認每股只產 D/W/M+analysis 四檔、沒有重新加入 ETF/chip 三檔，且 `_stock_decision_rows()` 未退回逐股掃全 trades。K 線 D/W/M 必須由單次 2,880 根日線讀取衍生 |
+| Actions cache 接近 10GB／反覆 eviction | 確認 deploy、mainforce 與 K-line 三個 workflows 都有 `Retain recent market database caches`，成功後只留 8 份；不要把 `gh cache delete` 權限降成只讀 |
+| 十年 K 線回補一直失敗或只回部分 | 查 `kline_history_backfill.status`、`requested_limit/effective_limit` 與 FinMind 當前帳號額度；沒有 `FINMIND_TOKEN` 時腳本硬限制有效批次不超過 240。候選先跑未嘗試股票，再重試最舊的 partial/failed；再比對有效 K 棒數與市場交易日密度，只有首尾日期但中間極稀疏時維持 `partial_retry`，不可假裝完整區間或近期上市。`Trading_Volume` 必須除以 1,000 後寫入 |
 | 上櫃股法人空白 | 檢查 TPEx `dailyTrade` 回傳與 `_fetch_tpex_institutional()` 欄位位置 |
 | 成交量突然放大約 1000 倍 | 先查 `/api/data/status` 的 `coverage.data_quality`；確認 TWSE/TPEx 來源有除以 1000，再跑 `audit-kline-job`。不要只改圖表格式 |
 | 分點被誤標散戶 | 查最新券商名稱是否符合 `_FOREIGN_CHANNEL_MARKERS`，並確認舊 cache 已被 override |
 | 分點攻防顯示樣本不足 | 查 `recent_battle.coverage_days` 與 `daily_chip` 最近五個交易日；每日只抓最新日，每週 workflow 才漸進補歷史 |
 | 分點歷史排程有任務但全部 `no_data` | `kline_technical.date` / `daily_chip.date` 的 SQLite 文字日期必須先正規化成 Python `date`；loader 只能請求個股有效 K 線交易日，並跳過已有日期 |
 | 型態頁 static GET 404 | 前端必須讀 canonical `top_n=200&min_volume=0`，門檻在瀏覽器套用 |
-| 策略實驗室 unavailable／發布被擋 | 查 `/api/market/strategy-lab`、`strategy_lab_snapshot` 與 manifest 的 ready variants/families/decision coverage；不要關閉 90% 發布閘門 |
+| 策略實驗室 unavailable／發布被擋 | 查 `/api/market/strategy-lab`、`strategy_lab_snapshot` 與 manifest 的七個 family IDs、ready variants/families、decision gap 及 valid market-view gap；兩種 gap 都只能在 `max(5, ceil(股票數 × 1%))` 內，不要放寬發布閘門 |
 | 回測勝率異常偏高 | 先確認成交仍為訊號隔日開盤、成本與滑價仍有扣、同棒停損先發生、walk-forward 未讀取測試年；再查 OHLC 是否未還原或成交量單位錯誤 |
 | 海外指標空白 | 檢查 Yahoo chart 與 Google News RSS；失敗不應阻斷正式部署 |
 | 海外代號搜尋得到但 K 線 404 | 確認該 symbol 已寫入 `global_indicator_kline`，exporter 已產生 D/W/M 三個 URL，且 `/api/market/stock-index` 是在 refresh 後匯出 |

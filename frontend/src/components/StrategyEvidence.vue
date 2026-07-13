@@ -8,7 +8,7 @@
       <router-link :to="{ path: '/strategies', query: { family } }">開啟策略實驗室</router-link>
     </div>
 
-    <p v-if="loading" class="muted">讀取五年回測與樣本外驗證…</p>
+    <p v-if="loading" class="muted">讀取最長十年回測與樣本外驗證…</p>
     <p v-else-if="error" class="evidence-warning">回測證據暫時無法讀取：{{ error }}</p>
     <p v-else-if="payload?.status !== 'ready'" class="evidence-warning">
       回測尚未達可用狀態（{{ payload?.reason || payload?.status || "無資料" }}），本頁篩選結果不可視為已驗證勝率。
@@ -27,7 +27,7 @@
         </div>
         <div>
           <span>樣本 / 獲利因子</span>
-          <strong>{{ integer(walkMetrics?.sample_count) }} / {{ number(walkMetrics?.profit_factor, 2) }}</strong>
+          <strong>{{ integer(walkMetrics?.sample_count) }} / {{ profitFactor(walkMetrics) }}</strong>
           <small>{{ statusLabel(walkMetrics?.status) }} · 穩定度 {{ walkMetrics?.stability_grade || "-" }}</small>
         </div>
         <div>
@@ -38,7 +38,7 @@
       </div>
 
       <p v-if="!isActionable" class="evidence-warning">
-        樣本外淨期望與 Profit Factor 未同時為正；這代表規則已可評估，但目前不是可執行的買進／技術減碼證據。
+        樣本外樣本數、淨期望與 Profit Factor 尚未同時過門檻；這代表規則可供研究，但目前不是可執行的買進／技術減碼證據。
       </p>
 
       <div class="variant-line">
@@ -51,7 +51,7 @@
       </div>
 
       <p class="coverage-note">
-        {{ note || "這是可由 K 線重建的五年技術基線；法人、分點與集保只依各自實際覆蓋期判讀，不會冒充五年證據。" }}
+        {{ note || "這是依個股實際資料、最長十年的 K 線技術基線；法人、分點與集保只依各自實際覆蓋期判讀，不會冒充長期證據。" }}
       </p>
     </template>
   </section>
@@ -81,10 +81,18 @@ const variant = computed(() => {
 const walkMetrics = computed(() => familyResult.value?.metrics || null);
 const fullMetrics = computed(() => variant.value?.metrics || null);
 const isAvoid = computed(() => variant.value?.direction === "avoid");
+const evidenceGate = computed(() => payload.value?.evidence_policy?.family_gates?.[props.family] || null);
 const isActionable = computed(() => {
+  if (typeof evidenceGate.value?.actionable === "boolean") return evidenceGate.value.actionable;
   const avg = finite(walkMetrics.value?.avg_return_pct);
   const pf = finite(walkMetrics.value?.profit_factor);
-  return walkMetrics.value?.status === "ready" && Number(walkMetrics.value?.sample_count || 0) >= 30 && avg != null && avg > 0 && pf != null && pf > 1;
+  const winRate = finite(walkMetrics.value?.win_rate_pct);
+  const profitFactorPassed = (pf != null && pf > 1) || (pf == null && winRate != null && winRate >= 100);
+  return (walkMetrics.value?.status || familyResult.value?.status) === "ready"
+    && Number(walkMetrics.value?.sample_count || 0) >= 30
+    && avg != null
+    && avg > 0
+    && profitFactorPassed;
 });
 
 const familyNames = {
@@ -93,6 +101,8 @@ const familyNames = {
   ma20_pullback: "月線回檔",
   floor_reversal: "地板反轉",
   distribution_warning: "出貨警示",
+  persistent_momentum: "報酬持續性動能",
+  signed_volume_continuation: "Signed-volume 量價延續",
 };
 
 function familyLabel(value) {
@@ -112,6 +122,12 @@ function pct(value) {
 function number(value, digits = 2) {
   const n = finite(value);
   return n == null ? "-" : n.toFixed(digits);
+}
+
+function profitFactor(metrics) {
+  const pf = finite(metrics?.profit_factor);
+  if (pf != null) return pf.toFixed(2);
+  return finite(metrics?.win_rate_pct) >= 100 && Number(metrics?.sample_count || 0) > 0 ? "∞（無虧損）" : "-";
 }
 
 function integer(value) {

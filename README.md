@@ -10,16 +10,16 @@
 ## 後端
 
 ```bash
-cd "籌碼軟體"
 python -m venv venv
 venv\Scripts\activate   # Windows
 pip install -r requirements.txt
 python -m backend.init_db
-uvicorn backend.main:app --host 0.0.0.0 --port 8000
+uvicorn backend.main:app --host 0.0.0.0 --port 8000 --loop asyncio
 ```
 
-可選：設定 `.env` 中的 `FINMIND_TOKEN`（FinMind 會員 token，用於分點資料與更多資料量）。  
-**免費分點**：正式排程以永豐公開主力頁抓全市場最新分點，並由每週 workflow 漸進回補歷史。TPEx 券商 CSV 手動匯入仍保留作為除錯與備援。詳見 `docs/免費分點資料來源說明.md`。
+可選：設定 `.env` 中的 `FINMIND_TOKEN`，提高每週十年 K 線回補額度；未設定時腳本會把有效批次硬限制在 240 檔。
+
+**免費分點**：正式排程以永豐公開主力排行頁抓上市／上櫃最新分點，並由每週 workflow 漸進回補歷史。這是第三方公開頁，不是交易所官方全量 feed；TPEx 券商 CSV 手動匯入保留作為交叉檢查與備援。詳見 `docs/免費分點資料來源說明.md`。
 
 ## 前端
 
@@ -33,15 +33,15 @@ npm run dev
 
 ## 雲端部署
 
-完全免費且最快的部署路徑是 Cloudflare Pages 靜態前端，加上 GitHub Actions 盤後產生靜態 JSON cache。使用者開頁時只讀 CDN 靜態檔，不等待後端抓資料。詳見 `docs/deployment.md`。
+完全免費且最快的部署路徑是 Cloudflare Pages 靜態前端，加上 GitHub Actions 盤後產生靜態 JSON cache。使用者開頁時只讀 CDN 靜態檔，不等待後端抓資料。正式站是 <https://twn-stock-market-analysis.pages.dev/>；部署與首次建立 Pages 專案的步驟見 `docs/deployment.md`。
 
 雲端排程會在背景更新 K 線、上市／上櫃三大法人、TDCC 最新集保戶數、ETF 持股、最新月營收、全市場最新分點、權證活動與海外指標，再把結果匯出成 static API；網頁不會在使用者開頁時等待外部抓資料。正式站已預匯出台股與產業地圖所列海外領先股的日／週／月 K 線，可用代號或公司名稱搜尋，例如 `2330`、`NVDA`、`ASML`。海外頁只提供價格與成交量，不套用台股法人、分點、集保或本地估值；自選股則保存在使用者目前的瀏覽器並使用每日預算好的建倉訊號。
 
 估值引擎 v2 會依資料品質選擇自身歷史 PE、同業前瞻 PE 或虧損股同業 P/S；經覆核的次年度法人共識優先於 run-rate。新產品或訂單只顯示獨立低／中／高增量 EPS 情境，不會改寫自動推薦。
 
-K 線成交量統一以「張」保存。每日更新會重抓最近區間並執行全市場品質稽核，自動修復高度確定的股／張 1000 倍混用列；稽核結果可在資料庫管理頁查看。個股 K 線可選關鍵分點，疊加最近 60 筆買賣歷史，並以量能占比、回測關鍵度、樣本信心與資料覆蓋率比較近 5 日買賣方強度。K 線分析頁亦顯示 curated 產業定位（多 segment 標籤）、上下游個股連結、海外龍頭趨勢、價格傳導結論卡與咽喉分數；全市場 segment 總表見 `/api/market/supply-chain-map`。
+K 線成交量統一以「張」保存。每日更新會重抓最近區間並執行全市場品質稽核，自動修復高度確定的股／張 1000 倍混用列；稽核結果可在資料庫管理頁查看。個股 K 線可選關鍵分點，疊加最近 60 筆買賣歷史，並以量能占比、回測關鍵度、樣本信心與資料覆蓋率比較近 5 日買賣方強度。每個個股頁也有公司介紹、明確來源狀態、多 segment 產業定位、上下游、海外龍頭、價格傳導與咽喉分數；介紹依 `curated`、`official_website`、`reference`、`taxonomy_fallback` 依序取用，讓未覆核股票仍有可辨識的分類暫補。題材分為公司已確認產品、驗證／放量觀察及市場敘事；後兩者會保留為有限機會加分，不因尚未實現營收而直接排除，也不會冒充已量產、已接單或已貢獻營收。全市場 segment 總表見 `/api/market/supply-chain-map`；汎銓等分析驗證服務與 CPO／矽光子測試鏈已獨立整理。
 
-「策略實驗室」把公開的籌碼／量價觀念轉成可重現的獨立規則，提供突破、布林窄帶、月線拉回、地板反轉與高檔轉弱五類基線及優化版。回測一律用訊號隔日開盤、扣完整手續費／證交稅／滑價，並顯示樣本數、Wilson 勝率區間、淨期望值、Profit Factor、最大回撤、逐年／景氣與 walk-forward 樣本外結果。只有樣本外至少 30 筆、淨期望為正且 PF>1 的家族可產生技術買進／減碼建議；未過時明確標成「樣本外證據不支持」，不會為了湊名單製造進場價。
+「策略實驗室」把公開的籌碼／量價研究轉成可重現的獨立規則，提供突破、布林窄帶、月線拉回、地板反轉、高檔轉弱、報酬持續性動能與 signed-volume 延續七類基線及優化版。每檔股票固定給出「偏多機會觀察」或「偏空風險觀察」方向、分數、信心與資料覆蓋；這是方向層，不等於買進許可。回測一律用訊號隔日開盤、扣完整手續費／證交稅／滑價，並顯示樣本數、Wilson 勝率區間、淨期望值、Profit Factor、最大回撤、逐年／景氣與 walk-forward 樣本外結果。只有樣本外至少 30 筆、淨期望為正且 PF>1 的家族可產生技術買進／減碼建議；未觸發或未過門檻時不會製造進場、停損或目標價。
 
 首頁以最近 5 個交易日三大法人淨買金額與成交額強度呈現產業熱力圖，也可切換 20 日價格動能。產業地圖可在供應鏈與資金熱度間切換，並顯示公司業務概述、產品角色、題材成熟度與第一方證據；「公司已揭露技術」和「已形成主要營收」會分開標示。
 
@@ -66,7 +66,8 @@ K 線成交量統一以「張」保存。每日更新會重抓最近區間並執
 儀表板：`GET /api/dashboard`。  
 分點：`GET /api/branch/list`、`GET /api/branch/explore/{id}`。  
 大戶搜密：`GET /api/screen/next-day-pressure`、`GET /api/screen/swing-main`。  
-籌碼強弱：`GET /api/chip-strength/{stock_id}`。  
+籌碼強弱：動態後端可用 `GET /api/chip-strength/{stock_id}`；正式靜態站改讀 `/api/stocks/{stock_id}/analysis` 內嵌的 `.chip`／`.chip_series`，不另產逐股籌碼檔。
+
 策略實驗室：`GET /api/market/strategy-lab`（正式站使用每日預算好的單一全市場靜態資產）。
 舊版簡易回測：`GET /api/backtest/strong-buy?start=...&end=...&hold_days=5`；只供相容，不應取代策略實驗室的成本與樣本外驗證。
 告警：`POST /api/alerts/check`、`GET /api/alerts/recent`。
@@ -126,7 +127,7 @@ Invoke-RestMethod -Method Post -Uri "http://127.0.0.1:8000/api/data/load-sinotra
 Invoke-RestMethod -Method Post -Uri "http://127.0.0.1:8000/api/data/load-sinotrade-mainforce-history?stock_ids=1303,2330&start=2026-01-01&end=2026-04-22"
 ```
 
-正式 pipeline 以 45 個有效 K 線交易日（約兩個月）為分點歷史目標，只請求個股實際有交易的日期並跳過已有資料；全市場五年 K 線則由 `full/bootstrap` 補至約 1280 根，後續每日維持更新。
+正式 pipeline 以 60 個有效 K 線交易日為分點歷史目標，只請求個股實際有交易的日期並跳過已有資料；`full/bootstrap` 先將全市場 K 線補至約 1,280 根，獨立的每週 `Backfill ten-year Taiwan K-line history` workflow 再以每批 240 檔漸進擴至約 2,520 根／十年。近期上市股以實際上市後資料為準，不偽造上市前 K 棒。
 
 ## 專案結構
 

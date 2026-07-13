@@ -58,7 +58,8 @@
               <span>{{ r.action }}</span>
             </td>
             <td class="validation-cell">
-              <strong :class="chaseClass(r.chase)">{{ chaseLabel(r.chase) }}</strong>
+              <strong v-if="hasExecutablePlan(r)" :class="chaseClass(r.chase)">{{ chaseLabel(r.chase) }}</strong>
+              <strong v-else class="muted">目前無可執行進場計畫</strong>
               <template v-if="r.strategy_validation">
                 <span>{{ strategyFamilyLabel(r.strategy_validation.family) }}</span>
                 <small v-if="r.strategy_validation.is_active_signal === false" class="warn">目前未觸發，只顯示條件式歷史</small>
@@ -73,15 +74,15 @@
               <small v-if="r.forecast_eps != null">前瞻 EPS {{ fmtNumber(r.forecast_eps) }}</small>
             </td>
             <td class="plan-cell">
-              <template v-if="r.strategy_validation?.decision !== 'wait_backtest_evidence'">
+              <template v-if="hasExecutablePlan(r)">
                 <strong>{{ r.suggest_buy_range?.[0] }} - {{ r.suggest_buy_range?.[1] }}</strong>
                 <span>{{ trancheLabel(r.entry_plan) }}</span>
                 <small>風險停損 {{ r.suggest_stop_loss }}</small>
                 <small v-if="r.exit_plan?.targets?.length">目標 {{ r.exit_plan.targets.join(" / ") }} · 時間停損 {{ r.exit_plan.time_stop_days || "-" }} 日</small>
               </template>
               <template v-else>
-                <strong class="negative">不提供進場價</strong>
-                <small>樣本外淨期望／PF 未過門檻</small>
+                <strong class="muted">不提供進場價</strong>
+                <small>{{ executionBlockReason(r) }}</small>
               </template>
             </td>
             <td class="market-cell">
@@ -423,16 +424,39 @@ function metricClass(value) {
   return value == null || !Number.isFinite(n) ? "muted" : n > 0 ? "positive" : n < 0 ? "negative" : "";
 }
 
+function hasExecutablePlan(row) {
+  const validation = row?.strategy_validation;
+  const decision = validation?.final_decision || validation?.decision;
+  const range = row?.suggest_buy_range;
+  return Boolean(
+    validation
+    && validation.is_active_signal !== false
+    && validation.evidence_gate?.actionable !== false
+    && ["buy_on_confirmation", "wait_pullback"].includes(decision)
+    && Array.isArray(range)
+    && range.length === 2
+    && range.every((value) => value != null && Number.isFinite(Number(value)))
+  );
+}
+
+function executionBlockReason(row) {
+  if (!row?.strategy_validation) return "今日沒有經回測且已觸發的策略訊號";
+  if (row.strategy_validation.evidence_gate?.actionable === false || row.strategy_validation.decision === "wait_backtest_evidence") {
+    return "樣本外淨期望／PF 未過門檻";
+  }
+  return "訊號或確認條件尚未成立";
+}
+
 function chaseLabel(value) {
-  return ({ chase_allowed: "突破初段可追", pullback_only: "只等回檔", do_not_chase: "禁止追價" })[value] || "等待確認";
+  return ({ chase_allowed: "突破初段可追", pullback_only: "只等回檔", do_not_chase: "暫不追高，等待條件" })[value] || "等待確認";
 }
 
 function chaseClass(value) {
-  return value === "chase_allowed" ? "positive" : value === "do_not_chase" ? "negative" : "warn";
+  return value === "chase_allowed" ? "positive" : "warn";
 }
 
 function strategyFamilyLabel(value) {
-  return ({ breakout: "量價突破", boll_squeeze: "布林收斂突破", ma20_pullback: "月線回檔", floor_reversal: "地板反轉", distribution_warning: "出貨警示" })[value] || value || "-";
+  return ({ breakout: "量價突破", boll_squeeze: "布林收斂突破", ma20_pullback: "月線回檔", floor_reversal: "地板反轉", distribution_warning: "出貨警示", persistent_momentum: "報酬持續性動能", signed_volume_continuation: "Signed-volume 量價延續" })[value] || value || "-";
 }
 
 function formatTime(ts) {

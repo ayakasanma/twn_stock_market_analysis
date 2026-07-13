@@ -301,7 +301,14 @@ def rebuild_stock_theme_cache(db: Session) -> dict[str, Any]:
                   industry=excluded.industry,
                   precise_group=excluded.precise_group,
                   hot_tags=excluded.hot_tags,
-                  updated_at=excluded.updated_at
+                  updated_at=CASE
+                    WHEN COALESCE(stock_theme_cache.name, '') <> COALESCE(excluded.name, '')
+                      OR COALESCE(stock_theme_cache.industry, '') <> COALESCE(excluded.industry, '')
+                      OR COALESCE(stock_theme_cache.precise_group, '') <> COALESCE(excluded.precise_group, '')
+                      OR COALESCE(stock_theme_cache.hot_tags, '') <> COALESCE(excluded.hot_tags, '')
+                    THEN excluded.updated_at
+                    ELSE stock_theme_cache.updated_at
+                  END
                 """
             ),
             {

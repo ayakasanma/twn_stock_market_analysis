@@ -2514,6 +2514,229 @@
       "topic_ids": [
         "pcb-materials"
       ]
+    },
+    {
+      "id": "semiconductor_analysis_verification",
+      "name": "半導體分析與驗證服務",
+      "stage": "上游",
+      "family": "semiconductor_services",
+      "business_model": "independent_lab_service",
+      "aliases": [
+        "材料分析服務",
+        "故障分析服務",
+        "可靠度驗證",
+        "半導體驗證實驗室",
+        "MA/FA/RA"
+      ],
+      "upstream": [],
+      "downstream": [
+        "semiconductor_foundry",
+        "semiconductor_osat",
+        "advanced_packaging"
+      ],
+      "pricing_power": "分析能力、設備深度與客戶認證驅動",
+      "pricing_logic": "先進製程與封裝開發需要獨立材料、故障與可靠度驗證；具備完整設備與問題定位經驗的實驗室較難替換。",
+      "chokepoint_notes": "分析排程與問題定位速度會影響研發除錯、製程驗證及量產良率爬坡。",
+      "leaders": [],
+      "pricing_power_level": "medium",
+      "topic_ids": [
+        "semiconductor",
+        "ai-infrastructure"
+      ]
+    },
+    {
+      "id": "silicon_photonics_test_metrology",
+      "name": "矽光子／CPO測試與檢量測",
+      "stage": "上游",
+      "family": "optical_test_and_metrology",
+      "business_model": "equipment_interface_and_lab_service",
+      "aliases": [
+        "矽光子測試",
+        "CPO測試",
+        "光電共測",
+        "光損量測",
+        "矽光子檢量測"
+      ],
+      "upstream": [
+        "semiconductor_equipment"
+      ],
+      "downstream": [
+        "cpo_optical",
+        "optical_transceiver",
+        "advanced_packaging"
+      ],
+      "pricing_power": "光電共測整合、精度與認證週期驅動",
+      "pricing_logic": "矽光子與 CPO 將電性、光學與封裝界面整合，測試設備、介面與分析服務須配合新架構共同驗證。",
+      "chokepoint_notes": "晶圓級光電共測、低損耗耦合與失效定位能力會影響新產品驗證及量產導入。",
+      "leaders": [],
+      "pricing_power_level": "strong",
+      "topic_ids": [
+        "ai-infrastructure",
+        "networking-equipment",
+        "semiconductor"
+      ]
+    },
+    {
+      "id": "financial_services",
+      "name": "金融服務",
+      "stage": "服務",
+      "family": "financial_services",
+      "business_model": "regulated_financial_service",
+      "aliases": [
+        "金融保險",
+        "銀行業",
+        "證券業",
+        "保險業"
+      ],
+      "upstream": [],
+      "downstream": [],
+      "pricing_power": "利差、費率與資本效率驅動",
+      "pricing_logic": "獲利受利率、信用成本、資本市場交易與監管環境共同影響。",
+      "chokepoint_notes": "金融子產業差異大，未細分前僅作市場分類，不推定共同瓶頸。",
+      "leaders": [],
+      "pricing_power_level": "medium",
+      "topic_ids": [
+        "financial-services"
+      ]
+    },
+    {
+      "id": "transportation_logistics",
+      "name": "運輸與物流",
+      "stage": "服務",
+      "family": "transportation",
+      "business_model": "asset_and_network_service",
+      "aliases": [
+        "航運業",
+        "海運",
+        "航空運輸",
+        "物流"
+      ],
+      "upstream": [],
+      "downstream": [],
+      "pricing_power": "運價循環、航線供需與利用率驅動",
+      "pricing_logic": "運價與獲利取決於全球貿易、有效運能、燃料成本與航線調度。",
+      "chokepoint_notes": "海運、航空與物流驅動因子不同，未細分前只提供分類與資金流觀察。",
+      "leaders": [],
+      "pricing_power_level": "medium",
+      "topic_ids": [
+        "transport-industrial"
+      ]
+    },
+    {
+      "id": "biotech_healthcare",
+      "name": "生技醫療",
+      "stage": "產業",
+      "family": "healthcare",
+      "business_model": "product_and_service_mixed",
+      "aliases": [
+        "生技醫療",
+        "新藥",
+        "醫療器材",
+        "醫療服務"
+      ],
+      "upstream": [],
+      "downstream": [],
+      "pricing_power": "研發、法規核准與臨床價值驅動",
+      "pricing_logic": "產品生命週期、法規核准、授權進度與商業化能力決定價值。",
+      "chokepoint_notes": "新藥、醫材與醫療服務商業模式差異大，題材與已實現營收必須分開。",
+      "leaders": [],
+      "pricing_power_level": "medium",
+      "topic_ids": [
+        "health-digital"
+      ]
+    },
+    {
+      "id": "green_energy_environmental",
+      "name": "綠能與環境工程",
+      "stage": "產業",
+      "family": "energy_transition",
+      "business_model": "equipment_project_and_operation",
+      "aliases": [
+        "綠能環保",
+        "太陽能",
+        "儲能",
+        "環境工程"
+      ],
+      "upstream": [],
+      "downstream": [],
+      "pricing_power": "政策、建置週期與專案執行驅動",
+      "pricing_logic": "能源政策、電價機制、設備成本及專案交付能力共同決定報酬。",
+      "chokepoint_notes": "設備、工程與電站營運的收入確認不同，未細分前不推定題材已轉為營收。",
+      "leaders": [],
+      "pricing_power_level": "medium",
+      "topic_ids": [
+        "transport-industrial"
+      ]
+    },
+    {
+      "id": "industrial_machinery",
+      "name": "電機機械與自動化",
+      "stage": "產業",
+      "family": "industrial_equipment",
+      "business_model": "equipment_vendor",
+      "aliases": [
+        "電機機械",
+        "機械設備",
+        "自動化設備",
+        "工具機"
+      ],
+      "upstream": [],
+      "downstream": [],
+      "pricing_power": "設備差異化、訂單能見度與服務能力驅動",
+      "pricing_logic": "資本支出循環、客製化程度與售後服務影響訂單及毛利。",
+      "chokepoint_notes": "工具機、重電與自動化設備需求週期不同，後續應依主要產品再細分。",
+      "leaders": [],
+      "pricing_power_level": "medium",
+      "topic_ids": [
+        "transport-industrial"
+      ]
+    },
+    {
+      "id": "information_software_services",
+      "name": "資訊軟體與數位服務",
+      "stage": "服務",
+      "family": "software_services",
+      "business_model": "software_and_integration_service",
+      "aliases": [
+        "資訊服務業",
+        "數位雲端",
+        "軟體服務",
+        "系統整合"
+      ],
+      "upstream": [],
+      "downstream": [],
+      "pricing_power": "產品黏著度、續約與專案能力驅動",
+      "pricing_logic": "經常性收入、客戶切換成本與大型專案執行能力決定獲利品質。",
+      "chokepoint_notes": "軟體產品與一次性系統整合收入應分開解讀。",
+      "leaders": [],
+      "pricing_power_level": "medium",
+      "topic_ids": [
+        "health-digital"
+      ]
+    },
+    {
+      "id": "basic_materials",
+      "name": "基礎材料",
+      "stage": "上游",
+      "family": "basic_materials",
+      "business_model": "commodity_and_specialty_materials",
+      "aliases": [
+        "水泥工業",
+        "塑膠工業",
+        "化學工業",
+        "鋼鐵工業",
+        "玻璃陶瓷"
+      ],
+      "upstream": [],
+      "downstream": [],
+      "pricing_power": "原料價差、產能利用率與產品組合驅動",
+      "pricing_logic": "大宗與特用材料差異顯著，價格取決於原料成本、供需循環及產品規格。",
+      "chokepoint_notes": "此節點供初步分類；未有產品級證據前，不推定個別公司具相同議價力。",
+      "leaders": [],
+      "pricing_power_level": "weak",
+      "topic_ids": [
+        "traditional-materials"
+      ]
     }
   ],
   "topics": [
@@ -2570,6 +2793,41 @@
         "automotive_electronics",
         "industrial_pc",
         "consumer_electronics"
+      ]
+    },
+    {
+      "id": "transport-industrial",
+      "name": "運輸、工業與能源轉型",
+      "description": "運輸物流、電機機械、綠能與環境工程的初步產業分類。",
+      "root_segment_ids": [
+        "transportation_logistics",
+        "industrial_machinery",
+        "green_energy_environmental"
+      ]
+    },
+    {
+      "id": "health-digital",
+      "name": "生技醫療與數位服務",
+      "description": "生技醫療、資訊軟體與數位服務；題材與實現營收分層呈現。",
+      "root_segment_ids": [
+        "biotech_healthcare",
+        "information_software_services"
+      ]
+    },
+    {
+      "id": "financial-services",
+      "name": "金融服務",
+      "description": "金融服務的市場分類入口，後續依銀行、保險與證券業務細分。",
+      "root_segment_ids": [
+        "financial_services"
+      ]
+    },
+    {
+      "id": "traditional-materials",
+      "name": "基礎材料與傳統產業",
+      "description": "水泥、塑化、化學、鋼鐵與玻璃等基礎材料的初步分類。",
+      "root_segment_ids": [
+        "basic_materials"
       ]
     }
   ],
@@ -3356,6 +3614,10 @@
     {"source": "image_sensor_wafer_services", "target": "automotive_electronics", "type": "input_to", "confidence": 0.85, "review_status": "curated_structure"},
     {"source": "inspection_metrology_equipment", "target": "semiconductor_foundry", "type": "capacity_enabler", "confidence": 0.95, "review_status": "curated_structure"},
     {"source": "inspection_metrology_equipment", "target": "advanced_packaging", "type": "capacity_enabler", "confidence": 0.95, "review_status": "curated_structure"},
-    {"source": "inspection_metrology_equipment", "target": "display_panel", "type": "capacity_enabler", "confidence": 0.9, "review_status": "curated_structure"}
+    {"source": "inspection_metrology_equipment", "target": "display_panel", "type": "capacity_enabler", "confidence": 0.9, "review_status": "curated_structure"},
+    {"source": "semiconductor_analysis_verification", "target": "semiconductor_foundry", "type": "verification_service", "confidence": 0.95, "review_status": "curated_primary_evidence"},
+    {"source": "semiconductor_analysis_verification", "target": "advanced_packaging", "type": "verification_service", "confidence": 0.95, "review_status": "curated_primary_evidence"},
+    {"source": "silicon_photonics_test_metrology", "target": "cpo_optical", "type": "verification_service", "confidence": 0.95, "review_status": "curated_primary_evidence"},
+    {"source": "silicon_photonics_test_metrology", "target": "optical_transceiver", "type": "verification_service", "confidence": 0.9, "review_status": "curated_primary_evidence"}
   ]
 }
