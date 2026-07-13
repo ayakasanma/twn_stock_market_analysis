@@ -8,13 +8,17 @@ from unittest.mock import patch
 from sqlalchemy import create_engine, text
 from sqlalchemy.orm import Session
 
-from backend.services.company_profile import company_profile_for_stock, rebuild_company_profile_cache
+from backend.services.company_profile import _usable_summary, company_profile_for_stock, rebuild_company_profile_cache
 from backend.services.stock_profile_loader import (
     enrich_stock_profiles_from_twse_openapi,
     ensure_stock_profile_table,
     normalize_official_url,
 )
-from backend.services.stock_profile_web_loader import enrich_stock_profiles_from_websites, ensure_stock_profile_web_table
+from backend.services.stock_profile_web_loader import (
+    _fetch_page_profile,
+    enrich_stock_profiles_from_websites,
+    ensure_stock_profile_web_table,
+)
 from backend.services.stock_theme import rebuild_stock_theme_cache
 
 
@@ -90,6 +94,68 @@ class CompanyProfileCacheTests(unittest.TestCase):
 
 
 class OfficialProfileLoaderTests(unittest.TestCase):
+    def test_website_parser_recovers_utf8_and_accepts_open_graph_description(self):
+        html = (
+            '<html><head><title>汎銓科技</title>'
+            '<meta content="提供半導體材料分析、可靠度驗證與矽光子光損量測服務。" property="og:description">'
+            '</head><body>官方網站</body></html>'
+        ).encode("utf-8")
+        response = SimpleNamespace(
+            status_code=200,
+            content=html,
+            text=html.decode("latin-1"),
+            encoding="ISO-8859-1",
+            apparent_encoding="utf-8",
+        )
+        with patch("backend.services.stock_profile_web_loader.requests.get", return_value=response):
+            title, description, _ = _fetch_page_profile("https://www.msscorps.com/")
+
+        self.assertEqual(title, "汎銓科技")
+        self.assertIn("矽光子光損量測", description)
+
+    def test_website_parser_uses_json_ld_description_when_meta_is_absent(self):
+        html = b"""<html><head><script type="application/ld+json">
+        {"@type":"Organization","description":"Official industrial automation products and services for global customers."}
+        </script></head><body>Company</body></html>"""
+        response = SimpleNamespace(
+            status_code=200,
+            content=html,
+            text=html.decode(),
+            encoding="utf-8",
+            apparent_encoding="ascii",
+        )
+        with patch("backend.services.stock_profile_web_loader.requests.get", return_value=response):
+            _, description, _ = _fetch_page_profile("https://example.com/")
+
+        self.assertEqual(
+            description,
+            "Official industrial automation products and services for global customers.",
+        )
+
+    def test_website_parser_skips_boilerplate_meta_for_rich_open_graph_description(self):
+        html = (
+            '<html><head><meta name="description" content="Official Website">'
+            '<meta property="og:description" content="Provides semiconductor reliability, '
+            'silicon photonics and optical-loss metrology services for advanced devices.">'
+            '</head></html>'
+        ).encode("utf-8")
+        response = SimpleNamespace(
+            status_code=200,
+            content=html,
+            text=html.decode(),
+            encoding="utf-8",
+            apparent_encoding="ascii",
+        )
+        with patch("backend.services.stock_profile_web_loader.requests.get", return_value=response):
+            _, description, _ = _fetch_page_profile("https://example.com/")
+
+        self.assertIn("silicon photonics", description)
+        self.assertNotEqual(description, "Official Website")
+
+    def test_mojibake_description_is_not_promoted_to_company_profile(self):
+        broken = "æä¾åå°é«æ¸¬è©¦èåæéæ¸¬æå"
+        self.assertEqual(_usable_summary(broken), "")
+
     def test_bare_official_domain_is_normalized_and_placeholders_are_rejected(self):
         self.assertEqual(normalize_official_url("www.acc.com.tw"), "https://www.acc.com.tw")
         self.assertEqual(normalize_official_url("HTTP://example.com"), "HTTP://example.com")
@@ -303,6 +369,95 @@ class OfficialProfileLoaderTests(unittest.TestCase):
                 )
 
         fetch.assert_called_once_with("https://example.com/new")
+
+    def test_incremental_refresh_retries_body_only_page_without_profile_description(self):
+        engine = create_engine("sqlite+pysqlite:///:memory:")
+        with engine.begin() as conn:
+            conn.execute(text("CREATE TABLE stock_basic (stock_id TEXT PRIMARY KEY)"))
+            conn.execute(text("CREATE TABLE stock_theme_cache (stock_id TEXT PRIMARY KEY, precise_group TEXT)"))
+            conn.execute(text("INSERT INTO stock_basic VALUES ('6830')"))
+            conn.execute(text("INSERT INTO stock_theme_cache VALUES ('6830', '半導體分析與驗證服務')"))
+        with Session(engine) as db:
+            ensure_stock_profile_table(db)
+            ensure_stock_profile_web_table(db)
+            db.execute(
+                text(
+                    "INSERT INTO stock_profile(stock_id, official_url) VALUES "
+                    "('6830', 'https://www.msscorps.com/')"
+                )
+            )
+            db.execute(
+                text(
+                    "INSERT INTO stock_profile_web VALUES "
+                    "('6830', 'https://www.msscorps.com/', '汎銓', '', '既有頁面內文', '2026-07-12')"
+                )
+            )
+            db.commit()
+            with patch(
+                "backend.services.stock_profile_web_loader._fetch_page_profile",
+                return_value=("汎銓", "提供半導體材料分析、可靠度驗證、光損量測與自動化設備服務。", "新頁面內文"),
+            ) as fetch:
+                result = enrich_stock_profiles_from_websites(
+                    db,
+                    only_other_group=False,
+                    only_missing=True,
+                    limit=1,
+                )
+            description = db.execute(
+                text("SELECT meta_desc FROM stock_profile_web WHERE stock_id='6830'")
+            ).scalar()
+
+        fetch.assert_called_once_with("https://www.msscorps.com/")
+        self.assertIn("光損量測", description)
+        self.assertEqual(result["descriptions_filled"], 1)
+        self.assertEqual(result["cached_profile_descriptions"], 1)
+
+    def test_incremental_refresh_retries_long_mojibake_description(self):
+        engine = create_engine("sqlite+pysqlite:///:memory:")
+        broken = "æä¾åå°é«æ¸¬è©¦èåæéæ¸¬æå" * 3
+        with engine.begin() as conn:
+            conn.execute(text("CREATE TABLE stock_basic (stock_id TEXT PRIMARY KEY)"))
+            conn.execute(text("CREATE TABLE stock_theme_cache (stock_id TEXT PRIMARY KEY, precise_group TEXT)"))
+            conn.execute(text("INSERT INTO stock_basic VALUES ('6830')"))
+            conn.execute(text("INSERT INTO stock_theme_cache VALUES ('6830', '半導體分析與驗證服務')"))
+        with Session(engine) as db:
+            ensure_stock_profile_table(db)
+            ensure_stock_profile_web_table(db)
+            db.execute(
+                text(
+                    "INSERT INTO stock_profile(stock_id, official_url) VALUES "
+                    "('6830', 'https://www.msscorps.com/')"
+                )
+            )
+            db.execute(
+                text(
+                    "INSERT INTO stock_profile_web VALUES "
+                    "('6830', 'https://www.msscorps.com/', 'broken', :description, '', '2026-07-12')"
+                ),
+                {"description": broken},
+            )
+            db.commit()
+            with patch(
+                "backend.services.stock_profile_web_loader._fetch_page_profile",
+                return_value=(
+                    "汎銓",
+                    "提供半導體材料分析、可靠度驗證、光損量測與自動化設備服務。",
+                    "新頁面內文",
+                ),
+            ) as fetch:
+                result = enrich_stock_profiles_from_websites(
+                    db,
+                    only_other_group=False,
+                    only_missing=True,
+                    limit=1,
+                )
+            description = db.execute(
+                text("SELECT meta_desc FROM stock_profile_web WHERE stock_id='6830'")
+            ).scalar()
+
+        fetch.assert_called_once_with("https://www.msscorps.com/")
+        self.assertIn("光損量測", description)
+        self.assertEqual(result["cached_profile_descriptions"], 1)
 
 
 if __name__ == "__main__":

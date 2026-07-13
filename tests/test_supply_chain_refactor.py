@@ -27,6 +27,7 @@ from backend.services.price_transmission import (
     refresh_segment_signals,
 )
 from backend.services.supply_chain_intelligence import classify_trend
+from backend.services.stock_theme import secondary_refine_theme_cache
 
 
 class TaxonomyLoadingTests(unittest.TestCase):
@@ -145,8 +146,10 @@ class TaxonomyLoadingTests(unittest.TestCase):
     def test_cpo_test_and_analysis_profiles_are_primary_sourced(self):
         stocks = load_stock_segments().get("stocks") or {}
         expected = {
+            "2360": ("semiconductor_equipment", "silicon_photonics_test_metrology"),
             "3289": ("semiconductor_analysis_verification", "silicon_photonics_test_metrology"),
             "3587": ("semiconductor_analysis_verification",),
+            "3711": ("semiconductor_osat", "advanced_packaging", "cpo_optical", "silicon_photonics_test_metrology"),
             "6223": ("semiconductor_equipment", "silicon_photonics_test_metrology"),
             "6515": ("semiconductor_equipment", "silicon_photonics_test_metrology"),
             "6830": ("semiconductor_analysis_verification", "silicon_photonics_test_metrology"),
@@ -168,7 +171,7 @@ class TaxonomyLoadingTests(unittest.TestCase):
         self.assertEqual(foci["segments"][1]["review_status"], "verified_theme_not_revenue")
         self.assertGreaterEqual(foci["segments"][1]["confidence"], 0.8)
 
-        confirmed_theme_stocks = ("3289", "6223", "6515", "6830")
+        confirmed_theme_stocks = ("2360", "3289", "3711", "6223", "6515", "6830")
         self.assertTrue(
             all(stocks[stock_id]["themes"][0]["status"] == "confirmed_product_exposure" for stock_id in confirmed_theme_stocks)
         )
@@ -183,7 +186,6 @@ class TaxonomyLoadingTests(unittest.TestCase):
             "2330": ["semiconductor_foundry", "advanced_packaging"],
             "2408": ["dram"],
             "3044": ["pcb", "hdi_pcb"],
-            "3711": ["semiconductor_osat", "advanced_packaging"],
             "4958": ["pcb", "hdi_pcb"],
         }
         for stock_id, segment_ids in expected.items():
@@ -358,6 +360,65 @@ class TransmissionRulesTests(unittest.TestCase):
 
 
 class TaxonomyBuildTests(unittest.TestCase):
+    def test_generic_optical_page_text_does_not_create_transceiver_mapping(self):
+        engine = create_engine("sqlite+pysqlite:///:memory:")
+        with engine.begin() as conn:
+            conn.execute(
+                text(
+                    """
+                    CREATE TABLE stock_theme_cache (
+                      stock_id TEXT PRIMARY KEY, name TEXT, industry TEXT,
+                      precise_group TEXT, hot_tags TEXT, updated_at TEXT
+                    )
+                    """
+                )
+            )
+            conn.execute(
+                text(
+                    """
+                    CREATE TABLE stock_profile_web (
+                      stock_id TEXT PRIMARY KEY, meta_desc TEXT, keywords TEXT
+                    )
+                    """
+                )
+            )
+            conn.execute(
+                text(
+                    """
+                    INSERT INTO stock_theme_cache VALUES
+                      ('1597', '直得', '電機機械', '電機機械-其他', '[]', '2026-07-13'),
+                      ('6209', '今國光', '光電業', '光電-其他', '[]', '2026-07-13'),
+                      ('4979', '華星光', '通信網路業', '通信網路-其他', '[]', '2026-07-13')
+                    """
+                )
+            )
+            conn.execute(
+                text(
+                    """
+                    INSERT INTO stock_profile_web VALUES
+                      ('1597', '精密線性滑軌與自動化元件', 'footer optical solutions'),
+                      ('6209', '光學鏡頭與相機模組 optical lens', 'generic optical navigation'),
+                      ('4979', '800G 光通訊 optical transceiver modules', 'products')
+                    """
+                )
+            )
+        with Session(engine) as db:
+            secondary_refine_theme_cache(db)
+            groups = dict(
+                db.execute(text("SELECT stock_id, precise_group FROM stock_theme_cache")).fetchall()
+            )
+            build_stock_segment_map(db)
+            mapped = dict(
+                db.execute(text("SELECT stock_id, segment_id FROM stock_segment_map")).fetchall()
+            )
+
+        self.assertNotEqual(groups["1597"], "光通訊")
+        self.assertEqual(groups["6209"], "光學鏡頭/模組")
+        self.assertEqual(groups["4979"], "光通訊")
+        self.assertNotEqual(mapped.get("1597"), "optical_transceiver")
+        self.assertNotEqual(mapped.get("6209"), "optical_transceiver")
+        self.assertEqual(mapped.get("4979"), "optical_transceiver")
+
     def test_build_stock_segment_map_from_curated(self):
         engine = create_engine("sqlite+pysqlite:///:memory:")
         with engine.begin() as conn:

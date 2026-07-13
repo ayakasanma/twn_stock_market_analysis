@@ -2,6 +2,9 @@ from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime
+from html import unescape
+from html.parser import HTMLParser
+import json
 import re
 from typing import Any
 import requests
@@ -15,6 +18,175 @@ UA = (
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
     "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0 Safari/537.36"
 )
+
+
+_MOJIBAKE_FRAGMENTS = (
+    "Ã",
+    "Â",
+    "â€",
+    "ðŸ",
+    "ï¼",
+    "ï½",
+    "æ–",
+    "çš",
+    "å…",
+    "è‚",
+    "é",
+)
+
+
+def looks_like_mojibake(value: Any) -> bool:
+    """Return True for common UTF-8-as-Latin-1/Windows-1252 damage."""
+
+    text_value = str(value or "")
+    if not text_value:
+        return False
+    if "\ufffd" in text_value or any("\x80" <= char <= "\x9f" for char in text_value):
+        return True
+    hits = sum(text_value.count(fragment) for fragment in _MOJIBAKE_FRAGMENTS)
+    return hits >= 2 or (hits == 1 and len(text_value) < 80)
+
+
+def _decode_quality(value: str) -> tuple[int, int, int]:
+    replacements = value.count("\ufffd")
+    controls = sum("\x80" <= char <= "\x9f" for char in value)
+    mojibake = sum(value.count(fragment) for fragment in _MOJIBAKE_FRAGMENTS)
+    cjk = sum("\u3400" <= char <= "\u9fff" for char in value)
+    # Lower is better. CJK is only a small tie breaker; it must never mask
+    # replacement characters or C1 controls.
+    return replacements * 100 + controls * 30 + mojibake * 8, -min(cjk, 100), len(value)
+
+
+def _response_html(response: Any) -> str:
+    raw = getattr(response, "content", b"")
+    if isinstance(raw, bytes) and raw:
+        encodings: list[str] = ["utf-8-sig"]
+        for candidate in (
+            getattr(response, "encoding", None),
+            getattr(response, "apparent_encoding", None),
+            "cp950",
+            "big5",
+            "windows-1252",
+        ):
+            encoding = str(candidate or "").strip()
+            if encoding and encoding.lower() not in {item.lower() for item in encodings}:
+                encodings.append(encoding)
+        decoded: list[str] = []
+        for encoding in encodings:
+            try:
+                decoded.append(raw.decode(encoding, errors="strict"))
+            except (LookupError, UnicodeDecodeError):
+                continue
+        if decoded:
+            return min(decoded, key=_decode_quality)
+        return raw.decode("utf-8", errors="replace")
+    return str(getattr(response, "text", "") or "")
+
+
+def _clean_metadata_text(value: Any) -> str:
+    return re.sub(r"\s+", " ", unescape(str(value or ""))).strip()
+
+
+def _usable_metadata_description(value: Any, *, minimum: int = 24) -> str:
+    description = _clean_metadata_text(value)
+    if len(description) < minimum or looks_like_mojibake(description):
+        return ""
+    boilerplate = ("歡迎光臨", "official website", "首頁", "home page")
+    if any(token.lower() in description.lower() for token in boilerplate) and len(description) < 80:
+        return ""
+    return description
+
+
+class _ProfileMetadataParser(HTMLParser):
+    def __init__(self) -> None:
+        super().__init__(convert_charrefs=True)
+        self._in_title = False
+        self._in_json_ld = False
+        self.title_parts: list[str] = []
+        self._json_ld_parts: list[str] = []
+        self.json_ld_blocks: list[str] = []
+        self.descriptions: list[tuple[int, str]] = []
+
+    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        tag = tag.lower()
+        attr_map = {str(key or "").lower(): str(value or "") for key, value in attrs}
+        if tag == "title":
+            self._in_title = True
+        elif tag == "script" and attr_map.get("type", "").lower().split(";", 1)[0].strip() == "application/ld+json":
+            self._in_json_ld = True
+            self._json_ld_parts = []
+        elif tag == "meta":
+            key = (attr_map.get("name") or attr_map.get("property") or attr_map.get("itemprop") or "").lower()
+            priority = {
+                "description": 0,
+                "og:description": 1,
+                "twitter:description": 2,
+            }.get(key)
+            content = _clean_metadata_text(attr_map.get("content"))
+            if priority is not None and content:
+                self.descriptions.append((priority, content))
+
+    def handle_endtag(self, tag: str) -> None:
+        tag = tag.lower()
+        if tag == "title":
+            self._in_title = False
+        elif tag == "script":
+            if self._in_json_ld and self._json_ld_parts:
+                self.json_ld_blocks.append(" ".join(self._json_ld_parts).strip())
+            self._in_json_ld = False
+            self._json_ld_parts = []
+
+    def handle_data(self, data: str) -> None:
+        if self._in_title:
+            self.title_parts.append(data)
+        elif self._in_json_ld:
+            self._json_ld_parts.append(data)
+
+
+def _json_ld_description(value: Any) -> str:
+    if isinstance(value, dict):
+        direct = _clean_metadata_text(value.get("description"))
+        if direct:
+            return direct
+        for child in value.values():
+            found = _json_ld_description(child)
+            if found:
+                return found
+    elif isinstance(value, list):
+        for child in value:
+            found = _json_ld_description(child)
+            if found:
+                return found
+    return ""
+
+
+def _extract_profile_metadata(html: str) -> tuple[str, str]:
+    parser = _ProfileMetadataParser()
+    try:
+        parser.feed(html)
+        parser.close()
+    except Exception:
+        # HTMLParser is intentionally best-effort for malformed legacy sites.
+        pass
+    title = _clean_metadata_text(" ".join(parser.title_parts))
+    description = ""
+    for _, candidate in sorted(parser.descriptions, key=lambda item: item[0]):
+        description = _usable_metadata_description(candidate)
+        if description:
+            break
+    if not description:
+        for raw_json_ld in parser.json_ld_blocks:
+            try:
+                description = _usable_metadata_description(
+                    _json_ld_description(json.loads(raw_json_ld))
+                )
+            except (TypeError, ValueError, json.JSONDecodeError):
+                continue
+            if description:
+                break
+    if looks_like_mojibake(title):
+        title = ""
+    return title, description
 
 
 def ensure_stock_profile_web_table(db: Session) -> None:
@@ -53,27 +225,11 @@ def _fetch_page_profile(url: str, timeout_sec: int = 12) -> tuple[str, str, str]
         r = requests.get(url, headers={"User-Agent": UA}, timeout=timeout_sec, allow_redirects=True)
         if r.status_code != 200:
             return "", "", ""
-        html = r.text or ""
+        html = _response_html(r)
     except Exception:
         return "", "", ""
 
-    title = ""
-    m_title = re.search(r"(?is)<title[^>]*>(.*?)</title>", html)
-    if m_title:
-        title = re.sub(r"\s+", " ", m_title.group(1)).strip()
-
-    desc = ""
-    m_desc = re.search(
-        r'(?is)<meta[^>]+name=["\']description["\'][^>]+content=["\'](.*?)["\']',
-        html,
-    )
-    if not m_desc:
-        m_desc = re.search(
-            r'(?is)<meta[^>]+content=["\'](.*?)["\'][^>]+name=["\']description["\']',
-            html,
-        )
-    if m_desc:
-        desc = re.sub(r"\s+", " ", m_desc.group(1)).strip()
+    title, desc = _extract_profile_metadata(html)
 
     body_txt = _clean_html_text(html)[:2000]
     return title[:300], desc[:500], body_txt
@@ -91,16 +247,13 @@ def enrich_stock_profiles_from_websites(
     filters: list[str] = []
     if only_other_group:
         filters.append("stc.precise_group LIKE '%-其他'")
-    if only_missing:
-        filters.append(
-            "(spw.stock_id IS NULL OR (COALESCE(spw.meta_desc, '') = '' AND COALESCE(spw.keywords, '') = ''))"
-        )
     where = f"WHERE {' AND '.join(filters)}" if filters else ""
     rows = db.execute(
         text(
             f"""
             SELECT sb.stock_id, COALESCE(sp.official_url, '') AS official_url,
-                   COALESCE(sp.summary, '') AS summary
+                   COALESCE(sp.summary, '') AS summary,
+                   COALESCE(spw.meta_desc, '') AS cached_meta_desc
             FROM stock_basic sb
             LEFT JOIN stock_profile sp ON sp.stock_id = sb.stock_id
             LEFT JOIN stock_profile_web spw ON spw.stock_id = sb.stock_id
@@ -112,8 +265,10 @@ def enrich_stock_profiles_from_websites(
         )
     ).fetchall()
     tasks: list[tuple[str, str]] = []
-    for sid, official_url, summary in rows:
+    for sid, official_url, summary, cached_meta_desc in rows:
         sid_s = str(sid or "").strip()
+        if only_missing and _usable_metadata_description(cached_meta_desc):
+            continue
         url = normalize_official_url(official_url) or normalize_official_url(_extract_url(str(summary or "")))
         if sid_s and url:
             tasks.append((sid_s, url))
@@ -123,6 +278,7 @@ def enrich_stock_profiles_from_websites(
     now = datetime.now().isoformat(timespec="seconds")
     ok = 0
     empty = 0
+    descriptions = 0
     with ThreadPoolExecutor(max_workers=max(1, min(max_workers, 20))) as ex:
         fut_map = {ex.submit(_fetch_page_profile, url): (sid, url) for sid, url in tasks}
         for fut in as_completed(fut_map):
@@ -151,12 +307,20 @@ def enrich_stock_profiles_from_websites(
                 ok += 1
             else:
                 empty += 1
+            if _usable_metadata_description(desc):
+                descriptions += 1
     db.commit()
+    cached_profile_descriptions = sum(
+        bool(_usable_metadata_description(row[0]))
+        for row in db.execute(text("SELECT meta_desc FROM stock_profile_web"))
+    )
     return {
         "ok": True,
         "requested": len(tasks),
         "filled": ok,
         "empty": empty,
+        "descriptions_filled": descriptions,
+        "cached_profile_descriptions": cached_profile_descriptions,
         "only_missing": only_missing,
         "updated_at": now,
     }

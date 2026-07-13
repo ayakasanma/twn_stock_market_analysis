@@ -71,18 +71,108 @@ def require_current_mainforce_run(
     *,
     refresh_mode: str,
     skip_refresh: bool,
+    final_freshness: dict[str, Any] | None = None,
 ) -> dict[str, Any] | None:
-    """Require evidence that a mutating production refresh attempted mainforce."""
+    """Require a current HTTP attempt or strictly validated persisted reuse."""
     if skip_refresh or refresh_mode not in {"daily", "bootstrap", "full"}:
         return None
     mainforce = refresh_result.get("mainforce") if isinstance(refresh_result, dict) else None
     current_run = mainforce.get("latest") if isinstance(mainforce, dict) else None
-    if not isinstance(current_run, dict) or int(current_run.get("stocks_requested") or 0) <= 0:
-        raise RuntimeError(
-            "production freshness gate requires a current mainforce refresh result "
-            f"for refresh_mode={refresh_mode}"
+    if isinstance(current_run, dict) and int(current_run.get("stocks_requested") or 0) > 0:
+        return current_run
+
+    if (
+        refresh_mode == "daily"
+        and isinstance(current_run, dict)
+        and bool(current_run.get("reused_verified_snapshot"))
+    ):
+        initial = (
+            refresh_result.get("production_preflight")
+            if isinstance(refresh_result, dict)
+            else None
         )
-    return current_run
+        recheck = (
+            refresh_result.get("mainforce_reuse_check")
+            if isinstance(refresh_result, dict)
+            else None
+        )
+        target_values = (
+            (initial or {}).get("target_date") if isinstance(initial, dict) else None,
+            (recheck or {}).get("target_date") if isinstance(recheck, dict) else None,
+            current_run.get("verified_target_date"),
+            (final_freshness or {}).get("target_date")
+            if isinstance(final_freshness, dict)
+            else None,
+        )
+
+        def strict_evidence_ok(value: Any) -> bool:
+            return (
+                isinstance(value, dict)
+                and bool(value.get("ok"))
+                and isinstance(value.get("market"), dict)
+                and bool(value["market"].get("ok"))
+                and isinstance(value.get("mainforce"), dict)
+                and bool(value["mainforce"].get("ok"))
+            )
+
+        if (
+            strict_evidence_ok(initial)
+            and strict_evidence_ok(recheck)
+            and strict_evidence_ok(final_freshness)
+            and all(target_values)
+            and len({str(value) for value in target_values}) == 1
+        ):
+            return current_run
+        raise RuntimeError(
+            "production freshness gate rejected persisted mainforce reuse because "
+            "initial, immediate, and final strict evidence did not agree"
+        )
+
+    raise RuntimeError(
+        "production freshness gate requires a current mainforce refresh result "
+        f"or strictly validated persisted reuse for refresh_mode={refresh_mode}"
+    )
+
+
+def _run_refresh_with_production_preflight(
+    db,
+    *,
+    refresh_mode: str,
+    skip_refresh: bool,
+    require_production_freshness: bool,
+    progress_cb,
+) -> tuple[dict[str, Any] | None, dict[str, Any] | None]:
+    """Run refresh while allowing only a strict daily cache reuse decision."""
+    if skip_refresh or refresh_mode == "none":
+        return None, None
+
+    preflight: dict[str, Any] | None = None
+    if refresh_mode == "daily" and require_production_freshness:
+        try:
+            preflight = production_freshness_report(db)
+        except Exception as exc:
+            # A preflight failure is a reason to use the established repair
+            # path, not a reason to skip the refresh or lower a validator.
+            preflight = {
+                "ok": False,
+                "target_date": None,
+                "errors": [f"production preflight failed: {str(exc)[:300]}"],
+            }
+        print(
+            "[static-export] persisted preflight "
+            + json.dumps(preflight, ensure_ascii=False, default=str),
+            flush=True,
+        )
+
+    refresh_result = run_refresh_pipeline(
+        db,
+        mode=refresh_mode,
+        progress_cb=progress_cb,
+        mainforce_reuse_preflight=preflight,
+    )
+    if preflight is not None:
+        refresh_result["production_preflight"] = preflight
+    return refresh_result, preflight
 
 
 def api_slug(url: str) -> str:
@@ -524,6 +614,8 @@ def validate_strategy_lab_payload(
     allowed_decision_gaps = max(5, math.ceil(stock_count * 0.01))
     minimum_decisions = max(0, stock_count - allowed_decision_gaps)
     valid_market_views = 0
+    quarantined_decisions = 0
+    unsafe_quarantined: list[str] = []
     for item in decisions_by_stock.values():
         view = item.get("market_view") or {}
         score = view.get("score")
@@ -535,6 +627,21 @@ def validate_strategy_lab_payload(
             score_valid = coverage_valid = False
         if view.get("stance") in {"bullish", "bearish"} and score_valid and coverage_valid:
             valid_market_views += 1
+        if view.get("quality_status") == "quarantined":
+            quarantined_decisions += 1
+            entry = item.get("entry") or {}
+            exit_plan = item.get("exit") or {}
+            quality = item.get("research_quality") or view.get("quality") or {}
+            if (
+                item.get("decision") != "wait_for_signal"
+                or item.get("is_active_signal") is not False
+                or list(entry.get("range") or [])
+                or exit_plan.get("stop") is not None
+                or list(exit_plan.get("targets") or [])
+                or view.get("confidence") != "low"
+                or quality.get("status") != "quarantined"
+            ):
+                unsafe_quarantined.append(str(item.get("stock_id") or "unknown"))
     invalid_market_views = max(decision_count - valid_market_views, 0)
     if (
         status != "ready"
@@ -543,12 +650,14 @@ def validate_strategy_lab_payload(
         or missing_families
         or decision_count < minimum_decisions
         or invalid_market_views > allowed_decision_gaps
+        or unsafe_quarantined
     ):
         raise RuntimeError(
             "strategy lab coverage failed: "
             f"status={status or 'missing'}, ready_variants={ready_variants}, ready_families={len(ready_family_ids)}, "
             f"missing_families={missing_families}, decisions={decision_count}/{stock_count} "
-            f"(minimum {minimum_decisions}), valid_market_views={valid_market_views}/{decision_count}"
+            f"(minimum {minimum_decisions}), valid_market_views={valid_market_views}/{decision_count}, "
+            f"unsafe_quarantined={unsafe_quarantined[:5]}"
         )
     return {
         "strategy_lab_status": status,
@@ -557,6 +666,7 @@ def validate_strategy_lab_payload(
         "strategy_lab_current_count": int((payload or {}).get("current_count") or 0),
         "strategy_lab_decision_count": decision_count,
         "strategy_lab_market_view_count": valid_market_views,
+        "strategy_lab_quarantined_decision_count": quarantined_decisions,
     }
 
 
@@ -661,29 +771,42 @@ def export_static_api(
     db = SessionLocal()
     exporter = StaticApiExporter(out_dir)
     refresh_result: dict[str, Any] | None = None
+    production_preflight: dict[str, Any] | None = None
 
     try:
-        if not skip_refresh and refresh_mode != "none":
-            refresh_result = run_refresh_pipeline(db, mode=refresh_mode, progress_cb=lambda msg, pct: print(f"{pct:3d}% {msg}"))
+        refresh_result, production_preflight = _run_refresh_with_production_preflight(
+            db,
+            refresh_mode=refresh_mode,
+            skip_refresh=skip_refresh,
+            require_production_freshness=require_production_freshness,
+            progress_cb=lambda msg, pct: print(f"{pct:3d}% {msg}"),
+        )
 
         freshness: dict[str, Any] | None = None
         if require_production_freshness:
+            freshness = production_freshness_report(db)
             current_mainforce_run = require_current_mainforce_run(
                 refresh_result,
                 refresh_mode=refresh_mode,
                 skip_refresh=skip_refresh,
+                final_freshness=freshness,
             )
             # The 16:20 writer already gates its own current HTTP run. The final
             # deploy treats the persisted same-day snapshot as authority so a
             # transient 17:10 third-party retry failure cannot reject an already
             # verified current cache.
-            freshness = production_freshness_report(db)
             freshness["current_mainforce_run_observed"] = (
                 {
                     key: current_mainforce_run.get(key)
                     for key in (
+                        "status",
+                        "reused_verified_snapshot",
+                        "verified_target_date",
+                        "stocks_considered",
                         "stocks_requested",
                         "stocks_loaded",
+                        "persisted_stocks",
+                        "persisted_rows",
                         "failed_count",
                         "stocks_empty_or_untrusted",
                         "source_date_counts",
@@ -701,6 +824,7 @@ def export_static_api(
                 if current_mainforce_run is not None
                 else None
             )
+            freshness["persisted_preflight"] = production_preflight
             print(
                 "[static-export] production freshness "
                 + json.dumps(freshness, ensure_ascii=False, default=str),

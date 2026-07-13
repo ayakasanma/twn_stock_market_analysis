@@ -3,12 +3,14 @@ from __future__ import annotations
 import unittest
 from datetime import date, datetime
 from pathlib import Path
+from unittest.mock import ANY, patch
 from zoneinfo import ZoneInfo
 
 from sqlalchemy import create_engine, text
 from sqlalchemy.orm import Session
 
 from backend.services.public_data_loader import select_active_stock_ids
+from backend.services.refresh_pipeline import _revalidate_mainforce_reuse
 from backend.services.sinotrade_chip_loader import SNAPSHOT_ROW_FLOOR_POLICY
 from backend.services.scheduled_refresh import (
     market_session_from_calendar_rows,
@@ -17,7 +19,10 @@ from backend.services.scheduled_refresh import (
     validate_mainforce_snapshot,
     validate_market_close_snapshot,
 )
-from scripts.export_static_api import require_current_mainforce_run
+from scripts.export_static_api import (
+    _run_refresh_with_production_preflight,
+    require_current_mainforce_run,
+)
 
 
 class ScheduledRefreshCalendarTests(unittest.TestCase):
@@ -281,6 +286,66 @@ class ScheduledRefreshWorkflowContractTests(unittest.TestCase):
             require_current_mainforce_run({}, refresh_mode="warm", skip_refresh=False)
         )
 
+    def test_mutating_export_accepts_only_three_way_verified_persisted_reuse(self):
+        evidence = {
+            "ok": True,
+            "target_date": "2026-07-13",
+            "market": {"ok": True},
+            "mainforce": {"ok": True},
+            "errors": [],
+        }
+        refresh_result = {
+            "production_preflight": evidence,
+            "mainforce_reuse_check": evidence,
+            "mainforce": {
+                "latest": {
+                    "status": "reused_verified_snapshot",
+                    "reused_verified_snapshot": True,
+                    "verified_target_date": "2026-07-13",
+                    "stocks_requested": 0,
+                }
+            },
+        }
+        current = require_current_mainforce_run(
+            refresh_result,
+            refresh_mode="daily",
+            skip_refresh=False,
+            final_freshness=evidence,
+        )
+        self.assertTrue(current["reused_verified_snapshot"])
+
+        stale_final = {**evidence, "ok": False, "errors": ["stale"]}
+        with self.assertRaises(RuntimeError):
+            require_current_mainforce_run(
+                refresh_result,
+                refresh_mode="daily",
+                skip_refresh=False,
+                final_freshness=stale_final,
+            )
+        wrong_target = {**evidence, "target_date": "2026-07-14"}
+        with self.assertRaises(RuntimeError):
+            require_current_mainforce_run(
+                refresh_result,
+                refresh_mode="daily",
+                skip_refresh=False,
+                final_freshness=wrong_target,
+            )
+        missing_target = {**evidence, "target_date": None}
+        with self.assertRaises(RuntimeError):
+            require_current_mainforce_run(
+                {**refresh_result, "production_preflight": missing_target},
+                refresh_mode="daily",
+                skip_refresh=False,
+                final_freshness=evidence,
+            )
+        with self.assertRaises(RuntimeError):
+            require_current_mainforce_run(
+                refresh_result,
+                refresh_mode="full",
+                skip_refresh=False,
+                final_freshness=evidence,
+            )
+
     def test_lightweight_workflows_preserve_shared_cache_contract(self):
         root = Path(__file__).resolve().parents[1]
         contracts = {
@@ -310,6 +375,141 @@ class ScheduledRefreshWorkflowContractTests(unittest.TestCase):
         )
         self.assertIn('cron: "10 9 * * 1-5"', deploy)
         self.assertIn("--require-production-freshness", deploy)
+        self.assertIn("run-name:", deploy)
+        self.assertIn("pages:${{ inputs.project_name || 'twn-stock-market-analysis' }}", deploy)
+
+
+class ProductionExportPreflightTests(unittest.TestCase):
+    def test_daily_production_export_passes_strict_preflight_into_pipeline(self):
+        evidence = {
+            "ok": True,
+            "target_date": "2026-07-13",
+            "snapshot": {"target_mainforce_below_required_stocks": 0},
+            "market": {"ok": True},
+            "mainforce": {"ok": True},
+            "errors": [],
+        }
+        with patch(
+            "scripts.export_static_api.production_freshness_report",
+            return_value=evidence,
+        ) as preflight, patch(
+            "scripts.export_static_api.run_refresh_pipeline",
+            return_value={"mode": "daily"},
+        ) as pipeline:
+            result, observed = _run_refresh_with_production_preflight(
+                object(),
+                refresh_mode="daily",
+                skip_refresh=False,
+                require_production_freshness=True,
+                progress_cb=None,
+            )
+
+        preflight.assert_called_once()
+        self.assertIs(observed, evidence)
+        self.assertIs(result["production_preflight"], evidence)
+        self.assertIs(pipeline.call_args.kwargs["mainforce_reuse_preflight"], evidence)
+
+    def test_preflight_exception_is_observable_and_keeps_repair_pipeline_enabled(self):
+        with patch(
+            "scripts.export_static_api.production_freshness_report",
+            side_effect=RuntimeError("calendar unavailable"),
+        ), patch(
+            "scripts.export_static_api.run_refresh_pipeline",
+            return_value={"mode": "daily"},
+        ) as pipeline:
+            result, observed = _run_refresh_with_production_preflight(
+                object(),
+                refresh_mode="daily",
+                skip_refresh=False,
+                require_production_freshness=True,
+                progress_cb=None,
+            )
+
+        self.assertFalse(observed["ok"])
+        self.assertIn("calendar unavailable", observed["errors"][0])
+        self.assertIs(result["production_preflight"], observed)
+        self.assertIs(
+            pipeline.call_args.kwargs["mainforce_reuse_preflight"],
+            observed,
+        )
+
+    def test_reuse_is_revalidated_after_market_and_quality_mutations(self):
+        preflight = {"ok": True, "target_date": "2026-07-13", "errors": []}
+        accepted_report = {
+            "ok": True,
+            "target_date": "2026-07-13",
+            "snapshot": {"target_mainforce_below_required_stocks": 0},
+            "market": {"ok": True, "errors": []},
+            "mainforce": {"ok": True, "errors": []},
+            "errors": [],
+        }
+        with patch(
+            "backend.services.refresh_pipeline.production_freshness_report",
+            return_value=accepted_report,
+        ) as freshness_reader:
+            accepted = _revalidate_mainforce_reuse(object(), preflight)
+
+        freshness_reader.assert_called_once_with(ANY)
+        self.assertTrue(accepted["ok"])
+
+        with patch(
+            "backend.services.refresh_pipeline.production_freshness_report",
+            return_value={
+                **accepted_report,
+                "ok": False,
+                "mainforce": {"ok": False, "errors": ["density failed"]},
+                "errors": ["density failed"],
+            },
+        ):
+            rejected = _revalidate_mainforce_reuse(object(), preflight)
+
+        self.assertFalse(rejected["ok"])
+        self.assertEqual(rejected["errors"], ["density failed"])
+
+        with patch(
+            "backend.services.refresh_pipeline.production_freshness_report",
+            return_value={**accepted_report, "target_date": "2026-07-14"},
+        ):
+            drifted = _revalidate_mainforce_reuse(object(), preflight)
+
+        self.assertFalse(drifted["ok"])
+        self.assertIn("target changed", drifted["errors"][0])
+
+    def test_watchdog_dispatches_only_existing_refresh_workflows(self):
+        root = Path(__file__).resolve().parents[1]
+        body = (root / ".github" / "workflows" / "daily-refresh-watchdog.yml").read_text(
+            encoding="utf-8"
+        )
+        self.assertIn('cron: "5 7-15 * * 1-5"', body)
+        self.assertIn("actions: write", body)
+        self.assertIn("workflow_state", body)
+        self.assertIn('group: daily-refresh-watchdog', body)
+        self.assertIn('DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}', body)
+        self.assertIn('--branch "${DEFAULT_BRANCH}"', body)
+        self.assertIn('--ref "${DEFAULT_BRANCH}"', body)
+        self.assertNotIn('GITHUB_REF_NAME', body)
+        self.assertIn("Stop at the first missing", body)
+        production_marker = "pages:twn-stock-market-analysis mode:"
+        self.assertIn(production_marker, body)
+        self.assertIn("startswith($marker)", body)
+        self.assertNotIn("contains($marker)", body)
+        self.assertFalse("pages:twn-stock-market-analysis-staging mode:daily".startswith(production_marker))
+        self.assertIn("refresh-market-close.yml", body)
+        self.assertIn("refresh-mainforce-latest.yml", body)
+        self.assertIn("deploy-cloudflare-pages.yml", body)
+        self.assertIn("refresh_mode=daily", body)
+        self.assertNotIn("export_static_api.py", body)
+        self.assertNotIn("wrangler", body)
+
+    def test_kline_history_backfill_runs_weekdays_until_backlog_is_cleared(self):
+        root = Path(__file__).resolve().parents[1]
+        history_backfill = (
+            root / ".github" / "workflows" / "backfill-kline-history.yml"
+        ).read_text(encoding="utf-8")
+        self.assertIn('cron: "30 11 * * 1-5"', history_backfill)
+        self.assertIn('cron: "0 3 * * 6"', history_backfill)
+        self.assertIn("group: market-database-writer", history_backfill)
+        self.assertIn('default: "240"', history_backfill)
 
 
 if __name__ == "__main__":
