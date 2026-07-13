@@ -8,6 +8,8 @@ import requests
 from sqlalchemy import text
 from sqlalchemy.orm import Session
 
+from backend.services.stock_profile_loader import ensure_stock_profile_table, normalize_official_url
+
 
 UA = (
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
@@ -80,27 +82,39 @@ def _fetch_page_profile(url: str, timeout_sec: int = 12) -> tuple[str, str, str]
 def enrich_stock_profiles_from_websites(
     db: Session,
     only_other_group: bool = True,
+    only_missing: bool = False,
     max_workers: int = 10,
     limit: int | None = None,
 ) -> dict[str, Any]:
+    ensure_stock_profile_table(db)
     ensure_stock_profile_web_table(db)
-    where = "WHERE stc.precise_group LIKE '%-其他'" if only_other_group else ""
+    filters: list[str] = []
+    if only_other_group:
+        filters.append("stc.precise_group LIKE '%-其他'")
+    if only_missing:
+        filters.append(
+            "(spw.stock_id IS NULL OR (COALESCE(spw.meta_desc, '') = '' AND COALESCE(spw.keywords, '') = ''))"
+        )
+    where = f"WHERE {' AND '.join(filters)}" if filters else ""
     rows = db.execute(
         text(
             f"""
-            SELECT sb.stock_id, COALESCE(sp.summary, '') AS summary
+            SELECT sb.stock_id, COALESCE(sp.official_url, '') AS official_url,
+                   COALESCE(sp.summary, '') AS summary
             FROM stock_basic sb
             LEFT JOIN stock_profile sp ON sp.stock_id = sb.stock_id
+            LEFT JOIN stock_profile_web spw ON spw.stock_id = sb.stock_id
             LEFT JOIN stock_theme_cache stc ON stc.stock_id = sb.stock_id
             {where}
-            ORDER BY sb.stock_id
+            ORDER BY CASE WHEN spw.stock_id IS NULL THEN 0 ELSE 1 END,
+                     COALESCE(spw.updated_at, ''), sb.stock_id
             """
         )
     ).fetchall()
     tasks: list[tuple[str, str]] = []
-    for sid, summary in rows:
+    for sid, official_url, summary in rows:
         sid_s = str(sid or "").strip()
-        url = _extract_url(str(summary or ""))
+        url = normalize_official_url(official_url) or normalize_official_url(_extract_url(str(summary or "")))
         if sid_s and url:
             tasks.append((sid_s, url))
     if limit and limit > 0:
@@ -124,10 +138,10 @@ def enrich_stock_profiles_from_websites(
                     INSERT INTO stock_profile_web(stock_id, url, page_title, meta_desc, keywords, updated_at)
                     VALUES (:sid, :url, :title, :desc, :kw, :ts)
                     ON CONFLICT(stock_id) DO UPDATE SET
-                      url=excluded.url,
-                      page_title=excluded.page_title,
-                      meta_desc=excluded.meta_desc,
-                      keywords=excluded.keywords,
+                      url=CASE WHEN COALESCE(excluded.url, '')<>'' THEN excluded.url ELSE stock_profile_web.url END,
+                      page_title=CASE WHEN COALESCE(excluded.page_title, '')<>'' THEN excluded.page_title ELSE stock_profile_web.page_title END,
+                      meta_desc=CASE WHEN COALESCE(excluded.meta_desc, '')<>'' THEN excluded.meta_desc ELSE stock_profile_web.meta_desc END,
+                      keywords=CASE WHEN COALESCE(excluded.keywords, '')<>'' THEN excluded.keywords ELSE stock_profile_web.keywords END,
                       updated_at=excluded.updated_at
                     """
                 ),
@@ -138,4 +152,11 @@ def enrich_stock_profiles_from_websites(
             else:
                 empty += 1
     db.commit()
-    return {"ok": True, "requested": len(tasks), "filled": ok, "empty": empty, "updated_at": now}
+    return {
+        "ok": True,
+        "requested": len(tasks),
+        "filled": ok,
+        "empty": empty,
+        "only_missing": only_missing,
+        "updated_at": now,
+    }

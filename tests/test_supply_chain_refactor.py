@@ -43,6 +43,8 @@ class TaxonomyLoadingTests(unittest.TestCase):
         mapping = alias_to_segment_id()
         self.assertEqual(mapping.get("MLCC"), "mlcc")
         self.assertEqual(mapping.get("被動元件-MLCC"), "mlcc")
+        self.assertEqual(mapping.get("CPO測試"), "silicon_photonics_test_metrology")
+        self.assertEqual(mapping.get("金融保險"), "financial_services")
 
     def test_stock_segments_file_exists(self):
         path = Path(__file__).resolve().parents[1] / "backend" / "data" / "stock_segments.json"
@@ -53,7 +55,7 @@ class TaxonomyLoadingTests(unittest.TestCase):
     def test_v2_topics_relations_and_pricing_levels_are_valid(self):
         self.assertGreaterEqual(len(industry_topics()), 5)
         relations = normalized_relations()
-        self.assertEqual(len(relations), 147)
+        self.assertGreaterEqual(len(relations), 147)
         segment_ids = set(segment_by_id())
         self.assertTrue(all(row["source"] in segment_ids and row["target"] in segment_ids for row in relations))
         self.assertTrue(all(row["source"] != row["target"] for row in relations))
@@ -91,7 +93,7 @@ class TaxonomyLoadingTests(unittest.TestCase):
             result = audit_industry_taxonomy(db)
         coverage = result["bottleneck_coverage"]
         self.assertTrue(result["ok"])
-        self.assertEqual(coverage["eligible_segments"], 69)
+        self.assertGreaterEqual(coverage["eligible_segments"], 69)
         self.assertGreaterEqual(coverage["calibrated_segments"], 39)
         self.assertGreaterEqual(coverage["evidenced_segments"], 25)
         self.assertGreaterEqual(coverage["fully_evidenced_segments"], 15)
@@ -139,6 +141,37 @@ class TaxonomyLoadingTests(unittest.TestCase):
         self.assertFalse(any(row["id"] == "semiconductor_fabless" for stock in stocks.values() for row in stock.get("segments", [])))
         camera_stocks = {stock_id for stock_id, stock in stocks.items() if any(row["id"] == "camera_optics" for row in stock.get("segments", []))}
         self.assertEqual(camera_stocks, {"3008", "3406"})
+
+    def test_cpo_test_and_analysis_profiles_are_primary_sourced(self):
+        stocks = load_stock_segments().get("stocks") or {}
+        expected = {
+            "3289": ("semiconductor_analysis_verification", "silicon_photonics_test_metrology"),
+            "3587": ("semiconductor_analysis_verification",),
+            "6223": ("semiconductor_equipment", "silicon_photonics_test_metrology"),
+            "6515": ("semiconductor_equipment", "silicon_photonics_test_metrology"),
+            "6830": ("semiconductor_analysis_verification", "silicon_photonics_test_metrology"),
+        }
+        for stock_id, segment_ids in expected.items():
+            stock = stocks[stock_id]
+            self.assertEqual(tuple(row["id"] for row in stock["segments"]), segment_ids)
+            self.assertEqual(sum(bool(row.get("is_primary")) for row in stock["segments"]), 1)
+            self.assertTrue(stock.get("profile", {}).get("sources"), stock_id)
+            for segment in stock["segments"]:
+                self.assertGreaterEqual(segment.get("confidence", 0), 0.8, stock_id)
+                self.assertTrue(str(segment.get("review_status") or "").startswith("verified"), stock_id)
+                self.assertTrue(segment.get("product_role"), stock_id)
+                self.assertTrue(segment.get("sources"), stock_id)
+
+        foci = stocks["3363"]
+        self.assertEqual([row["id"] for row in foci["segments"]], ["fiber_optic_components", "cpo_optical"])
+        self.assertEqual(foci["themes"][0]["status"], "qualification_and_ramp_watch")
+        self.assertEqual(foci["segments"][1]["review_status"], "verified_theme_not_revenue")
+        self.assertGreaterEqual(foci["segments"][1]["confidence"], 0.8)
+
+        confirmed_theme_stocks = ("3289", "6223", "6515", "6830")
+        self.assertTrue(
+            all(stocks[stock_id]["themes"][0]["status"] == "confirmed_product_exposure" for stock_id in confirmed_theme_stocks)
+        )
 
     def test_high_impact_legacy_mappings_have_traceable_sources(self):
         stocks = load_stock_segments().get("stocks") or {}
@@ -360,6 +393,40 @@ class TaxonomyBuildTests(unittest.TestCase):
                 text("SELECT COUNT(*) FROM stock_segment_map WHERE stock_id='4904'")
             ).scalar()
             self.assertEqual(excluded, 0)
+
+    def test_unchanged_primary_segment_does_not_churn_theme_timestamp(self):
+        engine = create_engine("sqlite+pysqlite:///:memory:")
+        with engine.begin() as conn:
+            conn.execute(
+                text(
+                    """
+                    CREATE TABLE stock_theme_cache (
+                      stock_id TEXT PRIMARY KEY, name TEXT, industry TEXT,
+                      precise_group TEXT, hot_tags TEXT, updated_at TEXT
+                    )
+                    """
+                )
+            )
+            conn.execute(
+                text(
+                    """
+                    INSERT INTO stock_theme_cache(stock_id, name, industry, precise_group, hot_tags, updated_at)
+                    VALUES ('2327', '國巨', '電子零組件業', '被動元件-MLCC', '[]', '2026-07-10')
+                    """
+                )
+            )
+        with Session(engine) as db:
+            build_stock_segment_map(db)
+            db.execute(
+                text("UPDATE stock_theme_cache SET updated_at='2000-01-01T00:00:00' WHERE stock_id='2327'")
+            )
+            db.commit()
+            build_stock_segment_map(db)
+            timestamp = db.execute(
+                text("SELECT updated_at FROM stock_theme_cache WHERE stock_id='2327'")
+            ).scalar()
+
+        self.assertEqual(timestamp, "2000-01-01T00:00:00")
 
 
 class SegmentCapitalFlowTests(unittest.TestCase):

@@ -21,6 +21,7 @@ on:
 
 permissions:
   contents: read
+  actions: write
 
 concurrency:
   group: market-database-writer
@@ -41,8 +42,8 @@ jobs:
       # Fetch latest broker flow for the complete four-digit market in parallel.
       DATA_REFRESH_MAINFORCE_LIMIT: "0"
       DATA_REFRESH_MAINFORCE_MIN_VOLUME: "0"
-      DATA_REFRESH_MAINFORCE_HISTORY_DAYS: "45"
-      DATA_REFRESH_MAINFORCE_MIN_HISTORY_DAYS: "45"
+      DATA_REFRESH_MAINFORCE_HISTORY_DAYS: "60"
+      DATA_REFRESH_MAINFORCE_MIN_HISTORY_DAYS: "60"
       DATA_REFRESH_MAINFORCE_BACKFILL_LIMIT: "24"
       PYTHONUNBUFFERED: "1"
     steps:
@@ -51,6 +52,8 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.11"
+          cache: pip
+          cache-dependency-path: requirements.txt
 
       - uses: actions/setup-node@v4
         with:
@@ -65,7 +68,7 @@ jobs:
             chip_strategy.db
             chip_strategy.db-shm
             chip_strategy.db-wal
-          key: static-market-db-${{ github.run_id }}
+          key: static-market-db-${{ github.run_id }}-${{ github.run_attempt }}
           restore-keys: |
             static-market-db-
 
@@ -82,7 +85,8 @@ jobs:
         run: |
           set -euo pipefail
           MODE="${REFRESH_MODE:-daily}"
-          python scripts/export_static_api.py --refresh-mode "${MODE}" --out frontend/public/static-api
+          python scripts/export_static_api.py --refresh-mode "${MODE}" --out frontend/public/static-api \
+            --min-stock-count 1800 --required-stock-id 8358
 
       - name: Build static frontend
         working-directory: frontend
@@ -104,5 +108,17 @@ jobs:
             exit 1
           fi
           PROJECT_NAME="${INPUT_PROJECT_NAME:-twn-stock-market-analysis}"
-          npx wrangler@latest pages project create "${PROJECT_NAME}" --production-branch=main || true
           npx wrangler@latest pages deploy frontend/dist --project-name="${PROJECT_NAME}" --branch=main --commit-dirty=true
+
+      - name: Retain recent market database caches
+        if: success()
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          gh cache list --key static-market-db- --sort created_at --order desc --limit 100 --json id \
+            --jq '.[7:] | .[].id' | while read -r cache_id; do
+              [ -n "${cache_id}" ] && gh cache delete "${cache_id}" || true
+            done

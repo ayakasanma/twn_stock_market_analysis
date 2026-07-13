@@ -97,5 +97,8 @@ export async function fetchJson(url, init) {
   if (isStaticApiMode && String(url).startsWith("/api/") && !contentType.includes("application/json")) {
     throw new Error(`靜態快取尚未包含 ${url}`);
   }
+  if (isStaticApiMode && json?._static_export_error) {
+    throw new Error(`本次靜態資料更新失敗：${json._static_export_error}`);
+  }
   return json;
 }

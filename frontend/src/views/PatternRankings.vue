@@ -3,7 +3,7 @@
     <StrategyEvidence
       family="boll_squeeze"
       title="技術型態：布林收斂突破證據"
-      note="正式站顯示每日五年成本後回測與 walk-forward 樣本外結果；下方型態排行仍是當日掃描，不代表所有型態共享相同勝率。"
+      note="正式站顯示依個股實際資料、最長十年的成本後回測與 walk-forward 樣本外結果；下方型態排行仍是當日掃描，不代表所有型態共享相同勝率。"
     />
     <div class="card">
       <h2>技術型態篩選排行</h2>

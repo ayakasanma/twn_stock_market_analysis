@@ -25,7 +25,7 @@
           <small>含買進、等待與避開</small>
         </div>
         <div>
-          <span>五年技術覆蓋</span>
+          <span>最長十年技術覆蓋</span>
           <strong>{{ integer(payload.coverage?.stocks) }} 檔</strong>
           <small>{{ payload.coverage?.evaluation_first_date || payload.coverage?.first_date }} ～ {{ payload.coverage?.last_date }}</small>
         </div>
@@ -79,8 +79,12 @@
               </div>
               <span class="decision-badge">{{ decisionLabel(item.decision) }}</span>
             </div>
+            <div v-if="item.market_view" class="market-view-summary" :class="item.market_view.stance">
+              <strong>{{ marketViewLabel(item.market_view.stance) }}</strong>
+              <span>方向分數 {{ number(item.market_view.score, 0) }} · {{ marketConfidenceLabel(item.market_view.confidence) }}</span>
+            </div>
             <div class="decision-line">
-              <strong>{{ chaseLabel(item.chase) }}</strong>
+              <strong>{{ strategyExecutionLabel(item) }}</strong>
               <span>收盤 {{ money(item.close) }} · {{ regimeLabel(item.regime) }}</span>
             </div>
             <div v-if="item.evidence_gate?.actionable === false" class="evidence-veto">
@@ -95,13 +99,14 @@
               <strong>主力與投信同步轉賣：持股應檢查減碼／出場</strong>
               <FactorStateBadges :items="item.exit_alert.factors" />
             </div>
-            <div v-if="item.evidence_gate?.actionable && item.decision !== 'avoid_or_reduce'" class="trade-plan">
+            <div v-if="hasStrategyTradePlan(item)" class="trade-plan">
               <div><span>{{ item.decision === "buy_on_confirmation" ? "建議區" : "條件觀察區" }}</span><strong>{{ range(item.entry?.range) }}</strong><small>有效 {{ item.entry?.valid_bars || "-" }} 根</small></div>
               <div><span>防守</span><strong>{{ money(item.exit?.stop) }}</strong><small>移動停利 {{ pct(item.exit?.trailing_stop_pct) }}</small></div>
               <div><span>目標</span><strong>{{ targets(item.exit?.targets) }}</strong><small>時間停損 {{ item.exit?.time_stop_days || "-" }} 日</small></div>
             </div>
             <div v-else-if="item.decision === 'avoid_or_reduce'" class="avoid-note">短線出貨風險成立，不提供反向做空績效，也不應把空手報酬誤列為獲利。</div>
             <div v-else-if="item.decision === 'wait_backtest_evidence'" class="avoid-note">此訊號僅保留研究紀錄；樣本外證據轉正前不提供任何可執行價格。</div>
+            <div v-else class="avoid-note">目前只保留方向與等待條件，不提供進場、停損或目標價。</div>
             <div class="validation-strip">
               <span>樣本外 n={{ integer(item.backtest?.walk_forward_market?.sample_count) }}</span>
               <span>{{ item.family === "distribution_warning" ? "避跌效益" : "淨平均" }} <b :class="metricTone(item.backtest?.walk_forward_market?.avg_return_pct)">{{ pct(item.backtest?.walk_forward_market?.avg_return_pct) }}</b></span>
@@ -126,7 +131,7 @@
               <div><span>{{ family.direction === "avoid" ? "避跌效益" : "淨平均" }}</span><b :class="metricTone(family.metrics?.avg_return_pct)">{{ pct(family.metrics?.avg_return_pct) }}</b></div>
               <div><span>勝率</span><b>{{ pct(family.metrics?.win_rate_pct) }}</b></div>
               <div><span>95% 區間</span><b>{{ interval(family.metrics?.win_rate_ci95) }}</b></div>
-              <div><span>PF</span><b>{{ number(family.metrics?.profit_factor, 2) }}</b></div>
+              <div><span>PF</span><b>{{ profitFactor(family.metrics) }}</b></div>
               <div><span>最大回落</span><b class="negative">{{ pct(family.metrics?.max_drawdown_pct) }}</b></div>
             </div>
             <p v-if="!familyEvidenceActionable(family)" class="evidence-veto compact">樣本外淨期望或 PF 未過門檻，本家族目前不得產生可執行買進／技術減碼建議。</p>
@@ -196,9 +201,9 @@
         <div class="card cost-card">
           <h3>資料覆蓋</h3>
           <div class="method-grid coverage-grid">
-            <div><span>五年股票數</span><strong>{{ integer(payload.coverage?.stocks) }}</strong><small>K 線 {{ integer(payload.coverage?.kline_rows) }} 筆</small></div>
-            <div><span>至少 1,200 根</span><strong>{{ integer(payload.coverage?.stocks_with_1200_bars) }}</strong><small>新股／不足 {{ integer(payload.coverage?.underfilled_or_recent_listings) }}</small></div>
-            <div><span>分點 45 日達標</span><strong>{{ integer(payload.coverage?.branch?.stocks_with_45_days) }} 檔</strong><small>個股中位 {{ number(payload.coverage?.branch?.median_stock_days, 1) }} 日 · 最新 {{ payload.coverage?.branch?.last_date || "-" }}</small></div>
+            <div><span>回測股票數</span><strong>{{ integer(payload.coverage?.stocks) }}</strong><small>最長 {{ integer(payload.coverage?.evaluation_years) }} 年 · K 線 {{ integer(payload.coverage?.kline_rows) }} 筆</small></div>
+            <div><span>五年基線（1,280 根）</span><strong>{{ integer(payload.coverage?.stocks_with_1280_bars ?? payload.coverage?.stocks_with_1200_bars) }}</strong><small>未滿基線／新股 {{ integer(payload.coverage?.underfilled_or_recent_listings) }} · 十年級 2,400 根 {{ integer(payload.coverage?.stocks_with_2400_bars) }}</small></div>
+            <div><span>分點 {{ payload.coverage?.branch?.target_trading_days || 60 }} 日達標</span><strong>{{ integer(payload.coverage?.branch?.stocks_with_target_days ?? payload.coverage?.branch?.stocks_with_60_days) }} 檔</strong><small>個股中位 {{ number(payload.coverage?.branch?.median_stock_days, 1) }} 日 · 最新 {{ payload.coverage?.branch?.last_date || "-" }}</small></div>
             <div><span>法人近期覆蓋</span><strong>{{ integer(payload.coverage?.institutional?.trading_days) }} 日</strong><small>{{ integer(payload.coverage?.institutional?.stocks) }} 檔 · {{ payload.coverage?.institutional?.last_date || "-" }}</small></div>
           </div>
         </div>
@@ -246,6 +251,8 @@ const familyNames = {
   ma20_pullback: "月線回檔",
   floor_reversal: "地板反轉",
   distribution_warning: "出貨警示",
+  persistent_momentum: "報酬持續性動能",
+  signed_volume_continuation: "Signed-volume 量價延續",
 };
 
 const ready = computed(() => payload.value?.status === "ready");
@@ -284,15 +291,43 @@ function regimeLabel(value) {
   return ({ bull_normal_vol: "多頭／常態波動", bull_high_vol: "多頭／高波動", range_normal_vol: "區間／常態波動", range_high_vol: "區間／高波動", bear_normal_vol: "空頭／常態波動", bear_high_vol: "空頭／高波動" })[value] || value || "未知";
 }
 function decisionLabel(value) { return ({ buy_on_confirmation: "確認後買進", wait_pullback: "等待回檔", wait_chip_confirmation: "等待籌碼確認", wait_backtest_evidence: "樣本外證據不支持", avoid_or_reduce: "避開／減碼" })[value] || value || "觀察"; }
-function chaseLabel(value) { return ({ chase_allowed: "只限突破初段，可追", pullback_only: "不追價，只等回檔", do_not_chase: "禁止追價" })[value] || "等待確認"; }
+function chaseLabel(value) { return ({ chase_allowed: "只限突破初段，可追", pullback_only: "不追價，只等回檔", do_not_chase: "暫不追高，等待條件" })[value] || "等待確認"; }
+function hasStrategyTradePlan(item) {
+  const values = item?.entry?.range;
+  return Boolean(
+    item
+    && item.is_active_signal !== false
+    && item.evidence_gate?.actionable === true
+    && ["buy_on_confirmation", "wait_pullback"].includes(item.decision)
+    && Array.isArray(values)
+    && values.length === 2
+    && values.every((value) => finite(value) != null)
+  );
+}
+function strategyExecutionLabel(item) { return hasStrategyTradePlan(item) ? chaseLabel(item.chase) : "目前不提供交易價位"; }
+function marketViewLabel(value) { return value === "bullish" ? "偏多機會觀察" : value === "bearish" ? "偏空風險觀察" : "方向資料不足"; }
+function marketConfidenceLabel(value) { return ({ high: "高信心", medium: "中等信心", low: "低信心" })[value] || "信心待補"; }
 function decisionTone(value) { return ({ buy_on_confirmation: "decision-buy", wait_pullback: "decision-wait", wait_chip_confirmation: "decision-wait", wait_backtest_evidence: "decision-wait", avoid_or_reduce: "decision-avoid" })[value] || ""; }
 function familyEvidenceActionable(family) {
+  const gate = payload.value?.evidence_policy?.family_gates?.[family?.family];
+  if (typeof gate?.actionable === "boolean") return gate.actionable;
   const avg = finite(family?.metrics?.avg_return_pct);
   const pf = finite(family?.metrics?.profit_factor);
-  return family?.status === "ready" && Number(family?.metrics?.sample_count || 0) >= 30 && avg != null && avg > 0 && pf != null && pf > 1;
+  const winRate = finite(family?.metrics?.win_rate_pct);
+  const profitFactorPassed = (pf != null && pf > 1) || (pf == null && winRate != null && winRate >= 100);
+  return (family?.metrics?.status || family?.status) === "ready"
+    && Number(family?.metrics?.sample_count || 0) >= 30
+    && avg != null
+    && avg > 0
+    && profitFactorPassed;
+}
+function profitFactor(metrics) {
+  const pf = finite(metrics?.profit_factor);
+  if (pf != null) return pf.toFixed(2);
+  return finite(metrics?.win_rate_pct) >= 100 && Number(metrics?.sample_count || 0) > 0 ? "∞（無虧損）" : "-";
 }
 function metricStatus(value) { return value === "ready" ? "樣本可用" : "樣本不足"; }
-function sourceRole(value) { return ({ pocket: "基礎籌碼條件", main_trust: "主力＋投信", branch: "關鍵分點", system: "多訊號／進出場", bollinger: "布林策略", floor: "地板股", regime: "盤勢方法", commission: "官方手續費依據", transaction_tax: "官方證交稅依據", backtest_overfitting: "回測過度擬合研究" })[value] || value || "方法來源"; }
+function sourceRole(value) { return ({ pocket: "基礎籌碼條件", main_trust: "主力＋投信", branch: "關鍵分點", system: "多訊號／進出場", bollinger: "布林策略", floor: "地板股", regime: "盤勢方法", persistent_momentum_research: "台股報酬持續性研究", signed_volume_research: "台股方向成交量研究", finlab_momentum: "FinLab 台股動能公開研究", commission: "官方手續費依據", transaction_tax: "官方證交稅依據", backtest_overfitting: "回測過度擬合研究" })[value] || value || "方法來源"; }
 
 async function load(force = false) {
   loading.value = true;
@@ -357,6 +392,13 @@ onMounted(() => load(false));
 .decision-avoid .decision-badge { background: var(--negative-weak); color: var(--negative); }
 .status-badge.insufficient { background: var(--warn-weak); color: var(--warn); }
 .variant-badge.optimized { background: var(--accent-weak); color: var(--accent); }
+.market-view-summary { display: flex; justify-content: space-between; gap: .75rem; margin-top: .75rem; padding: .5rem .6rem; border-left: 3px solid var(--border-strong); background: var(--panel); }
+.market-view-summary strong { font-size: .82rem; }
+.market-view-summary span { color: var(--muted); font-size: .7rem; text-align: right; }
+.market-view-summary.bullish { border-left-color: var(--positive); }
+.market-view-summary.bullish strong { color: var(--positive); }
+.market-view-summary.bearish { border-left-color: var(--negative); }
+.market-view-summary.bearish strong { color: var(--negative); }
 .decision-line { display: flex; justify-content: space-between; gap: .75rem; margin: .8rem 0; }
 .decision-line span { color: var(--muted); font-size: .75rem; text-align: right; }
 .chip-confirmation { margin: -.15rem 0 .75rem; }
@@ -414,6 +456,8 @@ onMounted(() => load(false));
   .trade-plan > div:last-child, .horizon-grid > div:last-child, .method-grid > div:last-child { border-bottom: 0; }
   .decision-line { display: block; }
   .decision-line span { display: block; margin-top: .25rem; text-align: left; }
+  .market-view-summary { display: block; }
+  .market-view-summary span { display: block; margin-top: .2rem; text-align: left; }
   .filters > label, .filters input, .filters select { width: 100%; }
   .breakdown-picker select { min-width: 0; width: 100%; }
 }

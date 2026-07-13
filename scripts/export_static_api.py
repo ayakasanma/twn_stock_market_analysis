@@ -6,11 +6,12 @@ import json
 import math
 import shutil
 import sys
-from datetime import date, datetime
+import time
+from datetime import date, datetime, timezone
 from pathlib import Path
 from typing import Any, Callable
 
-from sqlalchemy import text
+from sqlalchemy import inspect, text
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
 if str(PROJECT_ROOT) not in sys.path:
@@ -22,7 +23,6 @@ from backend.services.branch_classifier import (
     next_day_pressure_stocks,
     swing_main_stocks,
 )
-from backend.services.chip_strength import chip_strength_series, chip_strength_summary
 from backend.services.data_status import database_status, stock_data_coverage
 from backend.services.etf_holdings_loader import (
     daily_etf_changes,
@@ -30,10 +30,9 @@ from backend.services.etf_holdings_loader import (
     etf_holdings_diff,
     etf_overview,
     etf_top_holdings_ranking,
-    stock_etf_reverse_lookup,
     stock_flow_ranking,
 )
-from backend.services.kline_read import get_kline_metadata, get_kline_series, get_stock_name
+from backend.services.kline_read import aggregate_kline_bars, get_kline_metadata, get_kline_series, get_stock_name
 from backend.services.pattern_catalog import get_catalog
 from backend.services.pattern_ranker import get_pattern_rank_history_dates, get_pattern_rankings
 from backend.services.refresh_pipeline import latest_kline_date, run_refresh_pipeline
@@ -53,6 +52,17 @@ from backend.services.sql_compat import FOUR_DIGIT_STOCK_SQL
 from backend.services.valuation_engine import list_valuations, valuation_detail_index
 from backend.services.valuation_inputs import valuation_review_queue
 from backend.services.watchlist_store import list_watchlist
+
+
+EXPECTED_STRATEGY_FAMILIES = {
+    "breakout",
+    "boll_squeeze",
+    "ma20_pullback",
+    "floor_reversal",
+    "distribution_warning",
+    "persistent_momentum",
+    "signed_volume_continuation",
+}
 
 
 def api_slug(url: str) -> str:
@@ -110,7 +120,7 @@ def sanitize(value: Any) -> Any:
 def write_json(path: Path, payload: Any) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(
-        json.dumps(sanitize(payload), ensure_ascii=False, indent=2, sort_keys=True),
+        json.dumps(sanitize(payload), ensure_ascii=False, separators=(",", ":"), sort_keys=True),
         encoding="utf-8",
     )
 
@@ -123,8 +133,21 @@ class StaticApiExporter:
     def record(self, url: str, payload: Any, *, source: str = "computed") -> Any:
         file_name = f"{api_slug_strict(url)}.json"
         write_json(self.out_dir / file_name, payload)
-        self.urls.append({"url": url, "file": file_name, "source": source})
+        entry = {"url": url, "file": file_name, "source": source}
+        if "/kline?" in url and isinstance(payload, dict):
+            if int(payload.get("count") or 0) <= 0 or not list(payload.get("bars") or []):
+                entry["empty"] = True
+        self.urls.append(entry)
         return payload
+
+    def fallback(self, url: str, payload: Any, error: Any) -> Any:
+        message = str(error)[:500]
+        fallback_payload = sanitize(payload)
+        if isinstance(fallback_payload, dict):
+            fallback_payload["_static_export_error"] = message
+        result = self.record(url, fallback_payload, source="fallback")
+        self.urls[-1]["error"] = message
+        return result
 
     def safe(
         self,
@@ -137,17 +160,11 @@ class StaticApiExporter:
         try:
             return self.record(url, producer(), source=source)
         except Exception as exc:
-            error = str(exc)[:500]
-            payload = sanitize(fallback)
-            if isinstance(payload, dict):
-                payload["_static_export_error"] = error
-            result = self.record(url, payload, source="fallback")
-            self.urls[-1]["error"] = error
-            return result
+            return self.fallback(url, fallback, exc)
 
     def finish(self, extra: dict[str, Any]) -> None:
         manifest = {
-            "generated_at": datetime.utcnow().isoformat(timespec="seconds") + "Z",
+            "generated_at": datetime.now(timezone.utc).isoformat(timespec="seconds").replace("+00:00", "Z"),
             "count": len(self.urls),
             "urls": self.urls,
             **extra,
@@ -224,20 +241,60 @@ def all_market_stock_ids(db) -> list[str]:
     return [str(r[0]) for r in rows if r and r[0]]
 
 
-def all_global_stock_symbols(db) -> list[str]:
-    """Overseas listed leaders with stored K-line data; excludes TW duplicates and commodity futures."""
-    rows = db.execute(
-        text(
-            """
-            SELECT DISTINCT symbol
-            FROM global_indicator_kline
-            WHERE UPPER(COALESCE(market, '')) NOT IN ('TW', 'COMEX')
-            ORDER BY UPPER(symbol)
-            """
+def all_global_stock_symbols(db=None) -> list[str]:
+    """Configured overseas equity leaders expected to have static K-lines.
+
+    The industry-chain taxonomy is the authority.  Do not derive this universe
+    from the cache: a cold or partially refreshed cache would otherwise make a
+    missing leader disappear from both the export and its coverage gates.
+    ``listed_global_leader_symbols()`` centrally preserves the Taiwan-duplicate
+    and commodity-futures exclusions.
+    """
+    del db  # Kept for backwards-compatible call sites.
+    return sorted({str(symbol).strip().upper() for symbol in listed_global_leader_symbols() if str(symbol).strip()})
+
+
+def cached_global_stock_symbols(db, expected_symbols: list[str] | None = None) -> list[str]:
+    """Configured overseas leaders with at least one row in the SQLite cache."""
+    expected = {
+        str(symbol).strip().upper()
+        for symbol in (expected_symbols if expected_symbols is not None else all_global_stock_symbols())
+        if str(symbol).strip()
+    }
+    if not expected or not inspect(db.get_bind()).has_table("global_indicator_kline"):
+        return []
+    rows = db.execute(text("SELECT DISTINCT symbol FROM global_indicator_kline")).fetchall()
+    cached = {
+        str(row[0]).strip().upper()
+        for row in rows
+        if row and row[0] and str(row[0]).strip().upper() in expected
+    }
+    return sorted(cached)
+
+
+def validate_global_stock_cache_coverage(
+    expected_symbols: list[str],
+    cached_symbols: list[str],
+    *,
+    enforce: bool = True,
+) -> dict[str, Any]:
+    """Block a cold/partial overseas cache using the same 2% deploy tolerance."""
+    expected = {str(symbol).strip().upper() for symbol in expected_symbols if str(symbol).strip()}
+    cached = {str(symbol).strip().upper() for symbol in cached_symbols if str(symbol).strip()}
+    missing = sorted(expected - cached)
+    allowed = max(1, math.ceil(len(expected) * 0.02)) if expected else 0
+    if enforce and len(missing) > allowed:
+        raise RuntimeError(
+            f"static global cache coverage failed: {len(missing)}/{len(expected)} configured symbols "
+            f"missing from global_indicator_kline (allowed {allowed}); samples={missing[:5]}"
         )
-    ).fetchall()
-    allowed = listed_global_leader_symbols()
-    return [str(row[0]).upper() for row in rows if row and row[0] and str(row[0]).lower() in allowed]
+    return {
+        "configured_global_stock_count": len(expected),
+        "cached_global_stock_count": len(expected & cached),
+        "global_cache_missing_stock_count": len(missing),
+        "global_cache_missing_stock_allowed": allowed,
+        "global_cache_gate_enforced": bool(enforce),
+    }
 
 
 def validate_static_analysis_coverage(exporter: StaticApiExporter, stock_count: int) -> dict[str, int]:
@@ -262,7 +319,152 @@ def validate_static_analysis_coverage(exporter: StaticApiExporter, stock_count: 
     return {"analysis_fallback_count": len(fallbacks), "analysis_fallback_allowed": allowed}
 
 
-def validate_strategy_lab_payload(payload: Any, stock_count: int) -> dict[str, Any]:
+def validate_market_stock_universe(
+    stock_ids: list[str],
+    *,
+    minimum: int = 0,
+    required_stock_ids: list[str] | None = None,
+) -> dict[str, Any]:
+    normalized = {str(stock_id).strip().upper() for stock_id in stock_ids if str(stock_id).strip()}
+    required = {str(stock_id).strip().upper() for stock_id in (required_stock_ids or []) if str(stock_id).strip()}
+    missing = sorted(required - normalized)
+    if minimum > 0 and len(normalized) < minimum:
+        raise RuntimeError(f"static market universe too small: {len(normalized)} stocks (minimum {minimum})")
+    if missing:
+        raise RuntimeError(f"static market universe missing required stocks: {', '.join(missing)}")
+    return {
+        "market_stock_count": len(normalized),
+        "market_stock_minimum": max(0, int(minimum)),
+        "required_stock_ids": sorted(required),
+    }
+
+
+def validate_static_kline_coverage(
+    exporter: StaticApiExporter,
+    stock_count: int,
+    global_symbols: list[str] | None = None,
+    *,
+    enforce_global: bool = True,
+) -> dict[str, int]:
+    global_ids = {str(symbol).upper() for symbol in (global_symbols or [])}
+    affected_tw: set[str] = set()
+    affected_global: set[str] = set()
+    for entry in exporter.urls:
+        url = str(entry.get("url") or "")
+        if not url.startswith("/api/stocks/") or "/kline?" not in url:
+            continue
+        if entry.get("source") != "fallback" and not entry.get("empty"):
+            continue
+        symbol = url.split("/api/stocks/", 1)[1].split("/kline?", 1)[0].upper()
+        (affected_global if symbol in global_ids else affected_tw).add(symbol)
+    allowed_tw = max(5, math.ceil(max(stock_count, 0) * 0.01))
+    allowed_global = max(1, math.ceil(len(global_ids) * 0.02)) if global_ids else 0
+    if stock_count >= 100 and len(affected_tw) > allowed_tw:
+        raise RuntimeError(
+            f"static K-line coverage failed: {len(affected_tw)}/{stock_count} Taiwan symbols "
+            f"empty/fallback (allowed {allowed_tw}); samples={sorted(affected_tw)[:5]}"
+        )
+    if enforce_global and global_ids and len(affected_global) > allowed_global:
+        raise RuntimeError(
+            f"static global K-line coverage failed: {len(affected_global)}/{len(global_ids)} symbols "
+            f"empty/fallback (allowed {allowed_global}); samples={sorted(affected_global)[:5]}"
+        )
+    return {
+        "kline_affected_stock_count": len(affected_tw),
+        "kline_affected_stock_allowed": allowed_tw,
+        "global_kline_affected_stock_count": len(affected_global),
+        "global_kline_affected_stock_allowed": allowed_global,
+        "global_kline_gate_enforced": bool(enforce_global),
+    }
+
+
+def validate_required_stock_assets(
+    exporter: StaticApiExporter,
+    required_stock_ids: list[str] | None = None,
+) -> dict[str, Any]:
+    """Require every explicitly named regression stock to have all four static assets."""
+    required = [
+        str(stock_id).strip().upper()
+        for stock_id in (required_stock_ids or [])
+        if str(stock_id).strip()
+    ]
+    by_url = {str(entry.get("url") or ""): entry for entry in exporter.urls}
+    failures: list[str] = []
+    for stock_id in dict.fromkeys(required):
+        expected_urls = [
+            f"/api/stocks/{stock_id}/kline?limit=360&tf=D",
+            f"/api/stocks/{stock_id}/kline?limit=200&tf=W",
+            f"/api/stocks/{stock_id}/kline?limit=120&tf=M",
+            f"/api/stocks/{stock_id}/analysis",
+        ]
+        for url in expected_urls:
+            entry = by_url.get(url)
+            if entry is None:
+                failures.append(f"{url}: missing")
+            elif entry.get("source") == "fallback":
+                failures.append(f"{url}: fallback ({entry.get('error', 'unknown error')})")
+            elif "/kline?" in url and entry.get("empty"):
+                failures.append(f"{url}: empty")
+    if failures:
+        raise RuntimeError(
+            "required stock static assets failed: " + "; ".join(failures[:8])
+        )
+    return {
+        "required_stock_asset_ids": list(dict.fromkeys(required)),
+        "required_stock_asset_count": len(dict.fromkeys(required)) * 4,
+    }
+
+
+def validate_static_asset_completeness(
+    exporter: StaticApiExporter,
+    market_stock_ids: list[str],
+    global_symbols: list[str] | None = None,
+) -> dict[str, int]:
+    """Ensure the exporter attempted every contracted per-symbol static URL exactly once."""
+    actual_counts: dict[str, int] = {}
+    for entry in exporter.urls:
+        url = str(entry.get("url") or "")
+        actual_counts[url] = actual_counts.get(url, 0) + 1
+
+    expected: list[str] = []
+    for stock_id in dict.fromkeys(str(value).strip() for value in market_stock_ids if str(value).strip()):
+        expected.extend(
+            [
+                f"/api/stocks/{stock_id}/kline?limit=360&tf=D",
+                f"/api/stocks/{stock_id}/kline?limit=200&tf=W",
+                f"/api/stocks/{stock_id}/kline?limit=120&tf=M",
+                f"/api/stocks/{stock_id}/analysis",
+            ]
+        )
+    for symbol in dict.fromkeys(str(value).strip().upper() for value in (global_symbols or []) if str(value).strip()):
+        expected.extend(
+            [
+                f"/api/stocks/{symbol}/kline?limit=360&tf=D",
+                f"/api/stocks/{symbol}/kline?limit=200&tf=W",
+                f"/api/stocks/{symbol}/kline?limit=120&tf=M",
+            ]
+        )
+
+    missing = [url for url in expected if actual_counts.get(url, 0) == 0]
+    duplicates = [url for url in expected if actual_counts.get(url, 0) > 1]
+    if missing or duplicates:
+        details: list[str] = []
+        if missing:
+            details.append(f"missing={missing[:5]}")
+        if duplicates:
+            details.append(f"duplicates={duplicates[:5]}")
+        raise RuntimeError("static per-symbol asset completeness failed: " + "; ".join(details))
+    return {
+        "expected_taiwan_stock_asset_count": len(dict.fromkeys(market_stock_ids)) * 4,
+        "expected_global_stock_asset_count": len(dict.fromkeys(global_symbols or [])) * 3,
+    }
+
+
+def validate_strategy_lab_payload(
+    payload: Any,
+    stock_count: int,
+    expected_stock_ids: list[str] | None = None,
+) -> dict[str, Any]:
     """Do not publish a large market with a missing or empty validation snapshot."""
     if stock_count < 100:
         return {"strategy_lab_status": str((payload or {}).get("status") or "small_dataset")}
@@ -281,18 +483,52 @@ def validate_strategy_lab_payload(payload: Any, stock_count: int) -> dict[str, A
         if item.get("family")
         and int(((item.get("metrics") or {}).get("sample_count") or 0)) >= 30
     }
-    decision_count = int((payload or {}).get("decision_count") or 0)
-    minimum_decisions = math.floor(stock_count * 0.90)
+    family_ids = {str(item.get("family") or "") for item in families if item.get("family")}
+    missing_families = sorted(EXPECTED_STRATEGY_FAMILIES - family_ids)
+    decisions = list((payload or {}).get("stock_decisions") or [])
+    expected_ids = {
+        str(stock_id).strip().upper()
+        for stock_id in (expected_stock_ids or [])
+        if str(stock_id).strip()
+    }
+    decisions_by_stock: dict[str, dict[str, Any]] = {}
+    for item in decisions:
+        stock_id = str(item.get("stock_id") or "").strip().upper()
+        if stock_id and (not expected_ids or stock_id in expected_ids):
+            decisions_by_stock[stock_id] = item
+    decision_count = (
+        len(decisions_by_stock)
+        if decisions
+        else int((payload or {}).get("decision_count") or 0)
+    )
+    allowed_decision_gaps = max(5, math.ceil(stock_count * 0.01))
+    minimum_decisions = max(0, stock_count - allowed_decision_gaps)
+    valid_market_views = 0
+    for item in decisions_by_stock.values():
+        view = item.get("market_view") or {}
+        score = view.get("score")
+        coverage = view.get("coverage_ratio")
+        try:
+            score_valid = math.isfinite(float(score)) and -100 <= float(score) <= 100
+            coverage_valid = math.isfinite(float(coverage)) and 0 <= float(coverage) <= 1
+        except (TypeError, ValueError):
+            score_valid = coverage_valid = False
+        if view.get("stance") in {"bullish", "bearish"} and score_valid and coverage_valid:
+            valid_market_views += 1
+    invalid_market_views = max(decision_count - valid_market_views, 0)
     if (
         status != "ready"
         or ready_variants < 4
         or len(ready_family_ids) < 4
+        or missing_families
         or decision_count < minimum_decisions
+        or invalid_market_views > allowed_decision_gaps
     ):
         raise RuntimeError(
             "strategy lab coverage failed: "
             f"status={status or 'missing'}, ready_variants={ready_variants}, ready_families={len(ready_family_ids)}, "
-            f"decisions={decision_count}/{stock_count} (minimum {minimum_decisions})"
+            f"missing_families={missing_families}, decisions={decision_count}/{stock_count} "
+            f"(minimum {minimum_decisions}), valid_market_views={valid_market_views}/{decision_count}"
         )
     return {
         "strategy_lab_status": status,
@@ -300,10 +536,102 @@ def validate_strategy_lab_payload(payload: Any, stock_count: int) -> dict[str, A
         "strategy_lab_family_count": len(ready_family_ids),
         "strategy_lab_current_count": int((payload or {}).get("current_count") or 0),
         "strategy_lab_decision_count": decision_count,
+        "strategy_lab_market_view_count": valid_market_views,
     }
 
 
-def export_static_api(out_dir: Path, refresh_mode: str, skip_refresh: bool) -> dict[str, Any]:
+def stock_kline_payload_from_daily(
+    db,
+    stock_id: str,
+    *,
+    daily_bars: list[dict[str, Any]],
+    limit: int,
+    tf: str,
+    metadata: dict[str, Any],
+    name: str,
+    theme: dict[str, Any] | None,
+    valuation_tier: str | None,
+) -> dict[str, Any]:
+    bars = aggregate_kline_bars(daily_bars, tf, limit=limit)
+    return {
+        "stock_id": stock_id.upper() if metadata["is_global"] else stock_id,
+        "name": name,
+        **metadata,
+        "tf": tf.upper(),
+        "count": len(bars),
+        "theme": None if metadata["is_global"] else theme,
+        "valuation_tier": valuation_tier,
+        "bars": bars,
+    }
+
+
+def stock_analysis_fallback_payload(
+    db,
+    stock_id: str,
+    strategy_decisions: dict[str, Any],
+    entry_signal_map: dict[str, Any],
+) -> dict[str, Any]:
+    try:
+        name = get_stock_name(db, stock_id)
+    except Exception:
+        name = None
+    try:
+        strategy_decision = integrate_strategy_decision(
+            strategy_decisions.get(stock_id),
+            entry_signal_map.get(stock_id),
+        )
+    except Exception:
+        strategy_decision = None
+    return {
+        "stock_id": stock_id,
+        "name": name,
+        "valuation": {},
+        "chip": {},
+        "chip_series": {"items": []},
+        "patterns": {"patterns": []},
+        "key_branches": {"branches": []},
+        "institutional": {"institutions": [], "signals": []},
+        "chip_conclusion": {},
+        "strategy_decision": strategy_decision,
+        "etf": {"stock_id": stock_id, "holder_count": 0, "items": []},
+        "derivatives": {"convertible_bonds": [], "stock_futures": [], "interpretation": {}},
+        "warrants": {"signal": "no_data"},
+        "supply_chain": {
+            "company_profile": {
+                "summary": "本次靜態匯出未能完成公司介紹，等待下次資料更新。",
+                "products": [],
+                "positioning": "業務定位待補",
+                "status": "taxonomy_fallback",
+                "sources": [],
+            },
+            "themes": [],
+            "profile_source_status": "taxonomy_fallback",
+            "tags": [],
+            "segments": [],
+            "primary_segment": {},
+            "active_segment_id": "",
+            "active_path": [],
+            "map_link": "",
+            "views": {},
+            "upstream": {"segments": [], "stocks": []},
+            "peers": {"segments": [], "stocks": []},
+            "downstream": {"segments": [], "stocks": []},
+            "global_leaders": [],
+            "transmission": [],
+            "chokepoint": {"score": 0, "evidence": []},
+        },
+    }
+
+
+def export_static_api(
+    out_dir: Path,
+    refresh_mode: str,
+    skip_refresh: bool,
+    *,
+    min_stock_count: int = 0,
+    required_stock_ids: list[str] | None = None,
+) -> dict[str, Any]:
+    export_started = time.perf_counter()
     if out_dir.exists():
         shutil.rmtree(out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -559,91 +887,165 @@ def export_static_api(out_dir: Path, refresh_mode: str, skip_refresh: bool) -> d
             pattern_rankings,
             *valuation_payloads,
         )
-        stock_ids = list(dict.fromkeys([*all_market_stock_ids(db), *priority_stock_ids]))
+        market_stock_ids = all_market_stock_ids(db)
+        universe_quality = validate_market_stock_universe(
+            market_stock_ids,
+            minimum=max(0, int(min_stock_count)),
+            required_stock_ids=required_stock_ids,
+        )
+        stock_ids = list(dict.fromkeys([*market_stock_ids, *priority_stock_ids]))
         exported_stocks = 0
+        stock_loop_started = time.perf_counter()
         for sid in stock_ids:
-            last_daily_date: str | None = None
+            analysis_fallback = stock_analysis_fallback_payload(
+                db,
+                sid,
+                strategy_decisions,
+                entry_signal_map,
+            )
+            try:
+                source_daily_bars = get_kline_series(db, sid, limit=2880, tf="D")
+                metadata = get_kline_metadata(db, sid)
+                stock_name = get_stock_name(db, sid)
+                stock_theme = stock_theme_or_none(db, sid)
+                val_row = db.execute(
+                    text("SELECT tier FROM valuation_snapshot WHERE stock_id=:sid"),
+                    {"sid": sid},
+                ).fetchone()
+                valuation_tier = str(val_row[0]) if val_row and val_row[0] else None
+            except Exception as exc:
+                for tf, limit in [("D", 360), ("W", 200), ("M", 120)]:
+                    exporter.fallback(
+                        f"/api/stocks/{sid}/kline?limit={limit}&tf={tf}",
+                        {"stock_id": sid, "tf": tf, "count": 0, "bars": []},
+                        f"stock prefetch failed: {exc}",
+                    )
+                exporter.fallback(
+                    f"/api/stocks/{sid}/analysis",
+                    analysis_fallback,
+                    f"stock prefetch failed: {exc}",
+                )
+                exported_stocks += 1
+                continue
             for tf, limit in [("D", 360), ("W", 200), ("M", 120)]:
-                payload = exporter.safe(
+                exporter.safe(
                     f"/api/stocks/{sid}/kline?limit={limit}&tf={tf}",
-                    lambda sid=sid, tf=tf, limit=limit: stock_kline_payload(db, sid, limit=limit, tf=tf),
+                    lambda sid=sid, tf=tf, limit=limit, source_daily_bars=source_daily_bars,
+                    metadata=metadata, stock_name=stock_name, stock_theme=stock_theme,
+                    valuation_tier=valuation_tier: stock_kline_payload_from_daily(
+                        db,
+                        sid,
+                        daily_bars=source_daily_bars,
+                        limit=limit,
+                        tf=tf,
+                        metadata=metadata,
+                        name=stock_name,
+                        theme=stock_theme,
+                        valuation_tier=valuation_tier,
+                    ),
                     fallback={"stock_id": sid, "tf": tf, "count": 0, "bars": []},
                 )
-                if tf == "D" and payload.get("bars"):
-                    last_daily_date = str(payload["bars"][-1].get("date") or "")
-            exporter.safe(
-                f"/api/etf/stock/{sid}",
-                lambda sid=sid: stock_etf_reverse_lookup(db, sid),
-                fallback={"stock_id": sid, "holder_count": 0, "items": []},
-            )
-            if last_daily_date:
-                exporter.safe(
-                    f"/api/chip-strength/{sid}?as_of={last_daily_date}",
-                    lambda sid=sid, last_daily_date=last_daily_date: chip_strength_summary(db, sid, datetime.fromisoformat(last_daily_date).date()),
-                    fallback={"stock_id": sid, "as_of": last_daily_date},
-                )
-                exporter.safe(
-                    f"/api/chip-strength/{sid}/series?days=20&as_of={last_daily_date}",
-                    lambda sid=sid, last_daily_date=last_daily_date: chip_strength_series(db, sid, datetime.fromisoformat(last_daily_date).date(), days=20),
-                    fallback={"stock_id": sid, "as_of": last_daily_date, "items": []},
-                )
+            analysis_bars = source_daily_bars[-360:]
             exporter.safe(
                 f"/api/stocks/{sid}/analysis",
-                lambda sid=sid: stock_analysis_payload(
+                lambda sid=sid, analysis_bars=analysis_bars: stock_analysis_payload(
                     db,
                     sid,
                     strategy_decision=integrate_strategy_decision(
                         strategy_decisions.get(sid),
                         entry_signal_map.get(sid),
                     ),
+                    bars=analysis_bars,
                 ),
-                fallback={
-                    "stock_id": sid,
-                    "name": get_stock_name(db, sid),
-                    "valuation": {},
-                    "chip": {},
-                    "chip_series": {"items": []},
-                    "patterns": {"patterns": []},
-                    "key_branches": {"branches": []},
-                    "institutional": {"institutions": [], "signals": []},
-                    "chip_conclusion": {},
-                    "strategy_decision": integrate_strategy_decision(
-                        strategy_decisions.get(sid),
-                        entry_signal_map.get(sid),
-                    ),
-                    "etf": {"items": []},
-                    "derivatives": {"convertible_bonds": [], "stock_futures": [], "interpretation": {}},
-                    "warrants": {"signal": "no_data"},
-                    "supply_chain": {
-                        "tags": [],
-                        "segments": [],
-                        "primary_segment": {},
-                        "active_segment_id": "",
-                        "active_path": [],
-                        "map_link": "",
-                        "views": {},
-                        "upstream": {"segments": [], "stocks": []},
-                        "peers": {"segments": [], "stocks": []},
-                        "downstream": {"segments": [], "stocks": []},
-                        "global_leaders": [],
-                        "transmission": [],
-                        "chokepoint": {"score": 0, "evidence": []},
-                    },
-                },
+                fallback=analysis_fallback,
             )
             exported_stocks += 1
+            if exported_stocks % 100 == 0:
+                elapsed = time.perf_counter() - stock_loop_started
+                print(
+                    f"[static-export] Taiwan stocks {exported_stocks}/{len(stock_ids)} "
+                    f"elapsed={elapsed:.1f}s avg={elapsed / exported_stocks:.3f}s/stock",
+                    flush=True,
+                )
+                # Fail as soon as a wide analysis regression is already over
+                # the final tolerance instead of serializing the remaining market.
+                validate_static_analysis_coverage(exporter, len(stock_ids))
 
+        taiwan_loop_seconds = time.perf_counter() - stock_loop_started
+
+        # Export the taxonomy authority rather than the cache-derived subset so
+        # a missing new leader is visible to the completeness and K-line gates.
         global_symbols = all_global_stock_symbols(db)
+        cached_global_symbols = set(cached_global_stock_symbols(db, global_symbols))
         for symbol in global_symbols:
+            if symbol not in cached_global_symbols:
+                for tf, limit in [("D", 360), ("W", 200), ("M", 120)]:
+                    exporter.fallback(
+                        f"/api/stocks/{symbol}/kline?limit={limit}&tf={tf}",
+                        {"stock_id": symbol, "tf": tf, "count": 0, "is_global": True, "bars": []},
+                        "configured overseas leader is missing from global_indicator_kline cache",
+                    )
+                continue
+            try:
+                source_daily_bars = get_kline_series(db, symbol, limit=2880, tf="D")
+                metadata = get_kline_metadata(db, symbol)
+                stock_name = get_stock_name(db, symbol)
+            except Exception as exc:
+                for tf, limit in [("D", 360), ("W", 200), ("M", 120)]:
+                    exporter.fallback(
+                        f"/api/stocks/{symbol}/kline?limit={limit}&tf={tf}",
+                        {"stock_id": symbol, "tf": tf, "count": 0, "is_global": True, "bars": []},
+                        f"global stock prefetch failed: {exc}",
+                    )
+                continue
             for tf, limit in [("D", 360), ("W", 200), ("M", 120)]:
                 exporter.safe(
                     f"/api/stocks/{symbol}/kline?limit={limit}&tf={tf}",
-                    lambda symbol=symbol, tf=tf, limit=limit: stock_kline_payload(db, symbol, limit=limit, tf=tf),
+                    lambda symbol=symbol, tf=tf, limit=limit, source_daily_bars=source_daily_bars,
+                    metadata=metadata, stock_name=stock_name: stock_kline_payload_from_daily(
+                        db,
+                        symbol,
+                        daily_bars=source_daily_bars,
+                        limit=limit,
+                        tf=tf,
+                        metadata=metadata,
+                        name=stock_name,
+                        theme=None,
+                        valuation_tier=None,
+                    ),
                     fallback={"stock_id": symbol, "tf": tf, "count": 0, "is_global": True, "bars": []},
                 )
 
+        enforce_global_coverage = len(market_stock_ids) >= 100 or int(min_stock_count) > 0
+        global_cache_quality = validate_global_stock_cache_coverage(
+            global_symbols,
+            sorted(cached_global_symbols),
+            enforce=enforce_global_coverage,
+        )
+        required_asset_quality = validate_required_stock_assets(exporter, required_stock_ids)
         analysis_quality = validate_static_analysis_coverage(exporter, exported_stocks)
-        strategy_quality = validate_strategy_lab_payload(strategy_lab, exported_stocks)
+        kline_quality = validate_static_kline_coverage(
+            exporter,
+            exported_stocks,
+            global_symbols,
+            enforce_global=enforce_global_coverage,
+        )
+        completeness_quality = validate_static_asset_completeness(
+            exporter,
+            market_stock_ids,
+            global_symbols,
+        )
+        strategy_quality = validate_strategy_lab_payload(
+            strategy_lab,
+            len(market_stock_ids),
+            market_stock_ids,
+        )
+        elapsed_total = time.perf_counter() - export_started
+        print(
+            f"[static-export] complete urls={len(exporter.urls)} stocks={exported_stocks} "
+            f"taiwan_stock_loop={taiwan_loop_seconds:.1f}s total={elapsed_total:.1f}s",
+            flush=True,
+        )
 
         exporter.finish(
             {
@@ -655,9 +1057,14 @@ def export_static_api(out_dir: Path, refresh_mode: str, skip_refresh: bool) -> d
                 "refresh_result": refresh_result,
                 "exported_stock_count": exported_stocks,
                 "exported_global_stock_count": len(global_symbols),
-                "static_chart_files_per_stock": 7,
+                "static_chart_files_per_stock": 4,
                 "static_chart_files_per_global_stock": 3,
+                **universe_quality,
+                **global_cache_quality,
+                **required_asset_quality,
                 **analysis_quality,
+                **kline_quality,
+                **completeness_quality,
                 **strategy_quality,
             }
         )
@@ -677,9 +1084,17 @@ def main() -> None:
     parser.add_argument("--out", default=str(PROJECT_ROOT / "frontend" / "public" / "static-api"))
     parser.add_argument("--refresh-mode", default="daily", choices=["none", "warm", "daily", "bootstrap", "full"])
     parser.add_argument("--skip-refresh", action="store_true")
+    parser.add_argument("--min-stock-count", type=int, default=0)
+    parser.add_argument("--required-stock-id", action="append", default=[])
     args = parser.parse_args()
 
-    result = export_static_api(Path(args.out), args.refresh_mode, args.skip_refresh)
+    result = export_static_api(
+        Path(args.out),
+        args.refresh_mode,
+        args.skip_refresh,
+        min_stock_count=max(0, args.min_stock_count),
+        required_stock_ids=list(args.required_stock_id or []),
+    )
     print(json.dumps(result, ensure_ascii=False, indent=2))
 
 

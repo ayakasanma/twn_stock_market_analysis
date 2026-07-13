@@ -21,6 +21,7 @@ from backend.services.industry_taxonomy import (
     relation_paths_to,
     segment_by_id,
 )
+from backend.services.company_profile import company_profile_for_stock
 from backend.services.price_transmission import (
     latest_industry_events,
     latest_segment_observation,
@@ -113,7 +114,7 @@ def _normalize_symbol(symbol: str) -> str:
 
 def _all_leaders() -> list[tuple[str, str, str, str]]:
     """Return (symbol, display_name, news_query, market) for each unique leader."""
-    leaders: list[tuple[str, str, str, str, str]] = []
+    leaders: list[tuple[str, str, str, str]] = []
     seen: set[str] = set()
     for seg in load_industry_chain().get("segments") or []:
         for leader in seg.get("leaders") or []:
@@ -587,6 +588,13 @@ def supply_chain_snapshot(db: Session, stock_id: str) -> dict[str, Any]:
     transmission, chokepoint = transmission_for_stock(db, stock_id)
     path_ids = (relation_paths_to(primary_id, max_hops=2) or [[primary_id]])[0] if primary_id else []
     primary_topic_id = str(((seg_map.get(primary_id, {}).get("topic_ids") or [""])[0]))
+    company = company_profile_for_stock(
+        db,
+        stock_id,
+        name=theme.get("name") or "",
+        industry=theme.get("industry") or "",
+        precise_group=primary.get("name") or theme.get("precise_group") or "",
+    )
     active_path = [
         {"id": sid, "name": str(seg_map.get(sid, {}).get("name") or sid)}
         for sid in path_ids
@@ -596,6 +604,9 @@ def supply_chain_snapshot(db: Session, stock_id: str) -> dict[str, Any]:
     return {
         "stock_id": stock_id,
         "name": theme["name"],
+        "company_profile": company.get("profile") or {},
+        "themes": company.get("themes") or [],
+        "profile_source_status": company.get("source_status") or "taxonomy_fallback",
         "industry": theme["industry"],
         "precise_group": primary.get("name") or theme.get("precise_group") or "",
         "segments": segments,

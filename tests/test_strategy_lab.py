@@ -21,6 +21,8 @@ from backend.services.strategy_lab import (
     _current_signal_rows,
     _decision_definitions,
     _family_evidence_gate,
+    _market_view,
+    _with_theme_opportunity,
     _stock_decision_rows,
     build_kline_features,
     evaluate_strategy_records,
@@ -72,6 +74,22 @@ def _trade_rows(strategy_id: str, family: str, year: int, values: list[float]) -
 
 
 class StrategyPointInTimeTests(unittest.TestCase):
+    def test_public_research_families_are_registered_and_masked(self):
+        expected_families = {"persistent_momentum", "signed_volume_continuation"}
+        expected_variants = {
+            "persistent_momentum_base",
+            "persistent_momentum_regime",
+            "signed_volume_base",
+            "signed_volume_confirmed",
+        }
+
+        self.assertTrue(expected_families.issubset({item.family for item in STRATEGIES}))
+        features, _ = build_kline_features(_raw_kline(days=340))
+        masks = strategy_masks(features)
+        self.assertTrue(expected_variants.issubset(masks))
+        for strategy_id in expected_variants:
+            self.assertTrue(masks[strategy_id].index.equals(features.index))
+
     def test_walk_forward_evidence_veto_blocks_negative_expectancy_signal(self):
         trade_date = pd.Timestamp("2026-07-10")
         features = pd.DataFrame(
@@ -115,6 +133,65 @@ class StrategyPointInTimeTests(unittest.TestCase):
         self.assertEqual(rows[0]["decision"], "wait_backtest_evidence")
         self.assertEqual(rows[0]["entry"]["range"], [])
         self.assertFalse(rows[0]["evidence_gate"]["actionable"])
+        self.assertIn(rows[0]["market_view"]["stance"], {"bullish", "bearish"})
+
+    def test_market_view_is_directional_and_missing_coverage_is_not_scored_as_zero(self):
+        features, _ = build_kline_features(_raw_kline(days=80))
+        stock = features[features["stock_id"] == "2330"]
+
+        view = _market_view(stock)
+
+        self.assertIn(view["stance"], {"bullish", "bearish"})
+        self.assertGreaterEqual(view["score"], -100.0)
+        self.assertLessEqual(view["score"], 100.0)
+        self.assertEqual(view["coverage_ratio"], 0.5)
+        self.assertEqual({driver["id"] for driver in view["drivers"]}, {"trend", "signed_volume"})
+        self.assertEqual(
+            set(view["missing_factors"]),
+            {"industry_relative_strength", "chip", "valuation", "theme_opportunity"},
+        )
+        self.assertIn("not_probability", view["note"])
+
+    def test_unrealized_theme_is_a_small_opportunity_tilt_not_trade_permission(self):
+        features, _ = build_kline_features(_raw_kline(days=80))
+        stock = features[features["stock_id"] == "2330"]
+        base = _market_view(stock)
+
+        view = _with_theme_opportunity(
+            base,
+            [
+                {
+                    "name": "TGV 玻璃基板",
+                    "status": "qualification_and_ramp_watch",
+                    "confidence": 0.8,
+                }
+            ],
+        )
+
+        driver = next(item for item in view["drivers"] if item["id"] == "theme_opportunity")
+        self.assertGreater(driver["score"], 0)
+        self.assertEqual(view["coverage_ratio"], 0.6)
+        self.assertIn("not realized revenue", view["theme_policy"])
+
+    def test_market_view_tie_breaker_is_deterministic_without_factor_history(self):
+        view = _market_view(
+            pd.DataFrame(
+                [
+                    {
+                        "date": "2026-07-10",
+                        "open": 99.0,
+                        "close": 100.0,
+                        "volume": 1000,
+                    }
+                ]
+            )
+        )
+
+        self.assertEqual(view["stance"], "bullish")
+        self.assertEqual(view["score"], 0.0)
+        self.assertEqual(view["confidence"], "low")
+        self.assertEqual(view["coverage_ratio"], 0.0)
+        self.assertEqual(view["tie_breaker"]["used"], "intraday_return_pct")
 
     def test_positive_walk_forward_expectancy_can_pass_evidence_gate(self):
         gate = _family_evidence_gate(
@@ -186,6 +263,9 @@ class StrategyPointInTimeTests(unittest.TestCase):
         self.assertEqual(waiting["decision"], "wait_chip_confirmation")
         self.assertEqual(waiting["chase"], "do_not_chase")
         self.assertEqual(waiting["chip_confirmation"]["available_count"], 2)
+        self.assertEqual(waiting["entry"]["range"], [])
+        self.assertEqual(waiting["exit"]["targets"], [])
+        self.assertIsNone(waiting["exit"]["stop"])
 
     def test_recent_main_and_trust_selling_sets_exit_alert(self):
         with patch("backend.services.strategy_lab.bulk_branch_nets", return_value={"2330": {5: -120.0}}), patch(
@@ -221,6 +301,45 @@ class StrategyPointInTimeTests(unittest.TestCase):
         self.assertTrue(all(row["decision"] == "wait_for_signal" for row in decisions))
         self.assertTrue(all(row["is_active_signal"] is False for row in decisions))
         self.assertTrue(all(row["entry"]["range"] == [] for row in decisions))
+        self.assertTrue(all(row["exit"]["time_stop_days"] is None for row in decisions))
+        self.assertTrue(all(row["exit"]["trailing_stop_pct"] is None for row in decisions))
+        self.assertTrue(all(row["market_view"]["stance"] in {"bullish", "bearish"} for row in decisions))
+
+    def test_actionable_signal_beats_higher_expectancy_failed_gate_candidate(self):
+        features, _ = build_kline_features(_raw_kline())
+        empty_trades = pd.DataFrame(columns=["stock_id", "strategy_id", "family", "optimized", "return_pct"])
+        families = {
+            family: {"metrics": summarize_trades(pd.DataFrame())}
+            for family in {item.family for item in STRATEGIES}
+        }
+        candidates = [
+            {
+                "stock_id": "2330",
+                "decision": "wait_backtest_evidence",
+                "strategy_id": "persistent_momentum_base",
+                "evidence_gate": {"actionable": False},
+                "backtest": {"walk_forward_market": {"avg_return_pct": 3.0}},
+            },
+            {
+                "stock_id": "2330",
+                "decision": "buy_on_confirmation",
+                "strategy_id": "breakout_base",
+                "evidence_gate": {"actionable": True},
+                "backtest": {"walk_forward_market": {"avg_return_pct": 0.4}},
+            },
+        ]
+
+        decisions = _stock_decision_rows(
+            features,
+            candidates,
+            empty_trades,
+            families,
+            {"2330": "台積電", "2317": "鴻海"},
+        )
+        chosen = next(row for row in decisions if row["stock_id"] == "2330")
+
+        self.assertEqual(chosen["strategy_id"], "breakout_base")
+        self.assertEqual(chosen["decision"], "buy_on_confirmation")
 
     def test_appending_future_prices_does_not_change_historical_features_or_signals(self):
         raw = _raw_kline()
@@ -451,6 +570,51 @@ class StrategySnapshotTests(unittest.TestCase):
         self.assertEqual(build.call_count, 2)
         self.assertEqual(refreshed["source_watermark"]["daily_chip"]["rows"], 1)
         self.assertEqual(refreshed["source_watermark"]["daily_chip"]["value_sums"]["buy"], 11.0)
+
+    def test_same_day_theme_change_invalidates_snapshot(self):
+        engine = create_engine("sqlite+pysqlite:///:memory:")
+        with engine.begin() as conn:
+            conn.execute(text("CREATE TABLE kline_technical(date DATE, stock_id TEXT, open REAL, high REAL, low REAL, close REAL, volume INTEGER)"))
+            conn.execute(
+                text(
+                    """
+                    CREATE TABLE company_profile_cache(
+                      stock_id TEXT PRIMARY KEY, profile_json TEXT, themes_json TEXT,
+                      source_status TEXT, updated_at TEXT
+                    )
+                    """
+                )
+            )
+            conn.execute(text("INSERT INTO kline_technical VALUES('2026-07-10','3481',10,11,9,10,1000)"))
+            conn.execute(
+                text(
+                    """
+                    INSERT INTO company_profile_cache VALUES(
+                      '3481', '{}', '[{"name":"TGV","status":"qualification_and_ramp_watch"}]',
+                      'curated', '2026-07-13'
+                    )
+                    """
+                )
+            )
+        payload = {"status": "ready", "as_of": "2026-07-10"}
+        with Session(engine) as db, patch(
+            "backend.services.strategy_lab.build_strategy_lab_payload", return_value=payload
+        ) as build:
+            first = get_strategy_lab_snapshot(db)
+            db.execute(
+                text(
+                    "UPDATE company_profile_cache SET themes_json="
+                    "'[{\"name\":\"TGV\",\"status\":\"company_disclosed\"}]' WHERE stock_id='3481'"
+                )
+            )
+            db.commit()
+            refreshed = get_strategy_lab_snapshot(db)
+
+        self.assertEqual(build.call_count, 2)
+        self.assertNotEqual(
+            first["source_watermark"]["company_profile_cache"]["content_sha256"],
+            refreshed["source_watermark"]["company_profile_cache"]["content_sha256"],
+        )
 
 
 if __name__ == "__main__":

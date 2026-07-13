@@ -296,9 +296,14 @@ def sync_precise_group_from_primary(db: Session) -> int:
         group_name = str(seg.get("name") or segment_id or "").strip()
         if not group_name:
             continue
-        where_clause = "stock_id=:sid" if str(source or "") == "curated" else (
-            "stock_id=:sid AND (precise_group IS NULL OR precise_group='' "
-            "OR precise_group LIKE '%-其他' OR precise_group LIKE '%-綜合')"
+        where_clause = (
+            "stock_id=:sid AND COALESCE(precise_group, '')<>:grp"
+            if str(source or "") == "curated"
+            else (
+                "stock_id=:sid AND COALESCE(precise_group, '')<>:grp "
+                "AND (precise_group IS NULL OR precise_group='' "
+                "OR precise_group LIKE '%-其他' OR precise_group LIKE '%-綜合')"
+            )
         )
         result = db.execute(
             text(
@@ -587,12 +592,22 @@ def supply_chain_map_payload(db: Session) -> dict[str, Any]:
             """
             SELECT segment_id, COUNT(DISTINCT stock_id) AS stock_n
             FROM stock_segment_map
-            WHERE source='curated'
             GROUP BY segment_id
             """
         )
     ).fetchall()
     count_map = {str(r[0]): int(r[1] or 0) for r in counts}
+    curated_counts = db.execute(
+        text(
+            """
+            SELECT segment_id, COUNT(DISTINCT stock_id) AS stock_n
+            FROM stock_segment_map
+            WHERE source='curated'
+            GROUP BY segment_id
+            """
+        )
+    ).fetchall()
+    curated_count_map = {str(r[0]): int(r[1] or 0) for r in curated_counts}
     verified_counts = db.execute(
         text(
             """
@@ -622,26 +637,18 @@ def supply_chain_map_payload(db: Session) -> dict[str, Any]:
             FROM stock_segment_map m
             LEFT JOIN stock_theme_cache c ON c.stock_id=m.stock_id
             LEFT JOIN stock_basic b ON b.stock_id=m.stock_id
-            WHERE m.source='curated'
             ORDER BY m.segment_id, m.is_primary DESC, m.stock_id
             """
         )
     ).fetchall()
-    curated_stocks = load_stock_segments().get("stocks") or {}
-    db_profiles: dict[str, dict[str, Any]] = {}
-    if inspect(db.bind).has_table("stock_profile"):
-        for row in db.execute(text("SELECT stock_id, summary, source, updated_at FROM stock_profile")).fetchall():
-            db_profiles[str(row[0])] = {
-                "summary": str(row[1] or ""),
-                "source_label": str(row[2] or ""),
-                "reviewed_at": str(row[3] or "")[:10],
-                "status": "reference",
-            }
+    from backend.services.company_profile import load_company_profile_cache
+
+    company_profiles = load_company_profile_cache(db)
     members: dict[str, list[dict[str, Any]]] = {}
     for row in membership_rows:
         stock_id = str(row[1])
-        curated_payload = curated_stocks.get(stock_id) or {}
-        profile = curated_payload.get("profile") or db_profiles.get(stock_id) or {}
+        company = company_profiles.get(stock_id) or {}
+        profile = company.get("profile") or {}
         try:
             sources = json.loads(row[8] or "[]")
         except Exception:
@@ -657,7 +664,8 @@ def supply_chain_map_payload(db: Session) -> dict[str, Any]:
                 "source": str(row[7] or ""),
                 "sources": sources if isinstance(sources, list) else [],
                 "profile": profile if isinstance(profile, dict) else {},
-                "themes": curated_payload.get("themes") or [],
+                "themes": company.get("themes") or [],
+                "profile_source_status": company.get("source_status") or "taxonomy_fallback",
             }
         )
     capital_flows = segment_capital_flows(db, days=5)
@@ -680,8 +688,11 @@ def supply_chain_map_payload(db: Session) -> dict[str, Any]:
                 "pricing_logic": seg.get("pricing_logic") or "",
                 "chokepoint_notes": seg.get("chokepoint_notes") or "",
                 "topic_ids": seg.get("topic_ids") or [],
-                "stock_count": count_map.get(seg_id, 0),
+                "stock_count": curated_count_map.get(seg_id, 0),
+                "mapped_stock_count": count_map.get(seg_id, 0),
+                "curated_stock_count": curated_count_map.get(seg_id, 0),
                 "verified_stock_count": verified_count_map.get(seg_id, 0),
+                "candidate_stock_count": max(0, count_map.get(seg_id, 0) - curated_count_map.get(seg_id, 0)),
                 "unverified_stock_count": max(0, count_map.get(seg_id, 0) - verified_count_map.get(seg_id, 0)),
                 "stocks": segment_members,
                 "evidence_coverage": {
