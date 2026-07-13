@@ -144,6 +144,10 @@
           <small>勝率 {{ fmtPct(analysis.strategy_decision.backtest?.walk_forward_market?.win_rate_pct) }} · n={{ formatInteger(analysis.strategy_decision.backtest?.walk_forward_market?.sample_count) }}</small>
         </div>
       </div>
+      <div v-if="analysis.strategy_decision.evidence_gate?.actionable === false" class="strategy-evidence-veto">
+        <strong>樣本外證據未過：本技術訊號不可作為買進／減碼依據</strong>
+        <span>淨期望 {{ fmtPct(analysis.strategy_decision.evidence_gate.avg_return_pct) }} · PF {{ fmtNumber(analysis.strategy_decision.evidence_gate.profit_factor, 2) }} · n={{ formatInteger(analysis.strategy_decision.evidence_gate.sample_count) }}</span>
+      </div>
       <div v-if="analysis.strategy_decision.chip_confirmation" class="strategy-chip-confirmation">
         <FactorStateBadges :items="analysis.strategy_decision.chip_confirmation.factors" />
         <small>近期籌碼通過 {{ analysis.strategy_decision.chip_confirmation.pass_count }}/{{ analysis.strategy_decision.chip_confirmation.required_count }}；缺資料不算通過，也不納入五年技術勝率。</small>
@@ -794,7 +798,7 @@ function fmtNumber(v, digits = 2) {
 }
 
 function strategyDecisionLabel(value) {
-  return ({ buy_on_confirmation: "確認後分批買進", wait_pullback: "等待回檔，不追價", wait_chip_confirmation: "等待籌碼確認", wait_integrated_confirmation: "等待綜合條件確認", avoid_or_reduce: "避開／減碼", wait_for_signal: "等待策略觸發" })[value] || "策略觀察";
+  return ({ buy_on_confirmation: "確認後分批買進", wait_pullback: "等待回檔，不追價", wait_chip_confirmation: "等待籌碼確認", wait_backtest_evidence: "樣本外證據不支持進場", wait_integrated_confirmation: "等待綜合條件確認", avoid_or_reduce: "避開／減碼", wait_for_signal: "等待策略觸發" })[value] || "策略觀察";
 }
 
 function strategyChaseLabel(value) {
@@ -818,7 +822,7 @@ function strategyTargets(values) {
 }
 
 function strategyDecisionClass(value) {
-  return ({ buy_on_confirmation: "decision-buy", wait_pullback: "decision-wait", wait_chip_confirmation: "decision-wait", wait_integrated_confirmation: "decision-wait", avoid_or_reduce: "decision-avoid", wait_for_signal: "decision-wait" })[value] || "";
+  return ({ buy_on_confirmation: "decision-buy", wait_pullback: "decision-wait", wait_chip_confirmation: "decision-wait", wait_backtest_evidence: "decision-wait", wait_integrated_confirmation: "decision-wait", avoid_or_reduce: "decision-avoid", wait_for_signal: "decision-wait" })[value] || "";
 }
 
 function formatInteger(v) {
@@ -2455,6 +2459,7 @@ onUnmounted(() => {
 .strategy-decision-note { margin: .65rem 0 0; color: var(--muted); font-size: .68rem; line-height: 1.45; }
 .strategy-chip-confirmation { margin-top: .7rem; }
 .strategy-chip-confirmation small { display: block; margin-top: .3rem; color: var(--muted); font-size: .68rem; line-height: 1.4; }
+.strategy-evidence-veto { display: grid; gap: .2rem; margin-top: .7rem; padding: .55rem .65rem; border-radius: 8px; background: var(--negative-weak); color: var(--negative); font-size: .72rem; line-height: 1.45; }
 .strategy-integrated-line { display: flex; flex-wrap: wrap; gap: .35rem .8rem; margin-top: .55rem; color: var(--muted); font-size: .68rem; line-height: 1.4; }
 .strategy-exit-alert { margin-top: .7rem; padding: .55rem .65rem; border-radius: 8px; background: var(--negative-weak); color: var(--negative); }
 .strategy-exit-alert strong { display: block; margin-bottom: .35rem; font-size: .76rem; }

@@ -205,6 +205,7 @@ ETF 持倉由 `stock_etf_exposure()` 加入個股 `/analysis` payload，包含�
 - 五年結果只代表可由 K 線重建的技術基線。`daily_chip` 約 45 個交易日、法人與 TDCC 的實際覆蓋另列，缺資料是 unknown，絕不能用零或法人代理冒充分點歷史。
 - 多方技術訊號還要通過近 5 日分點淨買、TDCC 小額戶數下降、TDCC 總戶數下降三項近期閘門；必須三項全過，否則是 `wait_chip_confirmation`。布林窄帶基線保留公開條件：前一日帶寬 <5%、月線日斜率至少 0.4%、收盤突破上軌。
 - 近 5 日分點與近 2 日投信同時轉賣是出場 veto，entry signals 會改為避開／減碼。投信持股 >15% 因缺少可稽核長期持股比例 authority，必須維持 unavailable，不能從買賣超反推。
+- 今日訊號使用最近 walk-forward fold 選出的 variant，不是固定 optimized variant。只有樣本外至少 30 筆、扣成本淨期望 >0 且 PF>1 才可執行；否則 `wait_backtest_evidence`，不得輸出進場／停損／目標。這個 evidence veto 優先於建倉分數與近期籌碼通過。
 - `strategy_lab_snapshot` 以 `as_of`、`MODEL_VERSION` 與 K 線／分點／法人／TDCC `source_watermark` cache；watermark 包含列數、日期、rowid 及數值／加權總和，原列覆寫也會失效。靜態 exporter 在 refresh 後必須再以 `force=True` 重建一次，不可為省數分鐘移除。
 - canonical API／static URL 是 `/api/market/strategy-lab`。`stock_decisions` 每檔一筆，嵌入 entry signals 與既有 per-stock analysis；`current_signals` 只列當日有效觸發。
 - 發布閘門要求大型市場至少四個 ready variants、四個各自具有至少 30 筆樣本外證據的不同家族及 90% 個股決策覆蓋；重複／insufficient 家族不可湊數。

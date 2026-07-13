@@ -37,6 +37,10 @@
         </div>
       </div>
 
+      <p v-if="!isActionable" class="evidence-warning">
+        樣本外淨期望與 Profit Factor 未同時為正；這代表規則已可評估，但目前不是可執行的買進／技術減碼證據。
+      </p>
+
       <div class="variant-line">
         <span class="variant-badge">{{ variant?.label || "優化版" }}</span>
         <span>全期 {{ integer(fullMetrics?.sample_count) }} 筆</span>
@@ -77,6 +81,11 @@ const variant = computed(() => {
 const walkMetrics = computed(() => familyResult.value?.metrics || null);
 const fullMetrics = computed(() => variant.value?.metrics || null);
 const isAvoid = computed(() => variant.value?.direction === "avoid");
+const isActionable = computed(() => {
+  const avg = finite(walkMetrics.value?.avg_return_pct);
+  const pf = finite(walkMetrics.value?.profit_factor);
+  return walkMetrics.value?.status === "ready" && Number(walkMetrics.value?.sample_count || 0) >= 30 && avg != null && avg > 0 && pf != null && pf > 1;
+});
 
 const familyNames = {
   breakout: "量價突破",

@@ -3,11 +3,28 @@ from __future__ import annotations
 import unittest
 from unittest.mock import patch
 
-from backend.services.entry_signal import integrate_strategy_decision
+from backend.services.entry_signal import _apply_evidence_veto_to_plan, integrate_strategy_decision
 from backend.services.key_branch_analyzer import scan_watchlist_build_candidates
 
 
 class IntegratedDecisionTests(unittest.TestCase):
+    def test_evidence_veto_clears_generic_entry_and_exit_prices(self):
+        plan, exit_plan = _apply_evidence_veto_to_plan(
+            {
+                "buy_range": [98.0, 100.0],
+                "tranches": [{"limit_price": 99.0}],
+                "risk_stop": 94.0,
+            },
+            {"stop": 94.0, "targets": [110.0], "time_stop_days": 10},
+            "wait_backtest_evidence",
+        )
+
+        self.assertEqual(plan["buy_range"], [])
+        self.assertEqual(plan["tranches"], [])
+        self.assertIsNone(plan["risk_stop"])
+        self.assertEqual(exit_plan["targets"], [])
+        self.assertIsNone(exit_plan["stop"])
+
     def test_watchlist_scan_forwards_strategy_decisions(self):
         decisions = {"2330": {"stock_id": "2330", "decision": "wait_pullback"}}
         with patch(
@@ -37,6 +54,14 @@ class IntegratedDecisionTests(unittest.TestCase):
 
         self.assertEqual(merged["final_decision"], "wait_integrated_confirmation")
         self.assertEqual(merged["integrated"]["chase"], "pullback_only")
+
+    def test_negative_backtest_evidence_remains_a_final_wait_veto(self):
+        decision = {"stock_id": "2330", "decision": "wait_backtest_evidence", "chase": "do_not_chase"}
+        entry = {"action": "樣本外證據不支持進場", "chase": "do_not_chase", "setup_score": 90}
+
+        merged = integrate_strategy_decision(decision, entry)
+
+        self.assertEqual(merged["final_decision"], "wait_backtest_evidence")
 
     def test_exit_action_is_always_the_final_veto(self):
         decision = {"stock_id": "2330", "decision": "wait_for_signal", "exit_alert": {"triggered": True}}
