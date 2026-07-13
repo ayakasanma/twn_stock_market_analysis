@@ -189,8 +189,44 @@ class StaticExportQualityTests(unittest.TestCase):
                 "strategy_lab_current_count": 17,
                 "strategy_lab_decision_count": 995,
                 "strategy_lab_market_view_count": 995,
+                "strategy_lab_quarantined_decision_count": 0,
             },
         )
+
+    def test_unsafe_quarantined_strategy_decision_blocks_wide_export(self):
+        decisions = [
+            {
+                "stock_id": f"{1000 + idx:04d}",
+                "decision": "wait_for_signal",
+                "is_active_signal": False,
+                "entry": {"range": []},
+                "exit": {"stop": None, "targets": []},
+                "research_quality": {"status": "quarantined"},
+                "market_view": {
+                    "stance": "bearish",
+                    "score": 0.0,
+                    "coverage_ratio": 0.0,
+                    "confidence": "low",
+                    "quality_status": "quarantined",
+                },
+            }
+            for idx in range(995)
+        ]
+        decisions[0]["decision"] = "buy_on_confirmation"
+        decisions[0]["is_active_signal"] = True
+        decisions[0]["entry"] = {"range": [10.0, 10.5]}
+        payload = {
+            "status": "ready",
+            "families": [
+                {"family": family, "metrics": {"sample_count": 40}}
+                for family in EXPECTED_STRATEGY_FAMILIES
+            ],
+            "variants": [{"metrics": {"sample_count": 40}}] * 7,
+            "stock_decisions": decisions,
+        }
+
+        with self.assertRaisesRegex(RuntimeError, "unsafe_quarantined"):
+            validate_strategy_lab_payload(payload, 1000)
 
     def test_duplicate_or_insufficient_family_objects_do_not_satisfy_gate(self):
         payload = {

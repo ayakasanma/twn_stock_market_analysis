@@ -151,6 +151,10 @@
           <small>勝率 {{ fmtPct(analysis.strategy_decision.backtest?.walk_forward_market?.win_rate_pct) }} · n={{ formatInteger(analysis.strategy_decision.backtest?.walk_forward_market?.sample_count) }}</small>
         </div>
       </div>
+      <div v-if="strategyMarketView?.quality_status === 'quarantined'" class="strategy-quality-veto">
+        <strong>策略研究資料已隔離：方向僅保留低信心觀察</strong>
+        <span>{{ strategyQualitySummary(strategyMarketView) }}</span>
+      </div>
       <div v-if="analysis.strategy_decision.evidence_gate?.actionable === false" class="strategy-evidence-veto">
         <strong>樣本外證據未過：本技術訊號不可作為買進／減碼依據</strong>
         <span>淨期望 {{ fmtPct(analysis.strategy_decision.evidence_gate.avg_return_pct) }} · PF {{ fmtNumber(analysis.strategy_decision.evidence_gate.profit_factor, 2) }} · n={{ formatInteger(analysis.strategy_decision.evidence_gate.sample_count) }}</span>
@@ -865,6 +869,29 @@ function strategyMarketViewClass(value) {
 
 function strategyMarketConfidenceLabel(value) {
   return ({ high: "高信心", medium: "中等信心", low: "低信心" })[value] || "信心待補";
+}
+
+function strategyQualitySummary(view) {
+  const quality = view?.quality || {};
+  const reasons = new Set(quality.reason_codes || []);
+  const details = [];
+  if (reasons.has("stale_latest_bar")) {
+    const lag = quality.latest_bar_lag_days;
+    details.push(`最新有效 K 線 ${quality.latest_bar_date || "日期未知"}${lag != null ? `，距分析日 ${lag} 個日曆日` : ""}`);
+  }
+  const boundary = quality.last_discontinuity || {};
+  if (reasons.has("price_or_session_discontinuity") || reasons.has("post_discontinuity_history_insufficient")) {
+    const boundaryDetails = [];
+    if (boundary.gap_calendar_days != null) boundaryDetails.push(`間隔 ${boundary.gap_calendar_days} 日`);
+    if (boundary.raw_return_pct != null) boundaryDetails.push(`原始價差 ${fmtPct(boundary.raw_return_pct)}`);
+    details.push(`偵測到價格／交易日斷層${boundaryDetails.length ? `（${boundaryDetails.join("、")}）` : ""}`);
+  }
+  if (reasons.has("post_discontinuity_history_insufficient")) {
+    details.push(`斷層後僅 ${quality.current_segment_bars ?? 0} 根有效 K 線，至少需 ${quality.minimum_post_discontinuity_bars ?? 20} 根`);
+  }
+  return details.length
+    ? `${details.join("；")}。原始 K 線仍供查核；隔離邊界與過期當前狀態不計入跨段報酬、回測標籤、當前訊號或最新市場廣度。`
+    : "原始 K 線仍供查核；隔離的當前狀態不計入跨段報酬、回測標籤、當前訊號或最新市場廣度。";
 }
 
 function strategyFamilyLabel(value) {
@@ -2572,6 +2599,7 @@ onUnmounted(() => {
 .strategy-decision-note { margin: .65rem 0 0; color: var(--muted); font-size: .68rem; line-height: 1.45; }
 .strategy-chip-confirmation { margin-top: .7rem; }
 .strategy-chip-confirmation small { display: block; margin-top: .3rem; color: var(--muted); font-size: .68rem; line-height: 1.4; }
+.strategy-quality-veto { display: grid; gap: .2rem; margin-top: .7rem; padding: .55rem .65rem; border-radius: 8px; background: var(--warn-weak); color: var(--warn); font-size: .72rem; line-height: 1.45; }
 .strategy-evidence-veto { display: grid; gap: .2rem; margin-top: .7rem; padding: .55rem .65rem; border-radius: 8px; background: var(--negative-weak); color: var(--negative); font-size: .72rem; line-height: 1.45; }
 .strategy-integrated-line { display: flex; flex-wrap: wrap; gap: .35rem .8rem; margin-top: .55rem; color: var(--muted); font-size: .68rem; line-height: 1.4; }
 .strategy-exit-alert { margin-top: .7rem; padding: .55rem .65rem; border-radius: 8px; background: var(--negative-weak); color: var(--negative); }

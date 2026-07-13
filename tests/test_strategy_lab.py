@@ -232,6 +232,171 @@ class StrategyPointInTimeTests(unittest.TestCase):
         self.assertEqual(len(features), len(raw) - 1)
         self.assertTrue((features["volume"] > 0).all())
 
+    def test_price_session_discontinuity_is_segmented_out_of_returns_and_market_breadth(self):
+        normal_dates = pd.bdate_range(end="2026-07-13", periods=90)
+        rows = [
+            {
+                "stock_id": "2330",
+                "date": trade_date,
+                "open": 99.8 + idx * 0.1,
+                "high": 100.8 + idx * 0.1,
+                "low": 99.2 + idx * 0.1,
+                "close": 100.0 + idx * 0.1,
+                "volume": 1000,
+            }
+            for idx, trade_date in enumerate(normal_dates)
+        ]
+        pre_gap_dates = pd.bdate_range(end="2026-04-02", periods=45)
+        rows.extend(
+            {
+                "stock_id": "1589",
+                "date": trade_date,
+                "open": 4.64 + idx * 0.02,
+                "high": 4.72 + idx * 0.02,
+                "low": 4.60 + idx * 0.02,
+                "close": 4.66 + idx * 0.02,
+                "volume": 800,
+            }
+            for idx, trade_date in enumerate(pre_gap_dates)
+        )
+        rows.append(
+            {
+                "stock_id": "1589",
+                "date": pd.Timestamp("2026-06-23"),
+                "open": 67.0,
+                "high": 68.0,
+                "low": 66.0,
+                "close": 67.4,
+                "volume": 900,
+            }
+        )
+
+        features, market = build_kline_features(
+            pd.DataFrame(rows),
+            as_of=date(2026, 7, 13),
+        )
+        stock = features[features["stock_id"] == "1589"].sort_values("date")
+        boundary = stock.iloc[-1]
+
+        # Raw chart OHLC stays intact while research calculations restart.
+        self.assertEqual(boundary["close"], 67.4)
+        self.assertEqual(boundary["open"], 67.0)
+        self.assertTrue(bool(boundary["research_discontinuity"]))
+        self.assertEqual(int(boundary["research_gap_calendar_days"]), 82)
+        self.assertAlmostEqual(boundary["research_raw_return_pct"], 1116.6065, places=3)
+        for column in ("day_return_pct", "ret5_pct", "ret20_pct", "ma20"):
+            self.assertTrue(pd.isna(boundary[column]), column)
+
+        breadth = market[market["date"] == pd.Timestamp("2026-06-23")].iloc[0]
+        self.assertEqual(int(breadth["stock_count"]), 1)
+
+        view = _market_view(stock)
+        self.assertIn(view["stance"], {"bullish", "bearish"})
+        self.assertEqual(view["confidence"], "low")
+        self.assertEqual(view["quality_status"], "quarantined")
+        self.assertEqual(view["tie_breaker"]["used"], "data_quality_fail_safe")
+        self.assertEqual(
+            set(view["quality"]["reason_codes"]),
+            {
+                "stale_latest_bar",
+                "post_discontinuity_history_insufficient",
+                "price_or_session_discontinuity",
+            },
+        )
+        quality_driver = next(item for item in view["drivers"] if item["id"] == "data_quality")
+        self.assertAlmostEqual(quality_driver["last_discontinuity"]["raw_return_pct"], 1116.61)
+
+        themed = _with_theme_opportunity(
+            view,
+            [{"name": "未實現題材", "status": "market_narrative_watch", "confidence": 1.0}],
+        )
+        self.assertEqual(themed["stance"], view["stance"])
+        self.assertEqual(themed["score"], view["score"])
+        self.assertEqual(themed["coverage_ratio"], view["coverage_ratio"])
+        self.assertEqual(themed["confidence"], "low")
+        theme_driver = next(item for item in themed["drivers"] if item["id"] == "theme_opportunity")
+        self.assertEqual(theme_driver["weight"], 0.0)
+        self.assertEqual(theme_driver["note"], "suppressed_by_data_quality_quarantine")
+
+    def test_stale_stock_keeps_low_confidence_view_but_emits_no_current_signal_or_prices(self):
+        rows = []
+        for stock_id, last_date in (("1591", "2026-06-10"), ("4804", "2026-04-13")):
+            dates = pd.bdate_range(end=last_date, periods=80)
+            rows.extend(
+                {
+                    "stock_id": stock_id,
+                    "date": trade_date,
+                    "open": 49.8 + idx * 0.05,
+                    "high": 50.8 + idx * 0.05,
+                    "low": 49.2 + idx * 0.05,
+                    "close": 50.0 + idx * 0.05,
+                    "volume": 1000,
+                }
+                for idx, trade_date in enumerate(dates)
+            )
+        raw = pd.DataFrame(rows)
+        features, _ = build_kline_features(raw, as_of=date(2026, 7, 13))
+        masks = {definition.id: pd.Series(False, index=features.index) for definition in STRATEGIES}
+        for _, group in features.groupby("stock_id"):
+            masks["breakout_no_chase"].loc[group.index[-1]] = True
+        trades = pd.DataFrame(columns=["stock_id", "strategy_id", "return_pct"])
+        families = {
+            family: {"metrics": summarize_trades(pd.DataFrame())}
+            for family in {item.family for item in STRATEGIES}
+        }
+
+        names = {"1591": "駿吉-KY", "4804": "大略-KY"}
+        current = _current_signal_rows(features, masks, trades, families, names)
+        decisions = _stock_decision_rows(features, current, trades, families, names)
+
+        self.assertEqual(current, [])
+        self.assertEqual(len(decisions), 2)
+        expected_lags = {"1591": 33, "4804": 91}
+        for decision in decisions:
+            self.assertEqual(decision["decision"], "wait_for_signal")
+            self.assertFalse(decision["is_active_signal"])
+            self.assertEqual(decision["entry"]["range"], [])
+            self.assertIsNone(decision["exit"]["stop"])
+            self.assertEqual(decision["exit"]["targets"], [])
+            self.assertEqual(decision["technical"], {
+                "ma20": None,
+                "ma20_gap_pct": None,
+                "volume_ratio": None,
+                "day_return_pct": None,
+            })
+            self.assertIn(decision["market_view"]["stance"], {"bullish", "bearish"})
+            self.assertEqual(decision["market_view"]["confidence"], "low")
+            self.assertIn("stale_latest_bar", decision["research_quality"]["reason_codes"])
+            self.assertEqual(
+                decision["research_quality"]["latest_bar_lag_days"],
+                expected_lags[decision["stock_id"]],
+            )
+
+    def test_backtest_label_crossing_research_discontinuity_is_quarantined(self):
+        dates = pd.bdate_range("2025-01-02", periods=25)
+        features = pd.DataFrame(
+            {
+                "stock_id": ["1589"] * len(dates),
+                "date": dates,
+                "open": [100.0] * len(dates),
+                "high": [101.0] * len(dates),
+                "low": [99.0] * len(dates),
+                "close": [100.0] * len(dates),
+                "volume": [1000] * len(dates),
+                "regime": ["range_normal_vol"] * len(dates),
+                "research_segment_id": [0] * 10 + [1] * 15,
+                "research_discontinuity": [False] * 10 + [True] + [False] * 14,
+            }
+        )
+        masks = {definition.id: pd.Series(False, index=features.index) for definition in STRATEGIES}
+        masks["breakout_base"].iloc[0] = True
+
+        with patch("backend.services.strategy_lab.strategy_masks", return_value=masks):
+            trades, skipped = evaluate_strategy_records(features)
+
+        self.assertTrue(trades.empty)
+        self.assertEqual(skipped["research_quality_quarantine"], 1)
+
     def test_recent_chip_overlay_requires_all_three_entry_confirmations(self):
         base = {
             "stock_id": "2330",
@@ -420,7 +585,15 @@ class StrategyPointInTimeTests(unittest.TestCase):
         self.assertEqual(trade["exit_reason"], "stop_first_same_bar")
         expected_stop = 102.0 * (1.0 - 0.06)
         self.assertAlmostEqual(trade["return_pct"], _net_long_return(102.0, expected_stop), places=10)
-        self.assertEqual(skipped, {"insufficient_future": 0, "invalid_entry": 0, "limit_locked": 0})
+        self.assertEqual(
+            skipped,
+            {
+                "insufficient_future": 0,
+                "invalid_entry": 0,
+                "limit_locked": 0,
+                "research_quality_quarantine": 0,
+            },
+        )
 
     def test_round_trip_return_includes_commission_tax_and_two_sided_slippage(self):
         flat_return = _net_long_return(100.0, 100.0)

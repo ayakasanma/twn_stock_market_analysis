@@ -42,6 +42,7 @@ from backend.services.sinotrade_chip_loader import (
 )
 from backend.services.sinotrade_market_loader import bootstrap_free_data, load_sinotrade_kline, load_stock_list_free
 from backend.services.sinotrade_market_loader import load_real_eps_sinotrade
+from backend.services.scheduled_refresh import production_freshness_report
 from backend.services.sql_compat import FOUR_DIGIT_STOCK_SQL
 from backend.services.stock_theme import rebuild_stock_theme_cache, secondary_refine_theme_cache
 from backend.services.company_profile import rebuild_company_profile_cache
@@ -93,6 +94,57 @@ def _to_date(value: Any) -> date | None:
 def latest_kline_date(db: Session) -> date | None:
     row = db.execute(text("SELECT MAX(date) FROM kline_technical")).fetchone()
     return _to_date(row[0] if row else None)
+
+
+def _revalidate_mainforce_reuse(
+    db: Session,
+    preflight: dict[str, Any] | None,
+) -> dict[str, Any] | None:
+    """Re-check a successful exporter preflight after market repair stages.
+
+    The production exporter performs the first strict check before starting the
+    daily pipeline.  Stock-master, market-overlap, and data-quality stages can
+    still mutate the database before mainforce runs, so a reused latest snapshot
+    is accepted only when the same target remains valid immediately beforehand.
+    A failed or malformed check returns observable evidence and makes the caller
+    use the existing all-market latest loader.
+    """
+    if not isinstance(preflight, dict):
+        return None
+    target = _to_date(preflight.get("target_date"))
+    if not bool(preflight.get("ok")) or target is None:
+        return {
+            "ok": False,
+            "target_date": str(preflight.get("target_date") or ""),
+            "snapshot": {},
+            "market": {},
+            "mainforce": {},
+            "errors": list(preflight.get("errors") or ["production preflight was not reusable"]),
+        }
+
+    try:
+        report = production_freshness_report(db)
+    except Exception as exc:
+        return {
+            "ok": False,
+            "target_date": target.isoformat(),
+            "snapshot": {},
+            "market": {},
+            "mainforce": {},
+            "errors": [f"persisted mainforce reuse validation failed: {str(exc)[:300]}"],
+        }
+    observed_target = _to_date(report.get("target_date")) if isinstance(report, dict) else None
+    if observed_target != target:
+        return {
+            **(report if isinstance(report, dict) else {}),
+            "ok": False,
+            "target_date": observed_target.isoformat() if observed_target else "",
+            "errors": [
+                f"production target changed during refresh: {target.isoformat()} -> "
+                f"{observed_target.isoformat() if observed_target else 'unknown'}"
+            ],
+        }
+    return report
 
 
 def _latest_reported_quarter_cutoff(reference: date) -> date:
@@ -278,9 +330,67 @@ def refresh_mainforce(
     progress_cb: Progress | None = None,
     *,
     aggressive_history: bool = False,
+    verified_latest_snapshot: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     settings = get_settings()
-    latest_result = refresh_mainforce_latest(db, progress_cb=progress_cb)
+    reuse_target = (
+        _to_date(verified_latest_snapshot.get("target_date"))
+        if isinstance(verified_latest_snapshot, dict)
+        and bool(verified_latest_snapshot.get("ok"))
+        else None
+    )
+    latest_result: dict[str, Any]
+    if reuse_target is not None:
+        ids = select_active_stock_ids(
+            db,
+            min_volume=settings.data_refresh_mainforce_min_volume,
+            limit=settings.data_refresh_mainforce_limit,
+            as_of=reuse_target,
+        )
+        if ids:
+            snapshot = verified_latest_snapshot.get("snapshot") or {}
+            _report(progress_cb, "沿用已驗證關鍵分點最新資料", 73)
+            latest_result = {
+                "latest": {
+                    "status": "reused_verified_snapshot",
+                    "reused_verified_snapshot": True,
+                    "verified_target_date": reuse_target.isoformat(),
+                    "stocks_considered": len(ids),
+                    "stocks_requested": 0,
+                    "persisted_stocks": int(snapshot.get("target_mainforce_stocks") or 0),
+                    "persisted_rows": int(snapshot.get("target_mainforce_rows") or 0),
+                    "source_date_counts": {
+                        reuse_target.isoformat(): int(snapshot.get("target_mainforce_stocks") or 0)
+                    },
+                    "row_floor_policy": (
+                        (verified_latest_snapshot.get("mainforce") or {})
+                        .get("thresholds", {})
+                        .get("row_floor_policy")
+                    ),
+                    "full_density_stocks": int(
+                        snapshot.get("target_mainforce_full_density_stocks") or 0
+                    ),
+                    "sparse_valid_stocks": int(
+                        snapshot.get("target_mainforce_sparse_valid_stocks") or 0
+                    ),
+                    "stocks_below_required_rows": int(
+                        snapshot.get("target_mainforce_below_required_stocks") or 0
+                    ),
+                },
+                "low_density_cleanup": {
+                    "status": "skipped",
+                    "reason": "persisted snapshot passed the production row-floor gate",
+                },
+                "universe_stocks": len(ids),
+                "stock_ids": ids,
+            }
+        else:
+            # A strict wide preflight cannot normally have an empty active
+            # universe.  Fail back to the established repair path rather than
+            # turning malformed reuse evidence into a silent skip.
+            latest_result = refresh_mainforce_latest(db, progress_cb=progress_cb)
+    else:
+        latest_result = refresh_mainforce_latest(db, progress_cb=progress_cb)
     ids = list(latest_result.pop("stock_ids", []))
     if not ids:
         return latest_result
@@ -288,7 +398,7 @@ def refresh_mainforce(
     latest = latest_result["latest"]
     low_density_cleanup = latest_result.get("low_density_cleanup")
 
-    as_of = latest_kline_date(db) or date.today()
+    as_of = reuse_target or latest_kline_date(db) or date.today()
     min_days = max(5, int(settings.data_refresh_mainforce_min_history_days or 24))
     history_days = max(min_days, int(settings.data_refresh_mainforce_history_days or 60))
     history_start = as_of - timedelta(days=history_days * 2)
@@ -618,6 +728,7 @@ def run_refresh_pipeline(
     *,
     mode: str = "daily",
     progress_cb: Progress | None = None,
+    mainforce_reuse_preflight: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     mode = (mode or "daily").strip().lower()
     started_at = datetime.now().isoformat(timespec="seconds")
@@ -647,10 +758,20 @@ def run_refresh_pipeline(
         )
 
     if mode in {"daily", "full", "bootstrap"}:
+        reuse_check = (
+            _revalidate_mainforce_reuse(db, mainforce_reuse_preflight)
+            if mode == "daily" and mainforce_reuse_preflight is not None
+            else None
+        )
+        if mainforce_reuse_preflight is not None:
+            result["mainforce_reuse_check"] = reuse_check
         result["mainforce"] = refresh_mainforce(
             db,
             progress_cb=progress_cb,
             aggressive_history=mode in {"full", "bootstrap"},
+            verified_latest_snapshot=(
+                reuse_check if isinstance(reuse_check, dict) and reuse_check.get("ok") else None
+            ),
         )
 
     if mode in {"daily", "full", "bootstrap"}:

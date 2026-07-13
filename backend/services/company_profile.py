@@ -8,6 +8,8 @@ from sqlalchemy import inspect, text
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session
 
+from backend.services.stock_profile_web_loader import looks_like_mojibake
+
 
 def ensure_company_profile_cache_table(db: Session) -> None:
     db.execute(
@@ -39,6 +41,8 @@ def _json_list(value: Any) -> list[Any]:
 def _usable_summary(value: Any, *, minimum: int = 24) -> str:
     summary = " ".join(str(value or "").split()).strip()
     if len(summary) < minimum:
+        return ""
+    if looks_like_mojibake(summary):
         return ""
     boilerplate = ("歡迎光臨", "official website", "首頁", "home page")
     if any(token.lower() in summary.lower() for token in boilerplate) and len(summary) < 80:

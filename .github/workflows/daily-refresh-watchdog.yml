@@ -1,0 +1,98 @@
+name: Guard daily market refresh schedules
+
+on:
+  schedule:
+    # Hourly recovery window, 15:05-23:05 Asia/Taipei. GitHub schedules are
+    # best-effort, so repeated checks provide eventual recovery after delays.
+    - cron: "5 7-15 * * 1-5"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  actions: write
+
+concurrency:
+  group: daily-refresh-watchdog
+  cancel-in-progress: false
+
+jobs:
+  guard:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+    steps:
+      - name: Detect missing runs and dispatch recovery
+        run: |
+          set -euo pipefail
+
+          local_day="$(TZ=Asia/Taipei date +%F)"
+          now_epoch="$(date +%s)"
+
+          workflow_state() {
+            local workflow="$1"
+            local cutoff_epoch="$2"
+            local health_marker="$3"
+            local runs
+            runs="$(gh run list --workflow "${workflow}" --branch "${DEFAULT_BRANCH}" --limit 30 \
+              --json createdAt,status,conclusion,displayTitle)"
+            if jq -e --argjson cutoff "${cutoff_epoch}" --arg marker "${health_marker}" '
+              any(.[];
+                ((.createdAt | fromdateiso8601) >= $cutoff)
+                and ($marker == "" or (.displayTitle | startswith($marker)))
+                and .status == "completed"
+                and .conclusion == "success"
+              )
+            ' <<<"${runs}" >/dev/null; then
+              echo success
+            elif jq -e --argjson cutoff "${cutoff_epoch}" --arg marker "${health_marker}" '
+              any(.[];
+                ((.createdAt | fromdateiso8601) >= $cutoff)
+                and ($marker == "" or (.displayTitle | startswith($marker)))
+                and .status != "completed"
+              )
+            ' <<<"${runs}" >/dev/null; then
+              echo active
+            else
+              echo missing
+            fi
+          }
+
+          guard_workflow() {
+            local workflow="$1"
+            local cutoff_time="$2"
+            local normal_schedule="$3"
+            local health_marker="$4"
+            shift 4
+            local cutoff_epoch
+            cutoff_epoch="$(TZ=Asia/Taipei date -d "${local_day} ${cutoff_time}" +%s)"
+            if [ "${now_epoch}" -lt "${cutoff_epoch}" ]; then
+              echo "- ${workflow} (${normal_schedule} UTC): cutoff ${cutoff_time} has not arrived" >> "${GITHUB_STEP_SUMMARY}"
+              return 1
+            fi
+            case "$(workflow_state "${workflow}" "${cutoff_epoch}" "${health_marker}")" in
+              success)
+                echo "- ${workflow} (${normal_schedule} UTC): successful default-branch run exists after ${cutoff_time}" >> "${GITHUB_STEP_SUMMARY}"
+                return 0
+                ;;
+              active)
+                echo "- ${workflow} (${normal_schedule} UTC): default-branch run is active; downstream recovery waits" >> "${GITHUB_STEP_SUMMARY}"
+                return 1
+                ;;
+              *)
+                echo "- ${workflow} (${normal_schedule} UTC): missing or failed; recovery dispatched on ${DEFAULT_BRANCH}" >> "${GITHUB_STEP_SUMMARY}"
+                gh workflow run "${workflow}" --ref "${DEFAULT_BRANCH}" "$@"
+                return 1
+                ;;
+            esac
+          }
+
+          echo "## Daily refresh watchdog (${local_day} Asia/Taipei)" >> "${GITHUB_STEP_SUMMARY}"
+          # Stop at the first missing, failed, or still-active prerequisite.
+          # This dispatches at most one DB writer per watchdog run and prevents
+          # GitHub's shared concurrency queue from replacing a pending recovery.
+          guard_workflow refresh-market-close.yml 13:30 "20 6 * * 1-5" "" || exit 0
+          guard_workflow refresh-mainforce-latest.yml 16:00 "20 8 * * 1-5" "" || exit 0
+          guard_workflow deploy-cloudflare-pages.yml 17:10 "10 9 * * 1-5" "pages:twn-stock-market-analysis mode:" -f refresh_mode=daily || exit 0

@@ -26,7 +26,7 @@ from backend.services.screening_bulk import (
 )
 
 
-MODEL_VERSION = "warrant-brother-open-data-v5"
+MODEL_VERSION = "warrant-brother-open-data-v6"
 HORIZONS = (1, 3, 5, 10, 20)
 BUY_COMMISSION_PCT = 0.1425
 SELL_COMMISSION_PCT = 0.1425
@@ -42,6 +42,16 @@ _MARKET_VIEW_WEIGHTS = {
     "valuation": 0.10,
     "theme_opportunity": 0.10,
 }
+
+# Strategy research uses a segmented copy of the raw chart history.  A long
+# no-trade interval is not one trading day, and a very large price-basis jump
+# can be a suspension/corporate-action/source splice rather than investable
+# return.  Keep the raw OHLC rows for charts, but never bridge these boundaries
+# when building returns, labels, rolling features, or market breadth.
+RESEARCH_MAX_CONSECUTIVE_GAP_DAYS = 14
+RESEARCH_MAX_ABS_RAW_RETURN_PCT = 35.0
+RESEARCH_MAX_LATEST_BAR_LAG_DAYS = 7
+RESEARCH_MIN_POST_DISCONTINUITY_BARS = 20
 
 
 @dataclass(frozen=True)
@@ -196,6 +206,76 @@ def _scaled_market_view_component(value: Any, full_scale: float) -> float | None
     return max(-100.0, min(100.0, number / full_scale * 100.0))
 
 
+def _research_quality(stock_history: pd.DataFrame) -> dict[str, Any]:
+    """Describe whether the latest bar is safe for a current strategy view.
+
+    The historical frame may still contain valid pre-suspension research.  This
+    check is deliberately about the *current* decision: stale bars and a newly
+    segmented price basis cannot emit a current signal or claim normal
+    confidence while the raw chart remains available for audit.
+    """
+
+    history = stock_history.sort_values("date")
+    if history.empty:
+        return {
+            "status": "quarantined",
+            "reason_codes": ["no_valid_research_bars"],
+            "latest_bar_date": None,
+            "latest_bar_lag_days": None,
+            "effect": "excluded_from_returns_signals_backtest_labels_and_market_breadth",
+        }
+
+    latest = history.iloc[-1]
+    reasons: list[str] = []
+    lag_value = _finite(latest.get("research_latest_bar_lag_days"), 0)
+    lag_days = int(lag_value) if lag_value is not None else 0
+    if lag_days > RESEARCH_MAX_LATEST_BAR_LAG_DAYS:
+        reasons.append("stale_latest_bar")
+
+    segment_value = _finite(latest.get("research_segment_id"), 0)
+    segment_id = int(segment_value) if segment_value is not None else 0
+    position_value = _finite(latest.get("research_segment_position"), 0)
+    segment_bars = int(position_value) + 1 if position_value is not None else len(history)
+    if segment_id > 0 and segment_bars < RESEARCH_MIN_POST_DISCONTINUITY_BARS:
+        reasons.append("post_discontinuity_history_insufficient")
+
+    discontinuities = (
+        history[history["research_discontinuity"].fillna(False).astype(bool)]
+        if "research_discontinuity" in history.columns
+        else history.iloc[0:0]
+    )
+    last_discontinuity: dict[str, Any] | None = None
+    if not discontinuities.empty:
+        boundary = discontinuities.iloc[-1]
+        last_discontinuity = {
+            "date": str(pd.Timestamp(boundary["date"]).date()),
+            "gap_calendar_days": (
+                int(value)
+                if (value := _finite(boundary.get("research_gap_calendar_days"), 0)) is not None
+                else None
+            ),
+            "raw_return_pct": _finite(boundary.get("research_raw_return_pct"), 2),
+        }
+        if bool(latest.get("research_discontinuity", False)):
+            reasons.append("price_or_session_discontinuity")
+
+    return {
+        "status": "quarantined" if reasons else "usable",
+        "reason_codes": list(dict.fromkeys(reasons)),
+        "latest_bar_date": str(pd.Timestamp(latest["date"]).date()),
+        "latest_bar_lag_days": lag_days,
+        "current_segment_bars": segment_bars,
+        "minimum_post_discontinuity_bars": RESEARCH_MIN_POST_DISCONTINUITY_BARS,
+        "last_discontinuity": last_discontinuity,
+        "policy": {
+            "max_latest_bar_lag_days": RESEARCH_MAX_LATEST_BAR_LAG_DAYS,
+            "max_consecutive_gap_days": RESEARCH_MAX_CONSECUTIVE_GAP_DAYS,
+            "max_abs_raw_return_pct": RESEARCH_MAX_ABS_RAW_RETURN_PCT,
+        },
+        "effect": "excluded_from_returns_signals_backtest_labels_and_market_breadth",
+    }
+
+
 def _market_view(stock_history: pd.DataFrame) -> dict[str, Any]:
     """Return a deterministic OHLCV inclination, independent of trade permission.
 
@@ -217,6 +297,12 @@ def _market_view(stock_history: pd.DataFrame) -> dict[str, Any]:
             "note": "directional_inclination_not_probability_or_execution_permission",
         }
 
+    quality = _research_quality(history)
+    quality_quarantined = quality["status"] != "usable"
+    if "research_segment_id" in history.columns:
+        latest_segment = history.iloc[-1].get("research_segment_id")
+        history = history[history["research_segment_id"] == latest_segment]
+
     latest = history.iloc[-1]
     drivers: list[dict[str, Any]] = []
 
@@ -224,12 +310,12 @@ def _market_view(stock_history: pd.DataFrame) -> dict[str, Any]:
     close = _finite(latest.get("close"), 8)
     ma20 = _finite(latest.get("ma20"), 8)
     ma60 = _finite(latest.get("ma60"), 8)
-    if close is not None and ma20 is not None and ma20 > 0:
+    if not quality_quarantined and close is not None and ma20 is not None and ma20 > 0:
         value = (close / ma20 - 1.0) * 100.0
         score = _scaled_market_view_component(value, 8.0)
         if score is not None:
             trend_components.append(("close_vs_ma20_pct", value, score))
-    if ma20 is not None and ma60 is not None and ma60 > 0:
+    if not quality_quarantined and ma20 is not None and ma60 is not None and ma60 > 0:
         value = (ma20 / ma60 - 1.0) * 100.0
         score = _scaled_market_view_component(value, 8.0)
         if score is not None:
@@ -238,7 +324,7 @@ def _market_view(stock_history: pd.DataFrame) -> dict[str, Any]:
         ("ma20_slope_pct", "ma20_slope_pct", 0.5),
         ("return_20d_pct", "ret20_pct", 15.0),
     ):
-        value = _finite(latest.get(column), 8)
+        value = None if quality_quarantined else _finite(latest.get(column), 8)
         score = _scaled_market_view_component(value, full_scale)
         if value is not None and score is not None:
             trend_components.append((component_id, value, score))
@@ -256,7 +342,7 @@ def _market_view(stock_history: pd.DataFrame) -> dict[str, Any]:
             }
         )
 
-    if {"close", "volume"}.issubset(history.columns):
+    if not quality_quarantined and {"close", "volume"}.issubset(history.columns):
         recent = history.tail(21).copy()
         recent_close = pd.to_numeric(recent["close"], errors="coerce")
         recent_volume = pd.to_numeric(recent["volume"], errors="coerce")
@@ -275,14 +361,33 @@ def _market_view(stock_history: pd.DataFrame) -> dict[str, Any]:
                 }
             )
 
-    available_weight = sum(float(driver["weight"]) for driver in drivers)
+    if quality_quarantined:
+        drivers.append(
+            {
+                "id": "data_quality",
+                "weight": 0.0,
+                "score": None,
+                "state": "quarantined",
+                **quality,
+            }
+        )
+
+    scoring_drivers = [
+        driver
+        for driver in drivers
+        if float(driver.get("weight") or 0.0) > 0 and _finite(driver.get("score"), 8) is not None
+    ]
+    available_weight = sum(float(driver["weight"]) for driver in scoring_drivers)
     weighted_score = (
-        sum(float(driver["score"]) * float(driver["weight"]) for driver in drivers) / available_weight
+        sum(float(driver["score"]) * float(driver["weight"]) for driver in scoring_drivers) / available_weight
         if available_weight > 0
         else 0.0
     )
     tie_breaker: dict[str, Any] = {"used": "weighted_factors", "value": _finite(weighted_score, 4)}
-    if abs(weighted_score) <= 1e-12:
+    if quality_quarantined:
+        tie_breaker = {"used": "data_quality_fail_safe", "value": None}
+        stance = "bearish"
+    elif abs(weighted_score) <= 1e-12:
         tie_candidates = [
             ("return_20d_pct", _finite(latest.get("ret20_pct"), 8)),
             ("day_return_pct", _finite(latest.get("day_return_pct"), 8)),
@@ -306,7 +411,9 @@ def _market_view(stock_history: pd.DataFrame) -> dict[str, Any]:
 
     coverage_ratio = available_weight / sum(_MARKET_VIEW_WEIGHTS.values())
     absolute_score = abs(weighted_score)
-    if coverage_ratio >= 0.50 and absolute_score >= 45.0:
+    if quality_quarantined:
+        confidence = "low"
+    elif coverage_ratio >= 0.50 and absolute_score >= 45.0:
         confidence = "high"
     elif coverage_ratio >= 0.40 and absolute_score >= 20.0:
         confidence = "medium"
@@ -321,6 +428,8 @@ def _market_view(stock_history: pd.DataFrame) -> dict[str, Any]:
         "drivers": drivers,
         "tie_breaker": tie_breaker,
         "missing_factors": [factor for factor in _MARKET_VIEW_WEIGHTS if factor not in available_ids],
+        "quality_status": quality["status"],
+        "quality": quality,
         "note": "directional_inclination_not_probability_or_execution_permission",
     }
 
@@ -363,6 +472,7 @@ def _with_theme_opportunity(
     if not eligible:
         return market_view
 
+    quality_quarantined = market_view.get("quality_status") == "quarantined"
     drivers = [
         dict(driver)
         for driver in (market_view.get("drivers") or [])
@@ -372,10 +482,14 @@ def _with_theme_opportunity(
     drivers.append(
         {
             "id": "theme_opportunity",
-            "weight": _MARKET_VIEW_WEIGHTS["theme_opportunity"],
+            "weight": 0.0 if quality_quarantined else _MARKET_VIEW_WEIGHTS["theme_opportunity"],
             "score": _finite(theme_score, 2),
             "themes": eligible,
-            "note": "current_context_only_not_realized_revenue_or_backtest_evidence",
+            "note": (
+                "suppressed_by_data_quality_quarantine"
+                if market_view.get("quality_status") == "quarantined"
+                else "current_context_only_not_realized_revenue_or_backtest_evidence"
+            ),
         }
     )
     available_weight = sum(float(driver.get("weight") or 0.0) for driver in drivers)
@@ -384,25 +498,38 @@ def _with_theme_opportunity(
     # industry, or valuation data can never inflate a narrative into a larger
     # share of the directional score.
     base_score = float(market_view.get("score") or 0.0)
-    weighted_score = base_score * 0.90 + theme_score * 0.10
+    weighted_score = base_score if quality_quarantined else base_score * 0.90 + theme_score * 0.10
     coverage_ratio = available_weight / sum(_MARKET_VIEW_WEIGHTS.values())
     absolute_score = abs(weighted_score)
     confidence = (
-        "high"
+        "low"
+        if quality_quarantined
+        else "high"
         if coverage_ratio >= 0.60 and absolute_score >= 45.0
         else "medium"
         if coverage_ratio >= 0.50 and absolute_score >= 20.0
         else "low"
     )
     available_ids = {str(driver.get("id") or "") for driver in drivers}
+    if quality_quarantined:
+        next_tie_breaker = market_view.get("tie_breaker") or {
+            "used": "data_quality_fail_safe",
+            "value": None,
+        }
+    else:
+        next_tie_breaker = {"used": "weighted_factors", "value": _finite(weighted_score, 4)}
     return {
         **market_view,
-        "stance": "bullish" if weighted_score > 0 else "bearish",
+        "stance": (
+            str(market_view.get("stance") or "bearish")
+            if quality_quarantined
+            else "bullish" if weighted_score > 0 else "bearish"
+        ),
         "score": _finite(weighted_score, 2) or 0.0,
         "confidence": confidence,
         "coverage_ratio": _finite(coverage_ratio, 2) or 0.0,
         "drivers": drivers,
-        "tie_breaker": {"used": "weighted_factors", "value": _finite(weighted_score, 4)},
+        "tie_breaker": next_tie_breaker,
         "missing_factors": [factor for factor in _MARKET_VIEW_WEIGHTS if factor not in available_ids],
         "theme_policy": "opportunity_tilt_only; not realized revenue; never bypasses evidence gate",
     }
@@ -413,8 +540,18 @@ def _rolling(grouped: Any, column: str, window: int, min_periods: int | None = N
     return grouped[column].transform(lambda series: getattr(series.rolling(window, min_periods=minimum), op)())
 
 
-def build_kline_features(raw: pd.DataFrame) -> tuple[pd.DataFrame, pd.DataFrame]:
-    """Build trailing-only features and market regimes from OHLCV rows."""
+def build_kline_features(
+    raw: pd.DataFrame,
+    *,
+    as_of: date | datetime | str | None = None,
+) -> tuple[pd.DataFrame, pd.DataFrame]:
+    """Build trailing-only features and market regimes from raw OHLCV rows.
+
+    Research calculations are segmented at long no-trade gaps or implausible
+    raw price-basis jumps.  The input frame is copied and raw rows are retained;
+    only research returns/rolling windows are prevented from crossing a
+    quarantine boundary.
+    """
     required = {"stock_id", "date", "open", "high", "low", "close", "volume"}
     missing = required - set(raw.columns)
     if missing:
@@ -425,8 +562,40 @@ def build_kline_features(raw: pd.DataFrame) -> tuple[pd.DataFrame, pd.DataFrame]
     for column in ["open", "high", "low", "close", "volume"]:
         df[column] = pd.to_numeric(df[column], errors="coerce")
     df = df.dropna(subset=["date", "open", "high", "low", "close", "volume"]).sort_values(["stock_id", "date"])
-    df = df[(df[["open", "high", "low", "close"]] > 0).all(axis=1) & (df["volume"] > 0)]
-    grouped = df.groupby("stock_id", group_keys=False)
+    df = df[(df[["open", "high", "low", "close"]] > 0).all(axis=1) & (df["volume"] > 0)].copy()
+    df = df.reset_index(drop=True)
+
+    raw_grouped = df.groupby("stock_id", group_keys=False)
+    previous_date = raw_grouped["date"].shift(1)
+    raw_previous_close = raw_grouped["close"].shift(1)
+    df["research_gap_calendar_days"] = (df["date"] - previous_date).dt.days.astype("float32")
+    df["research_raw_return_pct"] = (
+        (df["close"] / raw_previous_close - 1.0) * 100.0
+    ).astype("float32")
+    df["research_discontinuity"] = previous_date.notna() & (
+        (df["research_gap_calendar_days"] > RESEARCH_MAX_CONSECUTIVE_GAP_DAYS)
+        | (df["research_raw_return_pct"].abs() > RESEARCH_MAX_ABS_RAW_RETURN_PCT)
+    )
+    df["research_segment_id"] = (
+        df["research_discontinuity"].astype("int16").groupby(df["stock_id"]).cumsum().astype("int16")
+    )
+    df["research_segment_position"] = (
+        df.groupby(["stock_id", "research_segment_id"], sort=False).cumcount().astype("int32")
+    )
+
+    reference_date = pd.Timestamp(as_of) if as_of is not None else pd.Timestamp(df["date"].max())
+    if reference_date.tzinfo is not None:
+        reference_date = reference_date.tz_localize(None)
+    reference_date = reference_date.normalize()
+    latest_dates = raw_grouped["date"].transform("max")
+    df["research_latest_bar_lag_days"] = (
+        (reference_date - latest_dates).dt.days.clip(lower=0).fillna(0).astype("int32")
+    )
+    df["research_current_stale"] = (
+        df["research_latest_bar_lag_days"] > RESEARCH_MAX_LATEST_BAR_LAG_DAYS
+    )
+
+    grouped = df.groupby(["stock_id", "research_segment_id"], group_keys=False)
 
     df["prev_close"] = grouped["close"].shift(1)
     df["day_return_pct"] = (df["close"] / df["prev_close"] - 1.0) * 100.0
@@ -434,7 +603,7 @@ def build_kline_features(raw: pd.DataFrame) -> tuple[pd.DataFrame, pd.DataFrame]
     df["ma20"] = _rolling(grouped, "close", 20)
     df["ma60"] = _rolling(grouped, "close", 60)
     df["ma120"] = _rolling(grouped, "close", 120)
-    previous_ma20 = df.groupby("stock_id")["ma20"].shift(1)
+    previous_ma20 = grouped["ma20"].shift(1)
     df["ma20_slope_pct"] = (df["ma20"] / previous_ma20 - 1.0) * 100.0
     df["ma20_gap_pct"] = (df["close"] / df["ma20"] - 1.0) * 100.0
     df["ret5_pct"] = (df["close"] / grouped["close"].shift(5) - 1.0) * 100.0
@@ -457,14 +626,15 @@ def build_kline_features(raw: pd.DataFrame) -> tuple[pd.DataFrame, pd.DataFrame]
     df["avg20_volume"] = grouped["volume"].transform(lambda s: s.shift(1).rolling(20, min_periods=15).mean())
     df["volume_ratio"] = df["volume"] / df["avg20_volume"].replace(0, np.nan)
     traded_value_million = df["close"] * df["volume"] / 1000.0
-    df["median20_traded_value_million"] = traded_value_million.groupby(df["stock_id"]).transform(
+    research_groups = [df["stock_id"], df["research_segment_id"]]
+    df["median20_traded_value_million"] = traded_value_million.groupby(research_groups).transform(
         lambda s: s.shift(1).rolling(20, min_periods=15).median()
     )
     signed_volume = np.sign(df["day_return_pct"]) * df["volume"]
-    signed_sum20 = signed_volume.groupby(df["stock_id"]).transform(
+    signed_sum20 = signed_volume.groupby(research_groups).transform(
         lambda s: s.rolling(20, min_periods=15).sum()
     )
-    volume_sum20 = df["volume"].groupby(df["stock_id"]).transform(
+    volume_sum20 = df["volume"].groupby(research_groups).transform(
         lambda s: s.rolling(20, min_periods=15).sum()
     )
     df["signed_volume20"] = signed_sum20 / volume_sum20.replace(0, np.nan)
@@ -472,7 +642,7 @@ def build_kline_features(raw: pd.DataFrame) -> tuple[pd.DataFrame, pd.DataFrame]
     df["boll_upper"] = df["ma20"] + std20 * 2.0
     df["boll_lower"] = df["ma20"] - std20 * 2.0
     df["boll_width_pct"] = (df["boll_upper"] - df["boll_lower"]) / df["ma20"] * 100.0
-    df["prev_boll_width_pct"] = df.groupby("stock_id")["boll_width_pct"].shift(1)
+    df["prev_boll_width_pct"] = grouped["boll_width_pct"].shift(1)
     previous_close = grouped["close"].shift(1)
     true_range = pd.concat(
         [
@@ -482,16 +652,17 @@ def build_kline_features(raw: pd.DataFrame) -> tuple[pd.DataFrame, pd.DataFrame]
         ],
         axis=1,
     ).max(axis=1)
-    df["atr14"] = true_range.groupby(df["stock_id"]).transform(lambda s: s.rolling(14, min_periods=10).mean())
-    df["volatility20"] = df["day_return_pct"].groupby(df["stock_id"]).transform(
+    df["atr14"] = true_range.groupby(research_groups).transform(lambda s: s.rolling(14, min_periods=10).mean())
+    df["volatility20"] = df["day_return_pct"].groupby(research_groups).transform(
         lambda s: s.rolling(20, min_periods=15).std()
     )
-    df["ma_gap_q10"] = df["ma20_gap_pct"].groupby(df["stock_id"]).transform(
+    df["ma_gap_q10"] = df["ma20_gap_pct"].groupby(research_groups).transform(
         lambda s: s.shift(1).rolling(252, min_periods=120).quantile(0.10)
     )
 
     market = (
-        df.dropna(subset=["ma20", "ret20_pct"])
+        df[~df["research_discontinuity"]]
+        .dropna(subset=["ma20", "ret20_pct"])
         .groupby("date")
         .agg(
             breadth_above_ma20=("ma20_gap_pct", lambda s: float((s > 0).mean())),
@@ -524,7 +695,12 @@ def build_kline_features(raw: pd.DataFrame) -> tuple[pd.DataFrame, pd.DataFrame]
 
 def strategy_masks(features: pd.DataFrame) -> dict[str, pd.Series]:
     """Return source and optimized variants without using future observations."""
-    liquid = features["volume"].fillna(0) >= 500
+    research_eligible = (
+        ~features["research_discontinuity"].fillna(False).astype(bool)
+        if "research_discontinuity" in features.columns
+        else pd.Series(True, index=features.index)
+    )
+    liquid = (features["volume"].fillna(0) >= 500) & research_eligible
     breakout = (
         liquid
         & (features["close"] >= features["prior60_high"] * 0.995)
@@ -681,7 +857,12 @@ def evaluate_strategy_records(features: pd.DataFrame) -> tuple[pd.DataFrame, dic
     masks = strategy_masks(features)
     definition_map = {definition.id: definition for definition in STRATEGIES}
     records: list[dict[str, Any]] = []
-    skipped = {"insufficient_future": 0, "invalid_entry": 0, "limit_locked": 0}
+    skipped = {
+        "insufficient_future": 0,
+        "invalid_entry": 0,
+        "limit_locked": 0,
+        "research_quality_quarantine": 0,
+    }
     for stock_id, original in features.groupby("stock_id", sort=False):
         original = original.sort_values("date")
         group = original.reset_index(drop=True)
@@ -696,6 +877,16 @@ def evaluate_strategy_records(features: pd.DataFrame) -> tuple[pd.DataFrame, dic
                 if entry_idx >= len(group) or signal_idx + max_horizon >= len(group):
                     skipped["insufficient_future"] += 1
                     continue
+                if "research_segment_id" in group.columns:
+                    signal_segment = group.iloc[signal_idx]["research_segment_id"]
+                    research_window = group.iloc[signal_idx : signal_idx + max_horizon + 1]
+                    crosses_boundary = bool((research_window["research_segment_id"] != signal_segment).any())
+                    signal_is_boundary = bool(
+                        group.iloc[signal_idx].get("research_discontinuity", False)
+                    )
+                    if crosses_boundary or signal_is_boundary:
+                        skipped["research_quality_quarantine"] += 1
+                        continue
                 entry_bar = group.iloc[entry_idx]
                 entry_open = _finite(entry_bar["open"], 8)
                 if entry_open is None or entry_open <= 0 or float(entry_bar["volume"] or 0) <= 0:
@@ -1015,6 +1206,12 @@ def _current_signal_rows(
         if original.empty:
             continue
         market_view = _market_view(original)
+        # A stale quote or a newly detected price/session discontinuity may
+        # still be shown on the raw chart, but it is not a current executable
+        # research state.  Keep the per-stock directional view in
+        # ``stock_decisions`` and suppress current signal/price construction.
+        if market_view.get("quality_status") == "quarantined":
+            continue
         for strategy_id, definition in definitions.items():
             positions = np.flatnonzero(masks[strategy_id].loc[original.index].fillna(False).to_numpy())
             if not len(positions):
@@ -1098,6 +1295,7 @@ def _current_signal_rows(
                     "risk_reward": _finite(risk_reward, 2),
                     "evidence_gate": evidence_gate,
                     "market_view": market_view,
+                    "research_quality": market_view.get("quality"),
                     "is_active_signal": True,
                     "technical": {
                         "ma20": ma20,
@@ -1150,7 +1348,8 @@ def _stock_decision_rows(
     for stock_id, group in features.groupby("stock_id", sort=False):
         sid = str(stock_id)
         market_view = _market_view(group)
-        candidates = active_by_stock.get(sid, [])
+        quality_quarantined = market_view.get("quality_status") == "quarantined"
+        candidates = [] if quality_quarantined else active_by_stock.get(sid, [])
         if candidates:
             # Distribution warnings are vetoes. Among long signals, preserve
             # an evidence-approved executable opportunity ahead of a higher
@@ -1174,6 +1373,7 @@ def _stock_decision_rows(
             )
             selected = dict(chosen)
             selected["market_view"] = market_view
+            selected["research_quality"] = market_view.get("quality")
             decisions.append(selected)
             continue
 
@@ -1194,14 +1394,18 @@ def _stock_decision_rows(
                 "signal_age_bars": None,
                 "as_of": str(pd.Timestamp(latest["date"]).date()),
                 "close": _finite(latest.get("close"), 2),
-                "regime": str(latest.get("regime") or "unknown"),
+                "regime": "unknown" if quality_quarantined else str(latest.get("regime") or "unknown"),
                 "decision": "wait_for_signal",
                 "chase": "do_not_chase",
                 "is_active_signal": False,
                 "entry": {
                     "range": [],
                     "valid_bars": 0,
-                    "trigger": definition.description,
+                    "trigger": (
+                        "策略研究資料尚未通過新鮮度／連續性檢查，不產生交易訊號。"
+                        if quality_quarantined
+                        else definition.description
+                    ),
                 },
                 "exit": {
                     "stop": None,
@@ -1213,11 +1417,12 @@ def _stock_decision_rows(
                 "risk_reward": None,
                 "evidence_gate": evidence_gate,
                 "market_view": market_view,
+                "research_quality": market_view.get("quality"),
                 "technical": {
-                    "ma20": _finite(latest.get("ma20"), 4),
-                    "ma20_gap_pct": _finite(latest.get("ma20_gap_pct"), 3),
-                    "volume_ratio": _finite(latest.get("volume_ratio"), 2),
-                    "day_return_pct": _finite(latest.get("day_return_pct"), 2),
+                    "ma20": None if quality_quarantined else _finite(latest.get("ma20"), 4),
+                    "ma20_gap_pct": None if quality_quarantined else _finite(latest.get("ma20_gap_pct"), 3),
+                    "volume_ratio": None if quality_quarantined else _finite(latest.get("volume_ratio"), 2),
+                    "day_return_pct": None if quality_quarantined else _finite(latest.get("day_return_pct"), 2),
                 },
                 "backtest": {
                     "stock": _compact_metric(summarize_trades(stock_history)),
@@ -1365,7 +1570,7 @@ def build_strategy_lab_payload(db: Session, as_of: date | None = None) -> dict[s
         str(row[0]): str(row[1] or "")
         for row in db.execute(text("SELECT stock_id, name FROM stock_basic")).fetchall()
     }
-    features, market = build_kline_features(raw)
+    features, market = build_kline_features(raw, as_of=as_of)
     trades, skipped = evaluate_strategy_records(features)
     evaluation_start = as_of - timedelta(days=365 * 10)
     if not trades.empty:
@@ -1451,6 +1656,20 @@ def build_strategy_lab_payload(db: Session, as_of: date | None = None) -> dict[s
     ).fetchall()
     branch_stock_days = [int(row[1] or 0) for row in branch_stock_rows]
     bars_per_stock = features.groupby("stock_id").size()
+    latest_research_rows = (
+        features.sort_values(["stock_id", "date"])
+        .groupby("stock_id", sort=False)
+        .tail(1)
+    )
+    stale_current = latest_research_rows["research_current_stale"].fillna(False).astype(bool)
+    post_discontinuity_current = (
+        (latest_research_rows["research_segment_id"] > 0)
+        & (
+            latest_research_rows["research_segment_position"] + 1
+            < RESEARCH_MIN_POST_DISCONTINUITY_BARS
+        )
+    )
+    quarantined_current = stale_current | post_discontinuity_current
     payload = {
         "status": "ready",
         "model_version": MODEL_VERSION,
@@ -1482,6 +1701,13 @@ def build_strategy_lab_payload(db: Session, as_of: date | None = None) -> dict[s
             "max_drawdown": "equal-weight exit-date cohort curve; overlapping signals are not a deployable portfolio",
             "price_basis": "stored OHLC; returns are price returns and may not include cash dividends",
             "missing_data": "missing factors are unavailable, never zero-filled",
+            "research_data_quality": {
+                "boundary_rule": "calendar_gap_gt_14_or_abs_raw_return_pct_gt_35",
+                "minimum_post_boundary_bars": RESEARCH_MIN_POST_DISCONTINUITY_BARS,
+                "latest_bar_max_lag_days": RESEARCH_MAX_LATEST_BAR_LAG_DAYS,
+                "quarantine_effect": "no_cross_boundary_returns_labels_breadth_or_current_execution_prices",
+                "raw_chart_ohlcv": "preserved_unchanged_for_audit",
+            },
             "current_chip_confirmation": {
                 "rule": "all_three_required_before_long_entry",
                 "factors": ["broker_branch_5d_net_buy", "tdcc_small_accounts_decrease", "tdcc_total_accounts_decrease"],
@@ -1500,6 +1726,20 @@ def build_strategy_lab_payload(db: Session, as_of: date | None = None) -> dict[s
             "stocks_with_1280_bars": int((bars_per_stock >= 1280).sum()),
             "stocks_with_2400_bars": int((bars_per_stock >= 2400).sum()),
             "underfilled_or_recent_listings": int((bars_per_stock < 1280).sum()),
+            "research_quality": {
+                "discontinuity_rows": int(features["research_discontinuity"].fillna(False).astype(bool).sum()),
+                "stale_current_stocks": int(stale_current.sum()),
+                "post_discontinuity_current_stocks": int(post_discontinuity_current.sum()),
+                "current_quarantined_stocks": int(quarantined_current.sum()),
+                "policy": {
+                    "max_consecutive_gap_days": RESEARCH_MAX_CONSECUTIVE_GAP_DAYS,
+                    "max_abs_raw_return_pct": RESEARCH_MAX_ABS_RAW_RETURN_PCT,
+                    "max_latest_bar_lag_days": RESEARCH_MAX_LATEST_BAR_LAG_DAYS,
+                    "minimum_post_discontinuity_bars": RESEARCH_MIN_POST_DISCONTINUITY_BARS,
+                },
+                "raw_chart_rows_preserved": True,
+                "effect": "excluded_from_returns_signals_backtest_labels_and_market_breadth",
+            },
             "branch": {
                 "first_date": str(branch_coverage[0])[:10] if branch_coverage and branch_coverage[0] else None,
                 "last_date": str(branch_coverage[1])[:10] if branch_coverage and branch_coverage[1] else None,
@@ -1540,6 +1780,7 @@ def build_strategy_lab_payload(db: Session, as_of: date | None = None) -> dict[s
             "公開文章的成功案例不是可稽核的總勝率；本頁數字全由專案資料獨立計算。",
             "回測最多使用十年且只包含能以 K 線還原的技術基線；尚未完成十年回補的股票按實際可得期間計算，分點／TDCC／法人完整策略只能在各自實際歷史覆蓋內驗證。",
             "受除權息、漲跌停、停牌與未還原價格影響的交易需再以逐筆或還原資料複核。",
+            "策略研究層會在長交易空窗或極端原始價差處分段並隔離當前決策；原始圖表 OHLCV 不會因此被改寫。",
             "調參後表現可能過度擬合；因此同時顯示原始規則、優化版、逐年與 walk-forward 樣本外結果。",
             "股票池以目前仍在 stock_basic 的上市櫃股票為主，可能存在下市櫃標的未納入的存活者偏誤。",
         ],
