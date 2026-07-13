@@ -1080,12 +1080,32 @@ def clean_kline_spikes(db: Session, spike_ratio: float = 1.40, dry_run: bool = F
     }
 
 
-def select_active_stock_ids(db: Session, min_volume: int = 2000, limit: int = 500) -> list[str]:
-    """挑出最近交易日符合量門檻的股票；limit<=0 代表完整市場。"""
-    latest = db.execute(text("SELECT MAX(date) FROM kline_technical")).fetchone()
-    if not latest or not latest[0]:
+def select_active_stock_ids(
+    db: Session,
+    min_volume: int = 2000,
+    limit: int = 500,
+    *,
+    as_of: date | None = None,
+) -> list[str]:
+    """挑出指定有效交易日的完整正 OHLCV 股票；limit<=0 代表完整市場。"""
+    latest = db.execute(
+        text(
+            """
+            SELECT MAX(k.date)
+            FROM kline_technical k
+            JOIN stock_basic s ON s.stock_id=k.stock_id
+            WHERE k.open IS NOT NULL AND k.high IS NOT NULL
+              AND k.low IS NOT NULL AND k.close IS NOT NULL
+              AND k.volume IS NOT NULL
+              AND k.open>0 AND k.high>0 AND k.low>0 AND k.close>0 AND k.volume>0
+              AND LENGTH(s.stock_id)=4
+              AND s.stock_id GLOB '[0-9][0-9][0-9][0-9]'
+            """
+        )
+    ).fetchone()
+    if as_of is None and (not latest or not latest[0]):
         return []
-    last_d = latest[0]
+    last_d = as_of or latest[0]
     limit_sql = " LIMIT :n" if int(limit or 0) > 0 else ""
     params = {"d": last_d, "v": min_volume}
     if limit_sql:
@@ -1093,10 +1113,16 @@ def select_active_stock_ids(db: Session, min_volume: int = 2000, limit: int = 50
     rows = db.execute(
         text(
             f"""
-            SELECT stock_id, volume FROM kline_technical
-            WHERE date = :d AND volume >= :v
-              AND LENGTH(stock_id)=4 AND stock_id GLOB '[0-9][0-9][0-9][0-9]'
-            ORDER BY volume DESC{limit_sql}
+            SELECT k.stock_id, k.volume
+            FROM kline_technical k
+            JOIN stock_basic s ON s.stock_id=k.stock_id
+            WHERE k.date = :d AND k.volume >= :v
+              AND k.open IS NOT NULL AND k.high IS NOT NULL
+              AND k.low IS NOT NULL AND k.close IS NOT NULL
+              AND k.open>0 AND k.high>0 AND k.low>0 AND k.close>0 AND k.volume>0
+              AND LENGTH(s.stock_id)=4
+              AND s.stock_id GLOB '[0-9][0-9][0-9][0-9]'
+            ORDER BY k.volume DESC{limit_sql}
             """
         ),
         params,

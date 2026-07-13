@@ -35,7 +35,7 @@ npm run dev
 
 完全免費且最快的部署路徑是 Cloudflare Pages 靜態前端，加上 GitHub Actions 盤後產生靜態 JSON cache。使用者開頁時只讀 CDN 靜態檔，不等待後端抓資料。正式站是 <https://twn-stock-market-analysis.pages.dev/>；部署與首次建立 Pages 專案的步驟見 `docs/deployment.md`。
 
-雲端排程會在背景更新 K 線、上市／上櫃三大法人、TDCC 最新集保戶數、ETF 持股、最新月營收、全市場最新分點、權證活動與海外指標，再把結果匯出成 static API；網頁不會在使用者開頁時等待外部抓資料。正式站已預匯出台股與產業地圖所列海外領先股的日／週／月 K 線，可用代號或公司名稱搜尋，例如 `2330`、`NVDA`、`ASML`。海外頁只提供價格與成交量，不套用台股法人、分點、集保或本地估值；自選股則保存在使用者目前的瀏覽器並使用每日預算好的建倉訊號。
+雲端平日會在台北 14:20 先更新上市／上櫃主檔、最新 K 線與法人，16:20 再確認法人日期後抓全市場最新分點，17:10 才執行完整資料維護、static API 匯出與 Pages 上線；GitHub cron 可能延後，程式會依台北 cutoff／官方休市日找最近應有交易日，而不是把尚未收盤的今天當缺資料。前兩段只更新共享 SQLite cache，不重複跑耗時的逐股匯出；每段會重試一次並保存日期／覆蓋診斷，最終部署前也會攔截舊 K 線、法人或分點。網頁不會在使用者開頁時等待外部抓資料。正式站已預匯出台股與產業地圖所列海外領先股的日／週／月 K 線，可用代號或公司名稱搜尋，例如 `2330`、`NVDA`、`ASML`。海外頁只提供價格與成交量，不套用台股法人、分點、集保或本地估值；自選股則保存在使用者目前的瀏覽器並使用每日預算好的建倉訊號。
 
 估值引擎 v2 會依資料品質選擇自身歷史 PE、同業前瞻 PE 或虧損股同業 P/S；經覆核的次年度法人共識優先於 run-rate。新產品或訂單只顯示獨立低／中／高增量 EPS 情境，不會改寫自動推薦。
 
@@ -58,7 +58,7 @@ K 線成交量統一以「張」保存。每日更新會重抓最近區間並執
 3. 載入 K 線（逐檔）：`POST /api/data/load-kline?stock_id=2330&start=2024-01-01`
 4. 載入集保：`POST /api/data/load-custodian?d=2024-03-01`
 
-雲端靜態部署不使用上述手動載入流程；它由 GitHub Actions workflow `Deploy static site to Cloudflare Pages` 自動排程抓資料。
+雲端靜態部署不使用上述手動載入流程；它由 `Refresh post-close K-lines and institutions`、`Refresh latest all-market broker flow` 與 `Deploy static site to Cloudflare Pages` 三個 GitHub Actions 平日階段維護與發布。
 
 目前雲端資料儲存在 GitHub Actions cache 內的 SQLite，再輸出成 Cloudflare Pages 靜態 JSON；不是 Cloudflare D1。全市場多年 K 線與逐分點運算會超出 D1 Free 適合的每日讀寫範圍，目前最快且完全免費的讀取路徑是 CDN 靜態 JSON。技術型態會在排程中建立前 200 名母排行，瀏覽器再即時依成交量、週期與方向篩選。
 

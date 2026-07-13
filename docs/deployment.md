@@ -56,23 +56,25 @@ workflow 會自動：
 4. 用 `VITE_STATIC_API=true` build 前端。
 5. 用 Wrangler Direct Upload 部署到 Cloudflare Pages。
 
-Python/pip 與 npm 依賴均使用 Actions cache。市場 SQLite cache key 是 `static-market-db-${{ github.run_id }}-${{ github.run_attempt }}`：同一 run 重跑也會產生新的 immutable cache，並用 `static-market-db-` restore prefix 取得最近成功快照。部署與兩個回補 workflows 成功後會先刪到只剩最近 7 份舊 cache，待本次 post-save 後總數最多約 8 份；清理為 best-effort，GitHub cache API 暫時失敗不應讓已完成的部署／回補被標成失敗。
+Python/pip 與 npm 依賴均使用 Actions cache。市場 SQLite cache key 是 `static-market-db-${{ github.run_id }}-${{ github.run_attempt }}`：同一 run 重跑也會產生新的 immutable cache，並用 `static-market-db-` restore prefix 取得最近成功快照。部署、兩個每日輕量 refresh 與兩個回補 workflows 成功後會先刪到只剩最近 7 份舊 cache，待本次 post-save 後總數最多約 8 份；清理為 best-effort，GitHub cache API 暫時失敗不應讓已完成的工作被標成失敗。四個非部署 writer 使用 `fail-on-cache-miss`，避免以空 DB 蓋掉 production cache；deploy 保留 cold bootstrap 能力。
 
 正式 workflow 呼叫 exporter 時使用 `--min-stock-count 1800 --required-stock-id 8358`。少於 1,800 檔四碼台股或遺失 `8358` 會在 build／Cloudflare 上傳前直接失敗，避免把空／殘缺 SQLite cache 發布到 production。required stock 還有逐資產硬閘門：8358 的 D/W/M K 線與 `/analysis` 四個 URL 都必須是 `computed`，K 線必須 nonempty；任一 fallback／空檔都直接失敗，不能使用全市場 1% 容錯。其他台股的 analysis fallback 或 K 線空白／fallback 影響股數，各自不得超過 `max(5, ceil(匯出股票數 × 1%))`；海外 K 線異常代號不得超過 `max(1, ceil(海外代號數 × 2%))`。請查看 `_manifest.json` 的 `error` 與 coverage 欄位修根因，不要調高門檻掩蓋回歸。
 
 策略實驗室另有發布閘門：`/api/market/strategy-lab` 必須為 `ready`，七個指定 family ID 必須全數存在，且至少四個 variants、四個不同家族各有 30 筆以上樣本。`stock_decisions` 缺口與無效 `market_view`（非 bullish/bearish、分數超出 -100..100 或 coverage 超出 0..1）的缺口，各自都不得超過 `max(5, ceil(匯出台股數 × 1%))`。重複／insufficient 家族不可湊數；匯出器先建立這個單一市場資產，再將對應決策嵌入 entry signals 與既有每股 `/analysis`。
 
-排程為台北時間平日 17:10，盤後更新一次。這比每天跑多次更省 GitHub Actions 免費分鐘，也足夠支援台股日資料。
+平日排程分三階段：14:20 只更新股票主檔、K 線／法人與品質稽核；16:20 再確認當日行情／上市上櫃法人後抓全市場最新分點；17:10 保留原 `daily` 完整 refresh、static export 與 Pages deployment。前兩段不裝 Node、不跑 static export／Wrangler，因此能更早把 SQLite cache 維護完成，也不重複耗費逐股匯出時間。GitHub cron 是 best-effort，實際可能延遲；腳本以台北 13:30／16:00 cutoff 與 TWSE 官方休市表解析最近應有交易日，跨夜、週末或休市不會誤驗尚未公布的今天。兩段各自會在 10 分鐘後重試一次，並上傳 14 日 JSON diagnostics。
+
+完整 deploy 額外傳入 `--require-production-freshness`，在 40+ 分鐘逐股匯出之前先驗證 persisted K 線／法人／分點日期、最近五日中位覆蓋與分點密度；失敗不 build、不上傳、不保存該 run cache。門檻為 K 線至少近期中位 95% 且 1,800 檔、法人至少中位 90% 且 1,600 檔、分點至少有效當日及中位各 95% 且 1,700 檔。16:20 writer 另驗證本輪 loaded/requested ≥95%、失敗與不可信各 ≤5%、source date 正確、平均 ≥8 rows/loaded stock。17:10 final gate 以已驗證的 persisted snapshot 為 authority，避免第三方頁短暫重抓失敗反而阻止發布當日有效 cache。
 
 ### 背景抓取資料來源
 
-- K 線：`full` / `bootstrap` 會先用免費公開來源補齊低於 1,280 根日 K 的全市場台股；後續 `daily` 用 TWSE/TPEx 公開資料補最新交易日。`.github/workflows/backfill-kline-history.yml` 每週六 11:00（台北）另取 240 檔 FinMind `TaiwanStockPrice` 十年區間，目標約 2,520 根；候選先跑未嘗試股票，再重試最舊的 partial/failed。`kline_history_backfill` 記錄完成、完整區間、近期上市、部分重試與失敗；已有完整區間或可證明近期上市時，本輪 `loaded=0` 仍可標成相應 complete。FinMind 成交量在寫入時由股除以 1,000 轉張。產業地圖的海外上市領先股另存 `global_indicator_kline` 完整 OHLCV；首次或少於 240 根時抓五年，既有代號每日重疊更新近六個月，`full/bootstrap` 強制回補五年。發布時以 `industry_chain.json` 上市 leaders（排除台股重複與 COMEX 期貨）為完整母體，不以 cache 現有代號縮小範圍；cold/partial cache 超過 2% 容錯會阻止部署。
+- K 線：14:20 與 `daily` 先用 TWSE/TPEx OpenAPI upsert 股票主檔，讓新上市／更名不必等 cold bootstrap；接著公開行情會重抓最近 35 日，漏跑一日仍可 catch up。`full` / `bootstrap` 另補齊低於 1,280 根日 K 的全市場台股。`.github/workflows/backfill-kline-history.yml` 每週六 11:00（台北）另取 240 檔 FinMind `TaiwanStockPrice` 十年區間，目標約 2,520 根；候選先跑未嘗試股票，再重試最舊的 partial/failed。`kline_history_backfill` 記錄完成、完整區間、近期上市、部分重試與失敗；已有完整區間或可證明近期上市時，本輪 `loaded=0` 仍可標成相應 complete。FinMind 成交量在寫入時由股除以 1,000 轉張。產業地圖的海外上市領先股另存 `global_indicator_kline` 完整 OHLCV；首次或少於 240 根時抓五年，既有代號每日重疊更新近六個月，`full/bootstrap` 強制回補五年。發布時以 `industry_chain.json` 上市 leaders（排除台股重複與 COMEX 期貨）為完整母體，不以 cache 現有代號縮小範圍；cold/partial cache 超過 2% 容錯會阻止部署。
 - EPS/估值：排程先同步版控核准的法人共識與題材情境，從公開新聞 RSS 發現待覆核候選，並由 TWSE/TPEx MOPS OpenAPI 同步股本。正 EPS 依自身／同業 PE，虧損股依同業 P/S；題材情境永遠不影響自動推薦。
 - 公司介紹／主題：排程會重建 `stock_theme_cache`、taxonomy 與 `company_profile_cache`。公司網址由 TWSE OpenAPI `t187ap03_L`、`t187ap03_P` 及 TPEx OpenAPI `mopsfin_t187ap03_O` 取得，再抓公司官網的 title／description metadata。profile source chain 與狀態固定為 `curated` → `official_website` → `reference`（既有 Yahoo 公司摘要）→ `taxonomy_fallback`；官網失敗要保留既有內容或明示分類暫補，不得回空。`daily` 優先補尚未嘗試者並以最多 400 家漸進輪替，`full/bootstrap` 掃完整清單。離線 AI Stock Map 只可產生人工候選，其文案不得寫入正式 cache。
 - 三大法人：排程從 TWSE/TPEx 公開資料補齊。
 - 集保戶數：排程從 TDCC/政府開放資料的「集保戶股權分散表」抓最新全市場 CSV，寫入 SQLite cache 後再匯出 static API。
 - ETF 進出：排程抓 TWSE ETF 清單、MoneyDJ ETF 最新持股；主動式 ETF 可搭配公開 GitHub CSV 歷史快照計算進出。
-- 關鍵分點：每日排程用永豐主力免費頁更新所有四碼股票最新日；週日 workflow 每批 240 檔，目標 60 個有效 K 線交易日。請求會跳過休市、上市前與已有日期，不讓前端開頁時對外抓取。
+- 關鍵分點：16:20 與 17:10 會從 `stock_basic` 內「target 日完整正 OHLCV、volume>0」四碼股票抓永豐最新排行；可信非空 snapshot 以同股同日 replace，空白／錯誤不刪舊資料。16:20 另補緊鄰前一有效交易日完全缺 snapshot 的股票；更早缺口由週日每批 240 檔、目標 60 個有效 K 線交易日漸進補足。GitHub 若整日未觸發，不能宣稱當天分點永不缺漏，應以 diagnostics 與週回補 coverage 為準。
 - 策略回測：Actions 以 `kline_technical` OHLCV 預算七個技術策略家族、年度／景氣與 walk-forward 結果；新增報酬持續性動能與 signed-volume 延續。每股另有偏多／偏空方向層，未實現但有來源的題材只作小幅現況機會加權，不進歷史績效、也不繞過樣本外交易閘門。公開文章只定義規則，TWSE／財政部官方頁用來確認成本；文章頁不是每日市場資料來源，分點短歷史也不會冒充多年證據。
 - 產業地圖：排程重建跨產業 taxonomy（電子／AI、金融、運輸、生技醫療、綠能環工、機械自動化、資訊服務、基礎材料等）、海外指標、族群動能與價格／供需事件，再匯出單一 v2 地圖 JSON。自動化來源限開放資料；財報狗、櫃買產業價值鏈頁與 AI Stock Map 不得由排程爬取。
 - 股票搜尋：全市場台股及已有 K 線的海外上市領先股預先匯出成單一 `/api/market/stock-index`，K 線、分點、自選、估值與 ETF 查詢都在瀏覽器本地比對，不增加即時後端負擔。海外代號使用相同 `/api/stocks/{symbol}/kline?limit=...&tf=D|W|M` 契約，但不匯出台股專用 `/analysis`、籌碼與 ETF 檔案。

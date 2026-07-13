@@ -266,20 +266,12 @@ def refresh_mainforce(
     aggressive_history: bool = False,
 ) -> dict[str, Any]:
     settings = get_settings()
-    _report(progress_cb, "更新關鍵分點最新資料", 73)
-    ids = select_active_stock_ids(
-        db,
-        min_volume=settings.data_refresh_mainforce_min_volume,
-        limit=settings.data_refresh_mainforce_limit,
-    )
+    latest_result = refresh_mainforce_latest(db, progress_cb=progress_cb)
+    ids = list(latest_result.pop("stock_ids", []))
     if not ids:
-        return {"status": "skipped", "reason": "no_active_stock_ids"}
-    latest = load_sinotrade_daily_chip(
-        db,
-        ids,
-        max_workers=max(6, settings.data_refresh_max_workers * 2),
-        include_details=False,
-    )
+        return latest_result
+
+    latest = latest_result["latest"]
 
     as_of = latest_kline_date(db) or date.today()
     min_days = max(5, int(settings.data_refresh_mainforce_min_history_days or 24))
@@ -318,6 +310,38 @@ def refresh_mainforce(
         "history_recent_listing_adjustment": "min(target_days, valid_kline_sessions)",
         "history_incomplete_before": len(incomplete),
         "history_backfill_stocks": history_limit,
+    }
+
+
+def refresh_mainforce_latest(
+    db: Session,
+    progress_cb: Progress | None = None,
+    *,
+    as_of: date | None = None,
+) -> dict[str, Any]:
+    """Refresh the latest broker snapshot only, without the historical backfill."""
+    settings = get_settings()
+    _report(progress_cb, "更新關鍵分點最新資料", 73)
+    ids = select_active_stock_ids(
+        db,
+        min_volume=settings.data_refresh_mainforce_min_volume,
+        limit=settings.data_refresh_mainforce_limit,
+        as_of=as_of,
+    )
+    if not ids:
+        return {"status": "skipped", "reason": "no_active_stock_ids"}
+    latest = load_sinotrade_daily_chip(
+        db,
+        ids,
+        max_workers=max(6, settings.data_refresh_max_workers * 2),
+        include_details=False,
+    )
+    return {
+        "latest": latest,
+        "universe_stocks": len(ids),
+        # Kept private to the caller so refresh_mainforce() can reuse the exact
+        # same selected universe without issuing a second market query.
+        "stock_ids": ids,
     }
 
 
@@ -560,6 +584,10 @@ def run_refresh_pipeline(
         allow_bootstrap=mode != "warm",
         force_bootstrap=mode in {"bootstrap", "full"},
     )
+
+    if mode in {"daily", "full", "bootstrap"}:
+        _report(progress_cb, "更新上市上櫃股票主檔", 63)
+        result["stock_list_refresh"] = load_stock_list_free(db)
 
     if mode in {"daily", "full", "bootstrap"}:
         result["market"] = catch_up_market_data(db, progress_cb=progress_cb)

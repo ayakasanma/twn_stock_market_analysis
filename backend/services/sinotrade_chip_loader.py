@@ -7,8 +7,8 @@ from urllib.parse import urlparse, parse_qs
 
 import requests
 from lxml import html
+from sqlalchemy import delete, text as sql_text
 from sqlalchemy.orm import Session
-from sqlalchemy import text as sql_text
 from urllib3.exceptions import InsecureRequestWarning
 import urllib3
 
@@ -53,8 +53,6 @@ def _parse_mainforce_html(text: str) -> tuple[date | None, list[dict]]:
         trade_date = date(int(m.group(1)), int(m.group(2)), int(m.group(3)))
 
     tree = html.fromstring(text)
-    rows: list[dict] = []
-
     # 每列同時包含「買超券商」與「賣超券商」
     tr_nodes = tree.xpath("//table[@id='oMainTable']//tr[td[@class='t4t1']]")
     agg: dict[str, dict] = {}
@@ -94,8 +92,57 @@ def _parse_mainforce_html(text: str) -> tuple[date | None, list[dict]]:
             if name and len(name) > len(agg[tid]["securities_trader"]):
                 agg[tid]["securities_trader"] = name[:64]
 
-    rows = list(agg.values())
-    return trade_date, rows
+    return trade_date, list(agg.values())
+
+
+def _validated_snapshot_items(items: object) -> tuple[list[dict], str | None]:
+    """Validate a complete ranking snapshot before it is allowed to replace cache rows.
+
+    The parser contract produces integer, non-negative buy/sell counts. Requiring a
+    named, unique branch and at least one non-zero count is intentionally modest so
+    thinly traded stocks can still load, while a partially broken HTML selector
+    cannot erase a previously usable snapshot with empty or all-zero rows.
+    """
+    if not isinstance(items, list) or not items:
+        return [], "empty_snapshot"
+
+    normalized: list[dict] = []
+    seen_ids: set[str] = set()
+    has_activity = False
+    for item in items:
+        if not isinstance(item, dict):
+            return [], "untrusted_snapshot_invalid_item"
+
+        trader_id = str(item.get("securities_trader_id") or "").strip()[:16]
+        trader_name = str(item.get("securities_trader") or "").strip()[:64]
+        buy = item.get("buy")
+        sell = item.get("sell")
+        if not trader_id or not trader_name or trader_id in seen_ids:
+            return [], "untrusted_snapshot_invalid_branch"
+        if (
+            isinstance(buy, bool)
+            or isinstance(sell, bool)
+            or not isinstance(buy, int)
+            or not isinstance(sell, int)
+            or buy < 0
+            or sell < 0
+        ):
+            return [], "untrusted_snapshot_invalid_volume"
+
+        seen_ids.add(trader_id)
+        has_activity = has_activity or buy > 0 or sell > 0
+        normalized.append(
+            {
+                "securities_trader_id": trader_id,
+                "securities_trader": trader_name,
+                "buy": buy,
+                "sell": sell,
+            }
+        )
+
+    if not has_activity:
+        return [], "untrusted_snapshot_no_activity"
+    return normalized, None
 
 
 def _fetch_sinotrade_mainforce(stock_id: str) -> tuple[date | None, list[dict]]:
@@ -157,10 +204,27 @@ def load_sinotrade_daily_chip(
         if result.get("error"):
             details.append({"stock_id": sid, "loaded": 0, "error": result["error"]})
             continue
+        items, snapshot_issue = _validated_snapshot_items(result.get("items"))
+        if snapshot_issue:
+            details.append(
+                {
+                    "stock_id": sid,
+                    "trade_date": result.get("trade_date"),
+                    "loaded": 0,
+                    "skipped": snapshot_issue,
+                }
+            )
+            continue
         try:
             d = date.fromisoformat(str(result["trade_date"]))
+            db.execute(
+                delete(DailyChip).where(
+                    DailyChip.stock_id == sid,
+                    DailyChip.date == d,
+                )
+            )
             n = 0
-            for it in result.get("items") or []:
+            for it in items:
                 rec = DailyChip(
                     date=d,
                     stock_id=sid,
@@ -170,7 +234,7 @@ def load_sinotrade_daily_chip(
                     buy=int(it["buy"]),
                     sell=int(it["sell"]),
                 )
-                db.merge(rec)
+                db.add(rec)
                 n += 1
             db.commit()
             loaded_total += n
@@ -179,11 +243,30 @@ def load_sinotrade_daily_chip(
             db.rollback()
             details.append({"stock_id": sid, "loaded": 0, "error": str(exc)})
 
-    failures = [row for row in details if row.get("error")]
+    failures = sorted(
+        (row for row in details if row.get("error")),
+        key=lambda row: str(row.get("stock_id") or ""),
+    )
+    skipped = sorted(
+        (row for row in details if row.get("skipped")),
+        key=lambda row: str(row.get("stock_id") or ""),
+    )
+    source_date_counts: dict[str, int] = {}
+    for row in details:
+        if int(row.get("loaded") or 0) <= 0 or not row.get("trade_date"):
+            continue
+        source_date = str(row["trade_date"])
+        source_date_counts[source_date] = source_date_counts.get(source_date, 0) + 1
+    source_date_counts = dict(sorted(source_date_counts.items()))
     output = {
         "loaded_total": loaded_total,
         "stocks_requested": len(ids),
         "stocks_loaded": sum(1 for row in details if int(row.get("loaded") or 0) > 0),
+        "source_date_counts": source_date_counts,
+        "trade_dates": list(source_date_counts),
+        "stocks_empty_or_untrusted": len(skipped),
+        "skipped_count": len(skipped),
+        "skipped": skipped[:50],
         "failed_count": len(failures),
         "failed": failures[:50],
     }
@@ -270,7 +353,21 @@ def load_sinotrade_daily_chip_history(
             trade_date, items = _fetch_sinotrade_mainforce_by_date(sid, d)
             if trade_date is None or trade_date != d:
                 return {"stock_id": sid, "date": str(d), "loaded": 0, "skipped": "no_trade_or_no_data", "items": []}
-            return {"stock_id": sid, "date": str(d), "loaded": len(items), "items": items}
+            validated_items, snapshot_issue = _validated_snapshot_items(items)
+            if snapshot_issue:
+                return {
+                    "stock_id": sid,
+                    "date": str(d),
+                    "loaded": 0,
+                    "skipped": snapshot_issue,
+                    "items": [],
+                }
+            return {
+                "stock_id": sid,
+                "date": str(d),
+                "loaded": len(validated_items),
+                "items": validated_items,
+            }
         except Exception as e:
             return {"stock_id": sid, "date": str(d), "loaded": 0, "error": str(e), "items": []}
 

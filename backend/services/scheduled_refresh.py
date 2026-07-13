@@ -1,0 +1,521 @@
+from __future__ import annotations
+
+import math
+import statistics
+from datetime import date, datetime, time, timedelta
+from typing import Any, Iterable
+from zoneinfo import ZoneInfo
+
+import requests
+from sqlalchemy import text
+from sqlalchemy.orm import Session
+
+
+TAIPEI_TZ = ZoneInfo("Asia/Taipei")
+TWSE_HOLIDAY_SCHEDULE_URL = "https://openapi.twse.com.tw/v1/holidaySchedule/holidaySchedule"
+_CLOSED_MARKERS = ("休市", "無交易", "放假", "停止交易")
+
+
+def taipei_today(now: datetime | None = None) -> date:
+    current = now or datetime.now(TAIPEI_TZ)
+    if current.tzinfo is None:
+        current = current.replace(tzinfo=TAIPEI_TZ)
+    return current.astimezone(TAIPEI_TZ).date()
+
+
+def _parse_roc_calendar_date(raw: Any) -> date | None:
+    value = str(raw or "").strip()
+    if len(value) != 7 or not value.isdigit():
+        return None
+    try:
+        return date(int(value[:3]) + 1911, int(value[3:5]), int(value[5:7]))
+    except ValueError:
+        return None
+
+
+def market_session_from_calendar_rows(reference: date, rows: Iterable[dict[str, Any]]) -> dict[str, Any]:
+    """Resolve a TWSE session from its official annual open/close calendar."""
+    matched: list[dict[str, Any]] = []
+    for row in rows:
+        if not isinstance(row, dict) or _parse_roc_calendar_date(row.get("Date")) != reference:
+            continue
+        matched.append(row)
+
+    default_open = reference.weekday() < 5
+    if not matched:
+        return {
+            "date": reference.isoformat(),
+            "is_trading_day": default_open,
+            "calendar_match": False,
+            "reason": "weekday_default" if default_open else "weekend_default",
+        }
+
+    description = " ".join(
+        str(row.get(key) or "")
+        for row in matched
+        for key in ("Name", "Description")
+    )
+    closed = any(marker in description for marker in _CLOSED_MARKERS)
+    return {
+        "date": reference.isoformat(),
+        "is_trading_day": not closed,
+        "calendar_match": True,
+        "reason": "official_closed" if closed else "official_open",
+        "entries": len(matched),
+    }
+
+
+def twse_market_session(reference: date, *, timeout: int = 30) -> dict[str, Any]:
+    """Fetch the official TWSE calendar, retaining a deterministic weekday fallback."""
+    try:
+        response = requests.get(
+            TWSE_HOLIDAY_SCHEDULE_URL,
+            headers={"User-Agent": "Mozilla/5.0 stock-analysis-scheduled-refresh"},
+            timeout=timeout,
+        )
+        response.raise_for_status()
+        rows = response.json()
+        if not isinstance(rows, list):
+            raise ValueError("TWSE holiday calendar payload is not a list")
+        result = market_session_from_calendar_rows(reference, rows)
+        result.update({"calendar_source": "twse_openapi", "calendar_fetch_ok": True})
+        return result
+    except Exception as exc:
+        result = market_session_from_calendar_rows(reference, [])
+        result.update(
+            {
+                "calendar_source": "weekday_fallback",
+                "calendar_fetch_ok": False,
+                "calendar_error": str(exc)[:300],
+            }
+        )
+        return result
+
+
+def resolve_scheduled_target(
+    stage: str,
+    *,
+    now: datetime | None = None,
+    session_resolver: Any = twse_market_session,
+) -> tuple[date, dict[str, Any]]:
+    """Find the latest session that should be published at a stage cutoff."""
+    current = now or datetime.now(TAIPEI_TZ)
+    if current.tzinfo is None:
+        current = current.replace(tzinfo=TAIPEI_TZ)
+    current = current.astimezone(TAIPEI_TZ)
+    cutoff = time(13, 30) if stage == "market-close" else time(16, 0)
+    candidate = current.date()
+    if current.time().replace(tzinfo=None) < cutoff:
+        candidate -= timedelta(days=1)
+
+    for _ in range(14):
+        status = session_resolver(candidate)
+        if status.get("is_trading_day"):
+            status = dict(status)
+            status["stage_cutoff"] = cutoff.isoformat(timespec="minutes")
+            status["resolved_from"] = current.isoformat(timespec="seconds")
+            return candidate, status
+        candidate -= timedelta(days=1)
+    raise RuntimeError("could not resolve a TWSE trading session within 14 calendar days")
+
+
+def _scalar(db: Session, query: str, params: dict[str, Any] | None = None) -> Any:
+    return db.execute(text(query), params or {}).scalar()
+
+
+def scheduled_data_snapshot(db: Session, reference: date) -> dict[str, Any]:
+    """Return compact freshness and coverage evidence for scheduled cache writers."""
+    target = reference.isoformat()
+    valid_candle = """
+        k.open IS NOT NULL AND k.high IS NOT NULL AND k.low IS NOT NULL AND k.close IS NOT NULL
+        AND k.volume IS NOT NULL
+        AND k.open > 0 AND k.high > 0 AND k.low > 0 AND k.close > 0 AND k.volume > 0
+    """
+    four_digit = "LENGTH(stock_id)=4 AND stock_id GLOB '[0-9][0-9][0-9][0-9]'"
+    previous_market_rows = db.execute(
+        text(
+            f"""
+            SELECT k.date, COUNT(DISTINCT k.stock_id) AS stocks_n
+            FROM kline_technical k
+            JOIN stock_basic s ON s.stock_id=k.stock_id
+            WHERE k.date < :d
+              AND LENGTH(s.stock_id)=4
+              AND s.stock_id GLOB '[0-9][0-9][0-9][0-9]'
+              AND {valid_candle}
+            GROUP BY k.date
+            HAVING COUNT(DISTINCT k.stock_id) >= 100
+            ORDER BY k.date DESC
+            LIMIT 5
+            """
+        ),
+        {"d": target},
+    ).fetchall()
+    baseline_dates = [str(row[0])[:10] for row in previous_market_rows]
+    baseline_kline_counts = [int(row[1] or 0) for row in previous_market_rows]
+
+    def coverage_by_dates(table_name: str) -> list[int]:
+        if not baseline_dates:
+            return []
+        placeholders = ",".join(f":d{idx}" for idx in range(len(baseline_dates)))
+        params = {f"d{idx}": value for idx, value in enumerate(baseline_dates)}
+        rows = db.execute(
+            text(
+                f"""
+                SELECT t.date, COUNT(DISTINCT t.stock_id)
+                FROM {table_name} t
+                JOIN kline_technical k
+                  ON k.stock_id=t.stock_id AND k.date=t.date
+                JOIN stock_basic s ON s.stock_id=t.stock_id
+                WHERE t.date IN ({placeholders})
+                  AND LENGTH(s.stock_id)=4
+                  AND s.stock_id GLOB '[0-9][0-9][0-9][0-9]'
+                  AND k.open IS NOT NULL AND k.high IS NOT NULL
+                  AND k.low IS NOT NULL AND k.close IS NOT NULL
+                  AND k.volume IS NOT NULL
+                  AND k.open>0 AND k.high>0 AND k.low>0 AND k.close>0 AND k.volume>0
+                GROUP BY t.date
+                """
+            ),
+            params,
+        ).fetchall()
+        by_date = {str(row[0])[:10]: int(row[1] or 0) for row in rows}
+        return [by_date.get(value, 0) for value in baseline_dates]
+
+    baseline_institutional_counts = coverage_by_dates("institutional_daily")
+    baseline_mainforce_counts = coverage_by_dates("daily_chip")
+
+    return {
+        "target_date": target,
+        "stock_count": int(
+            _scalar(db, f"SELECT COUNT(*) FROM stock_basic WHERE {four_digit}") or 0
+        ),
+        "latest_valid_kline_date": _scalar(
+            db,
+            f"""
+            SELECT MAX(k.date)
+            FROM kline_technical k
+            JOIN stock_basic s ON s.stock_id=k.stock_id
+            WHERE LENGTH(s.stock_id)=4
+              AND s.stock_id GLOB '[0-9][0-9][0-9][0-9]'
+              AND {valid_candle}
+            """,
+        ),
+        "target_kline_stocks": int(
+            _scalar(
+                db,
+                f"""
+                SELECT COUNT(DISTINCT k.stock_id)
+                FROM kline_technical k
+                JOIN stock_basic s ON s.stock_id=k.stock_id
+                WHERE k.date=:d
+                  AND LENGTH(s.stock_id)=4
+                  AND s.stock_id GLOB '[0-9][0-9][0-9][0-9]'
+                  AND {valid_candle}
+                """,
+                {"d": target},
+            )
+            or 0
+        ),
+        "latest_institutional_date": _scalar(
+            db,
+            """
+            SELECT MAX(i.date)
+            FROM institutional_daily i
+            JOIN kline_technical k ON k.stock_id=i.stock_id AND k.date=i.date
+            JOIN stock_basic s ON s.stock_id=i.stock_id
+            WHERE LENGTH(s.stock_id)=4
+              AND s.stock_id GLOB '[0-9][0-9][0-9][0-9]'
+              AND k.open IS NOT NULL AND k.high IS NOT NULL
+              AND k.low IS NOT NULL AND k.close IS NOT NULL
+              AND k.volume IS NOT NULL
+              AND k.open>0 AND k.high>0 AND k.low>0 AND k.close>0 AND k.volume>0
+            """,
+        ),
+        "target_institutional_stocks": int(
+            _scalar(
+                db,
+                f"""
+            SELECT COUNT(DISTINCT i.stock_id)
+            FROM institutional_daily i
+            JOIN kline_technical k ON k.stock_id=i.stock_id AND k.date=i.date
+            JOIN stock_basic s ON s.stock_id=i.stock_id
+            WHERE i.date=:d
+              AND LENGTH(s.stock_id)=4
+              AND s.stock_id GLOB '[0-9][0-9][0-9][0-9]'
+                  AND k.open IS NOT NULL AND k.high IS NOT NULL
+                  AND k.low IS NOT NULL AND k.close IS NOT NULL
+                  AND k.volume IS NOT NULL
+                  AND k.open>0 AND k.high>0 AND k.low>0 AND k.close>0 AND k.volume>0
+                """,
+                {"d": target},
+            )
+            or 0
+        ),
+        "latest_mainforce_date": _scalar(
+            db,
+            """
+            SELECT MAX(d.date)
+            FROM daily_chip d
+            JOIN kline_technical k ON k.stock_id=d.stock_id AND k.date=d.date
+            JOIN stock_basic s ON s.stock_id=d.stock_id
+            WHERE LENGTH(s.stock_id)=4
+              AND s.stock_id GLOB '[0-9][0-9][0-9][0-9]'
+              AND k.open IS NOT NULL AND k.high IS NOT NULL
+              AND k.low IS NOT NULL AND k.close IS NOT NULL
+              AND k.volume IS NOT NULL
+              AND k.open>0 AND k.high>0 AND k.low>0 AND k.close>0 AND k.volume>0
+            """,
+        ),
+        "target_mainforce_stocks": int(
+            _scalar(
+                db,
+                """
+                SELECT COUNT(DISTINCT d.stock_id)
+                FROM daily_chip d
+                JOIN kline_technical k ON k.stock_id=d.stock_id AND k.date=d.date
+                JOIN stock_basic s ON s.stock_id=d.stock_id
+                WHERE d.date=:d
+                  AND LENGTH(s.stock_id)=4
+                  AND s.stock_id GLOB '[0-9][0-9][0-9][0-9]'
+                  AND k.open IS NOT NULL AND k.high IS NOT NULL
+                  AND k.low IS NOT NULL AND k.close IS NOT NULL
+                  AND k.volume IS NOT NULL
+                  AND k.open>0 AND k.high>0 AND k.low>0 AND k.close>0 AND k.volume>0
+                """,
+                {"d": target},
+            )
+            or 0
+        ),
+        "target_mainforce_rows": int(
+            _scalar(
+                db,
+                """
+                SELECT COUNT(*)
+                FROM daily_chip d
+                JOIN kline_technical k ON k.stock_id=d.stock_id AND k.date=d.date
+                JOIN stock_basic s ON s.stock_id=d.stock_id
+                WHERE d.date=:d
+                  AND LENGTH(s.stock_id)=4
+                  AND s.stock_id GLOB '[0-9][0-9][0-9][0-9]'
+                  AND k.open IS NOT NULL AND k.high IS NOT NULL
+                  AND k.low IS NOT NULL AND k.close IS NOT NULL
+                  AND k.volume IS NOT NULL
+                  AND k.open>0 AND k.high>0 AND k.low>0 AND k.close>0 AND k.volume>0
+                """,
+                {"d": target},
+            )
+            or 0
+        ),
+        "baseline_dates": baseline_dates,
+        "baseline_kline_counts": baseline_kline_counts,
+        "baseline_institutional_counts": baseline_institutional_counts,
+        "baseline_mainforce_counts": baseline_mainforce_counts,
+        "baseline_kline_median": (
+            float(statistics.median(baseline_kline_counts)) if baseline_kline_counts else None
+        ),
+        "baseline_institutional_median": (
+            float(statistics.median(baseline_institutional_counts))
+            if baseline_institutional_counts
+            else None
+        ),
+        "baseline_mainforce_median": (
+            float(statistics.median(baseline_mainforce_counts))
+            if baseline_mainforce_counts
+            else None
+        ),
+    }
+
+
+def missing_mainforce_stock_ids(db: Session, reference: date) -> list[str]:
+    """Return valid four-digit candles with no broker snapshot on a market date."""
+    rows = db.execute(
+        text(
+            """
+            SELECT k.stock_id
+            FROM kline_technical k
+            JOIN stock_basic s ON s.stock_id=k.stock_id
+            WHERE k.date=:d
+              AND LENGTH(s.stock_id)=4
+              AND s.stock_id GLOB '[0-9][0-9][0-9][0-9]'
+              AND k.open IS NOT NULL AND k.high IS NOT NULL
+              AND k.low IS NOT NULL AND k.close IS NOT NULL
+              AND k.volume IS NOT NULL
+              AND k.open>0 AND k.high>0 AND k.low>0 AND k.close>0 AND k.volume>0
+              AND NOT EXISTS (
+                SELECT 1 FROM daily_chip d
+                WHERE d.stock_id=k.stock_id AND d.date=k.date
+              )
+            ORDER BY k.stock_id
+            """
+        ),
+        {"d": reference.isoformat()},
+    ).fetchall()
+    return [str(row[0]) for row in rows]
+
+
+def _date_text(value: Any) -> str | None:
+    if value is None:
+        return None
+    return str(value)[:10]
+
+
+def validate_market_close_snapshot(
+    snapshot: dict[str, Any],
+    *,
+    min_stock_count: int = 1800,
+    min_kline_ratio: float = 0.95,
+    min_institutional_ratio: float = 0.90,
+    min_kline_stocks: int = 1800,
+    min_institutional_stocks: int = 1600,
+    require_institutional: bool = True,
+) -> dict[str, Any]:
+    stock_count = int(snapshot.get("stock_count") or 0)
+    target = str(snapshot.get("target_date") or "")
+    kline_baseline = float(snapshot.get("baseline_kline_median") or 0)
+    institutional_baseline = float(snapshot.get("baseline_institutional_median") or 0)
+    kline_min = max(min_kline_stocks, math.ceil(kline_baseline * min_kline_ratio))
+    institutional_min = max(
+        min_institutional_stocks,
+        math.ceil(institutional_baseline * min_institutional_ratio),
+    )
+    errors: list[str] = []
+    if stock_count < min_stock_count:
+        errors.append(f"stock universe {stock_count} is below required {min_stock_count}")
+    if _date_text(snapshot.get("latest_valid_kline_date")) != target:
+        errors.append(
+            f"latest valid K-line date {_date_text(snapshot.get('latest_valid_kline_date'))} != {target}"
+        )
+    if int(snapshot.get("target_kline_stocks") or 0) < kline_min:
+        errors.append(
+            f"target K-line coverage {int(snapshot.get('target_kline_stocks') or 0)} < {kline_min}"
+        )
+    if require_institutional:
+        if _date_text(snapshot.get("latest_institutional_date")) != target:
+            errors.append(
+                f"latest institutional date {_date_text(snapshot.get('latest_institutional_date'))} != {target}"
+            )
+        if int(snapshot.get("target_institutional_stocks") or 0) < institutional_min:
+            errors.append(
+                "target institutional coverage "
+                f"{int(snapshot.get('target_institutional_stocks') or 0)} < {institutional_min}"
+            )
+    return {
+        "ok": not errors,
+        "errors": errors,
+        "thresholds": {
+            "min_stock_count": min_stock_count,
+            "baseline_kline_median": kline_baseline or None,
+            "baseline_institutional_median": institutional_baseline or None,
+            "min_kline_stocks": kline_min,
+            "min_institutional_stocks": institutional_min,
+            "min_kline_ratio": min_kline_ratio,
+            "min_institutional_ratio": min_institutional_ratio,
+            "require_institutional": require_institutional,
+        },
+    }
+
+
+def validate_mainforce_snapshot(
+    snapshot: dict[str, Any],
+    *,
+    min_stock_count: int = 1800,
+    min_mainforce_ratio: float = 0.95,
+    min_mainforce_stocks: int = 1700,
+    current_run: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    stock_count = int(snapshot.get("stock_count") or 0)
+    target = str(snapshot.get("target_date") or "")
+    active_count = int(snapshot.get("target_kline_stocks") or 0)
+    baseline = float(snapshot.get("baseline_mainforce_median") or 0)
+    coverage_min = max(
+        min_mainforce_stocks,
+        math.ceil(active_count * min_mainforce_ratio),
+        math.ceil(baseline * min_mainforce_ratio),
+    )
+    errors: list[str] = []
+    if stock_count < min_stock_count:
+        errors.append(f"stock universe {stock_count} is below required {min_stock_count}")
+    if active_count <= 0:
+        errors.append(f"no valid K-line universe exists for {target}")
+    if _date_text(snapshot.get("latest_mainforce_date")) != target:
+        errors.append(
+            f"latest mainforce date {_date_text(snapshot.get('latest_mainforce_date'))} != {target}"
+        )
+    if int(snapshot.get("target_mainforce_stocks") or 0) < coverage_min:
+        errors.append(
+            f"target mainforce coverage {int(snapshot.get('target_mainforce_stocks') or 0)} < {coverage_min}"
+        )
+    target_mainforce_stocks = int(snapshot.get("target_mainforce_stocks") or 0)
+    target_mainforce_rows = int(snapshot.get("target_mainforce_rows") or 0)
+    if target_mainforce_stocks > 0 and target_mainforce_rows < target_mainforce_stocks * 8:
+        errors.append(
+            "stored mainforce row density "
+            f"{target_mainforce_rows}/{target_mainforce_stocks} is below 8 rows per covered stock"
+        )
+    if current_run is not None:
+        requested = int(current_run.get("stocks_requested") or 0)
+        loaded = int(current_run.get("stocks_loaded") or 0)
+        failed = int(current_run.get("failed_count") or 0)
+        skipped = int(current_run.get("stocks_empty_or_untrusted") or 0)
+        loaded_total = int(current_run.get("loaded_total") or 0)
+        source_counts = current_run.get("source_date_counts") or {}
+        current_source_stocks = int(source_counts.get(target) or 0)
+        if requested < active_count:
+            errors.append(f"current run requested {requested} stocks < active universe {active_count}")
+        if requested > 0 and loaded < math.ceil(requested * 0.95):
+            errors.append(f"current run loaded {loaded}/{requested} stocks, below 95%")
+        if loaded < coverage_min:
+            errors.append(f"current run loaded {loaded} stocks < coverage minimum {coverage_min}")
+        if requested > 0 and failed > math.floor(requested * 0.05):
+            errors.append(f"current run failures {failed} exceed 5% of {requested}")
+        if requested > 0 and skipped > math.floor(requested * 0.05):
+            errors.append(f"current run empty/untrusted {skipped} exceed 5% of {requested}")
+        if current_source_stocks < coverage_min:
+            errors.append(
+                f"current source-date coverage {current_source_stocks} for {target} < {coverage_min}"
+            )
+        if loaded > 0 and loaded_total < loaded * 8:
+            errors.append(
+                f"current run row density {loaded_total}/{loaded} is below 8 rows per loaded stock"
+            )
+    return {
+        "ok": not errors,
+        "errors": errors,
+        "thresholds": {
+            "min_stock_count": min_stock_count,
+            "active_kline_stocks": active_count,
+            "baseline_mainforce_median": baseline or None,
+            "min_mainforce_stocks": coverage_min,
+            "min_mainforce_ratio": min_mainforce_ratio,
+        },
+    }
+
+
+def production_freshness_report(
+    db: Session,
+    *,
+    now: datetime | None = None,
+    session_resolver: Any = twse_market_session,
+    current_mainforce_run: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Validate the latest session expected before a production static export."""
+    target, session_status = resolve_scheduled_target(
+        "final-validate",
+        now=now,
+        session_resolver=session_resolver,
+    )
+    snapshot = scheduled_data_snapshot(db, target)
+    market = validate_market_close_snapshot(snapshot, require_institutional=True)
+    mainforce = validate_mainforce_snapshot(
+        snapshot,
+        current_run=current_mainforce_run,
+    )
+    return {
+        "ok": market["ok"] and mainforce["ok"],
+        "target_date": target.isoformat(),
+        "market_session": session_status,
+        "snapshot": snapshot,
+        "market": market,
+        "mainforce": mainforce,
+        "errors": [*market["errors"], *mainforce["errors"]],
+    }
