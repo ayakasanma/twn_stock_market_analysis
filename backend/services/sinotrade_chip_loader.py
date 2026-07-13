@@ -18,6 +18,7 @@ from backend.models import DailyChip
 SINO_ZCO_URL = "https://stockchannelnew.sinotrade.com.tw/z/zc/zco/zco_{stock_id}.djhtm"
 SINO_ZCO_RANGE_URL = "https://stockchannelnew.sinotrade.com.tw/z/zc/zco/zco.djhtm?a={stock_id}&e={start}&f={end}"
 _HEADERS = {"User-Agent": "Mozilla/5.0 stock-analysis-mainforce-loader"}
+LATEST_SNAPSHOT_MIN_ROWS = 8
 urllib3.disable_warnings(InsecureRequestWarning)
 
 
@@ -95,20 +96,23 @@ def _parse_mainforce_html(text: str) -> tuple[date | None, list[dict]]:
     return trade_date, list(agg.values())
 
 
-def _validated_snapshot_items(items: object) -> tuple[list[dict], str | None]:
+def _validated_snapshot_items(
+    items: object,
+    *,
+    min_rows: int = 1,
+) -> tuple[list[dict], str | None]:
     """Validate a complete ranking snapshot before it is allowed to replace cache rows.
 
     The parser contract produces integer, non-negative buy/sell counts. Requiring a
-    named, unique branch and at least one non-zero count is intentionally modest so
-    thinly traded stocks can still load, while a partially broken HTML selector
-    cannot erase a previously usable snapshot with empty or all-zero rows.
+    named, unique branch and at least one non-zero count is intentionally modest for
+    historical pages. The latest all-market refresh passes a stricter row floor so
+    a partially broken HTML selector cannot replace a complete current snapshot.
     """
     if not isinstance(items, list) or not items:
         return [], "empty_snapshot"
 
     normalized: list[dict] = []
     seen_ids: set[str] = set()
-    has_activity = False
     for item in items:
         if not isinstance(item, dict):
             return [], "untrusted_snapshot_invalid_item"
@@ -130,7 +134,10 @@ def _validated_snapshot_items(items: object) -> tuple[list[dict], str | None]:
             return [], "untrusted_snapshot_invalid_volume"
 
         seen_ids.add(trader_id)
-        has_activity = has_activity or buy > 0 or sell > 0
+        # A zero/zero branch contributes no ranking information and can be a
+        # parser-padding artifact. It must not help a snapshot reach its floor.
+        if buy == 0 and sell == 0:
+            continue
         normalized.append(
             {
                 "securities_trader_id": trader_id,
@@ -140,8 +147,10 @@ def _validated_snapshot_items(items: object) -> tuple[list[dict], str | None]:
             }
         )
 
-    if not has_activity:
+    if not normalized:
         return [], "untrusted_snapshot_no_activity"
+    if len(normalized) < max(1, int(min_rows or 1)):
+        return [], "untrusted_snapshot_too_few_rows"
     return normalized, None
 
 
@@ -204,7 +213,10 @@ def load_sinotrade_daily_chip(
         if result.get("error"):
             details.append({"stock_id": sid, "loaded": 0, "error": result["error"]})
             continue
-        items, snapshot_issue = _validated_snapshot_items(result.get("items"))
+        items, snapshot_issue = _validated_snapshot_items(
+            result.get("items"),
+            min_rows=LATEST_SNAPSHOT_MIN_ROWS,
+        )
         if snapshot_issue:
             details.append(
                 {
@@ -212,6 +224,8 @@ def load_sinotrade_daily_chip(
                     "trade_date": result.get("trade_date"),
                     "loaded": 0,
                     "skipped": snapshot_issue,
+                    "received_rows": len(result.get("items") or []),
+                    "minimum_rows": LATEST_SNAPSHOT_MIN_ROWS,
                 }
             )
             continue
@@ -258,10 +272,17 @@ def load_sinotrade_daily_chip(
         source_date = str(row["trade_date"])
         source_date_counts[source_date] = source_date_counts.get(source_date, 0) + 1
     source_date_counts = dict(sorted(source_date_counts.items()))
+    loaded_counts = [
+        int(row.get("loaded") or 0)
+        for row in details
+        if int(row.get("loaded") or 0) > 0
+    ]
     output = {
         "loaded_total": loaded_total,
         "stocks_requested": len(ids),
         "stocks_loaded": sum(1 for row in details if int(row.get("loaded") or 0) > 0),
+        "min_loaded_rows": min(loaded_counts) if loaded_counts else 0,
+        "minimum_snapshot_rows": LATEST_SNAPSHOT_MIN_ROWS,
         "source_date_counts": source_date_counts,
         "trade_dates": list(source_date_counts),
         "stocks_empty_or_untrusted": len(skipped),
@@ -273,6 +294,59 @@ def load_sinotrade_daily_chip(
     if include_details:
         output["items"] = details
     return output
+
+
+def purge_low_density_daily_chip_snapshots(
+    db: Session,
+    snapshot_date: date,
+    *,
+    min_rows: int = LATEST_SNAPSHOT_MIN_ROWS,
+) -> dict:
+    """Remove legacy partial snapshots so they remain unknown, not trusted coverage.
+
+    A current refresh still preserves every previously complete snapshot when the
+    upstream page is empty or malformed. This only removes already-invalid rows
+    below the production per-stock density contract, which older loaders may have
+    committed before that contract existed.
+    """
+    threshold = max(1, int(min_rows or 1))
+    rows = db.execute(
+        sql_text(
+            """
+            SELECT
+              stock_id,
+              COUNT(*) AS rows_n,
+              SUM(
+                CASE WHEN COALESCE(buy, 0) > 0 OR COALESCE(sell, 0) > 0
+                     THEN 1 ELSE 0 END
+              ) AS meaningful_rows_n
+            FROM daily_chip
+            WHERE date=:snapshot_date
+            GROUP BY stock_id
+            HAVING SUM(
+              CASE WHEN COALESCE(buy, 0) > 0 OR COALESCE(sell, 0) > 0
+                   THEN 1 ELSE 0 END
+            ) < :min_rows
+            """
+        ),
+        {"snapshot_date": snapshot_date, "min_rows": threshold},
+    ).fetchall()
+    stock_ids = [str(row[0]) for row in rows]
+    removed_rows = sum(int(row[1] or 0) for row in rows)
+    if stock_ids:
+        db.execute(
+            delete(DailyChip).where(
+                DailyChip.date == snapshot_date,
+                DailyChip.stock_id.in_(stock_ids),
+            )
+        )
+        db.commit()
+    return {
+        "date": snapshot_date.isoformat(),
+        "minimum_rows": threshold,
+        "stocks_removed": len(stock_ids),
+        "rows_removed": removed_rows,
+    }
 
 
 def load_sinotrade_daily_chip_history(
