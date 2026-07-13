@@ -2,7 +2,9 @@ name: Backfill ten-year Taiwan K-line history
 
 on:
   schedule:
-    # Saturday 11:00 Asia/Taipei, after the weekly site refresh.
+    # Weekdays 19:30 Asia/Taipei while the ten-year backlog remains, after
+    # the normal site deploy; Saturday 11:00 remains as a weekly catch-up.
+    - cron: "30 11 * * 1-5"
     - cron: "0 3 * * 6"
   workflow_dispatch:
     inputs:

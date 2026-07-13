@@ -1,6 +1,6 @@
 {
   "version": 2,
-  "updated_at": "2026-07-13",
+  "updated_at": "2026-07-14",
   "notes": "Curated mappings must be individually verifiable; correctness over coverage. Broad non-electronics nodes are allowed as low-confidence keyword fallbacks, while curated memberships still require primary evidence. AI Stock Map and TPEx value-chain data may be used for manual candidate discovery only; neither is an automated source or a valid replacement for primary evidence.",
   "stocks": {
     "1303": {
@@ -508,10 +508,48 @@
       ]
     },
     "2360": {
+      "profile": {
+        "summary": "致茂提供量測與自動化測試系統，涵蓋半導體／IC 與光子學；公司已公開 SiPh／PIC 光子晶片燒機、可靠度及壽命測試方案，可支援 CPO 相關研發與製造驗證。",
+        "products": ["半導體／IC 測試系統", "光子晶片燒機系統", "SiPh／PIC 可靠度測試", "自動化量測"],
+        "positioning": "半導體與矽光子可靠度測試設備供應商",
+        "status": "company_confirmed",
+        "reviewed_at": "2026-07-14",
+        "sources": [
+          {"title": "致茂半導體與光子學測試解決方案", "url": "https://www.chromaate.com/tw/newsroom/news1101", "type": "company"},
+          {"title": "致茂 SiPh／PIC 可靠度測試方案", "url": "https://www.chromaate.com/tw/newsroom/news972", "type": "company_product"}
+        ]
+      },
       "segments": [
         {
           "id": "semiconductor_equipment",
-          "is_primary": true
+          "is_primary": true,
+          "product_role": "半導體／IC 與光子學量測、自動化測試設備",
+          "confidence": 0.98,
+          "review_status": "verified_primary",
+          "sources": [
+            {"title": "致茂半導體與光子學測試解決方案", "url": "https://www.chromaate.com/tw/newsroom/news1101", "type": "company"}
+          ]
+        },
+        {
+          "id": "silicon_photonics_test_metrology",
+          "is_primary": false,
+          "product_role": "SiPh／PIC 光子元件燒機、可靠度與壽命測試系統",
+          "confidence": 0.95,
+          "review_status": "verified_secondary",
+          "sources": [
+            {"title": "致茂 SiPh／PIC 可靠度測試方案", "url": "https://www.chromaate.com/tw/newsroom/news972", "type": "company_product"}
+          ]
+        }
+      ],
+      "themes": [
+        {
+          "name": "矽光子／CPO 可靠度測試",
+          "status": "confirmed_product_exposure",
+          "confidence": 0.92,
+          "note": "公司已公開 SiPh／PIC 光子元件燒機與可靠度測試系統，並明列 CPO 封裝趨勢；未揭露的客戶、訂單與營收貢獻不推定。",
+          "sources": [
+            {"title": "致茂 SiPh／PIC 可靠度測試方案", "url": "https://www.chromaate.com/tw/newsroom/news972", "type": "company_product"}
+          ]
         }
       ]
     },
@@ -1956,14 +1994,16 @@
     },
     "3711": {
       "profile": {
-        "summary": "日月光投控旗下封測業務提供半導體封裝與測試，並以 VIPack 整合先進封裝平台支援異質整合。",
-        "products": ["半導體封裝", "半導體測試", "VIPack", "異質整合"],
-        "positioning": "半導體封裝測試與先進封裝平台",
+        "summary": "日月光投控旗下封測業務提供半導體封裝與測試，並以 VIPack 與矽光子平台支援異質整合、CPO 封裝及晶圓級光電測試。",
+        "products": ["半導體封裝", "半導體測試", "VIPack", "矽光子／CPO 封裝", "晶圓級光電測試"],
+        "positioning": "半導體封裝測試、先進封裝與矽光子整合平台",
         "status": "company_confirmed",
-        "reviewed_at": "2026-07-12",
+        "reviewed_at": "2026-07-14",
         "sources": [
           {"title": "日月光封裝測試業務概述", "url": "https://ase.aseglobal.com/about-ase/", "type": "company"},
-          {"title": "日月光 VIPack 先進封裝平台", "url": "https://ase.aseglobal.com/press-room/vipack/", "type": "company_product"}
+          {"title": "日月光 VIPack 先進封裝平台", "url": "https://ase.aseglobal.com/press-room/vipack/", "type": "company_product"},
+          {"title": "日月光 Silicon Photonics 與 CPO 平台", "url": "https://ase.aseglobal.com/silicon-photonics/", "type": "company_product"},
+          {"title": "日月光 Optical Lab 晶圓級光電測試", "url": "https://ase.aseglobal.com/lab-services/optical-lab/", "type": "company_product"}
         ]
       },
       "segments": [
@@ -1982,6 +2022,39 @@
           "confidence": 0.98,
           "review_status": "verified_primary",
           "sources": [{"title": "日月光 VIPack 先進封裝平台", "url": "https://ase.aseglobal.com/press-room/vipack/", "type": "company_product"}]
+        },
+        {
+          "id": "cpo_optical",
+          "is_primary": false,
+          "product_role": "EIC／PIC 異質整合與 CPO 先進封裝平台",
+          "confidence": 0.96,
+          "review_status": "verified_secondary",
+          "sources": [
+            {"title": "日月光 Silicon Photonics 與 CPO 平台", "url": "https://ase.aseglobal.com/silicon-photonics/", "type": "company_product"},
+            {"title": "日月光 CPO 先進封裝整合", "url": "https://ase.aseglobal.com/blog/technology/advanced-packaging-for-ai-chiplet-and-cpo/", "type": "company_product"}
+          ]
+        },
+        {
+          "id": "silicon_photonics_test_metrology",
+          "is_primary": false,
+          "product_role": "矽光子晶圓級光電測試與光學損耗量測",
+          "confidence": 0.95,
+          "review_status": "verified_secondary",
+          "sources": [
+            {"title": "日月光 Optical Lab 晶圓級光電測試", "url": "https://ase.aseglobal.com/lab-services/optical-lab/", "type": "company_product"}
+          ]
+        }
+      ],
+      "themes": [
+        {
+          "name": "矽光子／CPO 封裝與光電測試",
+          "status": "confirmed_product_exposure",
+          "confidence": 0.95,
+          "note": "公司已公開 CPO 封裝整合、矽光子晶圓級光電測試與光損量測能力；個別客戶、訂單與營收占比仍依公司財報追蹤。",
+          "sources": [
+            {"title": "日月光 Silicon Photonics 與 CPO 平台", "url": "https://ase.aseglobal.com/silicon-photonics/", "type": "company_product"},
+            {"title": "日月光 Optical Lab 晶圓級光電測試", "url": "https://ase.aseglobal.com/lab-services/optical-lab/", "type": "company_product"}
+          ]
         }
       ]
     },

@@ -538,7 +538,20 @@ _SECONDARY_REFINE_RULES: list[tuple[list[str], str]] = [
     (["ccl", "銅箔基板", "銅箔", "玻纖"], "PCB上游-材料"),
     (["abf", "載板"], "先進封裝-載板"),
     (["網通", "交換器", "switch", "router"], "網通設備"),
-    (["光通訊", "矽光", "800g", "400g", "optical"], "光通訊"),
+    (
+        [
+            "光通訊",
+            "光纖通訊",
+            "矽光",
+            "800g",
+            "400g",
+            "optical transceiver",
+            "optical communication",
+            "fiber optic",
+            "silicon photonics",
+        ],
+        "光通訊",
+    ),
     (["車用", "車電", "ev"], "車用電子"),
     (["電源", "電池", "bms", "充電"], "電源與儲能"),
     (["ai", "gpu", "nvidia"], "AI伺服器供應鏈"),
@@ -679,7 +692,12 @@ def secondary_refine_theme_cache(db: Session) -> dict[str, Any]:
     profile_map = {str(r[0]): str(r[1] or "") for r in prof_rows if r and r[0]}
     try:
         web_rows = db.execute(
-            text("SELECT stock_id, keywords FROM stock_profile_web")
+            # Full-page keywords include navigation/footer text and previously
+            # caused an unrelated mention of generic "optical" to classify
+            # machinery, chemicals, eyewear and camera-lens companies as
+            # optical-transceiver vendors. Only first-party page metadata is
+            # suitable for this low-confidence refinement step.
+            text("SELECT stock_id, meta_desc FROM stock_profile_web")
         ).fetchall()
     except Exception:
         web_rows = []

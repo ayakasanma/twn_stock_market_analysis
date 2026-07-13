@@ -3,7 +3,7 @@ from __future__ import annotations
 import unittest
 from datetime import date
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import ANY, patch
 
 from sqlalchemy import create_engine, text
 from sqlalchemy.orm import Session
@@ -192,6 +192,102 @@ class SinotradeHistoryLoaderTests(unittest.TestCase):
 
         self.assertEqual(result["history_end_date"], "2026-07-12")
         self.assertLess(history_loader.call_args.kwargs["end_date"], as_of)
+
+    def test_verified_latest_reuse_skips_http_but_preserves_history_candidates(self):
+        as_of = date(2026, 7, 13)
+        settings = SimpleNamespace(
+            data_refresh_mainforce_min_volume=0,
+            data_refresh_mainforce_limit=0,
+            data_refresh_mainforce_min_history_days=24,
+            data_refresh_mainforce_history_days=60,
+            data_refresh_mainforce_backfill_limit=2,
+        )
+        reuse = {
+            "ok": True,
+            "target_date": as_of.isoformat(),
+            "snapshot": {
+                "target_mainforce_stocks": 3,
+                "target_mainforce_rows": 48,
+                "target_mainforce_full_density_stocks": 3,
+                "target_mainforce_sparse_valid_stocks": 0,
+                "target_mainforce_below_required_stocks": 0,
+            },
+            "mainforce": {
+                "thresholds": {"row_floor_policy": "min(8,max(1,floor(kline_volume_lots)))"}
+            },
+        }
+        coverage = {
+            "2330": {"covered_days": 2, "eligible_days": 24, "target_days": 24},
+            "2454": {"covered_days": 3, "eligible_days": 24, "target_days": 24},
+            "2603": {"covered_days": 24, "eligible_days": 24, "target_days": 24},
+        }
+        history_result = {"loaded_total": 12, "items": [{"stock_id": "2330"}]}
+        with Session(self.engine) as db, patch(
+            "backend.services.refresh_pipeline.get_settings",
+            return_value=settings,
+        ), patch(
+            "backend.services.refresh_pipeline.select_active_stock_ids",
+            return_value=["2330", "2454", "2603"],
+        ), patch(
+            "backend.services.refresh_pipeline.refresh_mainforce_latest",
+        ) as latest_loader, patch(
+            "backend.services.refresh_pipeline.mainforce_history_coverage",
+            return_value=coverage,
+        ), patch(
+            "backend.services.refresh_pipeline.load_sinotrade_daily_chip_history",
+            return_value=history_result,
+        ) as history_loader:
+            result = refresh_mainforce(db, verified_latest_snapshot=reuse)
+
+        latest_loader.assert_not_called()
+        history_loader.assert_called_once_with(
+            ANY,
+            ["2330", "2454"],
+            start_date=date(2026, 3, 15),
+            end_date=date(2026, 7, 12),
+            weekdays_only=True,
+        )
+        self.assertEqual(result["latest"]["status"], "reused_verified_snapshot")
+        self.assertEqual(result["latest"]["stocks_requested"], 0)
+        self.assertEqual(result["history"], history_result)
+        self.assertEqual(result["history_incomplete_before"], 2)
+        self.assertEqual(result["history_backfill_stocks"], 2)
+        self.assertEqual(result["history_end_date"], "2026-07-12")
+
+    def test_rejected_reuse_evidence_falls_back_to_existing_latest_loader(self):
+        as_of = date(2026, 7, 13)
+        settings = SimpleNamespace(
+            data_refresh_mainforce_min_history_days=24,
+            data_refresh_mainforce_history_days=60,
+            data_refresh_mainforce_backfill_limit=0,
+        )
+        with Session(self.engine) as db, patch(
+            "backend.services.refresh_pipeline.get_settings",
+            return_value=settings,
+        ), patch(
+            "backend.services.refresh_pipeline.refresh_mainforce_latest",
+            return_value={"latest": {"stocks_requested": 1}, "stock_ids": ["2330"]},
+        ) as latest_loader, patch(
+            "backend.services.refresh_pipeline.latest_kline_date",
+            return_value=as_of,
+        ), patch(
+            "backend.services.refresh_pipeline.mainforce_history_coverage",
+            return_value={
+                "2330": {"covered_days": 24, "eligible_days": 24, "target_days": 24}
+            },
+        ):
+            result = refresh_mainforce(
+                db,
+                verified_latest_snapshot={
+                    "ok": False,
+                    "target_date": as_of.isoformat(),
+                    "errors": ["institutional coverage failed"],
+                },
+            )
+
+        latest_loader.assert_called_once_with(db, progress_cb=None)
+        self.assertEqual(result["latest"]["stocks_requested"], 1)
+        self.assertEqual(result["history_backfill_stocks"], 0)
 
     def test_latest_refresh_passes_volume_aware_floor_to_cleanup_and_loader(self):
         as_of = date(2026, 7, 13)
