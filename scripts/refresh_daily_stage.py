@@ -53,6 +53,10 @@ def _write_report(report: dict[str, Any], output: Path) -> None:
         f"- Latest valid K-line: `{snapshot.get('latest_valid_kline_date')}` ({snapshot.get('target_kline_stocks', 0)} stocks)",
         f"- Latest institutional: `{snapshot.get('latest_institutional_date')}` ({snapshot.get('target_institutional_stocks', 0)} stocks)",
         f"- Latest mainforce: `{snapshot.get('latest_mainforce_date')}` ({snapshot.get('target_mainforce_stocks', 0)} stocks)",
+        "- Mainforce density: "
+        f"full `{snapshot.get('target_mainforce_full_density_stocks', 0)}`, "
+        f"sparse-valid `{snapshot.get('target_mainforce_sparse_valid_stocks', 0)}`, "
+        f"below-required `{snapshot.get('target_mainforce_below_required_stocks', 0)}`",
     ]
     errors = validation.get("errors") or report.get("errors") or []
     if errors:

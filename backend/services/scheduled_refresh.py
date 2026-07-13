@@ -10,10 +10,32 @@ import requests
 from sqlalchemy import text
 from sqlalchemy.orm import Session
 
+from backend.services.sinotrade_chip_loader import (
+    LATEST_SNAPSHOT_MIN_ROWS,
+    SNAPSHOT_ROW_FLOOR_POLICY,
+)
+
 
 TAIPEI_TZ = ZoneInfo("Asia/Taipei")
 TWSE_HOLIDAY_SCHEDULE_URL = "https://openapi.twse.com.tw/v1/holidaySchedule/holidaySchedule"
 _CLOSED_MARKERS = ("休市", "無交易", "放假", "補假", "停止交易")
+_MAINFORCE_ROW_FLOOR_SQL = f"""
+    CASE
+      WHEN k.volume >= {LATEST_SNAPSHOT_MIN_ROWS} THEN {LATEST_SNAPSHOT_MIN_ROWS}
+      WHEN CAST(k.volume AS INTEGER) >= 1 THEN CAST(k.volume AS INTEGER)
+      ELSE 1
+    END
+"""
+
+
+def _meaningful_branch_count_sql(alias: str) -> str:
+    return (
+        "SUM(CASE WHEN COALESCE("
+        + alias
+        + ".buy,0)>0 OR COALESCE("
+        + alias
+        + ".sell,0)>0 THEN 1 ELSE 0 END)"
+    )
 
 
 def taipei_today(now: datetime | None = None) -> date:
@@ -159,6 +181,9 @@ def scheduled_data_snapshot(db: Session, reference: date) -> dict[str, Any]:
         placeholders = ",".join(f":d{idx}" for idx in range(len(baseline_dates)))
         params = {f"d{idx}": value for idx, value in enumerate(baseline_dates)}
         params["minimum_rows"] = max(1, int(minimum_rows or 1))
+        is_mainforce = table_name == "daily_chip"
+        counted_rows = _meaningful_branch_count_sql("t") if is_mainforce else "COUNT(*)"
+        required_rows = _MAINFORCE_ROW_FLOOR_SQL if is_mainforce else ":minimum_rows"
         rows = db.execute(
             text(
                 f"""
@@ -176,9 +201,8 @@ def scheduled_data_snapshot(db: Session, reference: date) -> dict[str, Any]:
                     AND k.low IS NOT NULL AND k.close IS NOT NULL
                     AND k.volume IS NOT NULL
                     AND k.open>0 AND k.high>0 AND k.low>0 AND k.close>0 AND k.volume>0
-                    {"AND (COALESCE(t.buy,0)>0 OR COALESCE(t.sell,0)>0)" if table_name == "daily_chip" else ""}
-                  GROUP BY t.date, t.stock_id
-                  HAVING COUNT(*) >= :minimum_rows
+                  GROUP BY t.date, t.stock_id, k.volume
+                  HAVING {counted_rows} >= {required_rows}
                 ) trusted
                 GROUP BY trusted.date
                 """
@@ -191,7 +215,7 @@ def scheduled_data_snapshot(db: Session, reference: date) -> dict[str, Any]:
     baseline_institutional_counts = coverage_by_dates("institutional_daily")
     baseline_mainforce_counts = coverage_by_dates("daily_chip", minimum_rows=8)
 
-    return {
+    snapshot = {
         "target_date": target,
         "stock_count": int(
             _scalar(db, f"SELECT COUNT(*) FROM stock_basic WHERE {four_digit}") or 0
@@ -260,7 +284,7 @@ def scheduled_data_snapshot(db: Session, reference: date) -> dict[str, Any]:
         ),
         "latest_mainforce_date": _scalar(
             db,
-            """
+            f"""
             SELECT MAX(trusted.date)
             FROM (
               SELECT d.date, d.stock_id
@@ -273,16 +297,15 @@ def scheduled_data_snapshot(db: Session, reference: date) -> dict[str, Any]:
                 AND k.low IS NOT NULL AND k.close IS NOT NULL
                 AND k.volume IS NOT NULL
                 AND k.open>0 AND k.high>0 AND k.low>0 AND k.close>0 AND k.volume>0
-                AND (COALESCE(d.buy,0)>0 OR COALESCE(d.sell,0)>0)
-              GROUP BY d.date, d.stock_id
-              HAVING COUNT(*) >= 8
+              GROUP BY d.date, d.stock_id, k.volume
+              HAVING {_meaningful_branch_count_sql("d")} >= {_MAINFORCE_ROW_FLOOR_SQL}
             ) trusted
             """,
         ),
         "target_mainforce_stocks": int(
             _scalar(
                 db,
-                """
+                f"""
                 SELECT COUNT(*)
                 FROM (
                   SELECT d.stock_id
@@ -296,9 +319,8 @@ def scheduled_data_snapshot(db: Session, reference: date) -> dict[str, Any]:
                     AND k.low IS NOT NULL AND k.close IS NOT NULL
                     AND k.volume IS NOT NULL
                     AND k.open>0 AND k.high>0 AND k.low>0 AND k.close>0 AND k.volume>0
-                    AND (COALESCE(d.buy,0)>0 OR COALESCE(d.sell,0)>0)
-                  GROUP BY d.stock_id
-                  HAVING COUNT(*) >= 8
+                  GROUP BY d.stock_id, k.volume
+                  HAVING {_meaningful_branch_count_sql("d")} >= {_MAINFORCE_ROW_FLOOR_SQL}
                 ) trusted
                 """,
                 {"d": target},
@@ -308,10 +330,10 @@ def scheduled_data_snapshot(db: Session, reference: date) -> dict[str, Any]:
         "target_mainforce_rows": int(
             _scalar(
                 db,
-                """
+                f"""
                 SELECT COALESCE(SUM(trusted.rows_n), 0)
                 FROM (
-                  SELECT d.stock_id, COUNT(*) AS rows_n
+                  SELECT d.stock_id, {_meaningful_branch_count_sql("d")} AS rows_n
                   FROM daily_chip d
                   JOIN kline_technical k ON k.stock_id=d.stock_id AND k.date=d.date
                   JOIN stock_basic s ON s.stock_id=d.stock_id
@@ -322,19 +344,18 @@ def scheduled_data_snapshot(db: Session, reference: date) -> dict[str, Any]:
                     AND k.low IS NOT NULL AND k.close IS NOT NULL
                     AND k.volume IS NOT NULL
                     AND k.open>0 AND k.high>0 AND k.low>0 AND k.close>0 AND k.volume>0
-                    AND (COALESCE(d.buy,0)>0 OR COALESCE(d.sell,0)>0)
-                  GROUP BY d.stock_id
-                  HAVING COUNT(*) >= 8
+                  GROUP BY d.stock_id, k.volume
+                  HAVING {_meaningful_branch_count_sql("d")} >= {_MAINFORCE_ROW_FLOOR_SQL}
                 ) trusted
                 """,
                 {"d": target},
             )
             or 0
         ),
-        "target_mainforce_low_density_stocks": int(
+        "target_mainforce_full_density_stocks": int(
             _scalar(
                 db,
-                """
+                f"""
                 SELECT COUNT(*)
                 FROM (
                   SELECT d.stock_id
@@ -348,11 +369,59 @@ def scheduled_data_snapshot(db: Session, reference: date) -> dict[str, Any]:
                     AND k.low IS NOT NULL AND k.close IS NOT NULL
                     AND k.volume IS NOT NULL
                     AND k.open>0 AND k.high>0 AND k.low>0 AND k.close>0 AND k.volume>0
-                  GROUP BY d.stock_id
-                  HAVING SUM(
-                    CASE WHEN COALESCE(d.buy,0)>0 OR COALESCE(d.sell,0)>0
-                         THEN 1 ELSE 0 END
-                  ) < 8
+                  GROUP BY d.stock_id, k.volume
+                  HAVING {_meaningful_branch_count_sql("d")} >= {LATEST_SNAPSHOT_MIN_ROWS}
+                ) full_density
+                """,
+                {"d": target},
+            )
+            or 0
+        ),
+        "target_mainforce_sparse_valid_stocks": int(
+            _scalar(
+                db,
+                f"""
+                SELECT COUNT(*)
+                FROM (
+                  SELECT d.stock_id
+                  FROM daily_chip d
+                  JOIN kline_technical k ON k.stock_id=d.stock_id AND k.date=d.date
+                  JOIN stock_basic s ON s.stock_id=d.stock_id
+                  WHERE d.date=:d
+                    AND LENGTH(s.stock_id)=4
+                    AND s.stock_id GLOB '[0-9][0-9][0-9][0-9]'
+                    AND k.open IS NOT NULL AND k.high IS NOT NULL
+                    AND k.low IS NOT NULL AND k.close IS NOT NULL
+                    AND k.volume IS NOT NULL
+                    AND k.open>0 AND k.high>0 AND k.low>0 AND k.close>0 AND k.volume>0
+                  GROUP BY d.stock_id, k.volume
+                  HAVING {_meaningful_branch_count_sql("d")} >= {_MAINFORCE_ROW_FLOOR_SQL}
+                     AND {_meaningful_branch_count_sql("d")} < {LATEST_SNAPSHOT_MIN_ROWS}
+                ) sparse_valid
+                """,
+                {"d": target},
+            )
+            or 0
+        ),
+        "target_mainforce_low_density_stocks": int(
+            _scalar(
+                db,
+                f"""
+                SELECT COUNT(*)
+                FROM (
+                  SELECT d.stock_id
+                  FROM daily_chip d
+                  JOIN kline_technical k ON k.stock_id=d.stock_id AND k.date=d.date
+                  JOIN stock_basic s ON s.stock_id=d.stock_id
+                  WHERE d.date=:d
+                    AND LENGTH(s.stock_id)=4
+                    AND s.stock_id GLOB '[0-9][0-9][0-9][0-9]'
+                    AND k.open IS NOT NULL AND k.high IS NOT NULL
+                    AND k.low IS NOT NULL AND k.close IS NOT NULL
+                    AND k.volume IS NOT NULL
+                    AND k.open>0 AND k.high>0 AND k.low>0 AND k.close>0 AND k.volume>0
+                  GROUP BY d.stock_id, k.volume
+                  HAVING {_meaningful_branch_count_sql("d")} < {_MAINFORCE_ROW_FLOOR_SQL}
                 ) low_density
                 """,
                 {"d": target},
@@ -377,6 +446,12 @@ def scheduled_data_snapshot(db: Session, reference: date) -> dict[str, Any]:
             else None
         ),
     }
+    # Keep the original field for artifact compatibility while exposing the
+    # contract name used by the validator and operations documentation.
+    snapshot["target_mainforce_below_required_stocks"] = snapshot[
+        "target_mainforce_low_density_stocks"
+    ]
+    return snapshot
 
 
 def missing_mainforce_stock_ids(db: Session, reference: date) -> list[str]:
@@ -498,23 +573,24 @@ def validate_mainforce_snapshot(
         errors.append(
             f"target mainforce coverage {int(snapshot.get('target_mainforce_stocks') or 0)} < {coverage_min}"
         )
-    target_mainforce_stocks = int(snapshot.get("target_mainforce_stocks") or 0)
-    target_mainforce_rows = int(snapshot.get("target_mainforce_rows") or 0)
-    if target_mainforce_stocks > 0 and target_mainforce_rows < target_mainforce_stocks * 8:
-        errors.append(
-            "stored mainforce row density "
-            f"{target_mainforce_rows}/{target_mainforce_stocks} is below 8 rows per covered stock"
+    low_density_stocks = int(
+        snapshot.get(
+            "target_mainforce_below_required_stocks",
+            snapshot.get("target_mainforce_low_density_stocks"),
         )
-    low_density_stocks = int(snapshot.get("target_mainforce_low_density_stocks") or 0)
+        or 0
+    )
     if low_density_stocks > 0:
-        errors.append(f"stored mainforce has {low_density_stocks} stocks below 8 rows")
+        errors.append(
+            f"stored mainforce has {low_density_stocks} stocks below their volume-aware row floor"
+        )
     if current_run is not None:
         requested = int(current_run.get("stocks_requested") or 0)
         loaded = int(current_run.get("stocks_loaded") or 0)
         failed = int(current_run.get("failed_count") or 0)
         skipped = int(current_run.get("stocks_empty_or_untrusted") or 0)
-        loaded_total = int(current_run.get("loaded_total") or 0)
-        min_loaded_rows = int(current_run.get("min_loaded_rows") or 0)
+        row_floor_policy = str(current_run.get("row_floor_policy") or "")
+        below_required_rows = int(current_run.get("stocks_below_required_rows") or 0)
         source_counts = current_run.get("source_date_counts") or {}
         current_source_stocks = int(source_counts.get(target) or 0)
         if requested < active_count:
@@ -531,13 +607,14 @@ def validate_mainforce_snapshot(
             errors.append(
                 f"current source-date coverage {current_source_stocks} for {target} < {coverage_min}"
             )
-        if loaded > 0 and loaded_total < loaded * 8:
+        if row_floor_policy != SNAPSHOT_ROW_FLOOR_POLICY:
             errors.append(
-                f"current run row density {loaded_total}/{loaded} is below 8 rows per loaded stock"
+                f"current run row-floor policy {row_floor_policy or 'missing'} != "
+                f"{SNAPSHOT_ROW_FLOOR_POLICY}"
             )
-        if loaded > 0 and min_loaded_rows < 8:
+        if below_required_rows > 0:
             errors.append(
-                f"current run minimum row density {min_loaded_rows} is below 8 rows"
+                f"current run has {below_required_rows} loaded stocks below their required row floor"
             )
     return {
         "ok": not errors,
@@ -548,7 +625,8 @@ def validate_mainforce_snapshot(
             "baseline_mainforce_median": baseline or None,
             "min_mainforce_stocks": coverage_min,
             "min_mainforce_ratio": min_mainforce_ratio,
-            "minimum_rows_per_stock": 8,
+            "default_minimum_rows_per_stock": LATEST_SNAPSHOT_MIN_ROWS,
+            "row_floor_policy": SNAPSHOT_ROW_FLOOR_POLICY,
         },
     }
 
