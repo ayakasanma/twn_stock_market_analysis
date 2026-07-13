@@ -88,6 +88,68 @@ class SinotradeHistoryLoaderTests(unittest.TestCase):
         self.assertEqual(result["loaded_total"], 1)
         self.assertEqual([(str(row[0]), row[1]) for row in stored], [("2026-07-06", "NEW"), ("2026-07-07", "OLD")])
 
+    def test_empty_zero_and_invalid_snapshots_remain_unknown(self):
+        trade_date = date(2026, 7, 6)
+        with self.engine.begin() as conn:
+            conn.execute(
+                text(
+                    """
+                    INSERT INTO kline_technical(date, stock_id, open, high, low, close, volume)
+                    VALUES(:date, '2330', 100, 101, 99, 100, 1000),
+                          (:date, '2317', 100, 101, 99, 100, 1000),
+                          (:date, '2454', 100, 101, 99, 100, 1000)
+                    """
+                ),
+                {"date": trade_date},
+            )
+
+        def fetch(stock_id: str, requested_date: date):
+            self.assertEqual(requested_date, trade_date)
+            if stock_id == "2330":
+                return trade_date, []
+            if stock_id == "2317":
+                return trade_date, [
+                    {
+                        "securities_trader_id": "ZERO",
+                        "securities_trader": "零量退化列",
+                        "buy": 0,
+                        "sell": 0,
+                    }
+                ]
+            return trade_date, [
+                {
+                    "securities_trader_id": "INVALID",
+                    "securities_trader": "非法負量列",
+                    "buy": -1,
+                    "sell": 2,
+                }
+            ]
+
+        with Session(self.engine) as db, patch(
+            "backend.services.sinotrade_chip_loader._fetch_sinotrade_mainforce_by_date",
+            side_effect=fetch,
+        ):
+            result = load_sinotrade_daily_chip_history(
+                db,
+                ["2330", "2317", "2454"],
+                trade_date,
+                trade_date,
+            )
+            stored = db.execute(text("SELECT * FROM daily_chip")).fetchall()
+
+        issues = {row["stock_id"]: row.get("skipped") for row in result["items"]}
+        self.assertEqual(result["tasks_planned"], 3)
+        self.assertEqual(result["loaded_total"], 0)
+        self.assertEqual(stored, [])
+        self.assertEqual(
+            issues,
+            {
+                "2330": "empty_snapshot",
+                "2317": "untrusted_snapshot_no_activity",
+                "2454": "untrusted_snapshot_invalid_volume",
+            },
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

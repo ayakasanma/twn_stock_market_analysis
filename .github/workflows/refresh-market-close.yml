@@ -1,0 +1,78 @@
+name: Refresh post-close K-lines and institutions
+
+on:
+  schedule:
+    # Weekdays 14:20 Asia/Taipei, after the 13:30 market close.
+    - cron: "20 6 * * 1-5"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  actions: write
+
+concurrency:
+  group: market-database-writer
+  cancel-in-progress: false
+
+jobs:
+  refresh:
+    runs-on: ubuntu-latest
+    timeout-minutes: 75
+    env:
+      DATABASE_URL: sqlite:///./chip_strategy.db
+      SCHEDULER_ENABLED: "false"
+      AUTO_BOOTSTRAP_ETF_ON_START: "false"
+      DATA_REFRESH_MAX_WORKERS: "4"
+      PYTHONUNBUFFERED: "1"
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: pip
+          cache-dependency-path: requirements.txt
+
+      - name: Restore SQLite market cache
+        uses: actions/cache@v4
+        with:
+          path: |
+            chip_strategy.db
+            chip_strategy.db-shm
+            chip_strategy.db-wal
+          key: static-market-db-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: |
+            static-market-db-
+          fail-on-cache-miss: true
+
+      - name: Refresh official post-close market data
+        run: |
+          set -euo pipefail
+          python scripts/refresh_daily_stage.py \
+            --stage market-close \
+            --attempts 2 \
+            --retry-seconds 600 \
+            --output artifacts/market-close-refresh.json
+
+      - name: Upload refresh diagnostics
+        if: always()
+        continue-on-error: true
+        uses: actions/upload-artifact@v4
+        with:
+          name: market-close-refresh-${{ github.run_id }}-${{ github.run_attempt }}
+          path: artifacts/market-close-refresh.json
+          if-no-files-found: warn
+          retention-days: 14
+
+      - name: Retain recent market database caches
+        if: success()
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          gh cache list --key static-market-db- --sort created_at --order desc --limit 100 --json id \
+            --jq '.[7:] | .[].id' | while read -r cache_id; do
+              [ -n "${cache_id}" ] && gh cache delete "${cache_id}" || true
+            done

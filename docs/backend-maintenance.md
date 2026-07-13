@@ -17,9 +17,19 @@
 
 `kline_technical.volume` 的唯一合法單位是「張」，不是股。TWSE `MI_INDEX` 與 TPEx `TradingShares` 都回傳股數，必須在來源解析時除以 1000；永豐 DJ 日 K 已是張，不可再除一次。每日 pipeline 會重抓最近 35 個日曆日，以官方資料覆蓋末端舊列，避免只從 `MAX(date)+1` 開始而留下錯誤最後一根。
 
-排程預設台北時間平日 17:10，並在週六 09:30 補跑一次。後者專門避免 TDCC 週五較晚發布股權分散表時必須等到下週一。使用者開網頁不直接抓市場資料；資料更新由這個排程在背景完成，部署後前端會讀取最新 CDN 靜態 JSON。手動重新部署時，在 GitHub Actions 執行 `Deploy static site to Cloudflare Pages`，`refresh_mode` 可用：
+正式平日拆成三階段（台北時間；GitHub cron 是 best-effort，可能延後啟動）：
 
-另有兩個漸進回補 workflow：`.github/workflows/backfill-mainforce.yml` 每週日 02:20（台北）輪替 240 檔、目標 60 個實際交易日分點；`.github/workflows/backfill-kline-history.yml` 每週六 11:00 輪替 240 檔，使用 FinMind `TaiwanStockPrice` 把台股歷史往十年／約 2,520 根擴充。三個 workflow 共用 `market-database-writer` concurrency group，避免同時寫 SQLite。cache key 固定包含 `${{ github.run_id }}` 與 `${{ github.run_attempt }}`，所以同一 run 的 rerun 也不會撞 immutable key；以 `static-market-db-` prefix 還原最近快照。成功後的 best-effort 清理會先留 7 份舊 cache，post-save 後總數約 8 份；不要移除 `actions: write`、清理步驟或其 `continue-on-error`，否則每份目前約 250MB、且十年資料仍會成長的 cache 可能逼近 repo 10GB 配額。
+1. `.github/workflows/refresh-market-close.yml` 於 14:20 執行。只跑官方 TWSE/TPEx 行情重疊補抓與 60 日 K 線品質稽核，不匯出 JSON、不跑 npm／Wrangler。13:30 cutoff 後要求「最新應公布交易日」有有效正 OHLCV；法人欄位會寫入與記錄，但此時不作硬閘門。
+2. `.github/workflows/refresh-mainforce-latest.yml` 於 16:20 執行。先再抓指定交易日的 TWSE/TPEx 行情與上市／上櫃法人並通過 freshness gate，才抓完整有效當日四碼股的永豐最新分點；若緊鄰前一交易日整檔缺資料，另以 history endpoint 修一日缺口。它同樣不做靜態匯出。
+3. `.github/workflows/deploy-cloudflare-pages.yml` 保留 17:10 `daily` 全功能 refresh、static export、build 與 Pages upload；週六 09:30 補跑 TDCC。Exporter 的 `--require-production-freshness` 在逐股匯出前再次驗證預期交易日的 K 線、法人與分點，失敗即停止，因此不會花 40 分鐘後才發現舊資料，也不會上傳或保存失敗 run 的新 cache。
+
+`scripts/refresh_daily_stage.py` 依台北 13:30／16:00 cutoff 與 TWSE 官方 `holidaySchedule` 往前解出「此刻應已公布的最近交易日」；cron 跨夜延遲、週末與官方休市不會拿尚未收盤的今天誤判。官方日曆本身失敗時才退到 weekday 規則，後續資料日期／覆蓋閘門仍會 fail-safe。兩個輕量階段各自失敗會等 10 分鐘再重試一次；JSON diagnostic artifact 保留 14 日，Actions Step Summary 同時列出 target、K 線／法人／分點最新日期、stock/row coverage 及失敗原因。
+
+Coverage 不是固定低比例放行，而是以 target 前五個有效市場日的股票數中位數為動態基準：K 線至少 `max(1800, ceil(歷史中位數 × 95%))`；法人至少 `max(1600, ceil(歷史中位數 × 90%))`；分點至少 `max(1700, ceil(當日有效 K 線股數 × 95%), ceil(歷史中位數 × 95%))`。分點另要求本輪 loaded/requested 至少 95%、來源日期等於 target、HTTP/parse failures 與 empty/untrusted 各不超過 5%，且平均至少八列券商資料；coverage SQL 與 request universe 都 join `stock_basic`，並只計入同股同日完整正 OHLCV，zero-volume placeholder、額外代號與尚未進主檔的代號不在分母或分子。14:20 與完整 `daily` 會先刷新 TWSE／TPEx 公司主檔，讓新上市與更名能進入下一步。門檻保留少數停牌、來源個股缺頁與短暫錯誤，但會攔住單一交易所消失或 parser 全面退化；不要把某一天的股票數硬寫成永久預期值。這些是發布閘門，不代表第三方排行是官方全量逐分點 feed。
+
+另有兩個漸進回補 workflow：`.github/workflows/backfill-mainforce.yml` 每週日 02:20（台北）輪替 240 檔、目標 60 個實際交易日分點；`.github/workflows/backfill-kline-history.yml` 每週六 11:00 輪替 240 檔，使用 FinMind `TaiwanStockPrice` 把台股歷史往十年／約 2,520 根擴充。五個 SQLite writer 共用 `market-database-writer` concurrency group，避免同時寫 SQLite。cache key 固定包含 `${{ github.run_id }}` 與 `${{ github.run_attempt }}`，所以同一 run 的 rerun 也不會撞 immutable key；以 `static-market-db-` prefix 還原最近快照。兩個輕量與兩個回補 workflow 使用 `fail-on-cache-miss: true`，只有 deploy 可 cold bootstrap。成功後的 best-effort 清理會先留 7 份舊 cache，post-save 後總數約 8 份；不要移除 `actions: write`、清理步驟或其 `continue-on-error`，否則每份目前約 250MB、且十年資料仍會成長的 cache 可能逼近 repo 10GB 配額。
+
+使用者開網頁不直接抓市場資料；cache 在 14:20／16:20 先維護，只有 17:10／週六 deploy 成功後 CDN 才會換版。手動重新部署時，在 GitHub Actions 執行 `Deploy static site to Cloudflare Pages`，`refresh_mode` 可用：
 
 | mode | 用途 |
 | --- | --- |
@@ -262,7 +272,9 @@ SCHEDULER_ENABLED=false ./venv/bin/uvicorn backend.main:app --host 0.0.0.0 --por
 | 個股 K 線存在但估值／籌碼／供應鏈全空 | 查 `_manifest.json` 對應 `/api/stocks/{id}/analysis` 是否為 `source=fallback` 及其 `error`；正式發布閘門應阻止 fallback 超過 1% |
 | GitHub Actions 超時 | 先跑 `refresh_mode=bootstrap` 補資料，再跑 `daily`；也可暫降 `DATA_REFRESH_MAX_WORKERS` |
 | 靜態輸出仍超過 15 分鐘 | 查 log 的 `[static-export] Taiwan stocks ... avg=...s/stock`；確認每股只產 D/W/M+analysis 四檔、沒有重新加入 ETF/chip 三檔，且 `_stock_decision_rows()` 未退回逐股掃全 trades。K 線 D/W/M 必須由單次 2,880 根日線讀取衍生 |
-| Actions cache 接近 10GB／反覆 eviction | 確認 deploy、mainforce 與 K-line 三個 workflows 都有 `Retain recent market database caches`，成功後只留 8 份；不要把 `gh cache delete` 權限降成只讀 |
+| Actions cache 接近 10GB／反覆 eviction | 確認 deploy、兩個輕量 refresh、mainforce backfill 與 K-line backfill 五個 workflows 都有 `Retain recent market database caches`，成功後只留約 8 份；不要把 `gh cache delete` 權限降成只讀 |
+| 14:20／16:20 排程沒有準點啟動 | GitHub schedule 不保證準點；先看 workflow 是否延後 queued。target 由台北 cutoff 與官方休市日解析，不會因跨夜才啟動就要求尚未收盤的今天；若整個 run 未出現，可手動 dispatch 相同 workflow，後續一日分點缺口會由 16:20 limited catch-up／週日輪替補齊 |
+| 輕量 refresh 或 production freshness gate 失敗 | 下載該 run 的 `market-close-refresh-*`／`mainforce-refresh-*` JSON artifact，先比 `target_date`、`latest_*_date`、前五日中位 coverage、`source_date_counts`、failed/empty 與 rows-per-stock。不可降低門檻掩蓋 TWSE/TPEx 單邊遺失或永豐 parser 退化 |
 | 十年 K 線回補一直失敗或只回部分 | 查 `kline_history_backfill.status`、`requested_limit/effective_limit` 與 FinMind 當前帳號額度；沒有 `FINMIND_TOKEN` 時腳本硬限制有效批次不超過 240。候選先跑未嘗試股票，再重試最舊的 partial/failed；再比對有效 K 棒數與市場交易日密度，只有首尾日期但中間極稀疏時維持 `partial_retry`，不可假裝完整區間或近期上市。`Trading_Volume` 必須除以 1,000 後寫入 |
 | 上櫃股法人空白 | 檢查 TPEx `dailyTrade` 回傳與 `_fetch_tpex_institutional()` 欄位位置 |
 | 成交量突然放大約 1000 倍 | 先查 `/api/data/status` 的 `coverage.data_quality`；確認 TWSE/TPEx 來源有除以 1000，再跑 `audit-kline-job`。不要只改圖表格式 |
