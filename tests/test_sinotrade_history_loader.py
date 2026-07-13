@@ -2,12 +2,14 @@ from __future__ import annotations
 
 import unittest
 from datetime import date
+from types import SimpleNamespace
 from unittest.mock import patch
 
 from sqlalchemy import create_engine, text
 from sqlalchemy.orm import Session
 
 from backend.services.sinotrade_chip_loader import load_sinotrade_daily_chip_history
+from backend.services.refresh_pipeline import refresh_mainforce
 
 
 class SinotradeHistoryLoaderTests(unittest.TestCase):
@@ -149,6 +151,36 @@ class SinotradeHistoryLoaderTests(unittest.TestCase):
                 "2454": "untrusted_snapshot_invalid_volume",
             },
         )
+
+    def test_full_refresh_history_never_reinserts_current_session(self):
+        as_of = date(2026, 7, 13)
+        settings = SimpleNamespace(
+            data_refresh_mainforce_min_history_days=24,
+            data_refresh_mainforce_history_days=60,
+            data_refresh_mainforce_backfill_limit=1,
+        )
+        with Session(self.engine) as db, patch(
+            "backend.services.refresh_pipeline.get_settings",
+            return_value=settings,
+        ), patch(
+            "backend.services.refresh_pipeline.refresh_mainforce_latest",
+            return_value={"latest": {}, "stock_ids": ["2330"]},
+        ), patch(
+            "backend.services.refresh_pipeline.latest_kline_date",
+            return_value=as_of,
+        ), patch(
+            "backend.services.refresh_pipeline.mainforce_history_coverage",
+            return_value={
+                "2330": {"covered_days": 0, "eligible_days": 24, "target_days": 24}
+            },
+        ), patch(
+            "backend.services.refresh_pipeline.load_sinotrade_daily_chip_history",
+            return_value={"loaded_total": 0, "items": []},
+        ) as history_loader:
+            result = refresh_mainforce(db)
+
+        self.assertEqual(result["history_end_date"], "2026-07-12")
+        self.assertLess(history_loader.call_args.kwargs["end_date"], as_of)
 
 
 if __name__ == "__main__":

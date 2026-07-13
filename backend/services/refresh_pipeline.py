@@ -34,7 +34,11 @@ from backend.services.screening_engine import (
     screening_seven_factors,
 )
 from backend.services.financial_loader import load_latest_monthly_revenue
-from backend.services.sinotrade_chip_loader import load_sinotrade_daily_chip, load_sinotrade_daily_chip_history
+from backend.services.sinotrade_chip_loader import (
+    load_sinotrade_daily_chip,
+    load_sinotrade_daily_chip_history,
+    purge_low_density_daily_chip_snapshots,
+)
 from backend.services.sinotrade_market_loader import bootstrap_free_data, load_sinotrade_kline, load_stock_list_free
 from backend.services.sinotrade_market_loader import load_real_eps_sinotrade
 from backend.services.sql_compat import FOUR_DIGIT_STOCK_SQL
@@ -272,11 +276,16 @@ def refresh_mainforce(
         return latest_result
 
     latest = latest_result["latest"]
+    low_density_cleanup = latest_result.get("low_density_cleanup")
 
     as_of = latest_kline_date(db) or date.today()
     min_days = max(5, int(settings.data_refresh_mainforce_min_history_days or 24))
     history_days = max(min_days, int(settings.data_refresh_mainforce_history_days or 60))
     history_start = as_of - timedelta(days=history_days * 2)
+    # The latest loader is the sole authority for the current session because it
+    # applies the stricter eight-row snapshot contract. Historical catch-up keeps
+    # its thin-page tolerance, so it must never reinsert a rejected current page.
+    history_end = as_of - timedelta(days=1)
     coverage = mainforce_history_coverage(
         db,
         ids,
@@ -292,14 +301,14 @@ def refresh_mainforce(
     base_limit = max(0, int(settings.data_refresh_mainforce_backfill_limit or 0))
     history_limit = min(len(incomplete), base_limit * (3 if aggressive_history else 1))
     backfill: dict[str, Any] | None = None
-    if history_limit:
+    if history_limit and history_end >= history_start:
         history_ids = incomplete[:history_limit]
         _report(progress_cb, f"累積關鍵分點歷史 {len(history_ids)} 檔", 77)
         backfill = load_sinotrade_daily_chip_history(
             db,
             history_ids,
             start_date=as_of - timedelta(days=history_days * 2),
-            end_date=as_of,
+            end_date=history_end,
             weekdays_only=True,
         )
     return {
@@ -307,6 +316,7 @@ def refresh_mainforce(
         "history": backfill,
         "universe_stocks": len(ids),
         "history_target_days": min_days,
+        "history_end_date": history_end.isoformat(),
         "history_recent_listing_adjustment": "min(target_days, valid_kline_sessions)",
         "history_incomplete_before": len(incomplete),
         "history_backfill_stocks": history_limit,
@@ -330,6 +340,8 @@ def refresh_mainforce_latest(
     )
     if not ids:
         return {"status": "skipped", "reason": "no_active_stock_ids"}
+    target_date = as_of or latest_kline_date(db) or date.today()
+    low_density_cleanup = purge_low_density_daily_chip_snapshots(db, target_date)
     latest = load_sinotrade_daily_chip(
         db,
         ids,
@@ -338,6 +350,8 @@ def refresh_mainforce_latest(
     )
     return {
         "latest": latest,
+        "low_density_cleanup": low_density_cleanup,
+        "low_density_cleanup": low_density_cleanup,
         "universe_stocks": len(ids),
         # Kept private to the caller so refresh_mainforce() can reuse the exact
         # same selected universe without issuing a second market query.

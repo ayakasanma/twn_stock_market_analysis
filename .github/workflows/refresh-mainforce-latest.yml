@@ -47,6 +47,9 @@ jobs:
             static-market-db-
           fail-on-cache-miss: true
 
+      - name: Install backend dependencies
+        run: pip install -r requirements.txt
+
       - name: Refresh latest broker branch data
         run: |
           set -euo pipefail

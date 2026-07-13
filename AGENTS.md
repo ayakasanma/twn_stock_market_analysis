@@ -81,6 +81,8 @@ All five SQLite-writing workflows use the `market-database-writer` concurrency g
 
 `get_kline_series()` excludes rows with any NULL OHLC field before applying its limit. Public feeds may emit zero-volume placeholder rows for suspended/no-quote sessions; these are retained in the database for audit but are not valid candles and must never reach charts, pattern arithmetic, or the stock-analysis `as_of` date.
 
+Latest mainforce snapshot density is a per-stock contract, never an all-market average. Drop zero/zero parser placeholders before applying the eight-row floor; a latest response below the floor is untrusted and preserves any complete prior snapshot. Before a latest refresh, purge legacy same-day snapshots already stored below the floor so they remain unknown and cannot deadlock the stricter gate. `min_loaded_rows` and `target_mainforce_low_density_stocks` are part of the scheduler diagnostic contract. The full refresh's tolerant history loader must stop before the current `as_of` session; only the strict latest loader may write that session.
+
 ### Gotchas
 
 - `scripts/seed_sample_data.py` has a broken import (`from backend.models import Base` — `Base` lives in `backend.database`) and fails immediately. Load data via the API endpoints above instead.
