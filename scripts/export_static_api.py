@@ -36,6 +36,7 @@ from backend.services.kline_read import aggregate_kline_bars, get_kline_metadata
 from backend.services.pattern_catalog import get_catalog
 from backend.services.pattern_ranker import get_pattern_rank_history_dates, get_pattern_rankings
 from backend.services.refresh_pipeline import latest_kline_date, run_refresh_pipeline
+from backend.services.scheduled_refresh import production_freshness_report
 from backend.services.screen_cache import cached_screen
 from backend.services.screening_engine import (
     screening_high_risk,
@@ -63,6 +64,25 @@ EXPECTED_STRATEGY_FAMILIES = {
     "persistent_momentum",
     "signed_volume_continuation",
 }
+
+
+def require_current_mainforce_run(
+    refresh_result: dict[str, Any] | None,
+    *,
+    refresh_mode: str,
+    skip_refresh: bool,
+) -> dict[str, Any] | None:
+    """Require evidence that a mutating production refresh attempted mainforce."""
+    if skip_refresh or refresh_mode not in {"daily", "bootstrap", "full"}:
+        return None
+    mainforce = refresh_result.get("mainforce") if isinstance(refresh_result, dict) else None
+    current_run = mainforce.get("latest") if isinstance(mainforce, dict) else None
+    if not isinstance(current_run, dict) or int(current_run.get("stocks_requested") or 0) <= 0:
+        raise RuntimeError(
+            "production freshness gate requires a current mainforce refresh result "
+            f"for refresh_mode={refresh_mode}"
+        )
+    return current_run
 
 
 def api_slug(url: str) -> str:
@@ -630,6 +650,7 @@ def export_static_api(
     *,
     min_stock_count: int = 0,
     required_stock_ids: list[str] | None = None,
+    require_production_freshness: bool = False,
 ) -> dict[str, Any]:
     export_started = time.perf_counter()
     if out_dir.exists():
@@ -644,6 +665,43 @@ def export_static_api(
     try:
         if not skip_refresh and refresh_mode != "none":
             refresh_result = run_refresh_pipeline(db, mode=refresh_mode, progress_cb=lambda msg, pct: print(f"{pct:3d}% {msg}"))
+
+        freshness: dict[str, Any] | None = None
+        if require_production_freshness:
+            current_mainforce_run = require_current_mainforce_run(
+                refresh_result,
+                refresh_mode=refresh_mode,
+                skip_refresh=skip_refresh,
+            )
+            # The 16:20 writer already gates its own current HTTP run. The final
+            # deploy treats the persisted same-day snapshot as authority so a
+            # transient 17:10 third-party retry failure cannot reject an already
+            # verified current cache.
+            freshness = production_freshness_report(db)
+            freshness["current_mainforce_run_observed"] = (
+                {
+                    key: current_mainforce_run.get(key)
+                    for key in (
+                        "stocks_requested",
+                        "stocks_loaded",
+                        "failed_count",
+                        "stocks_empty_or_untrusted",
+                        "source_date_counts",
+                        "loaded_total",
+                    )
+                }
+                if current_mainforce_run is not None
+                else None
+            )
+            print(
+                "[static-export] production freshness "
+                + json.dumps(freshness, ensure_ascii=False, default=str),
+                flush=True,
+            )
+            if not freshness["ok"]:
+                raise RuntimeError(
+                    "production freshness gate failed: " + "; ".join(freshness["errors"])
+                )
 
         as_of = latest_as_of(db)
         health = exporter.record("/api/health", {"status": "ok", "mode": "static", "as_of": str(as_of)})
@@ -1055,6 +1113,7 @@ def export_static_api(
                 "as_of": str(as_of),
                 "refresh_mode": refresh_mode,
                 "refresh_result": refresh_result,
+                "production_freshness": freshness,
                 "exported_stock_count": exported_stocks,
                 "exported_global_stock_count": len(global_symbols),
                 "static_chart_files_per_stock": 4,
@@ -1086,6 +1145,7 @@ def main() -> None:
     parser.add_argument("--skip-refresh", action="store_true")
     parser.add_argument("--min-stock-count", type=int, default=0)
     parser.add_argument("--required-stock-id", action="append", default=[])
+    parser.add_argument("--require-production-freshness", action="store_true")
     args = parser.parse_args()
 
     result = export_static_api(
@@ -1094,6 +1154,7 @@ def main() -> None:
         args.skip_refresh,
         min_stock_count=max(0, args.min_stock_count),
         required_stock_ids=list(args.required_stock_id or []),
+        require_production_freshness=bool(args.require_production_freshness),
     )
     print(json.dumps(result, ensure_ascii=False, indent=2))
 
