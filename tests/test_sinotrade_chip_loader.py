@@ -4,6 +4,7 @@ import unittest
 from datetime import date
 from unittest.mock import patch
 
+import requests
 from sqlalchemy import create_engine, text
 from sqlalchemy.orm import Session
 
@@ -242,6 +243,129 @@ class SinotradeDailyChipLoaderTests(unittest.TestCase):
 
         self.assertEqual(result["loaded_total"], 0)
         self.assertEqual(result["failed_count"], 1)
+        self.assertEqual(
+            [tuple(row) for row in stored],
+            [("OLD", 50, 10), ("STALE", 20, 5)],
+        )
+
+    def test_transient_http_timeout_retries_only_that_stock_and_recovers(self):
+        attempts_by_stock: dict[str, int] = {}
+        calls: list[str] = []
+
+        def fetch(stock_id: str):
+            calls.append(stock_id)
+            attempts_by_stock[stock_id] = attempts_by_stock.get(stock_id, 0) + 1
+            if stock_id == "2330" and attempts_by_stock[stock_id] == 1:
+                raise requests.Timeout("temporary upstream timeout")
+            return self.trade_date, self._valid_rows()
+
+        with Session(self.engine) as db, patch(
+            "backend.services.sinotrade_chip_loader._fetch_sinotrade_mainforce",
+            side_effect=fetch,
+        ), patch("backend.services.sinotrade_chip_loader.time.sleep") as sleep:
+            result = load_sinotrade_daily_chip(
+                db,
+                ["2330", "2454"],
+                max_workers=1,
+                network_attempts=2,
+            )
+
+        # With one worker this proves the untouched 2454 first pass completes
+        # before the transport-only retry batch starts for 2330.
+        self.assertEqual(calls, ["2330", "2454", "2330"])
+        sleep.assert_called_once_with(1.0)
+        self.assertEqual(result["stocks_loaded"], 2)
+        self.assertEqual(result["failed_count"], 0)
+        self.assertEqual(result["maximum_network_attempts_per_stock"], 2)
+        self.assertEqual(result["stocks_retried"], 1)
+        self.assertEqual(result["retry_recovered_stocks"], 1)
+        self.assertEqual(result["retry_failed_stocks"], 0)
+
+    def test_repeated_timeout_still_preserves_existing_snapshot(self):
+        with Session(self.engine) as db, patch(
+            "backend.services.sinotrade_chip_loader._fetch_sinotrade_mainforce",
+            side_effect=requests.Timeout("persistent upstream timeout"),
+        ) as fetch, patch("backend.services.sinotrade_chip_loader.time.sleep"):
+            result = load_sinotrade_daily_chip(
+                db,
+                ["2330"],
+                max_workers=1,
+                network_attempts=99,
+            )
+            stored = self._snapshot(db)
+
+        self.assertEqual(fetch.call_count, 2)
+        self.assertEqual(
+            [tuple(row) for row in stored],
+            [("OLD", 50, 10), ("STALE", 20, 5)],
+        )
+        self.assertEqual(result["stocks_loaded"], 0)
+        self.assertEqual(result["failed_count"], 1)
+        self.assertEqual(result["stocks_retried"], 1)
+        self.assertEqual(result["retry_recovered_stocks"], 0)
+        self.assertEqual(result["retry_failed_stocks"], 1)
+        self.assertEqual(result["maximum_network_attempts_per_stock"], 2)
+
+    def test_parser_and_low_density_failures_are_not_transport_retried(self):
+        cases = (
+            (ValueError("malformed mainforce HTML"), "error"),
+            ((self.trade_date, self._valid_rows(count=1)), "skipped"),
+        )
+        for response, expected_kind in cases:
+            kwargs = (
+                {"side_effect": response}
+                if isinstance(response, Exception)
+                else {"return_value": response}
+            )
+            with self.subTest(expected_kind=expected_kind), Session(self.engine) as db, patch(
+                "backend.services.sinotrade_chip_loader._fetch_sinotrade_mainforce",
+                **kwargs,
+            ) as fetch, patch("backend.services.sinotrade_chip_loader.time.sleep") as sleep:
+                result = load_sinotrade_daily_chip(
+                    db,
+                    ["2330"],
+                    max_workers=1,
+                    network_attempts=3,
+                )
+
+            self.assertEqual(fetch.call_count, 1)
+            sleep.assert_not_called()
+            self.assertEqual(result["stocks_retried"], 0)
+            self.assertEqual(
+                result["failed_count" if expected_kind == "error" else "skipped_count"],
+                1,
+            )
+
+    def test_retry_success_still_rejects_wrong_source_date(self):
+        stale_date = date(2026, 7, 10)
+        responses = [
+            requests.Timeout("temporary timeout"),
+            (stale_date, self._valid_rows()),
+        ]
+        with Session(self.engine) as db, patch(
+            "backend.services.sinotrade_chip_loader._fetch_sinotrade_mainforce",
+            side_effect=responses,
+        ) as fetch, patch("backend.services.sinotrade_chip_loader.time.sleep"):
+            result = load_sinotrade_daily_chip(
+                db,
+                ["2330"],
+                expected_trade_date=self.trade_date,
+                max_workers=1,
+                network_attempts=2,
+            )
+            stored = self._snapshot(db)
+
+        self.assertEqual(fetch.call_count, 2)
+        self.assertEqual(result["stocks_loaded"], 0)
+        self.assertEqual(result["stocks_empty_or_untrusted"], 1)
+        self.assertEqual(result["stocks_retried"], 1)
+        self.assertEqual(result["retry_recovered_stocks"], 0)
+        self.assertEqual(result["retry_failed_stocks"], 1)
+        self.assertEqual(
+            result["stocks_retried"],
+            result["retry_recovered_stocks"] + result["retry_failed_stocks"],
+        )
+        self.assertEqual(result["skipped"][0]["skipped"], "untrusted_snapshot_wrong_date")
         self.assertEqual(
             [tuple(row) for row in stored],
             [("OLD", 50, 10), ("STALE", 20, 5)],
