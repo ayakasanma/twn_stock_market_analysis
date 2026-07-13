@@ -135,7 +135,7 @@
       </div>
       <div v-if="lookup && lookup.stock_id">
         <p class="muted">{{ lookup.stock_id }} 被 {{ lookup.holder_count }} 檔 ETF 持有</p>
-        <table v-if="lookup.items.length">
+        <table v-if="lookup.items?.length">
           <thead>
             <tr><th>ETF</th><th>名稱</th><th>類型</th><th>持股日</th><th>權重%</th><th>持有股數</th><th>最近增減</th></tr>
           </thead>
@@ -405,7 +405,8 @@ async function lookupStock(sid) {
   if (!id) return;
   lookupInput.value = id;
   try {
-    lookup.value = await fetchJson(`/api/etf/stock/${id}`);
+    const payload = await fetchJson(`/api/stocks/${encodeURIComponent(id)}/analysis`);
+    lookup.value = payload?.etf || { stock_id: id, holder_count: 0, items: [] };
   } catch (e) {
     error.value = e.message || "查詢失敗";
   }

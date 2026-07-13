@@ -39,6 +39,9 @@ from backend.services.sinotrade_market_loader import bootstrap_free_data, load_s
 from backend.services.sinotrade_market_loader import load_real_eps_sinotrade
 from backend.services.sql_compat import FOUR_DIGIT_STOCK_SQL
 from backend.services.stock_theme import rebuild_stock_theme_cache, secondary_refine_theme_cache
+from backend.services.company_profile import rebuild_company_profile_cache
+from backend.services.stock_profile_loader import enrich_stock_profiles_from_twse_openapi
+from backend.services.stock_profile_web_loader import enrich_stock_profiles_from_websites
 from backend.services.valuation_engine import build_monthly_pe, rebuild_valuation_snapshot
 from backend.services.valuation_inputs import (
     discover_forward_eps_candidates,
@@ -280,7 +283,7 @@ def refresh_mainforce(
 
     as_of = latest_kline_date(db) or date.today()
     min_days = max(5, int(settings.data_refresh_mainforce_min_history_days or 24))
-    history_days = max(min_days, int(settings.data_refresh_mainforce_history_days or 45))
+    history_days = max(min_days, int(settings.data_refresh_mainforce_history_days or 60))
     history_start = as_of - timedelta(days=history_days * 2)
     coverage = mainforce_history_coverage(
         db,
@@ -337,6 +340,7 @@ def refresh_etf_holdings(db: Session, progress_cb: Progress | None = None) -> di
         out["status_after"] = etf_data_status(db)
         return out
     except Exception as exc:
+        db.rollback()
         return {"status": "failed", "error": str(exc)[:300]}
 
 
@@ -380,19 +384,42 @@ def refresh_custodian_data(db: Session, progress_cb: Progress | None = None) -> 
         return {"status": "failed", "error": str(exc)[:300]}
 
 
-def refresh_stock_themes(db: Session, progress_cb: Progress | None = None) -> dict[str, Any]:
+def refresh_stock_themes(
+    db: Session,
+    progress_cb: Progress | None = None,
+    *,
+    profile_refresh_mode: str = "none",
+) -> dict[str, Any]:
     _report(progress_cb, "重建主題標籤", 84)
     try:
+        refresh_profiles = profile_refresh_mode in {"incremental", "full"}
+        official_profiles: dict[str, Any] | None = None
+        if refresh_profiles:
+            official_profiles = enrich_stock_profiles_from_twse_openapi(db)
         rebuilt = rebuild_stock_theme_cache(db)
+        website_profiles: dict[str, Any] | None = None
+        if refresh_profiles:
+            website_profiles = enrich_stock_profiles_from_websites(
+                db,
+                only_other_group=False,
+                only_missing=profile_refresh_mode == "incremental",
+                max_workers=20,
+                limit=400 if profile_refresh_mode == "incremental" else None,
+            )
         refined = secondary_refine_theme_cache(db)
         taxonomy = build_stock_segment_map(db)
+        company_profiles = rebuild_company_profile_cache(db)
         return {
+            "official_profiles": official_profiles,
+            "website_profiles": website_profiles,
             "rebuilt": rebuilt,
             "refined": refined,
             "taxonomy": taxonomy,
+            "company_profiles": company_profiles,
             "taxonomy_audit": audit_industry_taxonomy(db),
         }
     except Exception as exc:
+        db.rollback()
         return {"status": "failed", "error": str(exc)[:300]}
 
 
@@ -568,7 +595,17 @@ def run_refresh_pipeline(
             result["warrants"] = {"status": "failed", "error": str(exc)[:300]}
 
     if mode in {"daily", "full", "bootstrap", "warm"}:
-        result["themes"] = refresh_stock_themes(db, progress_cb=progress_cb)
+        result["themes"] = refresh_stock_themes(
+            db,
+            progress_cb=progress_cb,
+            profile_refresh_mode=(
+                "full"
+                if mode in {"full", "bootstrap"}
+                else "incremental"
+                if mode == "daily"
+                else "none"
+            ),
+        )
         if mode in {"daily", "full", "bootstrap"}:
             _report(progress_cb, "更新海外產業指標", 88)
             try:

@@ -79,6 +79,12 @@ def _to_daily_bars(
         KLineTechnical.high.is_not(None),
         KLineTechnical.low.is_not(None),
         KLineTechnical.close.is_not(None),
+        KLineTechnical.volume.is_not(None),
+        KLineTechnical.open > 0,
+        KLineTechnical.high > 0,
+        KLineTechnical.low > 0,
+        KLineTechnical.close > 0,
+        KLineTechnical.volume > 0,
     )
     if start is not None:
         stmt = stmt.where(KLineTechnical.date >= start)
@@ -122,6 +128,12 @@ def _to_global_daily_bars(
         "high IS NOT NULL",
         "low IS NOT NULL",
         "close IS NOT NULL",
+        "volume IS NOT NULL",
+        "open>0",
+        "high>0",
+        "low>0",
+        "close>0",
+        "volume>0",
     ]
     params: dict[str, Any] = {"symbol": str(stock_id or "").strip().lower(), "limit": max(1, min(limit, 5000))}
     if start is not None:
@@ -227,6 +239,29 @@ def _aggregate(bars: list[dict[str, Any]], tf: Timeframe) -> list[dict[str, Any]
     return out
 
 
+def aggregate_kline_bars(
+    bars: list[dict[str, Any]],
+    tf: Timeframe,
+    *,
+    limit: int | None = None,
+) -> list[dict[str, Any]]:
+    """Aggregate an already-loaded daily series without another database read.
+
+    The static exporter uses this to materialize D/W/M chart payloads from one
+    daily query per symbol.  Keeping the aggregation here also guarantees that
+    API and static bars follow the same calendar-bucket contract.
+    """
+
+    normalized_tf = str(tf or "D").upper()
+    if normalized_tf not in ("D", "W", "M"):
+        normalized_tf = "D"
+    aggregated = _aggregate(list(bars), normalized_tf)  # type: ignore[arg-type]
+    if limit is None:
+        return aggregated
+    normalized_limit = max(0, int(limit))
+    return aggregated[-normalized_limit:] if normalized_limit else []
+
+
 def get_kline_series(
     db: Session,
     stock_id: str,
@@ -249,6 +284,6 @@ def get_kline_series(
     multiplier = 6 if tf == "W" else 24
     raw_limit = min(5000, max(limit * multiplier, 100))
     bars = daily_reader(db, stock_id, start, end, raw_limit)
-    agg = _aggregate(bars, tf)
+    agg = aggregate_kline_bars(bars, tf)
     # 取最後 limit 根
     return agg[-limit:]

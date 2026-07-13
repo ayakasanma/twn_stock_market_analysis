@@ -390,6 +390,11 @@ def _recompute_kline_indicators(db: Session, stock_ids: list[str]) -> int:
                 SELECT date, open, high, low, close, volume
                 FROM kline_technical
                 WHERE stock_id = :sid
+                  AND open IS NOT NULL AND high IS NOT NULL
+                  AND low IS NOT NULL AND close IS NOT NULL
+                  AND volume IS NOT NULL
+                  AND open > 0 AND high > 0 AND low > 0 AND close > 0
+                  AND volume > 0
                 ORDER BY date
                 """
             ),

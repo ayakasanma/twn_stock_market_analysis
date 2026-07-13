@@ -8,6 +8,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta
+import hashlib
 import json
 import math
 from typing import Any, Iterable
@@ -25,13 +26,22 @@ from backend.services.screening_bulk import (
 )
 
 
-MODEL_VERSION = "warrant-brother-open-data-v3"
+MODEL_VERSION = "warrant-brother-open-data-v5"
 HORIZONS = (1, 3, 5, 10, 20)
 BUY_COMMISSION_PCT = 0.1425
 SELL_COMMISSION_PCT = 0.1425
 SELL_TAX_PCT = 0.3
 SLIPPAGE_BPS_PER_SIDE = 10.0
 ROUND_TRIP_COST_PCT = BUY_COMMISSION_PCT + SELL_COMMISSION_PCT + SELL_TAX_PCT
+
+_MARKET_VIEW_WEIGHTS = {
+    "trend": 0.35,
+    "industry_relative_strength": 0.20,
+    "signed_volume": 0.15,
+    "chip": 0.10,
+    "valuation": 0.10,
+    "theme_opportunity": 0.10,
+}
 
 
 @dataclass(frozen=True)
@@ -57,6 +67,9 @@ SOURCES = {
     "bollinger": "https://cmnews.com.tw/article/warrant-d16cbc5c-d95b-11ef-96a0-4b37c3f816e1",
     "floor": "https://smart.businessweekly.com.tw/Books/detail2.aspx?id=56667",
     "regime": "https://cmnews.com.tw/article/warrant-de016f70-2e68-11e4-a624-111e92b86ae7",
+    "persistent_momentum_research": "https://www.sciencedirect.com/science/article/pii/S0927538X23000094",
+    "signed_volume_research": "https://www.sciencedirect.com/science/article/abs/pii/S0927538X17301221",
+    "finlab_momentum": "https://finlab.finance/blog/momentum-strategy",
 }
 
 COST_SOURCES = {
@@ -120,6 +133,26 @@ STRATEGIES: tuple[StrategyDefinition, ...] = (
         "高檔量價轉弱再要求跌破 5MA 或非多頭盤勢，降低過早警示。",
         (SOURCES["branch"], SOURCES["regime"]),
     ),
+    StrategyDefinition(
+        "persistent_momentum_base", "persistent_momentum", "報酬持續性動能基線", "long", False, 20, 8.0, 16.0, 21,
+        "六個月中至少五個月正報酬、126 日動能居市場前 20%，且維持季線之上。",
+        (SOURCES["persistent_momentum_research"], SOURCES["finlab_momentum"]),
+    ),
+    StrategyDefinition(
+        "persistent_momentum_regime", "persistent_momentum", "持續性動能＋盤勢流動性", "long", True, 20, 7.0, 15.0, 21,
+        "持續性動能再要求非空頭、成交值充足、當日未過度追高，檢驗台股狀態依賴性。",
+        (SOURCES["persistent_momentum_research"], SOURCES["regime"]),
+    ),
+    StrategyDefinition(
+        "signed_volume_base", "signed_volume_continuation", "Signed-volume 延續基線", "long", False, 20, 7.0, 14.0, 15,
+        "20 日方向成交量明顯偏多、20 日報酬為正且多頭排列，測試量價延續而非單日爆量。",
+        (SOURCES["signed_volume_research"],),
+    ),
+    StrategyDefinition(
+        "signed_volume_confirmed", "signed_volume_continuation", "Signed-volume＋非追高確認", "long", True, 20, 6.5, 13.0, 15,
+        "方向成交量延續再排除空頭、極端漲幅與過度爆量，保留可成交的趨勢段。",
+        (SOURCES["signed_volume_research"], SOURCES["regime"]),
+    ),
 )
 
 
@@ -156,6 +189,225 @@ def _json_ready(value: Any) -> Any:
     return value
 
 
+def _scaled_market_view_component(value: Any, full_scale: float) -> float | None:
+    number = _finite(value, 8)
+    if number is None or full_scale <= 0:
+        return None
+    return max(-100.0, min(100.0, number / full_scale * 100.0))
+
+
+def _market_view(stock_history: pd.DataFrame) -> dict[str, Any]:
+    """Return a deterministic OHLCV inclination, independent of trade permission.
+
+    The score uses only factors available at the latest bar and renormalizes by
+    their available weights. Missing industry, chip, and valuation factors do
+    not become zero scores. This is a directional view, not a probability and
+    never bypasses the walk-forward evidence gate.
+    """
+    history = stock_history.sort_values("date")
+    if history.empty:
+        return {
+            "stance": "bearish",
+            "score": 0.0,
+            "confidence": "low",
+            "coverage_ratio": 0.0,
+            "drivers": [],
+            "tie_breaker": {"used": "non_positive_default", "value": None},
+            "missing_factors": list(_MARKET_VIEW_WEIGHTS),
+            "note": "directional_inclination_not_probability_or_execution_permission",
+        }
+
+    latest = history.iloc[-1]
+    drivers: list[dict[str, Any]] = []
+
+    trend_components: list[tuple[str, float, float]] = []
+    close = _finite(latest.get("close"), 8)
+    ma20 = _finite(latest.get("ma20"), 8)
+    ma60 = _finite(latest.get("ma60"), 8)
+    if close is not None and ma20 is not None and ma20 > 0:
+        value = (close / ma20 - 1.0) * 100.0
+        score = _scaled_market_view_component(value, 8.0)
+        if score is not None:
+            trend_components.append(("close_vs_ma20_pct", value, score))
+    if ma20 is not None and ma60 is not None and ma60 > 0:
+        value = (ma20 / ma60 - 1.0) * 100.0
+        score = _scaled_market_view_component(value, 8.0)
+        if score is not None:
+            trend_components.append(("ma20_vs_ma60_pct", value, score))
+    for component_id, column, full_scale in (
+        ("ma20_slope_pct", "ma20_slope_pct", 0.5),
+        ("return_20d_pct", "ret20_pct", 15.0),
+    ):
+        value = _finite(latest.get(column), 8)
+        score = _scaled_market_view_component(value, full_scale)
+        if value is not None and score is not None:
+            trend_components.append((component_id, value, score))
+    if trend_components:
+        trend_score = sum(item[2] for item in trend_components) / len(trend_components)
+        drivers.append(
+            {
+                "id": "trend",
+                "weight": _MARKET_VIEW_WEIGHTS["trend"],
+                "score": _finite(trend_score, 2),
+                "components": [
+                    {"id": component_id, "value": _finite(value, 4), "score": _finite(score, 2)}
+                    for component_id, value, score in trend_components
+                ],
+            }
+        )
+
+    if {"close", "volume"}.issubset(history.columns):
+        recent = history.tail(21).copy()
+        recent_close = pd.to_numeric(recent["close"], errors="coerce")
+        recent_volume = pd.to_numeric(recent["volume"], errors="coerce")
+        close_change = recent_close.diff()
+        valid_signed = close_change.notna() & recent_volume.notna() & (recent_volume > 0)
+        if int(valid_signed.sum()) >= 5:
+            valid_volume = recent_volume[valid_signed]
+            signed_ratio = float((np.sign(close_change[valid_signed]) * valid_volume).sum() / valid_volume.sum())
+            drivers.append(
+                {
+                    "id": "signed_volume",
+                    "weight": _MARKET_VIEW_WEIGHTS["signed_volume"],
+                    "score": _finite(signed_ratio * 100.0, 2),
+                    "observations": int(valid_signed.sum()),
+                    "signed_volume_ratio": _finite(signed_ratio, 4),
+                }
+            )
+
+    available_weight = sum(float(driver["weight"]) for driver in drivers)
+    weighted_score = (
+        sum(float(driver["score"]) * float(driver["weight"]) for driver in drivers) / available_weight
+        if available_weight > 0
+        else 0.0
+    )
+    tie_breaker: dict[str, Any] = {"used": "weighted_factors", "value": _finite(weighted_score, 4)}
+    if abs(weighted_score) <= 1e-12:
+        tie_candidates = [
+            ("return_20d_pct", _finite(latest.get("ret20_pct"), 8)),
+            ("day_return_pct", _finite(latest.get("day_return_pct"), 8)),
+        ]
+        open_price = _finite(latest.get("open"), 8)
+        intraday = (
+            (close / open_price - 1.0) * 100.0
+            if close is not None and open_price is not None and open_price > 0
+            else None
+        )
+        tie_candidates.append(("intraday_return_pct", intraday))
+        selected_tie = next(((key, value) for key, value in tie_candidates if value not in {None, 0.0}), None)
+        if selected_tie:
+            tie_breaker = {"used": selected_tie[0], "value": _finite(selected_tie[1], 4)}
+            stance = "bullish" if float(selected_tie[1]) > 0 else "bearish"
+        else:
+            tie_breaker = {"used": "non_positive_default", "value": None}
+            stance = "bearish"
+    else:
+        stance = "bullish" if weighted_score > 0 else "bearish"
+
+    coverage_ratio = available_weight / sum(_MARKET_VIEW_WEIGHTS.values())
+    absolute_score = abs(weighted_score)
+    if coverage_ratio >= 0.50 and absolute_score >= 45.0:
+        confidence = "high"
+    elif coverage_ratio >= 0.40 and absolute_score >= 20.0:
+        confidence = "medium"
+    else:
+        confidence = "low"
+    available_ids = {str(driver["id"]) for driver in drivers}
+    return {
+        "stance": stance,
+        "score": _finite(weighted_score, 2) or 0.0,
+        "confidence": confidence,
+        "coverage_ratio": _finite(coverage_ratio, 2) or 0.0,
+        "drivers": drivers,
+        "tie_breaker": tie_breaker,
+        "missing_factors": [factor for factor in _MARKET_VIEW_WEIGHTS if factor not in available_ids],
+        "note": "directional_inclination_not_probability_or_execution_permission",
+    }
+
+
+def _with_theme_opportunity(
+    market_view: dict[str, Any],
+    themes: list[dict[str, Any]] | None,
+) -> dict[str, Any]:
+    """Add a small, current-context theme tilt without changing trade permission.
+
+    This overlay is intentionally excluded from historical strategy masks and
+    return labels.  A disclosed qualification/ramp story can improve today's
+    opportunity view, but it is never represented as realized revenue or as a
+    substitute for the walk-forward evidence gate.
+    """
+
+    status_scores = {
+        "confirmed_product_exposure": 50.0,
+        "company_disclosed": 45.0,
+        "qualification_and_ramp_watch": 35.0,
+        "market_narrative_watch": 20.0,
+    }
+    eligible: list[dict[str, Any]] = []
+    for item in themes or []:
+        if not isinstance(item, dict):
+            continue
+        status = str(item.get("status") or "")
+        if status not in status_scores:
+            continue
+        confidence = _finite(item.get("confidence"), 4)
+        confidence = max(0.0, min(1.0, confidence if confidence is not None else 0.5))
+        eligible.append(
+            {
+                "name": str(item.get("name") or "題材觀察"),
+                "status": status,
+                "confidence": confidence,
+                "score": status_scores[status] * confidence,
+            }
+        )
+    if not eligible:
+        return market_view
+
+    drivers = [
+        dict(driver)
+        for driver in (market_view.get("drivers") or [])
+        if str(driver.get("id") or "") != "theme_opportunity"
+    ]
+    theme_score = max(float(item["score"]) for item in eligible)
+    drivers.append(
+        {
+            "id": "theme_opportunity",
+            "weight": _MARKET_VIEW_WEIGHTS["theme_opportunity"],
+            "score": _finite(theme_score, 2),
+            "themes": eligible,
+            "note": "current_context_only_not_realized_revenue_or_backtest_evidence",
+        }
+    )
+    available_weight = sum(float(driver.get("weight") or 0.0) for driver in drivers)
+    # The base view already renormalizes whichever non-theme factors are
+    # available. Blend the opportunity overlay at a fixed 10% so missing chip,
+    # industry, or valuation data can never inflate a narrative into a larger
+    # share of the directional score.
+    base_score = float(market_view.get("score") or 0.0)
+    weighted_score = base_score * 0.90 + theme_score * 0.10
+    coverage_ratio = available_weight / sum(_MARKET_VIEW_WEIGHTS.values())
+    absolute_score = abs(weighted_score)
+    confidence = (
+        "high"
+        if coverage_ratio >= 0.60 and absolute_score >= 45.0
+        else "medium"
+        if coverage_ratio >= 0.50 and absolute_score >= 20.0
+        else "low"
+    )
+    available_ids = {str(driver.get("id") or "") for driver in drivers}
+    return {
+        **market_view,
+        "stance": "bullish" if weighted_score > 0 else "bearish",
+        "score": _finite(weighted_score, 2) or 0.0,
+        "confidence": confidence,
+        "coverage_ratio": _finite(coverage_ratio, 2) or 0.0,
+        "drivers": drivers,
+        "tie_breaker": {"used": "weighted_factors", "value": _finite(weighted_score, 4)},
+        "missing_factors": [factor for factor in _MARKET_VIEW_WEIGHTS if factor not in available_ids],
+        "theme_policy": "opportunity_tilt_only; not realized revenue; never bypasses evidence gate",
+    }
+
+
 def _rolling(grouped: Any, column: str, window: int, min_periods: int | None = None, op: str = "mean") -> pd.Series:
     minimum = min_periods if min_periods is not None else window
     return grouped[column].transform(lambda series: getattr(series.rolling(window, min_periods=minimum), op)())
@@ -181,17 +433,41 @@ def build_kline_features(raw: pd.DataFrame) -> tuple[pd.DataFrame, pd.DataFrame]
     df["ma5"] = _rolling(grouped, "close", 5)
     df["ma20"] = _rolling(grouped, "close", 20)
     df["ma60"] = _rolling(grouped, "close", 60)
+    df["ma120"] = _rolling(grouped, "close", 120)
     previous_ma20 = df.groupby("stock_id")["ma20"].shift(1)
     df["ma20_slope_pct"] = (df["ma20"] / previous_ma20 - 1.0) * 100.0
     df["ma20_gap_pct"] = (df["close"] / df["ma20"] - 1.0) * 100.0
     df["ret5_pct"] = (df["close"] / grouped["close"].shift(5) - 1.0) * 100.0
     df["ret20_pct"] = (df["close"] / grouped["close"].shift(20) - 1.0) * 100.0
     df["ret60_pct"] = (df["close"] / grouped["close"].shift(60) - 1.0) * 100.0
+    df["ret126_pct"] = (df["close"] / grouped["close"].shift(126) - 1.0) * 100.0
+    monthly_returns = []
+    for month in range(1, 7):
+        recent_offset = 21 * (month - 1)
+        older_offset = 21 * month
+        recent_close = grouped["close"].shift(recent_offset) if recent_offset else df["close"]
+        older_close = grouped["close"].shift(older_offset)
+        monthly_returns.append((recent_close / older_close - 1.0).rename(f"month_return_{month}"))
+    monthly_frame = pd.concat(monthly_returns, axis=1)
+    df["positive_months_6"] = (monthly_frame > 0).sum(axis=1).where(monthly_frame.notna().all(axis=1))
+    df["ret126_market_pct"] = df.groupby("date")["ret126_pct"].rank(pct=True, method="average")
     df["prior20_high"] = grouped["high"].transform(lambda s: s.shift(1).rolling(20, min_periods=20).max())
     df["prior60_high"] = grouped["high"].transform(lambda s: s.shift(1).rolling(60, min_periods=60).max())
     df["prior20_low"] = grouped["low"].transform(lambda s: s.shift(1).rolling(20, min_periods=20).min())
     df["avg20_volume"] = grouped["volume"].transform(lambda s: s.shift(1).rolling(20, min_periods=15).mean())
     df["volume_ratio"] = df["volume"] / df["avg20_volume"].replace(0, np.nan)
+    traded_value_million = df["close"] * df["volume"] / 1000.0
+    df["median20_traded_value_million"] = traded_value_million.groupby(df["stock_id"]).transform(
+        lambda s: s.shift(1).rolling(20, min_periods=15).median()
+    )
+    signed_volume = np.sign(df["day_return_pct"]) * df["volume"]
+    signed_sum20 = signed_volume.groupby(df["stock_id"]).transform(
+        lambda s: s.rolling(20, min_periods=15).sum()
+    )
+    volume_sum20 = df["volume"].groupby(df["stock_id"]).transform(
+        lambda s: s.rolling(20, min_periods=15).sum()
+    )
+    df["signed_volume20"] = signed_sum20 / volume_sum20.replace(0, np.nan)
     std20 = _rolling(grouped, "close", 20, op="std")
     df["boll_upper"] = df["ma20"] + std20 * 2.0
     df["boll_lower"] = df["ma20"] - std20 * 2.0
@@ -283,6 +559,20 @@ def strategy_masks(features: pd.DataFrame) -> dict[str, pd.Series]:
         & (features["volume_ratio"] >= 1.50)
         & (features["close"] < features["open"])
     )
+    persistent_momentum = (
+        liquid
+        & (features["positive_months_6"] >= 5)
+        & (features["ret126_market_pct"] >= 0.80)
+        & (features["close"] > features["ma60"])
+        & (features["median20_traded_value_million"] >= 20.0)
+    )
+    signed_volume_continuation = (
+        liquid
+        & (features["signed_volume20"] >= 0.25)
+        & (features["ret20_pct"] >= 8.0)
+        & (features["close"] > features["ma20"])
+        & (features["ma20"] > features["ma60"])
+    )
     return {
         "breakout_base": breakout,
         "breakout_no_chase": breakout
@@ -306,6 +596,17 @@ def strategy_masks(features: pd.DataFrame) -> dict[str, pd.Series]:
         "distribution_warning_base": distribution,
         "distribution_warning_confirmed": distribution
         & ((features["close"] < features["ma5"]) | (features["trend_regime"] != "bull")),
+        "persistent_momentum_base": persistent_momentum,
+        "persistent_momentum_regime": persistent_momentum
+        & (features["trend_regime"] != "bear")
+        & (features["ret126_market_pct"] >= 0.85)
+        & features["day_return_pct"].between(-4.0, 5.0),
+        "signed_volume_base": signed_volume_continuation,
+        "signed_volume_confirmed": signed_volume_continuation
+        & (features["signed_volume20"] >= 0.30)
+        & (features["trend_regime"] != "bear")
+        & features["day_return_pct"].between(-3.0, 5.0)
+        & features["volume_ratio"].between(0.60, 3.0),
     }
 
 
@@ -703,11 +1004,17 @@ def _current_signal_rows(
         definition.id: definition
         for definition in _decision_definitions(family_payloads).values()
     }
+    trade_groups = (
+        trades.groupby(["stock_id", "strategy_id"], sort=False).indices
+        if not trades.empty and {"stock_id", "strategy_id"}.issubset(trades.columns)
+        else {}
+    )
     current: list[dict[str, Any]] = []
     for stock_id, original in features.groupby("stock_id", sort=False):
         original = original.sort_values("date")
         if original.empty:
             continue
+        market_view = _market_view(original)
         for strategy_id, definition in definitions.items():
             positions = np.flatnonzero(masks[strategy_id].loc[original.index].fillna(False).to_numpy())
             if not len(positions):
@@ -761,10 +1068,8 @@ def _current_signal_rows(
                 stop = None
                 targets = []
                 risk_reward = None
-            stock_history = trades[
-                (trades["stock_id"] == str(stock_id))
-                & (trades["strategy_id"] == definition.id)
-            ]
+            history_positions = trade_groups.get((str(stock_id), definition.id))
+            stock_history = trades.iloc[history_positions] if history_positions is not None else trades.iloc[0:0]
             current.append(
                 {
                     "stock_id": str(stock_id),
@@ -792,6 +1097,7 @@ def _current_signal_rows(
                     },
                     "risk_reward": _finite(risk_reward, 2),
                     "evidence_gate": evidence_gate,
+                    "market_view": market_view,
                     "is_active_signal": True,
                     "technical": {
                         "ma20": ma20,
@@ -835,34 +1141,48 @@ def _stock_decision_rows(
         active_by_stock.setdefault(str(item.get("stock_id") or ""), []).append(item)
 
     decision_by_family = _decision_definitions(family_payloads)
+    trade_groups = (
+        trades.groupby(["stock_id", "strategy_id"], sort=False).indices
+        if not trades.empty and {"stock_id", "strategy_id"}.issubset(trades.columns)
+        else {}
+    )
     decisions: list[dict[str, Any]] = []
     for stock_id, group in features.groupby("stock_id", sort=False):
         sid = str(stock_id)
+        market_view = _market_view(group)
         candidates = active_by_stock.get(sid, [])
         if candidates:
-            # Distribution warnings are vetoes. Otherwise prefer the active
-            # strategy with the stronger walk-forward net expectancy.
+            # Distribution warnings are vetoes. Among long signals, preserve
+            # an evidence-approved executable opportunity ahead of a higher
+            # raw expectancy candidate whose PF/sample gate failed.
             chosen = max(
                 candidates,
                 key=lambda item: (
-                    2 if item.get("decision") == "avoid_or_reduce" else 1,
+                    4
+                    if item.get("decision") == "avoid_or_reduce"
+                    else 3
+                    if item.get("decision") == "buy_on_confirmation"
+                    and bool((item.get("evidence_gate") or {}).get("actionable"))
+                    else 2
+                    if bool((item.get("evidence_gate") or {}).get("actionable"))
+                    else 1,
                     float(
                         (((item.get("backtest") or {}).get("walk_forward_market") or {}).get("avg_return_pct"))
                         or -999.0
                     ),
                 ),
             )
-            decisions.append(dict(chosen))
+            selected = dict(chosen)
+            selected["market_view"] = market_view
+            decisions.append(selected)
             continue
 
         latest = group.sort_values("date").iloc[-1]
         trend = str(latest.get("trend_regime") or "range")
         family = "floor_reversal" if trend == "bear" else "ma20_pullback" if trend == "range" else "breakout"
         definition = decision_by_family[family]
-        stock_history = trades[
-            (trades["stock_id"] == sid)
-            & (trades["strategy_id"] == definition.id)
-        ]
+        history_positions = trade_groups.get((sid, definition.id))
+        stock_history = trades.iloc[history_positions] if history_positions is not None else trades.iloc[0:0]
         evidence_gate = _family_evidence_gate(family_payloads.get(family), definition.direction)
         decisions.append(
             {
@@ -886,12 +1206,13 @@ def _stock_decision_rows(
                 "exit": {
                     "stop": None,
                     "targets": [],
-                    "time_stop_days": definition.primary_horizon,
-                    "trailing_stop_pct": 7.0,
+                    "time_stop_days": None,
+                    "trailing_stop_pct": None,
                     "backtest_rule_aligned": True,
                 },
                 "risk_reward": None,
                 "evidence_gate": evidence_gate,
+                "market_view": market_view,
                 "technical": {
                     "ma20": _finite(latest.get("ma20"), 4),
                     "ma20_gap_pct": _finite(latest.get("ma20_gap_pct"), 3),
@@ -914,7 +1235,7 @@ def _apply_current_chip_confirmations(
     as_of: date,
     decisions: list[dict[str, Any]],
 ) -> list[dict[str, Any]]:
-    """Overlay recent chip rules without pretending they have five-year history."""
+    """Overlay recent chip rules without pretending they have long-horizon history."""
     branch_map = bulk_branch_nets(db, as_of, (5,))
     retail_map = bulk_custodian_structure(db, as_of)
     custodian_map = bulk_custodian_change(db, as_of)
@@ -958,7 +1279,7 @@ def _apply_current_chip_confirmations(
             "available_count": available,
             "required_count": 3,
             "factors": states,
-            "coverage_note": "近期分點與 TDCC 疊加確認；不屬於五年技術回測樣本",
+            "coverage_note": "近期分點與 TDCC 疊加確認；不屬於多年技術回測樣本",
         }
         exit_triggered = bool(
             branch_net is not None
@@ -988,6 +1309,19 @@ def _apply_current_chip_confirmations(
         if item.get("decision") in {"buy_on_confirmation", "wait_pullback"} and not (available == 3 and passed == 3):
             item["decision"] = "wait_chip_confirmation"
             item["chase"] = "do_not_chase"
+            item["entry"] = {
+                **(item.get("entry") or {}),
+                "range": [],
+                "valid_bars": 0,
+            }
+            item["exit"] = {
+                **(item.get("exit") or {}),
+                "stop": None,
+                "targets": [],
+                "time_stop_days": None,
+                "trailing_stop_pct": None,
+            }
+            item["risk_reward"] = None
         output.append(item)
     return output
 
@@ -1008,7 +1342,7 @@ def build_strategy_lab_payload(db: Session, as_of: date | None = None) -> dict[s
         if not row or row[0] is None:
             return {"status": "unavailable", "reason": "no_kline_data", "model_version": MODEL_VERSION}
         as_of = row[0] if isinstance(row[0], date) else date.fromisoformat(str(row[0])[:10])
-    start = as_of - timedelta(days=365 * 5 + 180)
+    start = as_of - timedelta(days=365 * 10 + 180)
     query = text(
         """
         SELECT k.stock_id, k.date, k.open, k.high, k.low, k.close, k.volume
@@ -1033,7 +1367,7 @@ def build_strategy_lab_payload(db: Session, as_of: date | None = None) -> dict[s
     }
     features, market = build_kline_features(raw)
     trades, skipped = evaluate_strategy_records(features)
-    evaluation_start = as_of - timedelta(days=365 * 5)
+    evaluation_start = as_of - timedelta(days=365 * 10)
     if not trades.empty:
         trades = trades[trades["signal_date"] >= evaluation_start.isoformat()].reset_index(drop=True)
     if trades.empty:
@@ -1052,7 +1386,33 @@ def build_strategy_lab_payload(db: Session, as_of: date | None = None) -> dict[s
     }
     masks = strategy_masks(features)
     current = _current_signal_rows(features, masks, trades, family_payloads, names)
+    from backend.services.company_profile import load_company_profile_cache
+    from backend.services.industry_taxonomy import load_stock_segments
+
+    curated_themes = {
+        str(stock_id): list((payload or {}).get("themes") or [])
+        for stock_id, payload in (load_stock_segments().get("stocks") or {}).items()
+    }
+    profile_cache = load_company_profile_cache(db)
+    themes_by_stock = {
+        stock_id: list((payload or {}).get("themes") or curated_themes.get(stock_id) or [])
+        for stock_id, payload in profile_cache.items()
+    }
+    for stock_id, themes in curated_themes.items():
+        themes_by_stock.setdefault(stock_id, themes)
+    for item in current:
+        sid = str(item.get("stock_id") or "")
+        item["market_view"] = _with_theme_opportunity(
+            item.get("market_view") or {},
+            themes_by_stock.get(sid),
+        )
     stock_decisions = _stock_decision_rows(features, current, trades, family_payloads, names)
+    for item in stock_decisions:
+        sid = str(item.get("stock_id") or "")
+        item["market_view"] = _with_theme_opportunity(
+            item.get("market_view") or {},
+            themes_by_stock.get(sid),
+        )
     current_count = len(current)
     overlaid = _apply_current_chip_confirmations(db, as_of, [*current, *stock_decisions])
     current = overlaid[:current_count]
@@ -1125,7 +1485,7 @@ def build_strategy_lab_payload(db: Session, as_of: date | None = None) -> dict[s
             "current_chip_confirmation": {
                 "rule": "all_three_required_before_long_entry",
                 "factors": ["broker_branch_5d_net_buy", "tdcc_small_accounts_decrease", "tdcc_total_accounts_decrease"],
-                "history_boundary": "recent overlay only; excluded from five-year technical metrics",
+                "history_boundary": "recent overlay only; excluded from long-horizon technical metrics",
             },
         },
         "coverage": {
@@ -1135,16 +1495,20 @@ def build_strategy_lab_payload(db: Session, as_of: date | None = None) -> dict[s
             "first_date": str(features["date"].min().date()),
             "last_date": str(features["date"].max().date()),
             "evaluation_first_date": evaluation_start.isoformat(),
-            "evaluation_years": 5,
+            "evaluation_years": 10,
             "stocks_with_1200_bars": int((bars_per_stock >= 1200).sum()),
-            "underfilled_or_recent_listings": int((bars_per_stock < 1200).sum()),
+            "stocks_with_1280_bars": int((bars_per_stock >= 1280).sum()),
+            "stocks_with_2400_bars": int((bars_per_stock >= 2400).sum()),
+            "underfilled_or_recent_listings": int((bars_per_stock < 1280).sum()),
             "branch": {
                 "first_date": str(branch_coverage[0])[:10] if branch_coverage and branch_coverage[0] else None,
                 "last_date": str(branch_coverage[1])[:10] if branch_coverage and branch_coverage[1] else None,
                 "trading_days": int(branch_coverage[2] or 0) if branch_coverage else 0,
                 "stocks": int(branch_coverage[3] or 0) if branch_coverage else 0,
-                "target_trading_days": 45,
+                "target_trading_days": 60,
                 "stocks_with_45_days": sum(1 for value in branch_stock_days if value >= 45),
+                "stocks_with_60_days": sum(1 for value in branch_stock_days if value >= 60),
+                "stocks_with_target_days": sum(1 for value in branch_stock_days if value >= 60),
                 "median_stock_days": _finite(np.median(branch_stock_days) if branch_stock_days else None, 1),
             },
             "institutional": {
@@ -1153,7 +1517,7 @@ def build_strategy_lab_payload(db: Session, as_of: date | None = None) -> dict[s
                 "trading_days": int(institutional_coverage[2] or 0) if institutional_coverage else 0,
                 "stocks": int(institutional_coverage[3] or 0) if institutional_coverage else 0,
             },
-            "branch_note": "Five-year results are technical baselines. Broker-branch history is a separate recent overlay and must not be presented as five-year evidence.",
+            "branch_note": "Results use each stock's available technical history, up to ten years. Broker-branch history is a separate 60-session overlay and must not be presented as long-horizon evidence.",
             "skipped_trades": skipped,
         },
         "variants": variants,
@@ -1174,7 +1538,7 @@ def build_strategy_lab_payload(db: Session, as_of: date | None = None) -> dict[s
         ],
         "limitations": [
             "公開文章的成功案例不是可稽核的總勝率；本頁數字全由專案資料獨立計算。",
-            "五年回測只包含能以 K 線還原的技術基線；分點／TDCC／法人完整策略只能在各自實際歷史覆蓋內驗證。",
+            "回測最多使用十年且只包含能以 K 線還原的技術基線；尚未完成十年回補的股票按實際可得期間計算，分點／TDCC／法人完整策略只能在各自實際歷史覆蓋內驗證。",
             "受除權息、漲跌停、停牌與未還原價格影響的交易需再以逐筆或還原資料複核。",
             "調參後表現可能過度擬合；因此同時顯示原始規則、優化版、逐年與 walk-forward 樣本外結果。",
             "股票池以目前仍在 stock_basic 的上市櫃股票為主，可能存在下市櫃標的未納入的存活者偏誤。",
@@ -1238,6 +1602,30 @@ def _strategy_source_watermark(db: Session) -> dict[str, dict[str, Any]]:
                 column: float(row[3 + len(columns) + idx] or 0.0) if row else 0.0
                 for idx, column in enumerate(columns)
             },
+        }
+    if inspector.has_table("company_profile_cache"):
+        profile_rows = db.execute(
+            text(
+                """
+                SELECT stock_id, profile_json, themes_json, source_status
+                FROM company_profile_cache
+                ORDER BY stock_id
+                """
+            )
+        ).fetchall()
+        digest = hashlib.sha256()
+        for row in profile_rows:
+            digest.update(
+                json.dumps(
+                    [None if value is None else str(value) for value in row],
+                    ensure_ascii=False,
+                    separators=(",", ":"),
+                ).encode("utf-8")
+            )
+            digest.update(b"\n")
+        output["company_profile_cache"] = {
+            "rows": len(profile_rows),
+            "content_sha256": digest.hexdigest(),
         }
     return output
 
@@ -1314,7 +1702,7 @@ def get_strategy_lab_snapshot(db: Session, force: bool = False) -> dict[str, Any
 
 
 def get_cached_strategy_lab_payload(db: Session) -> dict[str, Any] | None:
-    """Read the latest persisted snapshot without triggering a five-year rebuild."""
+    """Read the latest persisted snapshot without triggering a long-history rebuild."""
     ensure_strategy_lab_table(db)
     cached = db.execute(
         text(

@@ -4,7 +4,7 @@
 
 `backend/services/strategy_lab.py` 是依公開文章概念做的獨立、可重現實作，不是文章作者授權產品，也不沿用案例文章宣稱的勝率。正式頁面必須把結果描述為研究輔助，不得寫成保證獲利或作者認證。
 
-既有飆風、高風險、三重確認與七因子頁負責「今日籌碼條件」；策略實驗室負責可以由歷史 OHLCV 一致重建的五年技術基線。分點、法人與 TDCC 歷史較短時，只能作今日或近期確認，不可把技術基線包裝成五年完整籌碼回測。
+既有飆風、高風險、三重確認與七因子頁負責「今日籌碼條件」；策略實驗室負責可以由歷史 OHLCV 一致重建的技術基線。正式資料先以約 1,280 根／五年為最低基線，再由獨立 workflow 漸進補到最多約 2,520 根／十年；實際回測區間必須依個股 coverage 顯示。分點、法人與 TDCC 歷史較短時，只能作今日或近期確認，不可把技術基線包裝成同期間的完整籌碼回測。
 
 ## 策略家族
 
@@ -17,6 +17,8 @@
 | `ma20_pullback` | 多頭排列、回月線、量縮 | 加中期續強與盤勢確認 |
 | `floor_reversal` | 自身一年負乖離尾端、黑 K、二倍量 | 只在盤整／空頭並排除加速破底 |
 | `distribution_warning` | 高檔爆量黑 K | 加跌破 5MA／非多頭確認；這是避開訊號，不是假設放空 |
+| `persistent_momentum` | 六個月中至少五個月正報酬、126 日相對強度前 20%、季線之上且具基本流動性 | 提高相對強度門檻、排除空頭與極端單日漲跌；依公開台股動能研究與 FinLab 公開文章獨立實作 |
+| `signed_volume_continuation` | 方向成交量 20 日比率、20 日動能與均線多頭共同確認 | 提高方向成交量門檻，限制追高與異常量比；依公開台股 signed-volume 研究獨立實作 |
 
 公開參考網址與每個 variant 的 `source_urls` 一起輸出。不得複製文章全文、圖片、付費 UI 或不可再散布的資料。
 
@@ -57,9 +59,11 @@
 - `wait_chip_confirmation`：技術訊號存在，但近 5 日分點主力續買、TDCC 小額級距戶數下降、TDCC 總戶數下降未全數可用且通過；三項必須全過才可升級為買進。
 - `wait_backtest_evidence`：技術訊號存在，但同家族 walk-forward 樣本外淨期望不大於 0、Profit Factor 不大於 1，或樣本少於 30。此狀態不得顯示進場區、停損或目標，也不得由高建倉分數覆蓋。
 
+每筆決策另有 `market_view`，無論是否已有可執行訊號，都必須輸出 `bullish` 或 `bearish` 的當下方向傾向、`-100..100` 分數、信心與實際 coverage。趨勢與方向成交量是可由 K 線重建的核心；缺少產業相對強弱、籌碼、估值或題材時維持 unknown 並從分母排除，不得補零。題材只是一個最高 10% 權重的機會 overlay：已確認產品／公司揭露／驗證導入／市場敘事依證據狀態給不同強度。有可追溯來源的未實現題材不能只因尚未貢獻營收就被排除，應保留為 qualification/ramp 或 market-narrative opportunity；但它不能進入歷史標籤、不能代表已量產或已實現營收，也不能繞過樣本外 evidence gate。即使沒有其他因子，仍以當日 K 棒的確定性 tie-breaker 給方向，但信心必須維持 low。
+
 `current_signals` 只列目前有效觸發，可能一檔多策略；每個家族的今日規則必須使用最近一個 walk-forward fold 實際選出的 variant，不得固定挑「優化版」或事後最好看的版本。`stock_decisions` 每檔最多一筆，供 entry signals 與個股 analysis 使用。`backtest.stock` 只計該 selected variant 在該股的實際樣本。
 
-「樣本可評估」與「可執行」是兩件事。`evidence_policy` 只有在樣本外 `sample_count>=30`、扣成本 `avg_return_pct>0` 且 `profit_factor>1` 時才讓該家族產生技術買進／減碼建議；否則保留研究訊號但套用 `wait_backtest_evidence`。分點＋投信同步賣出的近期 exit veto 仍可獨立成立。
+「樣本可評估」與「可執行」是兩件事。`evidence_policy` 只有在樣本外 `sample_count>=30`、扣成本 `avg_return_pct>0` 且 `profit_factor>1` 時才讓該家族產生技術買進／減碼建議。唯一的表示例外是「沒有任何虧損交易」：此時 JSON 的 `profit_factor=null` 代表數學上的無限大，只有 `win_rate_pct=100` 且其他門檻都通過時才視為 PF 分支通過；一般缺值不可套用這個例外。未通過則保留研究訊號但套用 `wait_backtest_evidence`。分點＋投信同步賣出的近期 exit veto 仍可獨立成立。
 
 entry signals 會再把估值、價格位置、法人、ETF 與分點分數合併為 `integrated` 判斷。即使技術＋近期籌碼通過，若綜合建倉分數低於 62 或估值為昂貴／瘋狂，最終仍是等待，不可讓技術卡覆蓋風險 veto。
 
@@ -67,11 +71,11 @@ entry signals 會再把估值、價格位置、法人、ETF 與分點分數合�
 
 ## 資料與更新
 
-- 台股 K 線 authority：`kline_technical`，成交量永遠是張。正式 `full/bootstrap` 對低於 1280 根者補至約五年；`daily` 重疊補最新交易日並維持長度。
-- 分點 authority：`daily_chip`，買賣是張。每日更新全市場最新一日；週日 workflow 每批 240 檔，目標 45 個實際交易日，約兩個月。新股目標為 `min(45, 視窗內有效 K 線交易日)`，不會重試不存在的上市前日期。
+- 台股 K 線 authority：`kline_technical`，成交量永遠是張。正式 `full/bootstrap` 對低於 1,280 根者補至約五年；`daily` 重疊補最新交易日並維持長度。`.github/workflows/backfill-kline-history.yml` 每週六另以 FinMind `TaiwanStockPrice` 漸進補至最多十年／約 2,520 根；候選先跑未嘗試股票，再依最舊 attempt 重試 `partial_retry`／`failed`。排程預設 240 檔，沒有 `FINMIND_TOKEN` 時即使要求更大 limit，腳本也會把 effective limit 硬限制為 240。`kline_history_backfill.status` 為 `complete`、`full_range_complete`、`recent_listing_complete`、`partial_retry` 或 `failed`；若 cache 原本已具完整十年區間或可證明是近期上市，本輪來源回傳 `loaded=0` 仍可正確標成對應 complete，不可誤判 failed。完成狀態同時要求末端仍屬近期且交易日密度合理；以廣度足夠的市場實際交易日排除休市，無可靠市場日曆才退回 70% 平日門檻，因此不要求不存在的精確 2,520 根，也不接受只有首末日期的稀疏回應。FinMind `Trading_Volume` 原始單位是股，寫入時必須除以 1,000 轉張。
+- 分點 authority：`daily_chip`，買賣是張。每日更新全市場最新一日；週日 workflow 每批 240 檔，目標 60 個實際交易日。新股目標為 `min(60, 視窗內有效 K 線交易日)`，不會重試不存在的上市前日期。
 - 歷史分點 loader 只根據每檔 `kline_technical` 的有效交易日建立請求：OHLC 完整且為正、成交量大於零；跳過零量停牌、週末、休市、上市前日期及已有資料。SQLite 的文字日期必須先轉為 `date`。
 - 法人 `institutional_daily.buy/sell` 是股；所有策略／UI payload 在相減後除以 1000 轉張。不可對 `daily_chip` 再除 1000。
-- 近期上市股可以少於 1280 根，但需在 coverage 標成 underfilled/recent listing；不可為了達標偽造上市前資料。
+- 近期上市股可以少於 1,280 或 2,520 根，但需在 coverage／audit 標成 underfilled 或 recent listing；不可為了達標偽造上市前資料。
 
 ## API 與靜態匯出
 
@@ -80,8 +84,8 @@ entry signals 會再把估值、價格位置、法人、ETF 與分點分數合�
 - `/api/market/entry-signals?limit=5000` 會嵌入對應 `strategy_validation`、追價判斷與出場計畫。
 - `/api/stocks/{stock_id}/analysis` 會嵌入單一 `strategy_decision`。不要建立「每股 × 每策略」檔案。
 - snapshot 保存於 `strategy_lab_snapshot`，以 `as_of + MODEL_VERSION + source_watermark` 讀取，僅留最近五日。watermark 追蹤 K 線、分點、法人與 TDCC 的列數／最新日期／最後 rowid，以及策略實際使用數值欄位的總和與 rowid 加權總和，所以同日原列覆寫也會失效；正式靜態匯出在 mutating refresh 後仍固定 `force=True` 重算一次，作為最終防線。
-- 大市場發布閘門要求 status ready、至少四個有 30 筆以上樣本的 variant、至少四個各自有 30 筆以上樣本外證據的不同家族，以及至少 90% 匯出台股具有 `stock_decisions`。重複或 insufficient 的家族物件不可湊數；閘門失敗應保留上一版。
-- `coverage.branch` 同時回傳市場可見日期、個股 90 日視窗中位覆蓋天數與 `stocks_with_45_days`；UI 不可只用市場曾出現過 45 個日期就宣稱每檔都已達標。
+- 正式靜態匯出先要求至少 1,800 檔四碼台股並包含 8358；8358 的 D/W/M K 線與 `/analysis` 四個資產都必須 computed/nonempty，不能使用全市場 1% 容錯。策略大市場發布閘門另要求 `status=ready`、七個指定 family ID 全數存在、至少四個有 30 筆以上樣本的 variant，以及至少四個各自有 30 筆以上樣本的不同家族。`stock_decisions` 缺口與無效 `market_view` 缺口各自不得超過 `max(5, ceil(股票數 × 1%))`；重複或 insufficient 家族物件不可湊數。任一閘門失敗都應保留上一版。
+- `coverage.branch` 同時回傳市場可見日期、個股視窗中位覆蓋天數、`target_trading_days=60`、`stocks_with_60_days` 與相容用的 `stocks_with_45_days`；UI 應優先讀 `stocks_with_target_days`，不可只用市場曾出現過 60 個日期就宣稱每檔都已達標。
 
 ## 已知限制
 
@@ -89,13 +93,15 @@ entry signals 會再把估值、價格位置、法人、ETF 與分點分數合�
 - 日 K 無法知道同根 K 棒內的真實成交順序，因此採保守停損先發生。
 - 股票池主要是目前 `stock_basic` 股票，可能有下市櫃標的未納入的存活者偏誤。
 - 重疊訊號不是一個已配置資金的可交易投組；回撤只是 cohort 診斷。
-- 五年技術基線不能證明只有約 45 日歷史的分點因子也有五年有效性。
+- 最長十年的技術基線不能證明只有約 60 日歷史的分點因子也有相同期間的有效性；尚未完成長歷史回補的股票只能宣稱其實際 coverage。
 
 ## 驗證指令
 
 ```bash
 SCHEDULER_ENABLED=false ./venv/bin/python -m unittest discover -s tests -v
-SCHEDULER_ENABLED=false ./venv/bin/python scripts/export_static_api.py --refresh-mode none --out frontend/public/static-api
+SCHEDULER_ENABLED=false ./venv/bin/python scripts/backfill_kline_history.py --limit 240 --target-bars 2520 --years 10
+SCHEDULER_ENABLED=false ./venv/bin/python scripts/backfill_mainforce.py --limit 240 --history-days 60 --min-days 60
+SCHEDULER_ENABLED=false ./venv/bin/python scripts/export_static_api.py --refresh-mode none --out frontend/public/static-api --min-stock-count 1800 --required-stock-id 8358
 cd frontend && VITE_STATIC_API=true npm run build
 ```
 

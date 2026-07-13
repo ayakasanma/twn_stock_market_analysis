@@ -148,9 +148,16 @@ def load_institutional(db: Session, start_date: date, end_date: Optional[date] =
         return total
 
 
-def load_kline(db: Session, stock_id: str, start_date: date, end_date: Optional[date] = None) -> int:
+def load_kline(
+    db: Session,
+    stock_id: str,
+    start_date: date,
+    end_date: Optional[date] = None,
+    *,
+    api=None,
+) -> int:
     """股價 -> kline_technical（含 KD/布林/月線斜率計算）"""
-    api = get_finmind_api()
+    api = api or get_finmind_api()
     end_date = end_date or start_date
     # FinMind 新版 DataLoader 已將 taiwan_stock_price 更名/整併為 taiwan_stock_daily。
     # 這裡做向後相容：先嘗試新方法，失敗再回退舊方法。
@@ -181,20 +188,40 @@ def load_kline(db: Session, stock_id: str, start_date: date, end_date: Optional[
     v = df.get("Volume", df.get("volume", df.get("Trading_Volume", pd.Series(0, index=df.index))))
     if o.empty:
         return 0
+    o_num = pd.to_numeric(o, errors="coerce")
+    h_num = pd.to_numeric(h, errors="coerce")
+    l_num = pd.to_numeric(l, errors="coerce")
+    c_num = pd.to_numeric(c, errors="coerce")
+    v_num = pd.to_numeric(v, errors="coerce")
+    valid_candle = (
+        o_num.notna() & h_num.notna() & l_num.notna() & c_num.notna() & v_num.notna()
+        & (o_num > 0) & (h_num > 0) & (l_num > 0) & (c_num > 0) & (v_num > 0)
+    )
+    valid_index = df.index[valid_candle]
+    valid_close = c_num.loc[valid_index]
+    valid_high = h_num.loc[valid_index]
+    valid_low = l_num.loc[valid_index]
     # KD (9,3,3)
-    low_9 = l.rolling(9).min()
-    high_9 = h.rolling(9).max()
-    rsv = (c - low_9) / (high_9 - low_9 + 1e-10) * 100
-    df["kd_k"] = rsv.ewm(com=2, adjust=False).mean()
-    df["kd_d"] = df["kd_k"].ewm(com=2, adjust=False).mean()
+    low_9 = valid_low.rolling(9).min()
+    high_9 = valid_high.rolling(9).max()
+    rsv = (valid_close - low_9) / (high_9 - low_9 + 1e-10) * 100
+    kd_k = rsv.ewm(com=2, adjust=False).mean()
+    kd_d = kd_k.ewm(com=2, adjust=False).mean()
     # 布林 20
-    df["boll_mid"] = c.rolling(20).mean()
-    std20 = c.rolling(20).std()
-    df["boll_upper"] = df["boll_mid"] + 2 * std20
-    df["boll_lower"] = df["boll_mid"] - 2 * std20
+    boll_mid = valid_close.rolling(20).mean()
+    std20 = valid_close.rolling(20).std()
     # 月線 = 20 日均線，月線斜率
-    df["ma20"] = c.rolling(20).mean()
-    df["ma20_slope_pct"] = (df["ma20"] - df["ma20"].shift(1)) / (df["ma20"].shift(1) + 1e-10) * 100
+    ma20 = valid_close.rolling(20).mean()
+    ma20_slope_pct = (ma20 - ma20.shift(1)) / (ma20.shift(1) + 1e-10) * 100
+    for column in ("kd_k", "kd_d", "boll_upper", "boll_mid", "boll_lower", "ma20", "ma20_slope_pct"):
+        df[column] = float("nan")
+    df.loc[valid_index, "kd_k"] = kd_k
+    df.loc[valid_index, "kd_d"] = kd_d
+    df.loc[valid_index, "boll_mid"] = boll_mid
+    df.loc[valid_index, "boll_upper"] = boll_mid + 2 * std20
+    df.loc[valid_index, "boll_lower"] = boll_mid - 2 * std20
+    df.loc[valid_index, "ma20"] = ma20
+    df.loc[valid_index, "ma20_slope_pct"] = ma20_slope_pct
     count = 0
     for _, row in df.iterrows():
         r = KLineTechnical(
@@ -204,7 +231,12 @@ def load_kline(db: Session, stock_id: str, start_date: date, end_date: Optional[
             high=float(row.get("High", row.get("high", row.get("max", 0)))),
             low=float(row.get("Low", row.get("low", row.get("min", 0)))),
             close=float(row.get("Close", row.get("close", 0))),
-            volume=int(row.get("Volume", row.get("volume", row.get("Trading_Volume", 0))) or 0),
+            # FinMind TaiwanStockPrice reports traded shares; kline_technical
+            # stores Taiwan volume in board lots everywhere else.
+            volume=int(
+                float(row.get("Volume", row.get("volume", row.get("Trading_Volume", 0))) or 0)
+                / 1000
+            ),
             kd_k=float(row["kd_k"]) if pd.notna(row.get("kd_k")) else None,
             kd_d=float(row["kd_d"]) if pd.notna(row.get("kd_d")) else None,
             boll_upper=float(row["boll_upper"]) if pd.notna(row.get("boll_upper")) else None,

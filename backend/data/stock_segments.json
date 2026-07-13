@@ -1,7 +1,7 @@
 {
   "version": 2,
   "updated_at": "2026-07-13",
-  "notes": "Curated electronics-only mappings. Every entry must be individually verifiable. Non-electronics companies must never be mapped; correctness over coverage. Unmapped stocks fall back to stock_theme_cache keywords. AI Stock Map and TPEx value-chain data may be used for manual candidate discovery only; neither is an automated source or a valid replacement for primary evidence.",
+  "notes": "Curated mappings must be individually verifiable; correctness over coverage. Broad non-electronics nodes are allowed as low-confidence keyword fallbacks, while curated memberships still require primary evidence. AI Stock Map and TPEx value-chain data may be used for manual candidate discovery only; neither is an automated source or a valid replacement for primary evidence.",
   "stocks": {
     "1303": {
       "profile": {
@@ -1386,6 +1386,77 @@
         }
       ]
     },
+    "3289": {
+      "profile": {
+        "summary": "宜特提供半導體材料、故障與可靠度分析及驗證服務，並公開矽光子與 CPO 一站式驗證能力；後者代表已揭露服務能力，不等同客戶量產營收已確立。",
+        "products": [
+          "材料分析",
+          "故障分析",
+          "可靠度驗證",
+          "矽光子／CPO 驗證"
+        ],
+        "positioning": "半導體研發驗證與故障分析實驗室",
+        "status": "company_confirmed_with_ramp_watch",
+        "reviewed_at": "2026-07-13",
+        "sources": [
+          {
+            "title": "宜特公司與驗證服務概述",
+            "url": "https://www.istgroup.com/tw/about-ist/",
+            "type": "company"
+          },
+          {
+            "title": "宜特 2025Q3 法人說明會：CPO／矽光子驗證",
+            "url": "https://www.istgroup.com/tw/wp-content/uploads/2025/12/2025Q3-TW.pdf",
+            "type": "company_ir"
+          }
+        ]
+      },
+      "themes": [
+        {
+          "name": "矽光子／CPO 一站式驗證",
+          "status": "confirmed_product_exposure",
+          "confidence": 0.88,
+          "note": "公司法說已揭露矽光子與 CPO 驗證能力；訂單規模、客戶量產時程與營收貢獻仍需追蹤。",
+          "sources": [
+            {
+              "title": "宜特 2025Q3 法人說明會：CPO／矽光子驗證",
+              "url": "https://www.istgroup.com/tw/wp-content/uploads/2025/12/2025Q3-TW.pdf",
+              "type": "company_ir"
+            }
+          ]
+        }
+      ],
+      "segments": [
+        {
+          "id": "semiconductor_analysis_verification",
+          "is_primary": true,
+          "product_role": "材料、故障與可靠度分析及研發驗證服務",
+          "confidence": 0.98,
+          "review_status": "verified_primary",
+          "sources": [
+            {
+              "title": "宜特公司與驗證服務概述",
+              "url": "https://www.istgroup.com/tw/about-ist/",
+              "type": "company"
+            }
+          ]
+        },
+        {
+          "id": "silicon_photonics_test_metrology",
+          "is_primary": false,
+          "product_role": "矽光子元件、CPO 與光電整合封裝驗證服務",
+          "confidence": 0.88,
+          "review_status": "verified_secondary",
+          "sources": [
+            {
+              "title": "宜特 2025Q3 法人說明會：CPO／矽光子驗證",
+              "url": "https://www.istgroup.com/tw/wp-content/uploads/2025/12/2025Q3-TW.pdf",
+              "type": "company_ir"
+            }
+          ]
+        }
+      ]
+    },
     "3324": {
       "segments": [
         {
@@ -1403,10 +1474,68 @@
       ]
     },
     "3363": {
+      "profile": {
+        "summary": "上詮以光纖陣列、光纖連接與精密光學耦合元件為核心，並在公司簡報中揭露 CPO／FAU 的試產、驗證與量產規畫；規畫時程不應直接視為已實現營收。",
+        "products": [
+          "光纖陣列 FAU",
+          "光纖連接與耦合元件",
+          "ReLFACon 光纖連接方案",
+          "CPO 光纖介面"
+        ],
+        "positioning": "高速光通訊與 CPO 精密光纖介面供應商",
+        "status": "company_confirmed_with_ramp_watch",
+        "reviewed_at": "2026-07-13",
+        "sources": [
+          {
+            "title": "上詮 TPEx 公司簡報：FAU、ReLFACon 與 CPO 路線",
+            "url": "https://www.tpex.org.tw/event/web/supervise_11411/1.3363%E4%B8%8A%E8%A9%AE.pdf",
+            "type": "exchange_company_presentation"
+          }
+        ]
+      },
+      "themes": [
+        {
+          "name": "CPO／FAU 放量",
+          "status": "qualification_and_ramp_watch",
+          "confidence": 0.82,
+          "note": "公司簡報已提出試產、驗證與量產規畫；客戶認證、良率、時程及實際營收仍需持續驗證。",
+          "sources": [
+            {
+              "title": "上詮 TPEx 公司簡報：FAU、ReLFACon 與 CPO 路線",
+              "url": "https://www.tpex.org.tw/event/web/supervise_11411/1.3363%E4%B8%8A%E8%A9%AE.pdf",
+              "type": "exchange_company_presentation"
+            }
+          ]
+        }
+      ],
       "segments": [
         {
-          "id": "optical_transceiver",
-          "is_primary": true
+          "id": "fiber_optic_components",
+          "is_primary": true,
+          "product_role": "FAU 光纖陣列與精密光纖連接、耦合元件",
+          "confidence": 0.96,
+          "review_status": "verified_primary",
+          "sources": [
+            {
+              "title": "上詮 TPEx 公司簡報：FAU、ReLFACon 與 CPO 路線",
+              "url": "https://www.tpex.org.tw/event/web/supervise_11411/1.3363%E4%B8%8A%E8%A9%AE.pdf",
+              "type": "exchange_company_presentation"
+            }
+          ]
+        },
+        {
+          "id": "cpo_optical",
+          "is_primary": false,
+          "product_role": "CPO 光纖介面處於客戶驗證與放量規畫階段",
+          "confidence": 0.82,
+          "review_status": "verified_theme_not_revenue",
+          "sources": [
+            {
+              "title": "上詮 TPEx 公司簡報：FAU、ReLFACon 與 CPO 路線",
+              "url": "https://www.tpex.org.tw/event/web/supervise_11411/1.3363%E4%B8%8A%E8%A9%AE.pdf",
+              "type": "exchange_company_presentation"
+            }
+          ]
         }
       ]
     },
@@ -1697,6 +1826,43 @@
         {
           "id": "semiconductor_equipment",
           "is_primary": true
+        }
+      ]
+    },
+    "3587": {
+      "profile": {
+        "summary": "閎康提供材料分析、故障分析與可靠度分析服務，協助半導體及相關產業進行研發除錯與製程驗證；未有公司一手資料前，不延伸為 CPO 量產題材。",
+        "products": [
+          "材料分析",
+          "故障分析",
+          "可靠度分析",
+          "表面與成分分析"
+        ],
+        "positioning": "第三方材料與失效分析實驗室",
+        "status": "company_confirmed",
+        "reviewed_at": "2026-07-13",
+        "sources": [
+          {
+            "title": "閎康公司與分析服務概述",
+            "url": "https://www.materialsanalysis.com/zh-TW/home",
+            "type": "company"
+          }
+        ]
+      },
+      "segments": [
+        {
+          "id": "semiconductor_analysis_verification",
+          "is_primary": true,
+          "product_role": "材料、故障及可靠度分析與研發驗證服務",
+          "confidence": 0.98,
+          "review_status": "verified_primary",
+          "sources": [
+            {
+              "title": "閎康公司與分析服務概述",
+              "url": "https://www.materialsanalysis.com/zh-TW/home",
+              "type": "company"
+            }
+          ]
         }
       ]
     },
@@ -2306,10 +2472,68 @@
       ]
     },
     "6223": {
+      "profile": {
+        "summary": "旺矽提供半導體探針卡、晶圓測試與工程探針系統；公司公開的 TS3000-DS 支援矽光子晶圓光電共測，屬已揭露產品能力，不等同 CPO 客戶訂單已確認。",
+        "products": [
+          "半導體探針卡",
+          "晶圓測試系統",
+          "工程探針系統",
+          "矽光子光電共測系統"
+        ],
+        "positioning": "半導體晶圓測試介面與工程探針系統供應商",
+        "status": "company_confirmed",
+        "reviewed_at": "2026-07-13",
+        "sources": [
+          {
+            "title": "旺矽 TS3000-DS 矽光子光電共測系統",
+            "url": "https://www.mpi.com.tw/ast/engineering-probe-systems/mpi-automated-systems/ts3000-ds-probe-systems/",
+            "type": "company_product"
+          }
+        ]
+      },
+      "themes": [
+        {
+          "name": "矽光子晶圓級光電共測",
+          "status": "confirmed_product_exposure",
+          "confidence": 0.94,
+          "note": "公司產品頁已揭露矽光子雙面晶圓探測與光電共測能力；實際客戶採用與營收占比仍須依公司後續揭露。",
+          "sources": [
+            {
+              "title": "旺矽 TS3000-DS 矽光子光電共測系統",
+              "url": "https://www.mpi.com.tw/ast/engineering-probe-systems/mpi-automated-systems/ts3000-ds-probe-systems/",
+              "type": "company_product"
+            }
+          ]
+        }
+      ],
       "segments": [
         {
           "id": "semiconductor_equipment",
-          "is_primary": true
+          "is_primary": true,
+          "product_role": "半導體探針卡、晶圓測試與工程探針系統",
+          "confidence": 0.97,
+          "review_status": "verified_primary",
+          "sources": [
+            {
+              "title": "旺矽 TS3000-DS 矽光子光電共測系統",
+              "url": "https://www.mpi.com.tw/ast/engineering-probe-systems/mpi-automated-systems/ts3000-ds-probe-systems/",
+              "type": "company_product"
+            }
+          ]
+        },
+        {
+          "id": "silicon_photonics_test_metrology",
+          "is_primary": false,
+          "product_role": "矽光子晶圓雙面探測與電性、光學共測",
+          "confidence": 0.94,
+          "review_status": "verified_secondary",
+          "sources": [
+            {
+              "title": "旺矽 TS3000-DS 矽光子光電共測系統",
+              "url": "https://www.mpi.com.tw/ast/engineering-probe-systems/mpi-automated-systems/ts3000-ds-probe-systems/",
+              "type": "company_product"
+            }
+          ]
         }
       ]
     },
@@ -2526,6 +2750,72 @@
         }
       ]
     },
+    "6515": {
+      "profile": {
+        "summary": "穎崴以半導體測試座、探針與測試介面為核心，並已公開 CPO 晶圓級光學測試介面方案；該方案代表產品曝險，實際量產訂單與營收貢獻仍需追蹤。",
+        "products": [
+          "半導體測試座",
+          "測試探針",
+          "晶圓級測試介面",
+          "CPO 光學測試介面"
+        ],
+        "positioning": "高階半導體測試介面與測試座供應商",
+        "status": "company_confirmed",
+        "reviewed_at": "2026-07-13",
+        "sources": [
+          {
+            "title": "穎崴 CPO 晶圓級光學測試介面方案",
+            "url": "https://www.winwayglobal.com/zh-TW/news-detail/CPO_test_interface_solution",
+            "type": "company_product"
+          }
+        ]
+      },
+      "themes": [
+        {
+          "name": "CPO 晶圓級光學測試介面",
+          "status": "confirmed_product_exposure",
+          "confidence": 0.94,
+          "note": "公司已公開 CPO 測試介面方案；客戶認證、量產進度及營收占比仍依後續公司揭露確認。",
+          "sources": [
+            {
+              "title": "穎崴 CPO 晶圓級光學測試介面方案",
+              "url": "https://www.winwayglobal.com/zh-TW/news-detail/CPO_test_interface_solution",
+              "type": "company_product"
+            }
+          ]
+        }
+      ],
+      "segments": [
+        {
+          "id": "semiconductor_equipment",
+          "is_primary": true,
+          "product_role": "高階半導體測試座、探針與測試介面",
+          "confidence": 0.96,
+          "review_status": "verified_primary",
+          "sources": [
+            {
+              "title": "穎崴 CPO 晶圓級光學測試介面方案",
+              "url": "https://www.winwayglobal.com/zh-TW/news-detail/CPO_test_interface_solution",
+              "type": "company_product"
+            }
+          ]
+        },
+        {
+          "id": "silicon_photonics_test_metrology",
+          "is_primary": false,
+          "product_role": "CPO 晶圓級光學測試介面與探針整合方案",
+          "confidence": 0.94,
+          "review_status": "verified_secondary",
+          "sources": [
+            {
+              "title": "穎崴 CPO 晶圓級光學測試介面方案",
+              "url": "https://www.winwayglobal.com/zh-TW/news-detail/CPO_test_interface_solution",
+              "type": "company_product"
+            }
+          ]
+        }
+      ]
+    },
     "6531": {
       "segments": [
         {
@@ -2619,6 +2909,88 @@
           "confidence": 0.98,
           "review_status": "verified_primary",
           "sources": [{"title": "台積公司與采鈺成立背景", "url": "https://pr.tsmc.com/chinese/news/1266", "type": "company"}]
+        }
+      ]
+    },
+    "6830": {
+      "profile": {
+        "summary": "汎銓提供材料分析、故障分析、可靠度／靜電防護與 IC 電路修改等技術分析服務，並公開矽光子光損量測與斷點定位能力；不採用未經公司證實的市占或營收預估。",
+        "products": [
+          "材料分析",
+          "故障分析",
+          "可靠度／ESD 驗證",
+          "IC 電路修改",
+          "矽光子光損量測與定位"
+        ],
+        "positioning": "第三方半導體研發分析與矽光子檢量測實驗室",
+        "status": "company_confirmed",
+        "reviewed_at": "2026-07-13",
+        "sources": [
+          {
+            "title": "汎銓公司與技術分析服務",
+            "url": "https://www.msscorps.com/",
+            "type": "company"
+          },
+          {
+            "title": "汎銓矽光子光損量測與斷點定位",
+            "url": "https://www.msscorps.com/ec99/rwd1520/category.asp?category_id=100",
+            "type": "company_product"
+          },
+          {
+            "title": "TWSE 汎銓公司基本資料",
+            "url": "https://www.twse.com.tw/pdf/ch/6830_ch.pdf",
+            "type": "exchange_profile"
+          }
+        ]
+      },
+      "themes": [
+        {
+          "name": "矽光子／CPO 光損檢測",
+          "status": "confirmed_product_exposure",
+          "confidence": 0.95,
+          "note": "公司產品頁已揭露從晶圓、PIC、CPO 封裝到模組介面的光損量測及斷點定位服務；未揭露的市占與營收數字不納入。",
+          "sources": [
+            {
+              "title": "汎銓矽光子光損量測與斷點定位",
+              "url": "https://www.msscorps.com/ec99/rwd1520/category.asp?category_id=100",
+              "type": "company_product"
+            }
+          ]
+        }
+      ],
+      "segments": [
+        {
+          "id": "semiconductor_analysis_verification",
+          "is_primary": true,
+          "product_role": "材料、故障、可靠度／ESD 分析及 IC 電路修改服務",
+          "confidence": 0.99,
+          "review_status": "verified_primary",
+          "sources": [
+            {
+              "title": "汎銓公司與技術分析服務",
+              "url": "https://www.msscorps.com/",
+              "type": "company"
+            },
+            {
+              "title": "TWSE 汎銓公司基本資料",
+              "url": "https://www.twse.com.tw/pdf/ch/6830_ch.pdf",
+              "type": "exchange_profile"
+            }
+          ]
+        },
+        {
+          "id": "silicon_photonics_test_metrology",
+          "is_primary": false,
+          "product_role": "矽光子晶圓、PIC、CPO 封裝與模組介面的光損量測及斷點定位",
+          "confidence": 0.95,
+          "review_status": "verified_secondary",
+          "sources": [
+            {
+              "title": "汎銓矽光子光損量測與斷點定位",
+              "url": "https://www.msscorps.com/ec99/rwd1520/category.asp?category_id=100",
+              "type": "company_product"
+            }
+          ]
         }
       ]
     },

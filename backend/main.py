@@ -1864,7 +1864,7 @@ def api_market_entry_signals(
 
 @app.get("/api/market/strategy-lab")
 def api_market_strategy_lab(
-    force: bool = Query(False, description="rebuild the five-year strategy snapshot"),
+    force: bool = Query(False, description="rebuild the available-history strategy snapshot (up to ten years)"),
     db: Session = Depends(get_db),
 ):
     """Cost-aware technical baselines with annual/regime walk-forward validation."""

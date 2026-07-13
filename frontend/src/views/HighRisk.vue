@@ -2,7 +2,7 @@
   <div class="high-risk">
     <StrategyEvidence
       family="distribution_warning"
-      title="出貨警示：五年技術基線"
+      title="出貨警示：最長十年技術基線"
       note="技術回測把警示視為『避開／減碼』，不把空手或未交易誤算成做空獲利；主力、散戶與集保因子僅依其實際歷史覆蓋判讀。"
     />
     <div class="card">

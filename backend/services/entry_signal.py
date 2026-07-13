@@ -23,6 +23,14 @@ _VALUATION_SCORE = {
     "瘋狂": -12.0,
 }
 
+_NON_ACTIONABLE_PRICE_DECISIONS = {
+    "avoid_or_reduce",
+    "wait_backtest_evidence",
+    "wait_chip_confirmation",
+    "wait_for_signal",
+    "wait_integrated_confirmation",
+}
+
 
 def _to_date(value: Any) -> date | None:
     if isinstance(value, date):
@@ -80,8 +88,8 @@ def _apply_evidence_veto_to_plan(
     exit_plan: dict[str, Any],
     decision: str,
 ) -> tuple[dict[str, Any], dict[str, Any]]:
-    """Ensure a failed OOS gate cannot leak generic actionable prices."""
-    if decision != "wait_backtest_evidence":
+    """Ensure a non-actionable decision cannot leak generic execution prices."""
+    if decision not in _NON_ACTIONABLE_PRICE_DECISIONS:
         return plan, exit_plan
     return (
         {**plan, "buy_range": [], "tranches": [], "risk_stop": None},
@@ -380,6 +388,11 @@ def build_entry_signals(
                 action = "避開／減碼"
                 chase = "do_not_chase"
                 risks.append("近 5 日分點主力與近 2 日投信同步轉賣")
+                plan, exit_plan = _apply_evidence_veto_to_plan(
+                    plan,
+                    exit_plan,
+                    "avoid_or_reduce",
+                )
             if not exit_alert_triggered and validation_decision == "buy_on_confirmation":
                 integrated_blockers = []
                 if setup_score < 62:
@@ -390,6 +403,11 @@ def build_entry_signals(
                     action = "等待綜合條件確認"
                     chase = "pullback_only"
                     risks.extend(integrated_blockers)
+                    plan, exit_plan = _apply_evidence_veto_to_plan(
+                        plan,
+                        exit_plan,
+                        "wait_integrated_confirmation",
+                    )
             if chase_veto:
                 chase = "do_not_chase"
         out.append(
@@ -464,9 +482,25 @@ def integrate_strategy_decision(
         final_decision = "wait_backtest_evidence"
     elif raw_decision == "buy_on_confirmation" and action == "確認後分批建倉":
         final_decision = "buy_on_confirmation"
+    elif raw_decision == "wait_pullback" and action == "等待回檔":
+        final_decision = "wait_pullback"
     else:
         final_decision = "wait_integrated_confirmation"
     merged["final_decision"] = final_decision
+    if final_decision not in {"buy_on_confirmation", "wait_pullback"}:
+        merged["entry"] = {
+            **(merged.get("entry") or {}),
+            "range": [],
+            "valid_bars": 0,
+        }
+        merged["exit"] = {
+            **(merged.get("exit") or {}),
+            "stop": None,
+            "targets": [],
+            "time_stop_days": None,
+            "trailing_stop_pct": None,
+        }
+        merged["risk_reward"] = None
     merged["integrated"] = {
         "action": action,
         "chase": entry_signal.get("chase"),

@@ -1,10 +1,11 @@
 from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor, as_completed
-from datetime import datetime
+from datetime import date, datetime
 from typing import Any
+import re
 import requests
-from sqlalchemy import text
+from sqlalchemy import inspect, text
 from sqlalchemy.orm import Session
 
 
@@ -12,6 +13,17 @@ UA = (
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
     "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0 Safari/537.36"
 )
+
+
+def normalize_official_url(value: Any) -> str:
+    raw = str(value or "").strip()
+    if not raw or raw.lower() in {"無", "none", "n/a", "na", "-", "--"}:
+        return ""
+    if re.match(r"^https?://", raw, flags=re.I):
+        return raw
+    if re.match(r"^(?:www\.)?[a-z0-9][a-z0-9.-]*\.[a-z]{2,}(?:[/:?#].*)?$", raw, flags=re.I):
+        return f"https://{raw}"
+    return ""
 
 
 def ensure_stock_profile_table(db: Session) -> None:
@@ -23,11 +35,15 @@ def ensure_stock_profile_table(db: Session) -> None:
                 symbol TEXT,
                 summary TEXT,
                 source TEXT,
+                official_url TEXT,
                 updated_at TEXT
             )
             """
         )
     )
+    columns = {str(column["name"]) for column in inspect(db.bind).get_columns("stock_profile")}
+    if "official_url" not in columns:
+        db.execute(text("ALTER TABLE stock_profile ADD COLUMN official_url TEXT"))
     db.commit()
 
 
@@ -105,8 +121,8 @@ def enrich_stock_profiles_from_yahoo(
                     VALUES (:sid, :symbol, :summary, 'yahoo', :ts)
                     ON CONFLICT(stock_id) DO UPDATE SET
                       symbol=excluded.symbol,
-                      summary=excluded.summary,
-                      source=excluded.source,
+                      summary=CASE WHEN COALESCE(excluded.summary, '')<>'' THEN excluded.summary ELSE stock_profile.summary END,
+                      source=CASE WHEN COALESCE(excluded.summary, '')<>'' THEN excluded.source ELSE stock_profile.source END,
                       updated_at=excluded.updated_at
                     """
                 ),
@@ -123,15 +139,18 @@ def enrich_stock_profiles_from_yahoo(
 
 def enrich_stock_profiles_from_twse_openapi(db: Session) -> dict[str, Any]:
     ensure_stock_profile_table(db)
-    urls = [
-        "https://openapi.twse.com.tw/v1/opendata/t187ap03_L",
-        "https://openapi.twse.com.tw/v1/opendata/t187ap03_P",
+    sources = [
+        ("https://openapi.twse.com.tw/v1/opendata/t187ap03_L", "twse_openapi"),
+        ("https://openapi.twse.com.tw/v1/opendata/t187ap03_P", "twse_openapi"),
+        ("https://www.tpex.org.tw/openapi/v1/mopsfin_t187ap03_O", "tpex_openapi"),
     ]
     valid_rows = db.execute(text("SELECT stock_id FROM stock_basic")).fetchall()
     valid_ids = {str(r[0]) for r in valid_rows if r and r[0]}
+    stock_basic_columns = {str(column["name"]) for column in inspect(db.bind).get_columns("stock_basic")}
     now = datetime.now().isoformat(timespec="seconds")
     touched = 0
-    for u in urls:
+    source_counts = {"twse_openapi": 0, "tpex_openapi": 0}
+    for u, source_label in sources:
         try:
             resp = requests.get(u, timeout=20, headers={"User-Agent": UA})
             if resp.status_code != 200:
@@ -144,15 +163,16 @@ def enrich_stock_profiles_from_twse_openapi(db: Session) -> dict[str, Any]:
         for x in arr:
             if not isinstance(x, dict):
                 continue
-            sid = str(x.get("公司代號") or "").strip()
+            sid = str(x.get("公司代號") or x.get("SecuritiesCompanyCode") or "").strip()
             if not sid or sid not in valid_ids:
                 continue
+            official_url = normalize_official_url(x.get("網址") or x.get("WebAddress"))
             summary = " ".join(
                 [
-                    str(x.get("公司名稱") or ""),
-                    str(x.get("公司簡稱") or ""),
-                    str(x.get("英文簡稱") or ""),
-                    str(x.get("網址") or ""),
+                    str(x.get("公司名稱") or x.get("CompanyName") or ""),
+                    str(x.get("公司簡稱") or x.get("CompanyAbbreviation") or ""),
+                    str(x.get("英文簡稱") or x.get("Symbol") or ""),
+                    official_url,
                 ]
             ).strip()
             if not summary:
@@ -160,17 +180,60 @@ def enrich_stock_profiles_from_twse_openapi(db: Session) -> dict[str, Any]:
             db.execute(
                 text(
                     """
-                    INSERT INTO stock_profile(stock_id, symbol, summary, source, updated_at)
-                    VALUES (:sid, :symbol, :summary, 'twse_openapi', :ts)
+                    INSERT INTO stock_profile(stock_id, symbol, summary, source, official_url, updated_at)
+                    VALUES (:sid, :symbol, :summary, :source, :official_url, :ts)
                     ON CONFLICT(stock_id) DO UPDATE SET
                       symbol=excluded.symbol,
-                      summary=excluded.summary,
-                      source=excluded.source,
+                      summary=CASE
+                        WHEN stock_profile.source='yahoo' AND LENGTH(TRIM(COALESCE(stock_profile.summary, '')))>=60
+                        THEN stock_profile.summary
+                        ELSE excluded.summary
+                      END,
+                      source=CASE
+                        WHEN stock_profile.source='yahoo' AND LENGTH(TRIM(COALESCE(stock_profile.summary, '')))>=60
+                        THEN stock_profile.source
+                        ELSE excluded.source
+                      END,
+                      official_url=CASE
+                        WHEN COALESCE(excluded.official_url, '')<>'' THEN excluded.official_url
+                        ELSE stock_profile.official_url
+                      END,
                       updated_at=excluded.updated_at
                     """
                 ),
-                {"sid": sid, "symbol": sid, "summary": summary, "ts": now},
+                {
+                    "sid": sid,
+                    "symbol": sid,
+                    "summary": summary,
+                    "source": source_label,
+                    "official_url": official_url,
+                    "ts": now,
+                },
             )
+            listing_raw = str(
+                x.get("上市日期")
+                or x.get("上櫃日期")
+                or x.get("DateOfListing")
+                or ""
+            ).strip()
+            listing_date: date | None = None
+            if listing_raw:
+                normalized = listing_raw.replace("/", "-").replace(".", "-")
+                try:
+                    if len(normalized) == 8 and normalized.isdigit():
+                        listing_date = datetime.strptime(normalized, "%Y%m%d").date()
+                    else:
+                        listing_date = date.fromisoformat(normalized[:10])
+                except ValueError:
+                    listing_date = None
+            if listing_date is not None and "list_date" in stock_basic_columns:
+                db.execute(
+                    text(
+                        "UPDATE stock_basic SET list_date=COALESCE(list_date, :list_date) WHERE stock_id=:sid"
+                    ),
+                    {"list_date": listing_date, "sid": sid},
+                )
             touched += 1
+            source_counts[source_label] += 1
     db.commit()
-    return {"ok": True, "touched": touched, "updated_at": now}
+    return {"ok": True, "touched": touched, "sources": source_counts, "updated_at": now}

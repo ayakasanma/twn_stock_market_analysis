@@ -1,0 +1,73 @@
+name: Backfill ten-year Taiwan K-line history
+
+on:
+  schedule:
+    # Saturday 11:00 Asia/Taipei, after the weekly site refresh.
+    - cron: "0 3 * * 6"
+  workflow_dispatch:
+    inputs:
+      stock_limit:
+        description: Number of stocks to backfill in this batch (FinMind free quota is 300/hour)
+        required: false
+        default: "240"
+
+permissions:
+  contents: read
+  actions: write
+
+concurrency:
+  group: market-database-writer
+  cancel-in-progress: false
+
+jobs:
+  backfill:
+    runs-on: ubuntu-latest
+    timeout-minutes: 180
+    env:
+      DATABASE_URL: sqlite:///./chip_strategy.db
+      SCHEDULER_ENABLED: "false"
+      PYTHONUNBUFFERED: "1"
+      FINMIND_TOKEN: ${{ secrets.FINMIND_TOKEN }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: pip
+          cache-dependency-path: requirements.txt
+
+      - name: Restore SQLite market cache
+        uses: actions/cache@v4
+        with:
+          path: |
+            chip_strategy.db
+            chip_strategy.db-shm
+            chip_strategy.db-wal
+          key: static-market-db-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: |
+            static-market-db-
+          fail-on-cache-miss: true
+
+      - name: Install backend dependencies
+        run: pip install -r requirements.txt
+
+      - name: Backfill ten-year K-lines
+        env:
+          INPUT_LIMIT: ${{ github.event.inputs.stock_limit }}
+        run: |
+          set -euo pipefail
+          python scripts/backfill_kline_history.py --limit "${INPUT_LIMIT:-240}" --target-bars 2520 --years 10
+
+      - name: Retain recent market database caches
+        if: success()
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          gh cache list --key static-market-db- --sort created_at --order desc --limit 100 --json id \
+            --jq '.[7:] | .[].id' | while read -r cache_id; do
+              [ -n "${cache_id}" ] && gh cache delete "${cache_id}" || true
+            done

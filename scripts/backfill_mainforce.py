@@ -22,8 +22,8 @@ from backend.services.sql_compat import FOUR_DIGIT_STOCK_SQL
 def main() -> None:
     parser = argparse.ArgumentParser(description="Progressively backfill all-market broker branch history.")
     parser.add_argument("--limit", type=int, default=240)
-    parser.add_argument("--history-days", type=int, default=45)
-    parser.add_argument("--min-days", type=int, default=45)
+    parser.add_argument("--history-days", type=int, default=60)
+    parser.add_argument("--min-days", type=int, default=60)
     args = parser.parse_args()
 
     init_database_schema()

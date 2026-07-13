@@ -17,8 +17,8 @@ class Settings(BaseSettings):
     data_refresh_max_workers: int = 4
     data_refresh_mainforce_limit: int = 0
     data_refresh_mainforce_min_volume: int = 0
-    data_refresh_mainforce_history_days: int = 45
-    data_refresh_mainforce_min_history_days: int = 45
+    data_refresh_mainforce_history_days: int = 60
+    data_refresh_mainforce_min_history_days: int = 60
     data_refresh_mainforce_backfill_limit: int = 24
     # 可選：K 線 AI 分析（OpenAI 相容 Chat Completions）；未設定則使用內建規則引擎
     openai_api_key: str = ""
