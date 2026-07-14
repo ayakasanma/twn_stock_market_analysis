@@ -344,9 +344,26 @@
             <span :class="['profile-source-badge', profileSourceClass(supplyChain.profile_source_status)]">{{ profileSourceLabel(supplyChain.profile_source_status) }}</span>
             <strong>{{ supplyChain.company_profile?.positioning || supplyChain.position || "業務定位待補" }}</strong>
           </div>
-          <small v-if="supplyChain.company_profile?.reviewed_at">覆核 {{ supplyChain.company_profile.reviewed_at }}</small>
+          <small v-if="supplyChain.company_profile?.reviewed_at">{{ profileDateLabel(supplyChain.profile_source_status) }} {{ supplyChain.company_profile.reviewed_at }}</small>
         </header>
         <p>{{ supplyChain.company_profile?.summary || "目前僅完成產業環節映射，公司業務概述仍待第一方資料覆核。" }}</p>
+        <aside v-if="supplyChain.company_profile?.external_reference_summary" class="external-reference-profile">
+          <strong>AI 產業地圖外部參考（未逐檔覆核）</strong>
+          <small v-if="supplyChain.company_profile?.external_reference_snapshot">資料快照 {{ supplyChain.company_profile.external_reference_snapshot }}</small>
+          <p>{{ supplyChain.company_profile.external_reference_summary }}</p>
+          <div v-if="supplyChain.company_profile?.external_reference_classifications?.length" class="external-classification-tags">
+            <span v-for="item in supplyChain.company_profile.external_reference_classifications" :key="`${item.name}-${item.exposure}`">{{ item.name }}<em v-if="item.exposure">／{{ item.exposure }}曝險</em></span>
+          </div>
+        </aside>
+        <div v-if="supplyChain.company_profile?.reference_classifications?.length && !supplyChain.company_profile?.external_reference_classifications?.length" class="external-classification-block">
+          <small>AI 產業地圖候選分類（未逐檔覆核）</small>
+          <div class="external-classification-tags"><span v-for="item in supplyChain.company_profile.reference_classifications" :key="`${item.name}-${item.exposure}`">{{ item.name }}<em v-if="item.exposure">／{{ item.exposure }}曝險</em></span></div>
+        </div>
+        <div v-if="supplyChain.company_profile?.tpex_reference_classifications?.length" class="external-classification-block">
+          <small>TPEx 產業階層參考（未納入正式訊號）</small>
+          <div class="external-classification-tags"><span v-for="item in supplyChain.company_profile.tpex_reference_classifications" :key="item.code">{{ item.path_label }}</span></div>
+          <em v-if="supplyChain.company_profile?.tpex_reference_more_count">另有 {{ supplyChain.company_profile.tpex_reference_more_count }} 項未展開</em>
+        </div>
         <div v-if="supplyChain.company_profile?.products?.length" class="company-product-tags">
           <small>{{ profileProductsLabel(supplyChain.profile_source_status) }}</small>
           <span v-for="product in supplyChain.company_profile.products" :key="product">{{ product }}</span>
@@ -377,13 +394,22 @@
           v-for="seg in supplyChain.segments || []"
           :key="seg.id"
           type="button"
-          :class="['segment-tag', selectedSegmentId === seg.id ? 'active' : '', seg.is_primary ? 'primary' : 'secondary']"
+          :class="[
+            'segment-tag',
+            selectedSegmentId === seg.id ? 'active' : '',
+            seg.source === 'aistockmap_reference' || seg.review_status === 'external_unverified'
+              ? 'reference'
+              : (seg.is_primary ? 'primary' : 'secondary'),
+          ]"
           @click="selectedSegmentId = seg.id"
         >
-          {{ seg.name }}<em v-if="seg.is_primary">主</em>
+          {{ seg.name }}<em v-if="seg.source === 'aistockmap_reference' || seg.review_status === 'external_unverified'">候選</em><em v-else-if="seg.is_primary">主</em>
         </button>
         <span v-for="tag in supplyChain.tags" :key="tag" class="topic-tag">{{ tag }}</span>
       </div>
+      <p v-if="activeSupplyView.reference_only" class="external-segment-note">
+        目前選取的是外部未覆核候選分類，只顯示產業位置；族群訊號、事件、海外龍頭、價格傳導與咽喉分數均未套用到此公司。
+      </p>
       <div v-if="supplyChain.active_path?.length" class="active-path">
         <template v-for="(node, index) in supplyChain.active_path" :key="node.id">
           <span>{{ node.name }}</span><b v-if="index < supplyChain.active_path.length - 1">→</b>
@@ -415,7 +441,7 @@
           <p class="chain-hint">僅顯示環節名稱；台股同業見中欄</p>
         </div>
       </div>
-      <div v-if="supplyChain.transmission?.length" class="transmission-cards">
+      <div v-if="!activeSupplyView.reference_only && supplyChain.transmission?.length" class="transmission-cards">
         <div v-for="(item, idx) in supplyChain.transmission" :key="idx" :class="['transmission-card', item.type]">
           <div class="transmission-head">
             <span>{{ transmissionTypeLabel(item.type) }}</span>
@@ -430,7 +456,7 @@
         </div>
       </div>
       <p v-else-if="activeSupplyView.pricing_logic" class="pricing-logic">{{ activeSupplyView.pricing_logic }}</p>
-      <div v-if="supplyChain.chokepoint" class="chokepoint-card">
+      <div v-if="!activeSupplyView.reference_only && supplyChain.chokepoint" class="chokepoint-card">
         <div class="chokepoint-head">
           <strong>咽喉／漲價壓力</strong>
           <span :class="chokepointTone(supplyChain.chokepoint.score)">{{ supplyChain.chokepoint.score }}/100</span>
@@ -918,9 +944,13 @@ function profileSourceLabel(value) {
   return ({
     curated: "第一方證據已覆核",
     official_website: "公司官網摘要",
-    reference: "公開資料待覆核",
+    reference: "外部參考（未逐檔覆核）",
     taxonomy_fallback: "產業分類暫補",
   })[value] || "來源待覆核";
+}
+
+function profileDateLabel(value) {
+  return value === "reference" ? "資料快照" : "覆核";
 }
 
 function profileSourceClass(value) {
@@ -2634,6 +2664,16 @@ onUnmounted(() => {
 .company-profile-card > header strong { color: var(--text); font-size: .86rem; }
 .company-profile-card > header small { color: var(--muted); font-size: .64rem; white-space: nowrap; }
 .company-profile-card > p { margin: .55rem 0 0; color: var(--text-2); font-size: .74rem; line-height: 1.55; }
+.external-reference-profile { margin-top: .6rem; padding: .55rem .65rem; border-left: 3px solid var(--warn); background: var(--warn-weak); }
+.external-reference-profile > strong { color: var(--warn); font-size: .68rem; }
+.external-reference-profile > small { margin-left: .45rem; color: var(--muted); font-size: .62rem; }
+.external-reference-profile > p { margin: .35rem 0 0; color: var(--text-2); font-size: .7rem; line-height: 1.55; }
+.external-classification-block { margin-top: .55rem; }
+.external-classification-block > small { color: var(--muted); font-size: .62rem; font-weight: 800; }
+.external-classification-block > em { display: block; margin-top: .25rem; color: var(--muted); font-size: .6rem; font-style: normal; }
+.external-classification-tags { display: flex; flex-wrap: wrap; gap: .3rem; margin-top: .35rem; }
+.external-classification-tags span { padding: .18rem .4rem; border: 1px dashed var(--warn); background: var(--card); color: var(--text-2); font-size: .62rem; }
+.external-classification-tags em { color: var(--muted); font-size: .58rem; font-style: normal; }
 .profile-source-badge { padding: .16rem .38rem; border-radius: 4px; background: var(--panel-2); color: var(--muted); font-size: .62rem; font-weight: 800; }
 .profile-source-badge.confirmed { background: var(--positive-weak); color: var(--positive); }
 .profile-source-badge.official { background: var(--accent-weak); color: var(--accent); }
@@ -2709,9 +2749,11 @@ onUnmounted(() => {
 .supply-tags .segment-tag { background: var(--accent-weak); color: var(--accent); border: 0; cursor: pointer; font: inherit; font-weight: 700; }
 .supply-tags .segment-tag.primary { outline: 1px solid color-mix(in srgb, var(--accent) 45%, transparent); }
 .supply-tags .segment-tag.secondary { opacity: 0.9; }
+.supply-tags .segment-tag.reference { border: 1px dashed var(--warn); background: var(--warn-weak); color: var(--warn); }
 .supply-tags .segment-tag.active { background: var(--accent); color: #fff; outline: none; }
 .supply-tags .segment-tag em { margin-left: 0.2rem; font-size: 0.62rem; font-style: normal; opacity: 0.8; }
 .supply-tags .topic-tag { background: var(--panel); color: var(--text-2); border: 1px solid var(--border); font-weight: 600; }
+.external-segment-note { margin: .5rem 0 0; padding: .45rem .55rem; border-left: 3px solid var(--warn); background: var(--warn-weak); color: var(--text-2); font-size: .66rem; line-height: 1.5; }
 .active-path { display: flex; align-items: center; gap: 0.35rem; margin-top: 0.55rem; color: var(--muted); font-size: 0.7rem; }
 .active-path span { padding: 0.18rem 0.38rem; border: 1px solid var(--border); background: var(--card); color: var(--text-2); }
 .active-path b { color: var(--accent); }
