@@ -643,10 +643,15 @@ def validate_strategy_lab_payload(
             ):
                 unsafe_quarantined.append(str(item.get("stock_id") or "unknown"))
     invalid_market_views = max(decision_count - valid_market_views, 0)
+    evidence_policy = dict((payload or {}).get("evidence_policy") or {})
+    actionable_long_family_count = int(
+        evidence_policy.get("actionable_long_family_count") or 0
+    )
     if (
         status != "ready"
         or ready_variants < 4
         or len(ready_family_ids) < 4
+        or actionable_long_family_count < 1
         or missing_families
         or decision_count < minimum_decisions
         or invalid_market_views > allowed_decision_gaps
@@ -655,6 +660,7 @@ def validate_strategy_lab_payload(
         raise RuntimeError(
             "strategy lab coverage failed: "
             f"status={status or 'missing'}, ready_variants={ready_variants}, ready_families={len(ready_family_ids)}, "
+            f"actionable_long_families={actionable_long_family_count}, "
             f"missing_families={missing_families}, decisions={decision_count}/{stock_count} "
             f"(minimum {minimum_decisions}), valid_market_views={valid_market_views}/{decision_count}, "
             f"unsafe_quarantined={unsafe_quarantined[:5]}"
@@ -664,6 +670,7 @@ def validate_strategy_lab_payload(
         "strategy_lab_ready_variants": ready_variants,
         "strategy_lab_family_count": len(ready_family_ids),
         "strategy_lab_current_count": int((payload or {}).get("current_count") or 0),
+        "strategy_lab_actionable_long_family_count": actionable_long_family_count,
         "strategy_lab_decision_count": decision_count,
         "strategy_lab_market_view_count": valid_market_views,
         "strategy_lab_quarantined_decision_count": quarantined_decisions,

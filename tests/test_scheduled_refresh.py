@@ -273,6 +273,23 @@ class ScheduledRefreshValidationTests(unittest.TestCase):
 
 
 class ScheduledRefreshWorkflowContractTests(unittest.TestCase):
+    def test_mainforce_history_defaults_and_status_use_sixty_sessions(self):
+        root = Path(__file__).resolve().parents[1]
+        env_example = (root / ".env.example").read_text(encoding="utf-8")
+        refresh_pipeline = (root / "backend" / "services" / "refresh_pipeline.py").read_text(
+            encoding="utf-8"
+        )
+        data_status = (root / "backend" / "services" / "data_status.py").read_text(
+            encoding="utf-8"
+        )
+
+        self.assertIn("DATA_REFRESH_MAINFORCE_LIMIT=0", env_example)
+        self.assertIn("DATA_REFRESH_MAINFORCE_HISTORY_DAYS=60", env_example)
+        self.assertIn("DATA_REFRESH_MAINFORCE_MIN_HISTORY_DAYS=60", env_example)
+        self.assertIn("data_refresh_mainforce_min_history_days or 60", refresh_pipeline)
+        self.assertIn("HAVING COUNT(DISTINCT date) >= 60", data_status)
+        self.assertIn('"history_ready_days": 60', data_status)
+
     def test_mutating_export_requires_current_mainforce_attempt(self):
         with self.assertRaises(RuntimeError):
             require_current_mainforce_run({}, refresh_mode="daily", skip_refresh=False)
@@ -384,8 +401,9 @@ class ScheduledRefreshWorkflowContractTests(unittest.TestCase):
         ).read_text(encoding="utf-8")
         self.assertIn('cron: "20 14 * * 1-5"', mainforce_backfill)
         self.assertIn('cron: "20 18 * * 6"', mainforce_backfill)
-        self.assertIn('LIMIT="24"', mainforce_backfill)
+        self.assertIn('LIMIT="60"', mainforce_backfill)
         self.assertIn('LIMIT="240"', mainforce_backfill)
+        self.assertNotIn('LIMIT="24"', mainforce_backfill)
         self.assertIn("group: market-database-writer", mainforce_backfill)
         self.assertIn("fail-on-cache-miss: true", mainforce_backfill)
         self.assertIn("github.run_id", mainforce_backfill)
@@ -512,7 +530,8 @@ class ProductionExportPreflightTests(unittest.TestCase):
         self.assertIn("refresh-mainforce-latest.yml", body)
         self.assertIn("deploy-cloudflare-pages.yml", body)
         self.assertIn("backfill-mainforce.yml", body)
-        self.assertIn('-f stock_limit=24', body)
+        self.assertIn('-f stock_limit=60', body)
+        self.assertNotIn('-f stock_limit=24', body)
         self.assertIn("refresh_mode=daily", body)
         self.assertNotIn("export_static_api.py", body)
         self.assertNotIn("wrangler", body)
