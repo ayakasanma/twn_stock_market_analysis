@@ -8,7 +8,9 @@ from sqlalchemy import inspect, text
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session
 
+from backend.services.aistockmap_reference import profile_and_themes as aistockmap_profile_and_themes
 from backend.services.stock_profile_web_loader import looks_like_mojibake
+from backend.services.tpex_industry_reference import classifications_for_stock as tpex_classifications_for_stock
 
 
 def ensure_company_profile_cache_table(db: Session) -> None:
@@ -59,7 +61,23 @@ def _fallback_summary(name: str, stock_id: str, precise_group: str, industry: st
     )
 
 
-def _market_theme_rows(hot_tags: list[Any], curated: list[dict[str, Any]]) -> list[dict[str, Any]]:
+def _attach_tpex_reference(profile: dict[str, Any], stock_id: str, name: str) -> dict[str, Any]:
+    result = dict(profile)
+    reference = tpex_classifications_for_stock(stock_id, name)
+    rows = list(reference.get("rows") or [])
+    if rows:
+        result["tpex_reference_classifications"] = rows
+        result["tpex_reference_total"] = int(reference.get("total") or len(rows))
+        result["tpex_reference_more_count"] = int(reference.get("more_count") or 0)
+        result["tpex_reference_verified"] = False
+    return result
+
+
+def _market_theme_rows(
+    hot_tags: list[Any],
+    curated: list[dict[str, Any]],
+    external_reference: list[dict[str, Any]] | None = None,
+) -> list[dict[str, Any]]:
     rows: list[dict[str, Any]] = [dict(item) for item in curated if isinstance(item, dict) and item.get("name")]
     transient_tags = {"技術突破", "爆量放大", "投信布局", "族群共振", "營收高成長", "獲利為正"}
 
@@ -67,6 +85,14 @@ def _market_theme_rows(hot_tags: list[Any], curated: list[dict[str, Any]]) -> li
         return "".join(str(value or "").lower().split()).replace("／", "").replace("/", "")
 
     seen = {theme_key(item.get("name")) for item in rows}
+    for item in external_reference or []:
+        if not isinstance(item, dict) or not item.get("name"):
+            continue
+        key = theme_key(item.get("name"))
+        if not key or key in seen:
+            continue
+        rows.append(dict(item))
+        seen.add(key)
     for raw in hot_tags:
         name = str(raw or "").strip()
         key = theme_key(name)
@@ -86,12 +112,13 @@ def _market_theme_rows(hot_tags: list[Any], curated: list[dict[str, Any]]) -> li
 
 
 def rebuild_company_profile_cache(db: Session) -> dict[str, Any]:
-    """Build one profile for every listed stock without promoting AI prose to fact.
+    """Build one profile for every listed stock with explicit source precedence.
 
     Curated first-party profiles win. Official company-site metadata and existing
-    reference summaries are supporting fallbacks. Every remaining stock receives
-    an explicit taxonomy fallback so individual pages never lose the profile
-    contract while evidence is still being reviewed.
+    reference summaries are supporting fallbacks.  The user-authorized AI Stock
+    Map snapshot is exposed as an explicitly unverified external reference and is
+    never promoted into the verified signal path.  Every remaining stock receives
+    a taxonomy fallback so individual pages never lose the profile contract.
     """
 
     from backend.services.industry_taxonomy import load_stock_segments, segment_by_id
@@ -142,6 +169,7 @@ def rebuild_company_profile_cache(db: Session) -> dict[str, Any]:
         original_industry = str(industry or "")
         group = str(precise_group or original_industry or "")
         curated_payload = curated_stocks.get(sid) or {}
+        reference_profile, reference_themes = aistockmap_profile_and_themes(sid, company_name)
         curated_profile = curated_payload.get("profile") if isinstance(curated_payload, dict) else None
         segments = (curated_payload.get("segments") or []) if isinstance(curated_payload, dict) else []
         products = [
@@ -168,6 +196,11 @@ def rebuild_company_profile_cache(db: Session) -> dict[str, Any]:
                 source_status = "official_website"
                 sources = [{"title": web.get("title") or f"{company_name}公司網站", "url": web.get("url"), "type": "company_website"}]
                 reviewed_at = str(web.get("updated_at") or "")[:10]
+            elif reference_profile.get("summary"):
+                summary = str(reference_profile.get("summary") or "")
+                source_status = "reference"
+                sources = []
+                reviewed_at = str(reference_profile.get("reviewed_at") or "")[:10]
             elif reference_summary and reference.get("source") == "yahoo":
                 summary = reference_summary
                 source_status = "reference"
@@ -180,15 +213,46 @@ def rebuild_company_profile_cache(db: Session) -> dict[str, Any]:
                 reviewed_at = now[:10]
             profile = {
                 "summary": summary,
-                "products": products,
-                "positioning": str((primary or {}).get("product_role") or group or original_industry or "業務定位待補"),
+                "products": products or list(reference_profile.get("products") or []),
+                "positioning": str(
+                    (primary or {}).get("product_role")
+                    or (reference_profile.get("positioning") if source_status == "reference" else "")
+                    or group
+                    or original_industry
+                    or "業務定位待補"
+                ),
                 "status": source_status,
                 "reviewed_at": reviewed_at,
                 "sources": [source for source in sources if source.get("url")],
             }
+            if source_status == "reference":
+                profile.update(
+                    {
+                        key: value
+                        for key, value in reference_profile.items()
+                        if key not in {"summary", "products", "positioning", "sources"}
+                    }
+                )
+
+        # Keep the bulk reference visible even when a curated or official profile
+        # wins.  It is rendered in a separate, plainly labelled paragraph.
+        if reference_profile.get("summary") and source_status != "reference":
+            profile["external_reference_summary"] = str(
+                reference_profile.get("reference_summary") or reference_profile.get("summary") or ""
+            )
+            profile["external_reference_notice"] = str(reference_profile.get("reference_notice") or "")
+            profile["external_reference_snapshot"] = str(reference_profile.get("reviewed_at") or "")
+            profile["external_reference_classifications"] = list(
+                reference_profile.get("reference_classifications") or []
+            )
+        profile = _attach_tpex_reference(profile, sid, company_name)
 
         hot_tags = _json_list(raw_tags)
-        themes = _market_theme_rows(hot_tags, curated_payload.get("themes") or [])
+        themes = _market_theme_rows(
+            hot_tags,
+            curated_payload.get("themes") or [],
+            reference_themes,
+        )
         theme_count += len(themes)
         counts[source_status] += 1
         db.execute(
@@ -265,20 +329,39 @@ def company_profile_for_stock(
     curated = (load_stock_segments().get("stocks") or {}).get(str(stock_id)) or {}
     curated_profile = curated.get("profile") if isinstance(curated, dict) else None
     if isinstance(curated_profile, dict) and curated_profile.get("summary"):
+        profile = dict(curated_profile)
+        reference_profile, reference_themes = aistockmap_profile_and_themes(str(stock_id), name)
+        if reference_profile.get("summary"):
+            profile["external_reference_summary"] = str(
+                reference_profile.get("reference_summary") or reference_profile.get("summary") or ""
+            )
+            profile["external_reference_notice"] = str(reference_profile.get("reference_notice") or "")
+            profile["external_reference_snapshot"] = str(reference_profile.get("reviewed_at") or "")
+            profile["external_reference_classifications"] = list(
+                reference_profile.get("reference_classifications") or []
+            )
+        profile = _attach_tpex_reference(profile, str(stock_id), name)
         return {
-            "profile": dict(curated_profile),
-            "themes": list(curated.get("themes") or []),
+            "profile": profile,
+            "themes": _market_theme_rows([], list(curated.get("themes") or []), reference_themes),
             "source_status": "curated",
         }
+    reference_profile, reference_themes = aistockmap_profile_and_themes(str(stock_id), name)
+    if reference_profile.get("summary"):
+        return {
+            "profile": _attach_tpex_reference(reference_profile, str(stock_id), name),
+            "themes": reference_themes[:12],
+            "source_status": "reference",
+        }
     return {
-        "profile": {
+        "profile": _attach_tpex_reference({
             "summary": _fallback_summary(name, stock_id, precise_group, industry),
             "products": [],
             "positioning": precise_group or industry or "業務定位待補",
             "status": "taxonomy_fallback",
             "reviewed_at": datetime.now(timezone.utc).date().isoformat(),
             "sources": [],
-        },
+        }, str(stock_id), name),
         "themes": [],
         "source_status": "taxonomy_fallback",
     }

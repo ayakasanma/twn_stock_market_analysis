@@ -72,7 +72,7 @@ entry signals 會再把估值、價格位置、法人、ETF 與分點分數合�
 ## 資料與更新
 
 - 台股 K 線 authority：`kline_technical`，成交量永遠是張。正式 `full/bootstrap` 對低於 1,280 根者補至約五年；`daily` 重疊補最新交易日並維持長度。`.github/workflows/backfill-kline-history.yml` 每週六另以 FinMind `TaiwanStockPrice` 漸進補至最多十年／約 2,520 根；候選先跑未嘗試股票，再依最舊 attempt 重試 `partial_retry`／`failed`。排程預設 240 檔，沒有 `FINMIND_TOKEN` 時即使要求更大 limit，腳本也會把 effective limit 硬限制為 240。`kline_history_backfill.status` 為 `complete`、`full_range_complete`、`recent_listing_complete`、`partial_retry` 或 `failed`；若 cache 原本已具完整十年區間或可證明是近期上市，本輪來源回傳 `loaded=0` 仍可正確標成對應 complete，不可誤判 failed。完成狀態同時要求末端仍屬近期且交易日密度合理；以廣度足夠的市場實際交易日排除休市，無可靠市場日曆才退回 70% 平日門檻，因此不要求不存在的精確 2,520 根，也不接受只有首末日期的稀疏回應。FinMind `Trading_Volume` 原始單位是股，寫入時必須除以 1,000 轉張。
-- 分點 authority：`daily_chip`，買賣是張。每日更新全市場最新一日；週日 workflow 每批 240 檔，目標 60 個實際交易日。新股目標為 `min(60, 視窗內有效 K 線交易日)`，不會重試不存在的上市前日期。
+- 分點 authority：`daily_chip`，買賣是張。每日 16:20 更新全市場最新一日；歷史由獨立 workflow 在平日 22:20 每批 24 檔、週日 02:20 每批 240 檔回補，23:05 watchdog 會補派缺失的平日批次，目標 60 個實際交易日。新股目標為 `min(60, 視窗內有效 K 線交易日)`，不會重試不存在的上市前日期。
 - 歷史分點 loader 只根據每檔 `kline_technical` 的有效交易日建立請求：OHLC 完整且為正、成交量大於零；跳過零量停牌、週末、休市、上市前日期及已有資料。SQLite 的文字日期必須先轉為 `date`。
 - 法人 `institutional_daily.buy/sell` 是股；所有策略／UI payload 在相減後除以 1000 轉張。不可對 `daily_chip` 再除 1000。
 - 近期上市股可以少於 1,280 或 2,520 根，但需在 coverage／audit 標成 underfilled 或 recent listing；不可為了達標偽造上市前資料。

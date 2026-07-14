@@ -39,13 +39,13 @@ jobs:
       DATA_REFRESH_BOOTSTRAP_LIMIT: "0"
       DATA_REFRESH_BOOTSTRAP_BARS: "1280"
       DATA_REFRESH_MAX_WORKERS: "4"
-      # 每日更新成交活躍分點，並分批回補歷史供關鍵分點回測。
       # Fetch latest broker flow for the complete four-digit market in parallel.
+      # Historical branch backfill runs outside the release critical path.
       DATA_REFRESH_MAINFORCE_LIMIT: "0"
       DATA_REFRESH_MAINFORCE_MIN_VOLUME: "0"
       DATA_REFRESH_MAINFORCE_HISTORY_DAYS: "60"
       DATA_REFRESH_MAINFORCE_MIN_HISTORY_DAYS: "60"
-      DATA_REFRESH_MAINFORCE_BACKFILL_LIMIT: "24"
+      DATA_REFRESH_MAINFORCE_BACKFILL_LIMIT: "0"
       PYTHONUNBUFFERED: "1"
     steps:
       - uses: actions/checkout@v4

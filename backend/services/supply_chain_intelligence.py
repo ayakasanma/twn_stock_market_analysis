@@ -19,6 +19,7 @@ from backend.services.industry_taxonomy import (
     get_stock_segments,
     load_industry_chain,
     relation_paths_to,
+    segment_membership_is_display_only,
     segment_by_id,
 )
 from backend.services.company_profile import company_profile_for_stock
@@ -566,7 +567,24 @@ def supply_chain_snapshot(db: Session, stock_id: str) -> dict[str, Any]:
             }
         ]
 
-    primary = next((s for s in segments if s.get("is_primary")), segments[0])
+    formal_segments = [segment for segment in segments if not segment_membership_is_display_only(segment)]
+    primary = next((segment for segment in formal_segments if segment.get("is_primary")), None)
+    if primary is None and formal_segments:
+        primary = formal_segments[0]
+    if primary is None:
+        # Keep display-only candidates selectable, but never let their ordering
+        # become the stock's active production classification.
+        fallback_group = theme.get("precise_group") or theme.get("industry") or "未知"
+        primary = {
+            "id": "unknown",
+            "name": fallback_group,
+            "is_primary": True,
+            "stage": "待觀察",
+            "pricing_power": "待觀察",
+            "pricing_logic": "外部候選分類尚未取得第一方證據，不套用正式產業訊號。",
+            "source": "fallback",
+        }
+        segments = [primary, *segments]
     primary_id = str(primary.get("id") or "")
 
     views: dict[str, Any] = {}
@@ -574,7 +592,23 @@ def supply_chain_snapshot(db: Session, stock_id: str) -> dict[str, Any]:
         sid = str(seg.get("id") or "")
         if not sid:
             continue
-        views[sid] = _build_segment_view(db, stock_id, seg)
+        view = _build_segment_view(db, stock_id, seg)
+        if segment_membership_is_display_only(seg):
+            view.update(
+                {
+                    "reference_only": True,
+                    "signal_eligible": False,
+                    "pricing_power": "待覆核",
+                    "pricing_power_level": "medium",
+                    "pricing_logic": "此為外部候選分類，只供產業位置參考；未套用族群訊號、事件或海外龍頭。",
+                    "global_leaders": [],
+                    "metrics": {},
+                    "events": [],
+                }
+            )
+        else:
+            view["signal_eligible"] = True
+        views[sid] = view
 
     active = views.get(primary_id) or next(iter(views.values()), {})
     # Hot tags that merely repeat segment names are omitted; segments are selectable.
@@ -586,7 +620,11 @@ def supply_chain_snapshot(db: Session, stock_id: str) -> dict[str, Any]:
     ][:8]
 
     transmission, chokepoint = transmission_for_stock(db, stock_id)
-    path_ids = (relation_paths_to(primary_id, max_hops=2) or [[primary_id]])[0] if primary_id else []
+    path_ids = (
+        (relation_paths_to(primary_id, max_hops=2) or [[primary_id]])[0]
+        if primary_id and primary_id != "unknown"
+        else []
+    )
     primary_topic_id = str(((seg_map.get(primary_id, {}).get("topic_ids") or [""])[0]))
     company = company_profile_for_stock(
         db,
@@ -612,6 +650,9 @@ def supply_chain_snapshot(db: Session, stock_id: str) -> dict[str, Any]:
         "segments": segments,
         "primary_segment": primary,
         "active_segment_id": primary_id,
+        "external_reference_candidate_count": sum(
+            1 for segment in segments if segment_membership_is_display_only(segment)
+        ),
         "views": views,
         "stage": active.get("stage") or "待觀察",
         "position": active.get("position") or "",
@@ -627,5 +668,5 @@ def supply_chain_snapshot(db: Session, stock_id: str) -> dict[str, Any]:
         "chokepoint": chokepoint,
         "active_path": active_path,
         "map_link": f"/industry-map?topic={primary_topic_id}&segment={primary_id}&stock_id={stock_id}",
-        "method_note": "可切換該公司的產業環節；台股連結只列該環節同業。海外龍頭附業務角色。價格傳導與咽喉分數附證據，需搭配公司公告與法說驗證。",
+        "method_note": "可切換該公司的產業環節；外部候選只供分類參考，不套用族群訊號、價格傳導或咽喉分數。正式環節的台股連結只列同業，海外龍頭附業務角色。",
     }

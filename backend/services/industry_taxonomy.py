@@ -10,6 +10,10 @@ from typing import Any
 from sqlalchemy import inspect, text
 from sqlalchemy.orm import Session
 
+from backend.services.aistockmap_reference import (
+    load_aistockmap_reference,
+    segment_candidates as aistockmap_segment_candidates,
+)
 from backend.services.stock_theme import _GROUP_KEYWORDS, _keyword_group_from_text
 from backend.services.industry_sources import is_forbidden_automation_source, source_policy_summary
 
@@ -119,7 +123,14 @@ def normalized_relations() -> list[dict[str, Any]]:
     relations: list[dict[str, Any]] = []
     seen: set[tuple[str, str, str]] = set()
 
-    def add(source_id: Any, target_id: Any, relation_type: str = "input_to") -> None:
+    def add(
+        source_id: Any,
+        target_id: Any,
+        relation_type: str = "input_to",
+        *,
+        confidence: Any = 0.9,
+        review_status: Any = "curated_structure",
+    ) -> None:
         source = str(source_id or "").strip()
         target = str(target_id or "").strip()
         key = (source, target, relation_type)
@@ -134,14 +145,20 @@ def normalized_relations() -> list[dict[str, Any]]:
                 "source": source,
                 "target": target,
                 "type": relation_type,
-                "confidence": 0.9,
-                "review_status": "curated_structure",
+                "confidence": float(confidence or 0.9),
+                "review_status": str(review_status or "curated_structure"),
             }
         )
 
     explicit = load_industry_chain().get("relations") or []
     for row in explicit:
-        add(row.get("source"), row.get("target"), str(row.get("type") or "input_to"))
+        add(
+            row.get("source"),
+            row.get("target"),
+            str(row.get("type") or "input_to"),
+            confidence=row.get("confidence", 0.9),
+            review_status=row.get("review_status", "curated_structure"),
+        )
     if explicit:
         return relations
     for segment_id, segment in segment_by_id().items():
@@ -190,6 +207,8 @@ def build_stock_segment_map(db: Session) -> dict[str, Any]:
     curated = load_stock_segments().get("stocks") or {}
     rows: list[dict[str, Any]] = []
     curated_count = 0
+    reference_count = 0
+    reference_stock_ids: set[str] = set()
     fallback_count = 0
 
     for stock_id, payload in curated.items():
@@ -219,12 +238,14 @@ def build_stock_segment_map(db: Session) -> dict[str, Any]:
         text("SELECT stock_id, name, industry, precise_group FROM stock_theme_cache")
     ).fetchall()
     existing_pairs = {(r["stock_id"], r["segment_id"]) for r in rows} if rows else set()
+    curated_stock_ids = {r["stock_id"] for r in rows if r["source"] == "curated"}
+    theme_stock_ids = {str(row[0] or "").strip() for row in theme_rows}
+    theme_names = {str(row[0] or "").strip(): str(row[1] or "") for row in theme_rows}
     for sid, name, industry, grp in theme_rows:
         sid_s = str(sid or "").strip()
         if not sid_s or sid_s in _FALLBACK_EXCLUDED_STOCK_IDS:
             continue
-        has_curated = any(r["stock_id"] == sid_s and r["source"] == "curated" for r in rows)
-        if has_curated:
+        if sid_s in curated_stock_ids:
             continue
         seg_id = _keyword_segment_id(str(grp or ""), str(name or ""), str(industry or ""))
         if not seg_id:
@@ -247,6 +268,43 @@ def build_stock_segment_map(db: Session) -> dict[str, Any]:
         )
         existing_pairs.add(key)
         fallback_count += 1
+
+    # External candidates are appended only for stocks without curated rows.
+    # They are never core-primary: the current taxonomy/keyword row remains the
+    # formal primary, while an otherwise unmapped stock keeps no formal primary
+    # until evidence is curated.  Curated stocks still expose the external
+    # classifications in company_profile, without polluting stock_segment_map.
+    reference_stocks = load_aistockmap_reference().get("stocks") or {}
+    reference_ids = (
+        theme_stock_ids.intersection(reference_stocks)
+        - _FALLBACK_EXCLUDED_STOCK_IDS
+        - curated_stock_ids
+    )
+    for sid_s in sorted(reference_ids):
+        candidates = aistockmap_segment_candidates(sid_s, theme_names.get(sid_s, ""))
+        for candidate in candidates:
+            seg_id = str(candidate.get("segment_id") or "").strip()
+            key = (sid_s, seg_id)
+            if not seg_id or seg_id not in segment_by_id() or key in existing_pairs:
+                continue
+            rows.append(
+                {
+                    "stock_id": sid_s,
+                    "segment_id": seg_id,
+                    "is_primary": 0,
+                    "source": "aistockmap_reference",
+                    "product_role": str(candidate.get("product_role") or ""),
+                    "confidence": min(0.55, float(candidate.get("confidence") or 0.4)),
+                    "review_status": "external_unverified",
+                    # Keep empty so evidence-coverage consumers cannot mistake
+                    # an offline reference label for a cited primary source.
+                    "sources_json": "[]",
+                    "updated_at": now,
+                }
+            )
+            existing_pairs.add(key)
+            reference_count += 1
+            reference_stock_ids.add(sid_s)
 
     db.execute(text("DELETE FROM stock_segment_map"))
     for row in rows:
@@ -271,6 +329,8 @@ def build_stock_segment_map(db: Session) -> dict[str, Any]:
         "ok": True,
         "rows": len(rows),
         "curated_rows": curated_count,
+        "reference_rows": reference_count,
+        "reference_stocks": len(reference_stock_ids),
         "fallback_rows": fallback_count,
         "updated_at": now,
     }
@@ -292,6 +352,11 @@ def sync_precise_group_from_primary(db: Session) -> int:
     ).fetchall()
     changed = 0
     for stock_id, segment_id, source in rows:
+        # External offline candidates are visible in the industry map, but must
+        # not rewrite stock_theme_cache.precise_group.  That field feeds peer
+        # valuation and screening breadth, which are verified production paths.
+        if str(source or "") == "aistockmap_reference":
+            continue
         seg = seg_map.get(str(segment_id or ""), {})
         group_name = str(seg.get("name") or segment_id or "").strip()
         if not group_name:
@@ -359,6 +424,15 @@ def get_stock_segments(db: Session, stock_id: str) -> list[dict[str, Any]]:
             }
         )
     return out
+
+
+def segment_membership_is_display_only(segment: dict[str, Any]) -> bool:
+    """Return whether a membership may be shown but must not drive signals."""
+
+    return (
+        str(segment.get("source") or "") == "aistockmap_reference"
+        or str(segment.get("review_status") or "") == "external_unverified"
+    )
 
 
 def get_segment_stocks(

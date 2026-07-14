@@ -163,12 +163,12 @@
           </div>
 
           <section class="detail-section">
-            <div class="detail-title"><h4>台股公司與角色</h4><span>已覆核 {{ selectedSegment.verified_stock_count || 0 }} / 全部 {{ selectedSegment.stock_count || 0 }}</span></div>
+            <div class="detail-title"><h4>台股公司與角色</h4><span>已覆核 {{ selectedSegment.verified_stock_count || 0 }} / 全部 {{ selectedSegment.mapped_stock_count || 0 }}<template v-if="selectedSegment.candidate_stock_count">（候選 {{ selectedSegment.candidate_stock_count }}）</template></span></div>
             <div v-if="selectedSegment.stocks?.length" class="company-list">
               <button v-for="stock in selectedSegment.stocks" :key="stock.stock_id" type="button" :class="{ active: stock.stock_id === selectedStockId }" @click="selectedStockId = stock.stock_id">
                 <strong>{{ stock.stock_id }} {{ stock.name }}</strong>
                 <span>{{ stock.product_role || (stock.is_primary ? "主要環節" : "相關環節") }}</span>
-                <em :class="stockVerified(stock) ? 'verified' : 'review'">{{ stockVerified(stock) ? "已覆核" : "待補證據" }}</em>
+                <em :class="stockVerified(stock) ? 'verified' : 'review'">{{ stockReviewLabel(stock) }}</em>
               </button>
             </div>
             <p v-else class="muted small">目前沒有已映射的台股。</p>
@@ -181,6 +181,19 @@
             </header>
             <strong class="positioning">{{ selectedStock.profile?.positioning || selectedStock.product_role || "業務定位待補" }}</strong>
             <p>{{ selectedStock.profile?.summary || "目前僅完成環節映射，公司業務概述仍待第一方資料覆核。" }}</p>
+            <aside v-if="selectedStock.profile?.external_reference_summary" class="reference-summary">
+              <strong>AI 產業地圖外部參考（未逐檔覆核）</strong>
+              <p>{{ selectedStock.profile.external_reference_summary }}</p>
+            </aside>
+            <div v-if="selectedStock.profile?.external_reference_classifications?.length || selectedStock.profile?.reference_classifications?.length" class="reference-classifications">
+              <small>AI 候選分類（不進入訊號）</small>
+              <div><span v-for="item in (selectedStock.profile.external_reference_classifications || selectedStock.profile.reference_classifications)" :key="`${item.name}-${item.exposure}`">{{ item.name }}<em v-if="item.exposure">／{{ item.exposure }}</em></span></div>
+            </div>
+            <div v-if="selectedStock.profile?.tpex_reference_classifications?.length" class="reference-classifications">
+              <small>TPEx 產業階層參考（不進入訊號）</small>
+              <div><span v-for="item in selectedStock.profile.tpex_reference_classifications" :key="item.code">{{ item.path_label }}</span></div>
+              <small v-if="selectedStock.profile.tpex_reference_more_count">另有 {{ selectedStock.profile.tpex_reference_more_count }} 項未展開</small>
+            </div>
             <div v-if="selectedStock.profile?.products?.length" class="product-tags">
               <span v-for="product in selectedStock.profile.products" :key="product">{{ product }}</span>
             </div>
@@ -376,6 +389,11 @@ function stockVerified(stock) {
     && Array.isArray(stock?.sources)
     && stock.sources.some((source) => source?.url);
 }
+function stockReviewLabel(stock) {
+  if (stockVerified(stock)) return "已覆核";
+  if (stock?.source === "aistockmap_reference" || stock?.review_status === "external_unverified") return "外部候選";
+  return "待補證據";
+}
 function segmentName(id) { return segmentIndex.value[id]?.name || id || ""; }
 function tone(value) { return Number(value) > 0 ? "positive" : Number(value) < 0 ? "negative" : ""; }
 function globalLeaderChartLink(leader) {
@@ -520,6 +538,8 @@ onBeforeUnmount(() => window.removeEventListener("resize", syncViewport));
 .company-profile { margin-top: 0.9rem; padding: 0.8rem 0; border-block: 1px solid var(--border-strong); }
 .company-profile header { display: flex; justify-content: space-between; align-items: center; gap: 0.6rem; }.company-profile header h4 { margin: 0.14rem 0 0; font-size: 0.92rem; }.company-profile header a { display: flex; align-items: center; gap: 0.25rem; padding: 0.38rem 0.48rem; border: 1px solid var(--accent); border-radius: 4px; color: var(--accent); font-size: 0.66rem; font-weight: 700; text-decoration: none; }
 .company-profile .positioning { display: block; margin-top: 0.65rem; color: #1d637a; font-size: 0.76rem; }.company-profile > p { margin: 0.35rem 0 0.55rem; color: var(--text-2); font-size: 0.72rem; line-height: 1.55; }
+.reference-summary { margin: .55rem 0; padding: .5rem .6rem; border-left: 3px solid var(--warn); background: var(--warn-weak); }.reference-summary strong { color: var(--warn); font-size: .64rem; }.reference-summary p { margin: .3rem 0 0; color: var(--text-2); font-size: .66rem; line-height: 1.5; }
+.reference-classifications { margin: .55rem 0; }.reference-classifications > small { color: var(--muted); font-size: .58rem; font-weight: 700; }.reference-classifications > div { display: flex; flex-wrap: wrap; gap: .25rem; margin-top: .3rem; }.reference-classifications span { padding: .16rem .32rem; border: 1px dashed var(--warn); color: var(--text-2); font-size: .58rem; }.reference-classifications em { color: var(--muted); font-size: .55rem; font-style: normal; }
 .product-tags { display: flex; flex-wrap: wrap; gap: 0.28rem; }.product-tags span { padding: 0.18rem 0.34rem; border-radius: 3px; background: #edf1f2; color: #4c5b61; font-size: 0.6rem; }
 .theme-evidence { display: grid; gap: 0.45rem; margin-top: 0.65rem; }.theme-evidence > div { display: grid; grid-template-columns: auto 1fr; gap: 0.15rem 0.35rem; padding-left: 0.5rem; border-left: 3px solid #4d8798; }.theme-evidence span { align-self: start; padding: 0.12rem 0.28rem; border-radius: 3px; background: #dfeff1; color: #236475; font-size: 0.55rem; font-weight: 700; }.theme-evidence span.watch { background: #faead0; color: #925608; }.theme-evidence strong { font-size: 0.7rem; }.theme-evidence p { grid-column: 1 / -1; margin: 0; color: var(--muted); font-size: 0.62rem; line-height: 1.45; }
 .source-links { display: grid; gap: 0.3rem; margin-top: 0.7rem; }.source-links a { display: flex; align-items: flex-start; gap: 0.28rem; color: var(--accent); font-size: 0.62rem; text-decoration: none; }.source-links span { color: var(--warn); font-size: 0.62rem; }

@@ -456,6 +456,11 @@ def _with_theme_opportunity(
     for item in themes or []:
         if not isinstance(item, dict):
             continue
+        # User-supplied bulk references are useful for discovery and the UI,
+        # but they have not been checked stock by stock.  They must not alter
+        # even the bounded current-view tilt until separately promoted.
+        if str(item.get("source_kind") or "") == "user_supplied_offline_snapshot":
+            continue
         status = str(item.get("status") or "")
         if status not in status_scores:
             continue

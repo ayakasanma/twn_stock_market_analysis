@@ -2,6 +2,8 @@ name: Backfill all-market broker history
 
 on:
   schedule:
+    # Weekdays 22:20 Asia/Taipei: move the 24-stock history batch out of deploy.
+    - cron: "20 14 * * 1-5"
     # Sunday 02:20 Asia/Taipei. The cache is consumed by the next site deploy.
     - cron: "20 18 * * 6"
   workflow_dispatch:
@@ -54,9 +56,17 @@ jobs:
       - name: Backfill broker branch history
         env:
           INPUT_LIMIT: ${{ github.event.inputs.stock_limit }}
+          SCHEDULE_EXPRESSION: ${{ github.event.schedule }}
         run: |
           set -euo pipefail
-          python scripts/backfill_mainforce.py --limit "${INPUT_LIMIT:-240}" --history-days 60 --min-days 60
+          if [ -n "${INPUT_LIMIT:-}" ]; then
+            LIMIT="${INPUT_LIMIT}"
+          elif [ "${SCHEDULE_EXPRESSION:-}" = "20 14 * * 1-5" ]; then
+            LIMIT="24"
+          else
+            LIMIT="240"
+          fi
+          python scripts/backfill_mainforce.py --limit "${LIMIT}" --history-days 60 --min-days 60
 
       - name: Retain recent market database caches
         if: success()
