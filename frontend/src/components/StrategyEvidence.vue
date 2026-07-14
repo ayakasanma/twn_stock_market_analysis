@@ -38,11 +38,12 @@
       </div>
 
       <p v-if="!isActionable" class="evidence-warning">
-        樣本外樣本數、淨期望與 Profit Factor 尚未同時過門檻；這代表規則可供研究，但目前不是可執行的買進／技術減碼證據。
+        樣本外樣本數、淨期望與 Profit Factor 尚未同時過門檻；規則會保留為研究觀察，通過前不顯示買進／技術減碼價位。
       </p>
 
       <div class="variant-line">
-        <span class="variant-badge">{{ variant?.label || "優化版" }}</span>
+        <span class="variant-badge">{{ variant?.label || "目前版本" }}</span>
+        <span>{{ exitPolicyLabel(variant?.exit_policy) }}</span>
         <span>全期 {{ integer(fullMetrics?.sample_count) }} 筆</span>
         <span>{{ isAvoid ? "避跌效益" : "淨平均" }} <b :class="metricTone(fullMetrics?.avg_return_pct)">{{ pct(fullMetrics?.avg_return_pct) }}</b></span>
         <span>勝率 {{ pct(fullMetrics?.win_rate_pct) }}</span>
@@ -74,9 +75,14 @@ const payload = ref(null);
 const familyResult = computed(() =>
   (payload.value?.families || []).find((item) => item.family === props.family) || null
 );
+const selectedVariantId = computed(() => {
+  const selections = [...(familyResult.value?.selections || [])].reverse();
+  return selections.find((item) => item?.selected_strategy_id)?.selected_strategy_id || null;
+});
 const variant = computed(() => {
   const matches = (payload.value?.variants || []).filter((item) => item.family === props.family);
-  return matches.find((item) => item.optimized) || matches[0] || null;
+  const fallback = [...matches].reverse().find((item) => item.optimized) || matches[0] || null;
+  return matches.find((item) => item.id === selectedVariantId.value) || fallback;
 });
 const walkMetrics = computed(() => familyResult.value?.metrics || null);
 const fullMetrics = computed(() => variant.value?.metrics || null);
@@ -107,6 +113,10 @@ const familyNames = {
 
 function familyLabel(value) {
   return familyNames[value] || value || "策略";
+}
+
+function exitPolicyLabel(value) {
+  return value === "time_or_emergency_stop" ? "時間出場＋災難停損" : "停損／停利＋移動停利";
 }
 
 function finite(value) {

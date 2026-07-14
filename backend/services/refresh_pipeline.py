@@ -399,7 +399,7 @@ def refresh_mainforce(
     low_density_cleanup = latest_result.get("low_density_cleanup")
 
     as_of = reuse_target or latest_kline_date(db) or date.today()
-    min_days = max(5, int(settings.data_refresh_mainforce_min_history_days or 24))
+    min_days = max(5, int(settings.data_refresh_mainforce_min_history_days or 60))
     history_days = max(min_days, int(settings.data_refresh_mainforce_history_days or 60))
     history_start = as_of - timedelta(days=history_days * 2)
     # The latest loader is the sole authority for the current session because it

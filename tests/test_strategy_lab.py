@@ -79,8 +79,12 @@ class StrategyPointInTimeTests(unittest.TestCase):
         expected_variants = {
             "persistent_momentum_base",
             "persistent_momentum_regime",
+            "persistent_momentum_hold20",
             "signed_volume_base",
             "signed_volume_confirmed",
+            "signed_volume_hold20",
+            "breakout_hold20",
+            "floor_reversal_hold20",
         }
 
         self.assertTrue(expected_families.issubset({item.family for item in STRATEGIES}))
@@ -222,6 +226,50 @@ class StrategyPointInTimeTests(unittest.TestCase):
             }
         )
         self.assertEqual(selected["breakout"].id, "breakout_base")
+
+    def test_actionable_hold20_signal_exposes_time_and_emergency_stop_only(self):
+        features, _ = build_kline_features(_raw_kline())
+        masks = {
+            definition.id: pd.Series(False, index=features.index)
+            for definition in STRATEGIES
+        }
+        latest_idx = features[features["stock_id"] == "2330"].index[-1]
+        masks["persistent_momentum_hold20"].loc[latest_idx] = True
+        family_payloads = {
+            "persistent_momentum": {
+                "direction": "long",
+                "status": "ready",
+                "selections": [
+                    {
+                        "test_year": 2025,
+                        "selected_strategy_id": "persistent_momentum_hold20",
+                    }
+                ],
+                "metrics": {
+                    "status": "ready",
+                    "sample_count": 80,
+                    "avg_return_pct": 0.8,
+                    "profit_factor": 1.2,
+                    "win_rate_pct": 52.0,
+                },
+            }
+        }
+
+        row = _current_signal_rows(
+            features,
+            masks,
+            pd.DataFrame(columns=["stock_id", "strategy_id", "return_pct"]),
+            family_payloads,
+            {"2330": "台積電"},
+        )[0]
+
+        self.assertTrue(row["evidence_gate"]["actionable"])
+        self.assertEqual(row["exit"]["policy"], "time_or_emergency_stop")
+        self.assertEqual(row["exit"]["time_stop_days"], 20)
+        self.assertIsNotNone(row["exit"]["stop"])
+        self.assertEqual(row["exit"]["targets"], [])
+        self.assertIsNone(row["exit"]["trailing_stop_pct"])
+        self.assertIsNone(row["risk_reward"])
 
     def test_zero_volume_placeholders_are_excluded_from_features(self):
         raw = _raw_kline(days=80)
@@ -470,6 +518,98 @@ class StrategyPointInTimeTests(unittest.TestCase):
         self.assertTrue(all(row["exit"]["trailing_stop_pct"] is None for row in decisions))
         self.assertTrue(all(row["market_view"]["stance"] in {"bullish", "bearish"} for row in decisions))
 
+    def test_bullish_stock_in_bear_market_keeps_a_long_watch_family(self):
+        features, _ = build_kline_features(_raw_kline())
+        stock_features = features[features["stock_id"] == "2330"].copy()
+        stock_features["trend_regime"] = "bear"
+        empty_trades = pd.DataFrame(
+            columns=["stock_id", "strategy_id", "family", "optimized", "return_pct"]
+        )
+        families = {
+            family: {"metrics": summarize_trades(pd.DataFrame())}
+            for family in {item.family for item in STRATEGIES}
+        }
+
+        decision = _stock_decision_rows(
+            stock_features,
+            [],
+            empty_trades,
+            families,
+            {"2330": "台積電"},
+        )[0]
+
+        self.assertEqual(decision["market_view"]["stance"], "bullish")
+        self.assertIn(decision["family"], {"breakout", "ma20_pullback", "persistent_momentum"})
+        self.assertEqual(decision["decision"], "wait_for_signal")
+        self.assertEqual(decision["entry"]["range"], [])
+        self.assertIsNone(decision["exit"]["stop"])
+
+    def test_theme_flip_is_applied_before_inactive_watch_family_selection(self):
+        features = pd.DataFrame(
+            [
+                {
+                    "stock_id": "2330",
+                    "date": "2026-07-13",
+                    "close": 100.0,
+                    "ma20": 99.0,
+                    "ma60": 101.0,
+                    "ma20_gap_pct": 1.0,
+                    "volume_ratio": 1.0,
+                    "day_return_pct": 0.2,
+                    "ret126_market_pct": 0.5,
+                    "trend_regime": "bear",
+                    "regime": "bear_normal_vol",
+                }
+            ]
+        )
+        base_view = {
+            "stance": "bearish",
+            "score": -1.0,
+            "confidence": "low",
+            "coverage_ratio": 0.35,
+            "drivers": [{"id": "trend", "weight": 0.35, "score": -1.0}],
+            "tie_breaker": {"used": "weighted_factors", "value": -1.0},
+            "missing_factors": [
+                "industry_relative_strength",
+                "signed_volume",
+                "chip",
+                "valuation",
+                "theme_opportunity",
+            ],
+            "quality_status": "normal",
+            "quality": {"status": "normal", "reason_codes": []},
+        }
+        empty_trades = pd.DataFrame(
+            columns=["stock_id", "strategy_id", "family", "optimized", "return_pct"]
+        )
+        families = {
+            family: {"metrics": summarize_trades(pd.DataFrame())}
+            for family in {item.family for item in STRATEGIES}
+        }
+        themes = {
+            "2330": [
+                {
+                    "name": "先進封裝驗證",
+                    "status": "confirmed_product_exposure",
+                    "confidence": 1.0,
+                }
+            ]
+        }
+
+        with patch("backend.services.strategy_lab._market_view", return_value=base_view):
+            decision = _stock_decision_rows(
+                features,
+                [],
+                empty_trades,
+                families,
+                {"2330": "台積電"},
+                themes,
+            )[0]
+
+        self.assertEqual(decision["market_view"]["stance"], "bullish")
+        self.assertIn(decision["family"], {"breakout", "ma20_pullback", "persistent_momentum"})
+        self.assertNotEqual(decision["family"], "distribution_warning")
+
     def test_actionable_signal_beats_higher_expectancy_failed_gate_candidate(self):
         features, _ = build_kline_features(_raw_kline())
         empty_trades = pd.DataFrame(columns=["stock_id", "strategy_id", "family", "optimized", "return_pct"])
@@ -615,6 +755,43 @@ class StrategyPointInTimeTests(unittest.TestCase):
         self.assertAlmostEqual(mfe, 13.0)
         self.assertAlmostEqual(mae, -7.0)
 
+    def test_hold20_exit_keeps_the_trend_until_time_stop(self):
+        definition = next(item for item in STRATEGIES if item.id == "persistent_momentum_hold20")
+        bars = pd.DataFrame(
+            [
+                {
+                    "date": trade_date,
+                    "open": 100.0,
+                    "high": 106.0 + idx,
+                    "low": 96.0,
+                    "close": 100.0 + idx * 0.5,
+                }
+                for idx, trade_date in enumerate(pd.bdate_range("2025-01-03", periods=20))
+            ]
+        )
+
+        exit_price, exit_date, reason, mfe, mae = _managed_exit(bars, 100.0, definition)
+
+        self.assertEqual(reason, "time_stop")
+        self.assertEqual(exit_date, str(bars.iloc[-1]["date"].date()))
+        self.assertEqual(exit_price, bars.iloc[-1]["close"])
+        self.assertGreater(mfe, 20.0)
+        self.assertAlmostEqual(mae, -4.0)
+
+    def test_hold20_exit_still_applies_emergency_stop(self):
+        definition = next(item for item in STRATEGIES if item.id == "persistent_momentum_hold20")
+        bars = pd.DataFrame(
+            [
+                {"date": "2025-01-03", "open": 100.0, "high": 130.0, "low": 79.0, "close": 110.0},
+                {"date": "2025-01-06", "open": 110.0, "high": 111.0, "low": 109.0, "close": 110.0},
+            ]
+        )
+
+        exit_price, _, reason, _, _ = _managed_exit(bars, 100.0, definition)
+
+        self.assertEqual(reason, "risk_stop")
+        self.assertEqual(exit_price, 80.0)
+
 
 class StrategyStatisticsTests(unittest.TestCase):
     def test_wilson_interval_and_summary_expose_uncertainty_and_risk(self):
@@ -687,6 +864,52 @@ class StrategyStatisticsTests(unittest.TestCase):
 
         self.assertEqual(selection["selected_strategy_id"], "breakout_base")
         self.assertEqual(selection["training"]["sample_count"], 30)
+
+    def test_walk_forward_horizon_metrics_use_only_selected_test_variants(self):
+        rows = []
+        rows += _trade_rows("breakout_base", "breakout", 2021, [1.0] * 40)
+        rows += _trade_rows("breakout_hold20", "breakout", 2021, [-1.0] * 40)
+        rows += _trade_rows("breakout_base", "breakout", 2022, [-10.0] * 40)
+        rows += _trade_rows("breakout_hold20", "breakout", 2022, [10.0] * 40)
+        rows += _trade_rows("breakout_base", "breakout", 2023, [-2.0] * 40)
+        rows += _trade_rows("breakout_hold20", "breakout", 2023, [2.0] * 40)
+        for row in rows:
+            if row["year"] == 2022 and row["strategy_id"] == "breakout_base":
+                row["return_20d_pct"] = 3.0
+            elif row["year"] == 2023 and row["strategy_id"] == "breakout_hold20":
+                row["return_20d_pct"] = 7.0
+            else:
+                row["return_20d_pct"] = 999.0
+
+        result = walk_forward_family(pd.DataFrame(rows), "breakout")
+
+        selections = {row["test_year"]: row for row in result["selections"]}
+        self.assertEqual(selections[2022]["selected_strategy_id"], "breakout_base")
+        self.assertEqual(selections[2023]["selected_strategy_id"], "breakout_hold20")
+        self.assertEqual(result["horizons"]["20d"]["sample_count"], 80)
+        self.assertEqual(result["horizons"]["20d"]["avg_return_pct"], 5.0)
+
+    def test_horizon_drawdown_uses_horizon_date_not_managed_exit_date(self):
+        trades = pd.DataFrame(
+            [
+                {
+                    "year": 2025,
+                    "exit_date": "2025-01-02",
+                    "exit_date_20d": "2025-01-01",
+                    "return_20d_pct": 10.0,
+                },
+                {
+                    "year": 2025,
+                    "exit_date": "2025-01-01",
+                    "exit_date_20d": "2025-01-02",
+                    "return_20d_pct": -10.0,
+                },
+            ]
+        )
+
+        metrics = summarize_trades(trades, "return_20d_pct")
+
+        self.assertAlmostEqual(metrics["max_drawdown_pct"], -10.0)
 
 
 class StrategySnapshotTests(unittest.TestCase):

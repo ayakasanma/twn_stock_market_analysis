@@ -148,7 +148,7 @@ def database_status(db: Session) -> dict[str, Any]:
             SELECT COUNT(*) FROM (
               SELECT stock_id FROM daily_chip
               GROUP BY stock_id
-              HAVING COUNT(DISTINCT date) >= 24
+              HAVING COUNT(DISTINCT date) >= 60
             ) t
             """,
             default=0,
@@ -182,7 +182,7 @@ def database_status(db: Session) -> dict[str, Any]:
             "group": "chips",
             **mainforce,
             "history_ready_stocks": mainforce_history_ready,
-            "history_ready_days": 24,
+            "history_ready_days": 60,
         },
         {"key": "etf_basic", "label": "ETF 清單", "group": "etf", **etf_basic},
         {

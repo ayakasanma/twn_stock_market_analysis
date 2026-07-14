@@ -26,7 +26,7 @@ from backend.services.screening_bulk import (
 )
 
 
-MODEL_VERSION = "warrant-brother-open-data-v6"
+MODEL_VERSION = "warrant-brother-open-data-v7"
 HORIZONS = (1, 3, 5, 10, 20)
 BUY_COMMISSION_PCT = 0.1425
 SELL_COMMISSION_PCT = 0.1425
@@ -67,6 +67,7 @@ class StrategyDefinition:
     cooldown_days: int
     description: str
     source_urls: tuple[str, ...]
+    exit_policy: str = "bracket_trailing"
 
 
 SOURCES = {
@@ -80,6 +81,8 @@ SOURCES = {
     "persistent_momentum_research": "https://www.sciencedirect.com/science/article/pii/S0927538X23000094",
     "signed_volume_research": "https://www.sciencedirect.com/science/article/abs/pii/S0927538X17301221",
     "finlab_momentum": "https://finlab.finance/blog/momentum-strategy",
+    "finlab_exit_timing": "https://www.finlab.tw/edge-ratio-follow-application/",
+    "short_term_reversal_research": "https://onlinelibrary.wiley.com/doi/10.1111/j.1540-6261.1990.tb05110.x",
 }
 
 COST_SOURCES = {
@@ -102,6 +105,12 @@ STRATEGIES: tuple[StrategyDefinition, ...] = (
         "breakout_no_chase", "breakout", "量價突破＋禁追優化", "long", True, 10, 5.5, 11.0, 10,
         "在突破基線上限制單日漲幅、月線乖離與空頭盤勢，檢驗避免追高是否增加淨期望值。",
         (SOURCES["system"], SOURCES["regime"]),
+    ),
+    StrategyDefinition(
+        "breakout_hold20", "breakout", "量價突破＋20 日趨勢持有", "long", True, 20, 20.0, 0.0, 21,
+        "量價突破與非追高條件成立後，以 20 日時間出場保留趨勢，只保留 20% 災難停損且不設固定停利或移動停利。",
+        (SOURCES["system"], SOURCES["finlab_exit_timing"]),
+        "time_or_emergency_stop",
     ),
     StrategyDefinition(
         "boll_squeeze_base", "boll_squeeze", "布林窄帶突破基線", "long", False, 10, 5.0, 10.0, 10,
@@ -134,6 +143,12 @@ STRATEGIES: tuple[StrategyDefinition, ...] = (
         (SOURCES["floor"], SOURCES["regime"]),
     ),
     StrategyDefinition(
+        "floor_reversal_hold20", "floor_reversal", "地板反轉＋20 日修復持有", "long", True, 20, 15.0, 0.0, 21,
+        "地板反轉訊號後給予 20 日均值修復時間，只保留 15% 災難停損且不以短目標或移動停利截斷反彈。",
+        (SOURCES["floor"], SOURCES["short_term_reversal_research"]),
+        "time_or_emergency_stop",
+    ),
+    StrategyDefinition(
         "distribution_warning_base", "distribution_warning", "高檔量價轉弱警示", "avoid", False, 5, 0.0, 0.0, 5,
         "短線漲多後出現爆量黑 K，評估未來下跌率；這是避開訊號，不是假設可放空。",
         (SOURCES["branch"], SOURCES["main_trust"]),
@@ -154,6 +169,12 @@ STRATEGIES: tuple[StrategyDefinition, ...] = (
         (SOURCES["persistent_momentum_research"], SOURCES["regime"]),
     ),
     StrategyDefinition(
+        "persistent_momentum_hold20", "persistent_momentum", "持續性動能＋20 日趨勢持有", "long", True, 20, 20.0, 0.0, 21,
+        "持續性動能成立後以 20 日時間出場檢驗報酬延續，只保留 20% 災難停損且取消固定停利與移動停利。",
+        (SOURCES["persistent_momentum_research"], SOURCES["finlab_momentum"]),
+        "time_or_emergency_stop",
+    ),
+    StrategyDefinition(
         "signed_volume_base", "signed_volume_continuation", "Signed-volume 延續基線", "long", False, 20, 7.0, 14.0, 15,
         "20 日方向成交量明顯偏多、20 日報酬為正且多頭排列，測試量價延續而非單日爆量。",
         (SOURCES["signed_volume_research"],),
@@ -162,6 +183,12 @@ STRATEGIES: tuple[StrategyDefinition, ...] = (
         "signed_volume_confirmed", "signed_volume_continuation", "Signed-volume＋非追高確認", "long", True, 20, 6.5, 13.0, 15,
         "方向成交量延續再排除空頭、極端漲幅與過度爆量，保留可成交的趨勢段。",
         (SOURCES["signed_volume_research"], SOURCES["regime"]),
+    ),
+    StrategyDefinition(
+        "signed_volume_hold20", "signed_volume_continuation", "Signed-volume＋20 日趨勢持有", "long", True, 20, 20.0, 0.0, 21,
+        "方向成交量延續後以 20 日時間出場觀察量價持續性，只保留 20% 災難停損且不設固定停利或移動停利。",
+        (SOURCES["signed_volume_research"],),
+        "time_or_emergency_stop",
     ),
 )
 
@@ -760,6 +787,10 @@ def strategy_masks(features: pd.DataFrame) -> dict[str, pd.Series]:
         & features["day_return_pct"].between(0.0, 5.0)
         & (features["ma20_gap_pct"] <= 10.0)
         & (features["trend_regime"] != "bear"),
+        "breakout_hold20": breakout
+        & features["day_return_pct"].between(0.0, 5.0)
+        & (features["ma20_gap_pct"] <= 10.0)
+        & (features["trend_regime"] != "bear"),
         "boll_squeeze_base": boll,
         "boll_squeeze_confirmed": boll
         & features["volume_ratio"].between(1.10, 3.0)
@@ -774,6 +805,7 @@ def strategy_masks(features: pd.DataFrame) -> dict[str, pd.Series]:
         "floor_reversal_regime": floor
         & (features["trend_regime"].isin(["bear", "range"]))
         & (features["close"] > features["prior20_low"] * 0.92),
+        "floor_reversal_hold20": floor,
         "distribution_warning_base": distribution,
         "distribution_warning_confirmed": distribution
         & ((features["close"] < features["ma5"]) | (features["trend_regime"] != "bull")),
@@ -782,12 +814,14 @@ def strategy_masks(features: pd.DataFrame) -> dict[str, pd.Series]:
         & (features["trend_regime"] != "bear")
         & (features["ret126_market_pct"] >= 0.85)
         & features["day_return_pct"].between(-4.0, 5.0),
+        "persistent_momentum_hold20": persistent_momentum,
         "signed_volume_base": signed_volume_continuation,
         "signed_volume_confirmed": signed_volume_continuation
         & (features["signed_volume20"] >= 0.30)
         & (features["trend_regime"] != "bear")
         & features["day_return_pct"].between(-3.0, 5.0)
         & features["volume_ratio"].between(0.60, 3.0),
+        "signed_volume_hold20": signed_volume_continuation,
     }
 
 
@@ -803,9 +837,14 @@ def _managed_exit(
     entry_open: float,
     definition: StrategyDefinition,
 ) -> tuple[float, str, str, float, float]:
-    """Conservative stop/target/trailing simulation for one long trade."""
+    """Conservative, predeclared exit simulation for one long trade."""
     stop = entry_open * (1.0 - definition.stop_pct / 100.0)
-    target = entry_open * (1.0 + definition.target_pct / 100.0)
+    uses_bracket = definition.exit_policy == "bracket_trailing"
+    target = (
+        entry_open * (1.0 + definition.target_pct / 100.0)
+        if uses_bracket and definition.target_pct > 0
+        else None
+    )
     peak = entry_open
     exit_price = float(bars.iloc[-1]["close"])
     exit_date = str(pd.Timestamp(bars.iloc[-1]["date"]).date())
@@ -823,7 +862,7 @@ def _managed_exit(
             exit_date = str(pd.Timestamp(bar["date"]).date())
             break
         # If both levels occur in one daily candle, assume the stop happened first.
-        if low <= stop and high >= target:
+        if target is not None and low <= stop and high >= target:
             exit_price, reason = stop, "stop_first_same_bar"
             exit_date = str(pd.Timestamp(bar["date"]).date())
             break
@@ -831,12 +870,12 @@ def _managed_exit(
             exit_price, reason = stop, "risk_stop"
             exit_date = str(pd.Timestamp(bar["date"]).date())
             break
-        if high >= target:
+        if target is not None and high >= target:
             exit_price, reason = target, "target"
             exit_date = str(pd.Timestamp(bar["date"]).date())
             break
         peak = max(peak, high)
-        if peak >= entry_open * 1.05:
+        if uses_bracket and peak >= entry_open * 1.05:
             trailing = peak * 0.93
             stop = max(stop, trailing)
             if low <= stop:
@@ -905,14 +944,22 @@ def evaluate_strategy_records(features: pd.DataFrame) -> tuple[pd.DataFrame, dic
                 ):
                     skipped["limit_locked"] += 1
                     continue
-                horizon_returns: dict[str, float] = {}
+                horizon_returns: dict[str, float | str] = {}
                 for horizon in HORIZONS:
-                    exit_close = float(group.iloc[signal_idx + horizon]["close"])
+                    horizon_bar = group.iloc[signal_idx + horizon]
+                    exit_close = float(horizon_bar["close"])
                     long_return = _net_long_return(entry_open, exit_close)
                     horizon_returns[f"return_{horizon}d_pct"] = (
                         -((exit_close / entry_open - 1.0) * 100.0)
                         if definition.direction == "avoid"
                         else long_return
+                    )
+                    # Horizon diagnostics need their own realization date.  A
+                    # managed trade may stop on day 1 while its hypothetical
+                    # 20-day return belongs on day 20; using the managed exit
+                    # date would distort the cohort equity/drawdown sequence.
+                    horizon_returns[f"exit_date_{horizon}d"] = str(
+                        pd.Timestamp(horizon_bar["date"]).date()
                     )
                 primary_bars = group.iloc[entry_idx : signal_idx + definition.primary_horizon + 1]
                 if definition.direction == "avoid":
@@ -980,10 +1027,15 @@ def summarize_trades(trades: pd.DataFrame, return_column: str = "return_pct") ->
     lower, upper = wilson_interval(wins, len(returns))
     positive_sum = float(returns[returns > 0].sum())
     negative_sum = abs(float(returns[returns < 0].sum()))
+    date_column = "exit_date"
+    if return_column.startswith("return_") and return_column.endswith("_pct"):
+        candidate = f"exit_date_{return_column[len('return_'):-len('_pct')]}"
+        if candidate in trades.columns:
+            date_column = candidate
     daily = (
         trades.assign(_return=pd.to_numeric(trades[return_column], errors="coerce"))
-        .dropna(subset=["_return"])
-        .groupby("exit_date")["_return"]
+        .dropna(subset=["_return", date_column])
+        .groupby(date_column)["_return"]
         .mean()
         .sort_index()
     )
@@ -1049,7 +1101,15 @@ def walk_forward_family(trades: pd.DataFrame, family: str) -> dict[str, Any]:
     family_trades = trades[trades["family"] == family]
     if family_trades.empty:
         direction = next((item.direction for item in STRATEGIES if item.family == family), "long")
-        return {"family": family, "direction": direction, "status": "insufficient", "selections": [], "metrics": _compact_metric(summarize_trades(pd.DataFrame()))}
+        empty_metric = _compact_metric(summarize_trades(pd.DataFrame()))
+        return {
+            "family": family,
+            "direction": direction,
+            "status": "insufficient",
+            "selections": [],
+            "metrics": empty_metric,
+            "horizons": {f"{horizon}d": dict(empty_metric) for horizon in HORIZONS},
+        }
     direction = str(family_trades.iloc[0].get("direction") or "long")
     years = sorted(int(year) for year in family_trades["year"].dropna().unique())
     selections: list[dict[str, Any]] = []
@@ -1091,6 +1151,12 @@ def walk_forward_family(trades: pd.DataFrame, family: str) -> dict[str, Any]:
         "selection_rule": "expanding_window_select_then_test_next_calendar_year",
         "selections": selections,
         "metrics": metric,
+        "horizons": {
+            f"{horizon}d": _compact_metric(
+                summarize_trades(combined, f"return_{horizon}d_pct")
+            )
+            for horizon in HORIZONS
+        },
     }
 
 
@@ -1119,6 +1185,14 @@ def _variant_payload(trades: pd.DataFrame, definition: StrategyDefinition, as_of
         "description": definition.description,
         "source_urls": list(definition.source_urls),
         "primary_horizon_days": definition.primary_horizon,
+        "exit_policy": definition.exit_policy,
+        "stop_pct": definition.stop_pct,
+        "emergency_stop_pct": (
+            definition.stop_pct
+            if definition.exit_policy == "time_or_emergency_stop"
+            else None
+        ),
+        "fixed_target_pct": definition.target_pct or None,
         "metrics": summarize_trades(subset),
         "recent_12m": _compact_metric(summarize_trades(recent)),
         "by_year": yearly,
@@ -1255,9 +1329,17 @@ def _current_signal_rows(
                     entry_low, entry_high = centre * 0.99, centre * 1.02
                 entry_mid = (entry_low + entry_high) / 2.0
                 stop = entry_mid * (1.0 - definition.stop_pct / 100.0)
-                targets = [entry_mid * (1.0 + definition.target_pct / 100.0)]
+                targets = (
+                    [entry_mid * (1.0 + definition.target_pct / 100.0)]
+                    if definition.target_pct > 0
+                    else []
+                )
                 entry_range = [entry_low, entry_high]
-                risk_reward = definition.target_pct / max(definition.stop_pct, 1e-9)
+                risk_reward = (
+                    definition.target_pct / max(definition.stop_pct, 1e-9)
+                    if definition.target_pct > 0
+                    else None
+                )
             technical_decision = decision
             evidence_gate = _family_evidence_gate(
                 family_payloads.get(definition.family),
@@ -1294,7 +1376,12 @@ def _current_signal_rows(
                         "stop": _finite(stop, 2),
                         "targets": [_finite(value, 2) for value in targets],
                         "time_stop_days": definition.primary_horizon if evidence_gate["actionable"] else None,
-                        "trailing_stop_pct": 7.0 if evidence_gate["actionable"] else None,
+                        "trailing_stop_pct": (
+                            7.0
+                            if evidence_gate["actionable"] and definition.exit_policy == "bracket_trailing"
+                            else None
+                        ),
+                        "policy": definition.exit_policy if evidence_gate["actionable"] else None,
                         "backtest_rule_aligned": True,
                     },
                     "risk_reward": _finite(risk_reward, 2),
@@ -1332,12 +1419,13 @@ def _stock_decision_rows(
     trades: pd.DataFrame,
     family_payloads: dict[str, dict[str, Any]],
     names: dict[str, str],
+    themes_by_stock: dict[str, list[dict[str, Any]]] | None = None,
 ) -> list[dict[str, Any]]:
     """Return exactly one point-in-time decision for every covered stock.
 
     An inactive row is intentionally a wait decision, not a synthetic entry.
-    Its stock metric describes how the regime-appropriate strategy family did
-    on that stock *when it actually triggered* in history.
+    Its stock metric describes how the stock-direction-appropriate strategy
+    family did on that stock *when it actually triggered* in history.
     """
     active_by_stock: dict[str, list[dict[str, Any]]] = {}
     for item in current_signals:
@@ -1352,7 +1440,10 @@ def _stock_decision_rows(
     decisions: list[dict[str, Any]] = []
     for stock_id, group in features.groupby("stock_id", sort=False):
         sid = str(stock_id)
-        market_view = _market_view(group)
+        market_view = _with_theme_opportunity(
+            _market_view(group),
+            (themes_by_stock or {}).get(sid),
+        )
         quality_quarantined = market_view.get("quality_status") == "quarantined"
         candidates = [] if quality_quarantined else active_by_stock.get(sid, [])
         if candidates:
@@ -1384,7 +1475,18 @@ def _stock_decision_rows(
 
         latest = group.sort_values("date").iloc[-1]
         trend = str(latest.get("trend_regime") or "range")
-        family = "floor_reversal" if trend == "bear" else "ma20_pullback" if trend == "range" else "breakout"
+        stance = str(market_view.get("stance") or "bearish")
+        if stance == "bearish":
+            family = "distribution_warning"
+        elif (
+            float(latest.get("ret126_market_pct") or 0.0) >= 0.80
+            and float(latest.get("close") or 0.0) > float(latest.get("ma60") or math.inf)
+        ):
+            family = "persistent_momentum"
+        elif trend == "bull" and float(latest.get("ma20_gap_pct") or 0.0) >= 3.0:
+            family = "breakout"
+        else:
+            family = "ma20_pullback"
         definition = decision_by_family[family]
         history_positions = trade_groups.get((sid, definition.id))
         stock_history = trades.iloc[history_positions] if history_positions is not None else trades.iloc[0:0]
@@ -1417,6 +1519,7 @@ def _stock_decision_rows(
                     "targets": [],
                     "time_stop_days": None,
                     "trailing_stop_pct": None,
+                    "policy": None,
                     "backtest_rule_aligned": True,
                 },
                 "risk_reward": None,
@@ -1530,6 +1633,7 @@ def _apply_current_chip_confirmations(
                 "targets": [],
                 "time_stop_days": None,
                 "trailing_stop_pct": None,
+                "policy": None,
             }
             item["risk_reward"] = None
         output.append(item)
@@ -1616,13 +1720,14 @@ def build_strategy_lab_payload(db: Session, as_of: date | None = None) -> dict[s
             item.get("market_view") or {},
             themes_by_stock.get(sid),
         )
-    stock_decisions = _stock_decision_rows(features, current, trades, family_payloads, names)
-    for item in stock_decisions:
-        sid = str(item.get("stock_id") or "")
-        item["market_view"] = _with_theme_opportunity(
-            item.get("market_view") or {},
-            themes_by_stock.get(sid),
-        )
+    stock_decisions = _stock_decision_rows(
+        features,
+        current,
+        trades,
+        family_payloads,
+        names,
+        themes_by_stock,
+    )
     current_count = len(current)
     overlaid = _apply_current_chip_confirmations(db, as_of, [*current, *stock_decisions])
     current = overlaid[:current_count]
@@ -1684,6 +1789,18 @@ def build_strategy_lab_payload(db: Session, as_of: date | None = None) -> dict[s
         "evidence_policy": {
             "rule": "actionable_only_when_walk_forward_net_expectancy_positive_and_profit_factor_above_one",
             "actionable_family_count": sum(1 for item in family_evidence_gates.values() if item["actionable"]),
+            "actionable_long_family_count": sum(
+                1
+                for family, item in family_evidence_gates.items()
+                if item["actionable"]
+                and str((family_payloads.get(family) or {}).get("direction") or "long") == "long"
+            ),
+            "actionable_avoid_family_count": sum(
+                1
+                for family, item in family_evidence_gates.items()
+                if item["actionable"]
+                and str((family_payloads.get(family) or {}).get("direction") or "long") == "avoid"
+            ),
             "family_count": len(family_evidence_gates),
             "family_gates": family_evidence_gates,
         },
@@ -1701,6 +1818,10 @@ def build_strategy_lab_payload(db: Session, as_of: date | None = None) -> dict[s
                 "source_urls": list(COST_SOURCES.values()),
             },
             "same_bar_stop_target": "conservative_stop_first",
+            "exit_policies": {
+                "bracket_trailing": "predeclared stop and target; after +5% MFE a 7% peak trailing stop may tighten risk",
+                "time_or_emergency_stop": "close on the predeclared time horizon unless an emergency stop occurs first; no fixed target or trailing stop",
+            },
             "selection": "source_rule_and_predeclared_variant; expanding-window selection then next-year test",
             "win_rate_interval": "Wilson 95%",
             "max_drawdown": "equal-weight exit-date cohort curve; overlapping signals are not a deployable portfolio",

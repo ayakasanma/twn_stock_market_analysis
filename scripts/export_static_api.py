@@ -643,6 +643,10 @@ def validate_strategy_lab_payload(
             ):
                 unsafe_quarantined.append(str(item.get("stock_id") or "unknown"))
     invalid_market_views = max(decision_count - valid_market_views, 0)
+    evidence_policy = dict((payload or {}).get("evidence_policy") or {})
+    actionable_long_family_count = int(
+        evidence_policy.get("actionable_long_family_count") or 0
+    )
     if (
         status != "ready"
         or ready_variants < 4
@@ -664,6 +668,7 @@ def validate_strategy_lab_payload(
         "strategy_lab_ready_variants": ready_variants,
         "strategy_lab_family_count": len(ready_family_ids),
         "strategy_lab_current_count": int((payload or {}).get("current_count") or 0),
+        "strategy_lab_actionable_long_family_count": actionable_long_family_count,
         "strategy_lab_decision_count": decision_count,
         "strategy_lab_market_view_count": valid_market_views,
         "strategy_lab_quarantined_decision_count": quarantined_decisions,

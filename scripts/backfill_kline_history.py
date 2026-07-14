@@ -58,13 +58,27 @@ def ensure_history_audit_table(db) -> None:
 
 def select_candidates(db, *, limit: int, target_bars: int) -> list[str]:
     ensure_history_audit_table(db)
+    stock_columns = {
+        str(column["name"])
+        for column in inspect(db.bind).get_columns("stock_basic")
+    }
+    # Older listings can contribute materially more missing history, so finish
+    # those first during the one-time market-wide pass.  Legacy/local fixtures
+    # may not have list_date; the earliest existing candle is a safe fallback.
+    # This expression is applied only to never-attempted symbols, leaving the
+    # oldest-attempt-first retry rotation unchanged.
+    listing_priority = (
+        "COALESCE(s.list_date, k.first_date, '9999-12-31')"
+        if "list_date" in stock_columns
+        else "COALESCE(k.first_date, '9999-12-31')"
+    )
     rows = db.execute(
         text(
             f"""
             SELECT s.stock_id, COALESCE(k.rows_n, 0) AS rows_n
             FROM stock_basic s
             LEFT JOIN (
-              SELECT stock_id, COUNT(*) AS rows_n
+              SELECT stock_id, COUNT(*) AS rows_n, MIN(date) AS first_date
               FROM kline_technical
               WHERE open IS NOT NULL AND high IS NOT NULL AND low IS NOT NULL AND close IS NOT NULL
                 AND open > 0 AND high > 0 AND low > 0 AND close > 0 AND volume > 0
@@ -79,8 +93,11 @@ def select_candidates(db, *, limit: int, target_bars: int) -> list[str]:
               )
             -- Finish the first pass across the market before retrying partial
             -- or failed symbols, otherwise one permanently unavailable symbol
-            -- can occupy the same low-id batch every week.
+            -- can occupy the same low-id batch every week. Within that first
+            -- pass, older listings have the largest recoverable history and
+            -- therefore run before recent listings.
             ORDER BY CASE WHEN a.stock_id IS NULL THEN 0 ELSE 1 END,
+                     CASE WHEN a.stock_id IS NULL THEN {listing_priority} END,
                      COALESCE(a.attempted_at, ''), COALESCE(k.rows_n, 0), s.stock_id
             LIMIT :limit
             """
