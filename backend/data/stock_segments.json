@@ -1,7 +1,7 @@
 {
   "version": 2,
   "updated_at": "2026-07-14",
-  "notes": "Curated mappings must be individually verifiable; correctness over coverage. Broad non-electronics nodes are allowed as low-confidence keyword fallbacks, while curated memberships still require primary evidence. AI Stock Map and TPEx value-chain data may be used for manual candidate discovery only; neither is an automated source or a valid replacement for primary evidence.",
+  "notes": "Curated mappings must be individually verifiable; correctness over coverage. User-supplied AI Stock Map and TPEx offline snapshots may be bulk-published only as external_unverified reference profiles/classifications with name gates, sanitized prose, empty evidence sources, and confidence below the verified signal threshold. They never replace primary evidence or enter strategy, capital-flow, segment-signal, bottleneck, or valuation calculations.",
   "stocks": {
     "1303": {
       "profile": {
@@ -1191,14 +1191,25 @@
       ]
     },
     "3081": {
+      "profile": {
+        "summary": "聯亞主要研發與生產 GaAs、InP 等 III-V 族光通訊磊晶片，屬於雷射與檢光元件的上游材料與磊晶製造環節，不是光收發模組廠。",
+        "products": ["InP 磊晶片", "GaAs 磊晶片", "高速光通訊 III-V 磊晶"],
+        "positioning": "高速光通訊 III-V／InP 磊晶上游",
+        "status": "company_confirmed",
+        "reviewed_at": "2026-07-14",
+        "sources": [{"title": "聯亞光電公司與產品資訊", "url": "https://www.lmoc.com.tw/", "type": "company"}]
+      },
+      "themes": [
+        {"name": "CPO／矽光子光源上游", "status": "qualification_and_ramp_watch", "confidence": 0.76, "note": "III-V 磊晶為高速光源關鍵輸入；CPO 實際訂單與營收貢獻仍須依公司揭露追蹤。", "sources": [{"title": "聯亞光電公司網站", "url": "https://www.lmoc.com.tw/", "type": "company"}]}
+      ],
       "segments": [
         {
-          "id": "cpo_optical",
-          "is_primary": true
-        },
-        {
-          "id": "optical_transceiver",
-          "is_primary": false
+          "id": "iii_v_optical_epitaxy",
+          "is_primary": true,
+          "product_role": "InP／GaAs 光通訊磊晶片研發與製造",
+          "confidence": 0.97,
+          "review_status": "verified_primary",
+          "sources": [{"title": "聯亞光電公司與產品資訊", "url": "https://www.lmoc.com.tw/", "type": "company"}]
         }
       ]
     },
@@ -1404,6 +1415,24 @@
         }
       ]
     },
+    "3234": {
+      "profile": {
+        "summary": "光環科技掌握 VCSEL、DFB、PD／APD 等光主動元件、光電封裝與高速光收發模組；公司已開發矽光子耦光平台，目前作為驗證與放量觀察。",
+        "products": ["VCSEL／DFB 雷射元件", "PD／APD 檢光元件", "400G／800G／1.6T 光收發模組", "矽光子耦光平台"],
+        "positioning": "光主動元件與高速光模組整合廠",
+        "status": "company_confirmed_with_ramp_watch",
+        "reviewed_at": "2026-07-14",
+        "sources": [{"title": "光環科技公司里程碑與產品開發", "url": "https://www.truelight.com.tw/about/Milestone/", "type": "company"}]
+      },
+      "themes": [
+        {"name": "矽光子耦光與 CPO 光引擎", "status": "qualification_and_ramp_watch", "confidence": 0.82, "note": "公司已揭露矽光晶片與 Fiber Array 耦光平台；客戶驗證、量產與營收仍需追蹤。", "sources": [{"title": "光環矽光子耦光平台", "url": "https://www.truelight.com.tw/about/Milestone/", "type": "company"}]}
+      ],
+      "segments": [
+        {"id": "optical_active_components", "is_primary": true, "product_role": "VCSEL、DFB、PD 與 APD 光主動元件", "confidence": 0.98, "review_status": "verified_primary", "sources": [{"title": "光環科技產品開發里程碑", "url": "https://www.truelight.com.tw/about/Milestone/", "type": "company"}]},
+        {"id": "optical_transceiver", "is_primary": false, "product_role": "400G／800G／1.6T 高速光收發模組", "confidence": 0.96, "review_status": "verified_primary", "sources": [{"title": "光環科技產品開發里程碑", "url": "https://www.truelight.com.tw/about/Milestone/", "type": "company"}]},
+        {"id": "optical_engine_packaging", "is_primary": false, "product_role": "矽光晶片、Fiber Array 與 COB 封裝耦光平台", "confidence": 0.84, "review_status": "verified_theme_not_revenue", "sources": [{"title": "光環矽光子耦光平台", "url": "https://www.truelight.com.tw/about/Milestone/", "type": "company"}]}
+      ]
+    },
     "3260": {
       "segments": [
         {
@@ -1422,6 +1451,23 @@
           "id": "semiconductor_osat",
           "is_primary": true
         }
+      ]
+    },
+    "3265": {
+      "profile": {
+        "summary": "台星科提供晶圓凸塊、WLCSP、覆晶與高階封裝服務，並已公開發展高階矽光子相關封測技術。",
+        "products": ["晶圓凸塊", "WLCSP", "Flip Chip", "矽光子封測"],
+        "positioning": "晶圓級與矽光子光引擎封裝服務廠",
+        "status": "company_confirmed_with_ramp_watch",
+        "reviewed_at": "2026-07-14",
+        "sources": [{"title": "台星科公司沿革與製程技術", "url": "https://www.winstek.com.tw/html/about/company-history.html", "type": "company"}]
+      },
+      "themes": [
+        {"name": "高階矽光子封測", "status": "qualification_and_ramp_watch", "confidence": 0.8, "note": "公司已揭露發展矽光子封測技術；量產規模與營收貢獻仍需追蹤。", "sources": [{"title": "台星科公司沿革", "url": "https://www.winstek.com.tw/html/about/company-history.html", "type": "company"}]}
+      ],
+      "segments": [
+        {"id": "semiconductor_osat", "is_primary": true, "product_role": "WLCSP、覆晶、晶圓凸塊與封裝服務", "confidence": 0.98, "review_status": "verified_primary", "sources": [{"title": "台星科封裝技術沿革", "url": "https://www.winstek.com.tw/html/about/company-history.html", "type": "company"}]},
+        {"id": "optical_engine_packaging", "is_primary": false, "product_role": "高階矽光子相關封裝技術", "confidence": 0.82, "review_status": "verified_theme_not_revenue", "sources": [{"title": "台星科矽光子封測技術沿革", "url": "https://www.winstek.com.tw/html/about/company-history.html", "type": "company"}]}
       ]
     },
     "3289": {
@@ -1650,10 +1696,38 @@
       ]
     },
     "3450": {
+      "profile": {
+        "summary": "聯鈞經營光資訊與光通訊產品、功率半導體封裝測試，並提供含矽光子產品的高速傳輸光模組。",
+        "products": ["功率半導體封裝測試", "高速傳輸光模組", "矽光子光模組", "光電元件封裝"],
+        "positioning": "半導體封測與高速光模組整合廠",
+        "status": "company_confirmed_diversified",
+        "reviewed_at": "2026-07-14",
+        "sources": [{"title": "TWSE 聯鈞個股業務資訊", "url": "https://www.twse.com.tw/pdf/ch/3450_ch.pdf", "type": "exchange_profile"}, {"title": "聯鈞公司業務與光通訊產品", "url": "https://www.elaser.com.tw/sp1-2.htm", "type": "company"}]
+      },
       "segments": [
         {
+          "id": "semiconductor_osat",
+          "is_primary": true,
+          "product_role": "功率半導體與光電元件封裝測試",
+          "confidence": 0.96,
+          "review_status": "verified_primary",
+          "sources": [{"title": "TWSE 聯鈞個股業務資訊", "url": "https://www.twse.com.tw/pdf/ch/3450_ch.pdf", "type": "exchange_profile"}]
+        },
+        {
           "id": "optical_transceiver",
-          "is_primary": true
+          "is_primary": false,
+          "product_role": "高速傳輸光模組，含矽光子產品",
+          "confidence": 0.95,
+          "review_status": "verified_primary",
+          "sources": [{"title": "TWSE 聯鈞個股業務資訊", "url": "https://www.twse.com.tw/pdf/ch/3450_ch.pdf", "type": "exchange_profile"}]
+        },
+        {
+          "id": "optical_engine_packaging",
+          "is_primary": false,
+          "product_role": "光電元件與矽光子光模組封裝整合",
+          "confidence": 0.88,
+          "review_status": "verified_secondary",
+          "sources": [{"title": "聯鈞光通訊與封裝能力", "url": "https://www.elaser.com.tw/sp1.htm", "type": "company"}]
         }
       ]
     },
@@ -2141,11 +2215,40 @@
         }
       ]
     },
+    "4971": {
+      "profile": {
+        "summary": "IET-KY 專注 III-V 族化合物半導體磊晶片，以 MBE 技術生產 InP、GaAs 與 GaSb 磊晶，應用於高速光通訊、無線通訊與感測。",
+        "products": ["InP 磊晶片", "GaAs 磊晶片", "GaSb 磊晶片", "MBE 磊晶服務"],
+        "positioning": "III-V／InP 高速光通訊磊晶供應商",
+        "status": "company_confirmed_with_ramp_watch",
+        "reviewed_at": "2026-07-14",
+        "sources": [{"title": "IET-KY 與光聖策略合作公司新聞", "url": "https://www.intelliepi.com/tw/news.html", "type": "company_news"}]
+      },
+      "themes": [
+        {"name": "CPO 外接雷射光源磊晶", "status": "company_disclosed", "confidence": 0.84, "note": "公司已宣布與光聖開展 CPO 技術合作；量產、訂單與營收仍須後續揭露。", "sources": [{"title": "IET-KY 與光聖 CPO 合作新聞", "url": "https://www.intelliepi.com/tw/news.html", "type": "company_news"}]}
+      ],
+      "segments": [
+        {"id": "iii_v_optical_epitaxy", "is_primary": true, "product_role": "MBE 製程 InP、GaAs 與 GaSb 磊晶片", "confidence": 0.99, "review_status": "verified_primary", "sources": [{"title": "IET-KY 化合物半導體磊晶業務", "url": "https://www.intelliepi.com/tw/news.html", "type": "company_news"}]},
+        {"id": "cpo_optical", "is_primary": false, "product_role": "CPO 雷射光源磊晶與光通訊合作開發", "confidence": 0.84, "review_status": "verified_theme_not_revenue", "sources": [{"title": "IET-KY 與光聖 CPO 合作新聞", "url": "https://www.intelliepi.com/tw/news.html", "type": "company_news"}]}
+      ]
+    },
     "4977": {
+      "profile": {
+        "summary": "眾達光電提供 100G、400G 與 800G 等資料中心光收發模組與 AOC 產品。",
+        "products": ["800G OSFP／QSFP-DD 光收發模組", "400G 光收發模組", "AOC"],
+        "positioning": "資料中心高速光收發模組廠",
+        "status": "company_confirmed",
+        "reviewed_at": "2026-07-14",
+        "sources": [{"title": "眾達 400G／800G 光收發模組產品", "url": "https://www.centera-photonics.com/product/category/56", "type": "company_product"}]
+      },
       "segments": [
         {
           "id": "optical_transceiver",
-          "is_primary": true
+          "is_primary": true,
+          "product_role": "400G／800G 高速光收發模組",
+          "confidence": 0.99,
+          "review_status": "verified_primary",
+          "sources": [{"title": "眾達 400G／800G 光收發模組產品", "url": "https://www.centera-photonics.com/product/category/56", "type": "company_product"}]
         }
       ]
     },
@@ -2163,6 +2266,20 @@
           "id": "copper_foil",
           "is_primary": true
         }
+      ]
+    },
+    "4991": {
+      "profile": {
+        "summary": "環宇-KY 為 III-V 化合物半導體晶圓代工服務商，平台涵蓋 GaAs、InP、GaN 及光電製程，並提供光通訊用檢光器、雷射與光晶圓產品。",
+        "products": ["GaAs／InP／GaN 晶圓代工", "光電晶圓代工", "Photodetector", "Laser／VCSEL"],
+        "positioning": "III-V 化合物半導體與光電晶圓代工廠",
+        "status": "company_confirmed",
+        "reviewed_at": "2026-07-14",
+        "sources": [{"title": "GCS 化合物半導體晶圓代工與光電產品", "url": "https://www.gcsincorp.com/about/company_profile.php", "type": "company"}]
+      },
+      "segments": [
+        {"id": "compound_semiconductor_foundry", "is_primary": true, "product_role": "GaAs、InP、GaN 與光電晶圓代工", "confidence": 0.99, "review_status": "verified_primary", "sources": [{"title": "GCS 晶圓代工服務", "url": "https://www.gcsincorp.com/about/company_profile.php", "type": "company"}]},
+        {"id": "optical_active_components", "is_primary": false, "product_role": "Photodetector、Laser、VCSEL 與光電元件", "confidence": 0.96, "review_status": "verified_primary", "sources": [{"title": "GCS 光電產品與製程", "url": "https://www.gcsincorp.com/about/company_profile.php", "type": "company"}]}
       ]
     },
     "5269": {
@@ -2638,6 +2755,23 @@
         }
       ]
     },
+    "6257": {
+      "profile": {
+        "summary": "矽格是半導體封裝與測試服務廠，核心包括先進測試、測試程式開發、後段與系統級測試；公司亦公開矽光子與高速傳輸封測方案。",
+        "products": ["半導體封裝測試", "ATE／SLT／Burn-in", "測試程式開發", "矽光子高速傳輸測試"],
+        "positioning": "半導體 OSAT 與矽光子測試服務廠",
+        "status": "company_confirmed_with_ramp_watch",
+        "reviewed_at": "2026-07-14",
+        "sources": [{"title": "矽格封裝測試與先進測試能力", "url": "https://www.sigurd.com.tw/zh-tw/", "type": "company"}]
+      },
+      "themes": [
+        {"name": "矽光子與高速傳輸封測", "status": "qualification_and_ramp_watch", "confidence": 0.8, "note": "公司已公開參與光通訊展會與相關先進測試方案；量產客戶與營收規模仍需追蹤。", "sources": [{"title": "矽格封測與先進測試能力", "url": "https://www.sigurd.com.tw/zh-tw/", "type": "company"}]}
+      ],
+      "segments": [
+        {"id": "semiconductor_osat", "is_primary": true, "product_role": "封裝、ATE／SLT／Burn-in 與測試程式開發", "confidence": 0.99, "review_status": "verified_primary", "sources": [{"title": "矽格封裝測試能力", "url": "https://www.sigurd.com.tw/zh-tw/", "type": "company"}]},
+        {"id": "silicon_photonics_test_metrology", "is_primary": false, "product_role": "矽光子與高速傳輸先進測試方案", "confidence": 0.82, "review_status": "verified_theme_not_revenue", "sources": [{"title": "矽格高速光通訊封測方案", "url": "https://www.sigurd.com.tw/zh-tw/", "type": "company"}]}
+      ]
+    },
     "6271": {
       "segments": [
         {
@@ -2760,10 +2894,41 @@
       ]
     },
     "6442": {
+      "profile": {
+        "summary": "光聖為光通訊主被動元件與 RF 高頻連接器製造商，產品涵蓋光纖元件、OSA、AOC 與高頻連接器；矽光子 CPO 屬於公司揭露的技術布局。",
+        "products": ["光被動元件", "光主動元件／OSA", "800G AOC", "RF 高頻連接器"],
+        "positioning": "資料中心光通訊元件與高頻連接器供應商",
+        "status": "company_confirmed_with_ramp_watch",
+        "reviewed_at": "2026-07-14",
+        "sources": [{"title": "光聖光纖與 RF 產品", "url": "https://www.ezconn.com/", "type": "company_product"}, {"title": "光聖與 IET CPO 合作公司新聞", "url": "https://www.ezconn.com/tw/news", "type": "company_news"}]
+      },
+      "themes": [
+        {"name": "矽光子 CPO／外接雷射光源", "status": "qualification_and_ramp_watch", "confidence": 0.82, "note": "公司已揭露 CPO 技術開發與產業合作；實際驗證、量產與營收仍需追蹤。", "sources": [{"title": "光聖與 IET CPO 合作公司新聞", "url": "https://www.ezconn.com/tw/news", "type": "company_news"}]}
+      ],
       "segments": [
         {
-          "id": "optical_transceiver",
-          "is_primary": true
+          "id": "fiber_optic_components",
+          "is_primary": true,
+          "product_role": "光纖主被動元件、OSA 與高密度光連接",
+          "confidence": 0.98,
+          "review_status": "verified_primary",
+          "sources": [{"title": "光聖光纖產品與應用", "url": "https://www.ezconn.com/", "type": "company_product"}]
+        },
+        {
+          "id": "optical_active_components",
+          "is_primary": false,
+          "product_role": "光主動元件與外接雷射光源模組開發",
+          "confidence": 0.88,
+          "review_status": "verified_theme_not_revenue",
+          "sources": [{"title": "光聖與 IET CPO 合作公司新聞", "url": "https://www.ezconn.com/tw/news", "type": "company_news"}]
+        },
+        {
+          "id": "cpo_optical",
+          "is_primary": false,
+          "product_role": "CPO／外接雷射光源技術布局",
+          "confidence": 0.82,
+          "review_status": "verified_theme_not_revenue",
+          "sources": [{"title": "光聖與 IET CPO 合作公司新聞", "url": "https://www.ezconn.com/tw/news", "type": "company_news"}]
         }
       ]
     },
@@ -2776,10 +2941,30 @@
       ]
     },
     "6451": {
+      "profile": {
+        "summary": "訊芯-KY 提供光收發模組與光電封裝服務，官方產品涵蓋 100G、200G、300G、400G 及 800G 光模組與 AOC。",
+        "products": ["800G QSFP-DD", "400G QSFP-DD", "AOC", "光收發模組封裝"],
+        "positioning": "高速光收發模組與光電封裝廠",
+        "status": "company_confirmed",
+        "reviewed_at": "2026-07-14",
+        "sources": [{"title": "訊芯光收發模組產品", "url": "https://www.shunsintech.com/zs/tw/Optical.aspx", "type": "company_product"}]
+      },
       "segments": [
         {
           "id": "optical_transceiver",
-          "is_primary": true
+          "is_primary": true,
+          "product_role": "100G 至 800G 光收發模組與 AOC",
+          "confidence": 0.99,
+          "review_status": "verified_primary",
+          "sources": [{"title": "訊芯光收發模組產品", "url": "https://www.shunsintech.com/zs/tw/Optical.aspx", "type": "company_product"}]
+        },
+        {
+          "id": "optical_engine_packaging",
+          "is_primary": false,
+          "product_role": "光電元件、功能電路與光介面整合封裝",
+          "confidence": 0.9,
+          "review_status": "verified_secondary",
+          "sources": [{"title": "訊芯光收發模組結構與產品", "url": "https://www.shunsintech.com/zs/tw/Optical.aspx", "type": "company_product"}]
         }
       ]
     },
@@ -2937,12 +3122,43 @@
         }
       ]
     },
+    "6588": {
+      "profile": {
+        "summary": "東典光電專注光學薄膜濾光片與鍍膜元件，技術應用於 400G／800G 光通訊模組、PON、生醫、雷射與衛星通訊，不是一般網通設備廠。",
+        "products": ["光通訊濾光片", "光學薄膜鍍膜元件", "400G／800G 模組濾光片", "PON 光學元件"],
+        "positioning": "高速光通訊濾光片與光學薄膜元件廠",
+        "status": "company_confirmed_with_ramp_watch",
+        "reviewed_at": "2026-07-14",
+        "sources": [{"title": "東典光電年報業務與研發說明", "url": "https://www.east-tender.com/download/0/220/", "type": "company_report"}]
+      },
+      "themes": [
+        {"name": "CPO／LPO 光學濾光片", "status": "qualification_and_ramp_watch", "confidence": 0.72, "note": "公司年報列為研發布局；客戶驗證與放量時程仍有不確定性。", "sources": [{"title": "東典光電年報", "url": "https://www.east-tender.com/download/0/220/", "type": "company_report"}]}
+      ],
+      "segments": [
+        {"id": "fiber_optic_components", "is_primary": true, "product_role": "光通訊薄膜濾光片與鍍膜元件", "confidence": 0.98, "review_status": "verified_primary", "sources": [{"title": "東典光電年報業務內容", "url": "https://www.east-tender.com/download/0/220/", "type": "company_report"}]},
+        {"id": "cpo_optical", "is_primary": false, "product_role": "CPO／LPO 相關光學濾光片研發", "confidence": 0.72, "review_status": "verified_theme_not_revenue", "sources": [{"title": "東典光電 CPO／LPO 研發布局", "url": "https://www.east-tender.com/download/0/220/", "type": "company_report"}]}
+      ]
+    },
     "6669": {
       "segments": [
         {
           "id": "server_odm",
           "is_primary": true
         }
+      ]
+    },
+    "6715": {
+      "profile": {
+        "summary": "嘉基科技提供高速連接器、線束與光通訊產品，產品包含資料中心使用的 800G QSFP-DD AOC。",
+        "products": ["高速連接器", "線束／Cable Assembly", "800G QSFP-DD AOC", "光通訊模組"],
+        "positioning": "高速連接器與 AOC 光互連供應商",
+        "status": "company_confirmed",
+        "reviewed_at": "2026-07-14",
+        "sources": [{"title": "嘉基科技產品與應用", "url": "https://www.lintestech.com/", "type": "company_product"}]
+      },
+      "segments": [
+        {"id": "connector", "is_primary": true, "product_role": "高速連接器與線束組件", "confidence": 0.95, "review_status": "verified_primary", "sources": [{"title": "嘉基科技產品與應用", "url": "https://www.lintestech.com/", "type": "company_product"}]},
+        {"id": "optical_transceiver", "is_primary": false, "product_role": "800G QSFP-DD AOC 與光通訊模組", "confidence": 0.92, "review_status": "verified_primary", "sources": [{"title": "嘉基科技 AOC 光通訊產品", "url": "https://www.lintestech.com/", "type": "company_product"}]}
       ]
     },
     "6756": {

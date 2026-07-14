@@ -377,6 +377,20 @@ class ScheduledRefreshWorkflowContractTests(unittest.TestCase):
         self.assertIn("--require-production-freshness", deploy)
         self.assertIn("run-name:", deploy)
         self.assertIn("pages:${{ inputs.project_name || 'twn-stock-market-analysis' }}", deploy)
+        self.assertIn('DATA_REFRESH_MAINFORCE_BACKFILL_LIMIT: "0"', deploy)
+
+        mainforce_backfill = (
+            root / ".github" / "workflows" / "backfill-mainforce.yml"
+        ).read_text(encoding="utf-8")
+        self.assertIn('cron: "20 14 * * 1-5"', mainforce_backfill)
+        self.assertIn('cron: "20 18 * * 6"', mainforce_backfill)
+        self.assertIn('LIMIT="24"', mainforce_backfill)
+        self.assertIn('LIMIT="240"', mainforce_backfill)
+        self.assertIn("group: market-database-writer", mainforce_backfill)
+        self.assertIn("fail-on-cache-miss: true", mainforce_backfill)
+        self.assertIn("github.run_id", mainforce_backfill)
+        self.assertIn("github.run_attempt", mainforce_backfill)
+        self.assertIn("continue-on-error: true", mainforce_backfill)
 
 
 class ProductionExportPreflightTests(unittest.TestCase):
@@ -497,6 +511,8 @@ class ProductionExportPreflightTests(unittest.TestCase):
         self.assertIn("refresh-market-close.yml", body)
         self.assertIn("refresh-mainforce-latest.yml", body)
         self.assertIn("deploy-cloudflare-pages.yml", body)
+        self.assertIn("backfill-mainforce.yml", body)
+        self.assertIn('-f stock_limit=24', body)
         self.assertIn("refresh_mode=daily", body)
         self.assertNotIn("export_static_api.py", body)
         self.assertNotIn("wrangler", body)

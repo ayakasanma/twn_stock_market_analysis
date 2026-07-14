@@ -19,6 +19,7 @@ from backend.services.industry_taxonomy import (
     load_industry_chain,
     relation_paths_to,
     segment_capital_flows,
+    segment_membership_is_display_only,
     segment_by_id,
 )
 
@@ -1053,6 +1054,10 @@ def compute_transmission(db: Session, stock_id: str, segments: list[dict[str, An
 
 
 def transmission_for_stock(db: Session, stock_id: str) -> tuple[list[dict[str, Any]], dict[str, Any]]:
-    segments = get_stock_segments(db, stock_id)
+    segments = [
+        segment
+        for segment in get_stock_segments(db, stock_id)
+        if not segment_membership_is_display_only(segment)
+    ]
     segment_ids = [str(s.get("id") or "") for s in segments if s.get("id")]
     return compute_transmission(db, stock_id, segments), compute_chokepoint_score(db, segment_ids)

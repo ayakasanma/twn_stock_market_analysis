@@ -1,6 +1,6 @@
 {
   "version": 2,
-  "updated_at": "2026-07-12",
+  "updated_at": "2026-07-14",
   "segments": [
     {
       "id": "semiconductor_foundry",
@@ -1302,7 +1302,9 @@
       ],
       "upstream": [
         "semiconductor_fabless",
-        "semiconductor_foundry"
+        "semiconductor_foundry",
+        "silicon_photonics_pic",
+        "optical_engine_packaging"
       ],
       "downstream": [
         "optical_transceiver",
@@ -1339,6 +1341,131 @@
       "topic_ids": [
         "ai-infrastructure",
         "networking-equipment"
+      ]
+    },
+    {
+      "id": "iii_v_optical_epitaxy",
+      "name": "III-V／InP 光通訊磊晶",
+      "stage": "上游",
+      "family": "optical_materials_and_devices",
+      "business_model": "compound_semiconductor_epiwafer",
+      "aliases": [
+        "InP 磊晶",
+        "GaAs 磊晶",
+        "III-V 磊晶",
+        "MBE 磊晶"
+      ],
+      "upstream": [
+        "semiconductor_materials"
+      ],
+      "downstream": [
+        "optical_active_components",
+        "compound_semiconductor_foundry"
+      ],
+      "pricing_power": "材料配方、磊晶良率與客戶認證驅動",
+      "pricing_logic": "InP、GaAs 等 III-V 族磊晶需長期製程累積與光電元件認證，高速世代初期具供應商黏著度。",
+      "chokepoint_notes": "雷射與檢光元件的波長、缺陷密度與晶圓間一致性會影響 800G、1.6T 及 CPO 良率。",
+      "leaders": [],
+      "pricing_power_level": "strong",
+      "topic_ids": [
+        "ai-infrastructure",
+        "networking-equipment",
+        "semiconductor"
+      ]
+    },
+    {
+      "id": "optical_active_components",
+      "name": "光主動元件（Laser／PD）",
+      "stage": "上游",
+      "family": "optical_materials_and_devices",
+      "business_model": "laser_detector_chip_and_subassembly",
+      "aliases": [
+        "VCSEL",
+        "DFB Laser",
+        "APD",
+        "PD 檢光元件",
+        "雷射元件"
+      ],
+      "upstream": [
+        "iii_v_optical_epitaxy",
+        "compound_semiconductor_foundry"
+      ],
+      "downstream": [
+        "optical_engine_packaging",
+        "optical_transceiver",
+        "cpo_optical"
+      ],
+      "pricing_power": "高速規格、波長穩定與光功率驅動",
+      "pricing_logic": "雷射與檢光晶粒需與光模組架構共同認證，新速率世代且良率尚未穩定時較具議價力。",
+      "chokepoint_notes": "Laser、VCSEL、PD 與 APD 的速率、溫度穩定性及良率是高速光連結的共同瓶頸。",
+      "leaders": [],
+      "pricing_power_level": "strong",
+      "topic_ids": [
+        "ai-infrastructure",
+        "networking-equipment"
+      ]
+    },
+    {
+      "id": "silicon_photonics_pic",
+      "name": "矽光子 PIC／光電晶片",
+      "stage": "中游",
+      "family": "silicon_photonics",
+      "business_model": "photonic_integrated_circuit",
+      "aliases": [
+        "Silicon Photonics PIC",
+        "矽光子晶片",
+        "光子集成電路"
+      ],
+      "upstream": [
+        "semiconductor_foundry",
+        "semiconductor_fabless"
+      ],
+      "downstream": [
+        "optical_engine_packaging",
+        "cpo_optical"
+      ],
+      "pricing_power": "PIC 設計、光損與製程平台驅動",
+      "pricing_logic": "光子集成電路需同時掌握光路設計、晶圓製程與後段光電共測，通過驗證的平台具切換成本。",
+      "chokepoint_notes": "PIC 光損、溫漂、光纖耦合及晶圓級測試影響後續光引擎與 CPO 良率。",
+      "leaders": [],
+      "pricing_power_level": "strong",
+      "topic_ids": [
+        "ai-infrastructure",
+        "networking-equipment",
+        "semiconductor"
+      ]
+    },
+    {
+      "id": "optical_engine_packaging",
+      "name": "光引擎封裝／光電整合",
+      "stage": "中游",
+      "family": "silicon_photonics",
+      "business_model": "optical_engine_assembly_and_packaging",
+      "aliases": [
+        "Optical Engine",
+        "光引擎",
+        "矽光子封裝",
+        "光電共封裝"
+      ],
+      "upstream": [
+        "silicon_photonics_pic",
+        "optical_active_components",
+        "fiber_optic_components",
+        "semiconductor_osat"
+      ],
+      "downstream": [
+        "cpo_optical",
+        "optical_transceiver"
+      ],
+      "pricing_power": "精密耦光、封裝良率與量產能力驅動",
+      "pricing_logic": "光引擎將 PIC、Laser／PD、光纖陣列與電子封裝整合，客戶驗證和量產良率形成高進入門檻。",
+      "chokepoint_notes": "微米級對位、低光損耦合、散熱與可測試性是 CPO 從驗證走向量產的關鍵。",
+      "leaders": [],
+      "pricing_power_level": "strong",
+      "topic_ids": [
+        "ai-infrastructure",
+        "networking-equipment",
+        "semiconductor"
       ]
     },
     {
@@ -3618,6 +3745,25 @@
     {"source": "semiconductor_analysis_verification", "target": "semiconductor_foundry", "type": "verification_service", "confidence": 0.95, "review_status": "curated_primary_evidence"},
     {"source": "semiconductor_analysis_verification", "target": "advanced_packaging", "type": "verification_service", "confidence": 0.95, "review_status": "curated_primary_evidence"},
     {"source": "silicon_photonics_test_metrology", "target": "cpo_optical", "type": "verification_service", "confidence": 0.95, "review_status": "curated_primary_evidence"},
-    {"source": "silicon_photonics_test_metrology", "target": "optical_transceiver", "type": "verification_service", "confidence": 0.9, "review_status": "curated_primary_evidence"}
+    {"source": "silicon_photonics_test_metrology", "target": "optical_transceiver", "type": "verification_service", "confidence": 0.9, "review_status": "curated_primary_evidence"},
+    {"source": "semiconductor_materials", "target": "iii_v_optical_epitaxy", "type": "input_to", "confidence": 0.9, "review_status": "curated_structure"},
+    {"source": "iii_v_optical_epitaxy", "target": "optical_active_components", "type": "input_to", "confidence": 0.95, "review_status": "curated_primary_evidence"},
+    {"source": "compound_semiconductor_foundry", "target": "optical_active_components", "type": "manufactures_for", "confidence": 0.95, "review_status": "curated_primary_evidence"},
+    {"source": "semiconductor_foundry", "target": "silicon_photonics_pic", "type": "manufactures_for", "confidence": 0.9, "review_status": "curated_structure"},
+    {"source": "silicon_photonics_pic", "target": "optical_engine_packaging", "type": "input_to", "confidence": 0.95, "review_status": "curated_structure"},
+    {"source": "optical_active_components", "target": "optical_engine_packaging", "type": "input_to", "confidence": 0.95, "review_status": "curated_structure"},
+    {"source": "fiber_optic_components", "target": "optical_engine_packaging", "type": "input_to", "confidence": 0.9, "review_status": "curated_structure"},
+    {"source": "optical_engine_packaging", "target": "cpo_optical", "type": "input_to", "confidence": 0.95, "review_status": "curated_structure"},
+    {"source": "optical_engine_packaging", "target": "optical_transceiver", "type": "input_to", "confidence": 0.95, "review_status": "curated_structure"},
+    {"source": "silicon_photonics_test_metrology", "target": "silicon_photonics_pic", "type": "verification_service", "confidence": 0.95, "review_status": "curated_primary_evidence"},
+    {"source": "silicon_photonics_test_metrology", "target": "optical_engine_packaging", "type": "verification_service", "confidence": 0.95, "review_status": "curated_primary_evidence"},
+    {"source": "silicon_photonics_pic", "target": "cpo_optical", "type": "input_to", "confidence": 0.95, "review_status": "curated_structure"},
+    {"source": "iii_v_optical_epitaxy", "target": "compound_semiconductor_foundry", "type": "input_to", "confidence": 0.85, "review_status": "curated_structure"},
+    {"source": "optical_active_components", "target": "optical_transceiver", "type": "input_to", "confidence": 0.95, "review_status": "curated_structure"},
+    {"source": "optical_active_components", "target": "cpo_optical", "type": "input_to", "confidence": 0.95, "review_status": "curated_structure"},
+    {"source": "semiconductor_fabless", "target": "silicon_photonics_pic", "type": "designs_for", "confidence": 0.8, "review_status": "curated_structure"},
+    {"source": "semiconductor_osat", "target": "optical_engine_packaging", "type": "capacity_enabler", "confidence": 0.9, "review_status": "curated_structure"},
+    {"source": "cpo_optical", "target": "networking_equipment", "type": "input_to", "confidence": 0.9, "review_status": "curated_structure"},
+    {"source": "cpo_optical", "target": "ai_accelerator", "type": "input_to", "confidence": 0.85, "review_status": "curated_structure"}
   ]
 }

@@ -39,6 +39,13 @@ class TaxonomyLoadingTests(unittest.TestCase):
         self.assertIsNotNone(sample)
         self.assertIn("upstream", sample)
         self.assertIn("leaders", sample)
+        for segment_id in (
+            "iii_v_optical_epitaxy",
+            "optical_active_components",
+            "silicon_photonics_pic",
+            "optical_engine_packaging",
+        ):
+            self.assertIn(segment_id, segment_by_id())
 
     def test_alias_mapping_contains_mlcc(self):
         mapping = alias_to_segment_id()
@@ -56,11 +63,31 @@ class TaxonomyLoadingTests(unittest.TestCase):
     def test_v2_topics_relations_and_pricing_levels_are_valid(self):
         self.assertGreaterEqual(len(industry_topics()), 5)
         relations = normalized_relations()
-        self.assertGreaterEqual(len(relations), 147)
+        self.assertGreaterEqual(len(relations), 170)
         segment_ids = set(segment_by_id())
         self.assertTrue(all(row["source"] in segment_ids and row["target"] in segment_ids for row in relations))
         self.assertTrue(all(row["source"] != row["target"] for row in relations))
         self.assertTrue(all(seg.get("pricing_power_level") in {"strong", "medium", "weak"} for seg in segment_by_id().values()))
+        relation_pairs = {(row["source"], row["target"]) for row in relations}
+        required_cpo_pairs = {
+            ("silicon_photonics_pic", "cpo_optical"),
+            ("iii_v_optical_epitaxy", "compound_semiconductor_foundry"),
+            ("optical_active_components", "optical_transceiver"),
+            ("optical_active_components", "cpo_optical"),
+            ("semiconductor_fabless", "silicon_photonics_pic"),
+            ("semiconductor_osat", "optical_engine_packaging"),
+            ("cpo_optical", "networking_equipment"),
+            ("cpo_optical", "ai_accelerator"),
+        }
+        self.assertTrue(required_cpo_pairs.issubset(relation_pairs))
+        evidenced_edge = next(
+            row
+            for row in relations
+            if row["source"] == "iii_v_optical_epitaxy"
+            and row["target"] == "optical_active_components"
+        )
+        self.assertEqual(evidenced_edge["confidence"], 0.95)
+        self.assertEqual(evidenced_edge["review_status"], "curated_primary_evidence")
 
     def test_high_impact_bottleneck_profiles_are_calibrated_and_sourced(self):
         segments = segment_by_id()
@@ -127,7 +154,10 @@ class TaxonomyLoadingTests(unittest.TestCase):
         self.assertTrue(stocks["3481"].get("themes"))
         self.assertNotIn("4904", stocks)
         self.assertEqual(stocks["2455"]["segments"][0]["id"], "led_epitaxy")
-        self.assertEqual(stocks["6442"]["segments"][0]["id"], "optical_transceiver")
+        self.assertEqual(
+            [row["id"] for row in stocks["6442"]["segments"]],
+            ["fiber_optic_components", "optical_active_components", "cpo_optical"],
+        )
         self.assertEqual([row["id"] for row in stocks["3374"]["segments"]], ["advanced_packaging", "semiconductor_osat"])
         self.assertEqual([row["id"] for row in stocks["3044"]["segments"]], ["pcb", "hdi_pcb"])
         self.assertNotIn("emi_shielding", [row["id"] for row in stocks["3044"]["segments"]])
@@ -175,6 +205,30 @@ class TaxonomyLoadingTests(unittest.TestCase):
         self.assertTrue(
             all(stocks[stock_id]["themes"][0]["status"] == "confirmed_product_exposure" for stock_id in confirmed_theme_stocks)
         )
+
+        detailed_optics = {
+            "3081": ("iii_v_optical_epitaxy",),
+            "3234": ("optical_active_components", "optical_transceiver", "optical_engine_packaging"),
+            "3265": ("semiconductor_osat", "optical_engine_packaging"),
+            "3450": ("semiconductor_osat", "optical_transceiver", "optical_engine_packaging"),
+            "4971": ("iii_v_optical_epitaxy", "cpo_optical"),
+            "4977": ("optical_transceiver",),
+            "4991": ("compound_semiconductor_foundry", "optical_active_components"),
+            "6257": ("semiconductor_osat", "silicon_photonics_test_metrology"),
+            "6442": ("fiber_optic_components", "optical_active_components", "cpo_optical"),
+            "6451": ("optical_transceiver", "optical_engine_packaging"),
+            "6588": ("fiber_optic_components", "cpo_optical"),
+            "6715": ("connector", "optical_transceiver"),
+        }
+        for stock_id, expected_segments in detailed_optics.items():
+            stock = stocks[stock_id]
+            self.assertEqual(tuple(row["id"] for row in stock["segments"]), expected_segments, stock_id)
+            self.assertEqual(sum(bool(row.get("is_primary")) for row in stock["segments"]), 1, stock_id)
+            self.assertTrue(stock.get("profile", {}).get("sources"), stock_id)
+            for segment in stock["segments"]:
+                self.assertGreaterEqual(float(segment.get("confidence") or 0), 0.7, stock_id)
+                self.assertTrue(segment.get("sources"), stock_id)
+        self.assertNotIn("optical_transceiver", [row["id"] for row in stocks["6257"]["segments"]])
 
     def test_high_impact_legacy_mappings_have_traceable_sources(self):
         stocks = load_stock_segments().get("stocks") or {}
@@ -408,16 +462,32 @@ class TaxonomyBuildTests(unittest.TestCase):
                 db.execute(text("SELECT stock_id, precise_group FROM stock_theme_cache")).fetchall()
             )
             build_stock_segment_map(db)
-            mapped = dict(
-                db.execute(text("SELECT stock_id, segment_id FROM stock_segment_map")).fetchall()
-            )
+            mapped_rows = db.execute(
+                text(
+                    """
+                    SELECT stock_id, segment_id, source, is_primary
+                    FROM stock_segment_map
+                    """
+                )
+            ).mappings().all()
 
         self.assertNotEqual(groups["1597"], "光通訊")
         self.assertEqual(groups["6209"], "光學鏡頭/模組")
         self.assertEqual(groups["4979"], "光通訊")
-        self.assertNotEqual(mapped.get("1597"), "optical_transceiver")
-        self.assertNotEqual(mapped.get("6209"), "optical_transceiver")
-        self.assertEqual(mapped.get("4979"), "optical_transceiver")
+        mapped = {
+            stock_id: [row for row in mapped_rows if row["stock_id"] == stock_id]
+            for stock_id in ("1597", "6209", "4979")
+        }
+        self.assertNotIn("optical_transceiver", {row["segment_id"] for row in mapped["1597"]})
+        self.assertNotIn("optical_transceiver", {row["segment_id"] for row in mapped["6209"]})
+        self.assertTrue(
+            any(
+                row["segment_id"] == "optical_transceiver"
+                and row["source"] == "curated"
+                and row["is_primary"] == 1
+                for row in mapped["4979"]
+            )
+        )
 
     def test_build_stock_segment_map_from_curated(self):
         engine = create_engine("sqlite+pysqlite:///:memory:")
