@@ -469,15 +469,28 @@ def _latest_segment_metric(db: Session, segment_id: str) -> dict[str, Any]:
     }
 
 
-def latest_segment_observation(db: Session, segment_id: str) -> dict[str, Any]:
-    ensure_transmission_tables(db)
+def latest_segment_observation(
+    db: Session,
+    segment_id: str,
+    *,
+    ensure_schema: bool = True,
+) -> dict[str, Any]:
+    if ensure_schema:
+        ensure_transmission_tables(db)
     metric = _latest_segment_metric(db, segment_id)
     news = _latest_segment_news(db, segment_id)
     return {**metric, "news_hit_count": int(news.get("hit_count") or 0)}
 
 
-def latest_industry_events(db: Session, segment_id: str, limit: int = 5) -> list[dict[str, Any]]:
-    ensure_transmission_tables(db)
+def latest_industry_events(
+    db: Session,
+    segment_id: str,
+    limit: int = 5,
+    *,
+    ensure_schema: bool = True,
+) -> list[dict[str, Any]]:
+    if ensure_schema:
+        ensure_transmission_tables(db)
     rows = db.execute(
         text(
             """
@@ -724,7 +737,12 @@ _BOTTLENECK_FACTOR_META = {
 }
 
 
-def compute_segment_chokepoint(db: Session, segment_id: str) -> dict[str, Any]:
+def compute_segment_chokepoint(
+    db: Session,
+    segment_id: str,
+    *,
+    assume_schema_ready: bool = False,
+) -> dict[str, Any]:
     """Score a bottleneck from explicit structure plus fresh supply/demand evidence."""
     seg = segment_by_id().get(str(segment_id), {})
     raw_factors = seg.get("bottleneck_factors") or {}
@@ -777,7 +795,16 @@ def compute_segment_chokepoint(db: Session, segment_id: str) -> dict[str, Any]:
 
     structural_score = round((weighted / weight_seen) * 60.0, 1) if weight_seen else 0.0
     metric = _latest_segment_metric(db, str(segment_id))
-    events = [event for event in latest_industry_events(db, str(segment_id), limit=8) if not event.get("is_stale")]
+    events = [
+        event
+        for event in latest_industry_events(
+            db,
+            str(segment_id),
+            limit=8,
+            ensure_schema=not assume_schema_ready,
+        )
+        if not event.get("is_stale")
+    ]
     cyclical_score = 0.0
     evidence: list[str] = []
     rising_event = False
@@ -856,8 +883,21 @@ def compute_segment_chokepoint(db: Session, segment_id: str) -> dict[str, Any]:
     }
 
 
-def compute_chokepoint_score(db: Session, segment_ids: list[str]) -> dict[str, Any]:
-    analyses = [compute_segment_chokepoint(db, seg_id) for seg_id in segment_ids if seg_id]
+def compute_chokepoint_score(
+    db: Session,
+    segment_ids: list[str],
+    *,
+    assume_schema_ready: bool = False,
+) -> dict[str, Any]:
+    analyses = [
+        compute_segment_chokepoint(
+            db,
+            seg_id,
+            assume_schema_ready=assume_schema_ready,
+        )
+        for seg_id in segment_ids
+        if seg_id
+    ]
     usable = [item for item in analyses if item.get("score") is not None]
     if not usable:
         return {
@@ -873,7 +913,13 @@ def compute_chokepoint_score(db: Session, segment_ids: list[str]) -> dict[str, A
     return {**primary, "segments": analyses}
 
 
-def compute_transmission(db: Session, stock_id: str, segments: list[dict[str, Any]]) -> list[dict[str, Any]]:
+def compute_transmission(
+    db: Session,
+    stock_id: str,
+    segments: list[dict[str, Any]],
+    *,
+    assume_schema_ready: bool = False,
+) -> list[dict[str, Any]]:
     if not segments:
         return []
     seg_map = segment_by_id()
@@ -894,7 +940,16 @@ def compute_transmission(db: Session, stock_id: str, segments: list[dict[str, An
         up_name = str(up_seg.get("name") or up_id)
         metric = _latest_segment_metric(db, up_id)
         news = _latest_segment_news(db, up_id)
-        events = [event for event in latest_industry_events(db, up_id, limit=5) if not event.get("is_stale")]
+        events = [
+            event
+            for event in latest_industry_events(
+                db,
+                up_id,
+                limit=5,
+                ensure_schema=not assume_schema_ready,
+            )
+            if not event.get("is_stale")
+        ]
         leader = str(metric.get("leader_trend_summary") or "")
         yoy = metric.get("revenue_yoy_median")
         momentum = metric.get("tw_momentum_20d")
@@ -995,7 +1050,14 @@ def compute_transmission(db: Session, stock_id: str, segments: list[dict[str, An
 
     primary_metric = _latest_segment_metric(db, primary_id)
     primary_events = [
-        event for event in latest_industry_events(db, primary_id, limit=5) if not event.get("is_stale")
+        event
+        for event in latest_industry_events(
+            db,
+            primary_id,
+            limit=5,
+            ensure_schema=not assume_schema_ready,
+        )
+        if not event.get("is_stale")
     ]
     demand_events = [
         event for event in primary_events if event.get("event_type") == "demand_signal" and event.get("direction") == "up"
@@ -1053,11 +1115,29 @@ def compute_transmission(db: Session, stock_id: str, segments: list[dict[str, An
     return conclusions[:4]
 
 
-def transmission_for_stock(db: Session, stock_id: str) -> tuple[list[dict[str, Any]], dict[str, Any]]:
+def transmission_for_stock(
+    db: Session,
+    stock_id: str,
+    *,
+    assume_schema_ready: bool = False,
+) -> tuple[list[dict[str, Any]], dict[str, Any]]:
     segments = [
         segment
-        for segment in get_stock_segments(db, stock_id)
+        for segment in get_stock_segments(
+            db,
+            stock_id,
+            ensure_schema=not assume_schema_ready,
+        )
         if not segment_membership_is_display_only(segment)
     ]
     segment_ids = [str(s.get("id") or "") for s in segments if s.get("id")]
-    return compute_transmission(db, stock_id, segments), compute_chokepoint_score(db, segment_ids)
+    return compute_transmission(
+        db,
+        stock_id,
+        segments,
+        assume_schema_ready=assume_schema_ready,
+    ), compute_chokepoint_score(
+        db,
+        segment_ids,
+        assume_schema_ready=assume_schema_ready,
+    )
