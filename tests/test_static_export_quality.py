@@ -194,6 +194,9 @@ class StaticExportQualityTests(unittest.TestCase):
                 "strategy_lab_quarantined_decision_count": 0,
             },
         )
+        payload["evidence_policy"]["actionable_long_family_count"] = 0
+        with self.assertRaisesRegex(RuntimeError, "actionable_long_families=0"):
+            validate_strategy_lab_payload(payload, 1000)
 
     def test_unsafe_quarantined_strategy_decision_blocks_wide_export(self):
         decisions = [

@@ -651,6 +651,7 @@ def validate_strategy_lab_payload(
         status != "ready"
         or ready_variants < 4
         or len(ready_family_ids) < 4
+        or actionable_long_family_count < 1
         or missing_families
         or decision_count < minimum_decisions
         or invalid_market_views > allowed_decision_gaps
@@ -659,6 +660,7 @@ def validate_strategy_lab_payload(
         raise RuntimeError(
             "strategy lab coverage failed: "
             f"status={status or 'missing'}, ready_variants={ready_variants}, ready_families={len(ready_family_ids)}, "
+            f"actionable_long_families={actionable_long_family_count}, "
             f"missing_families={missing_families}, decisions={decision_count}/{stock_count} "
             f"(minimum {minimum_decisions}), valid_market_views={valid_market_views}/{decision_count}, "
             f"unsafe_quarantined={unsafe_quarantined[:5]}"
