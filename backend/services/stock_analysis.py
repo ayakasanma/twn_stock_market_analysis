@@ -15,7 +15,7 @@ from backend.services.kline_read import get_kline_series, get_stock_name
 from backend.services.pattern_detector import detect_patterns
 from backend.services.valuation_engine import get_valuation
 from backend.services.warrant_flow import warrant_flow_snapshot
-from backend.services.supply_chain_intelligence import supply_chain_snapshot
+from backend.services.supply_chain_intelligence import SupplyChainExportCache, supply_chain_snapshot
 
 
 def _as_date(value: Any) -> date:
@@ -33,6 +33,7 @@ def stock_analysis_payload(
     strategy_decision: dict[str, Any] | None = None,
     *,
     bars: list[dict[str, Any]] | None = None,
+    supply_chain_export_cache: SupplyChainExportCache | None = None,
 ) -> dict[str, Any]:
     if bars is None:
         bars = get_kline_series(db, stock_id, limit=240, tf="D")
@@ -94,5 +95,9 @@ def stock_analysis_payload(
         "etf": stock_etf_exposure(db, stock_id),
         "derivatives": derivative_snapshot(db, stock_id),
         "warrants": warrant_flow_snapshot(db, stock_id),
-        "supply_chain": supply_chain_snapshot(db, stock_id),
+        "supply_chain": supply_chain_snapshot(
+            db,
+            stock_id,
+            export_cache=supply_chain_export_cache,
+        ),
     }

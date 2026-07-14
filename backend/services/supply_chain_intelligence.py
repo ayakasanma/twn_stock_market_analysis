@@ -6,6 +6,7 @@ import time
 import xml.etree.ElementTree as ET
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime, timezone
+from threading import Lock
 from typing import Any
 from urllib.parse import quote_plus
 
@@ -15,6 +16,7 @@ from sqlalchemy.orm import Session
 
 from backend.services.bulk_write import upsert_many
 from backend.services.industry_taxonomy import (
+    ensure_stock_segment_map_table,
     get_segment_stocks,
     get_stock_segments,
     load_industry_chain,
@@ -24,6 +26,7 @@ from backend.services.industry_taxonomy import (
 )
 from backend.services.company_profile import company_profile_for_stock
 from backend.services.price_transmission import (
+    ensure_transmission_tables,
     latest_industry_events,
     latest_segment_observation,
     transmission_for_stock,
@@ -422,8 +425,14 @@ def _theme_row(db: Session, stock_id: str) -> dict[str, Any]:
     }
 
 
-def _latest_leaders(db: Session, segment_ids: list[str]) -> list[dict[str, Any]]:
-    ensure_global_indicator_kline_table(db)
+def _latest_leaders(
+    db: Session,
+    segment_ids: list[str],
+    *,
+    ensure_schema: bool = True,
+) -> list[dict[str, Any]]:
+    if ensure_schema:
+        ensure_global_indicator_kline_table(db)
     seg_map = segment_by_id()
     # Preserve first role/segment for each symbol in the requested order.
     leaders: list[tuple[str, str, str, str]] = []
@@ -509,13 +518,97 @@ def _segment_groups(segment_ids: list[str]) -> list[dict[str, str]]:
     ]
 
 
-def _build_segment_view(db: Session, stock_id: str, segment: dict[str, Any]) -> dict[str, Any]:
+class SupplyChainExportCache:
+    """Per-export cache for segment data shared by every stock analysis.
+
+    The dynamic API keeps its defensive lazy-schema checks.  A static export,
+    however, prepares the schema once and may reuse market-wide segment peers,
+    leaders, metrics, and events across roughly two thousand stock payloads.
+    """
+
+    def __init__(self) -> None:
+        self._segment_common: dict[str, dict[str, Any]] = {}
+        self._lock = Lock()
+
+    def segment_common(self, db: Session, segment_id: str) -> dict[str, Any]:
+        cached = self._segment_common.get(segment_id)
+        if cached is not None:
+            return cached
+        # Keep the first load serialized.  There are only 83 segments, while
+        # avoiding duplicate first-use queries makes worker output deterministic.
+        with self._lock:
+            cached = self._segment_common.get(segment_id)
+            if cached is not None:
+                return cached
+            cached = {
+                # Fetch one spare row so excluding the current stock still
+                # preserves the historical 12-peer contract.
+                "peers": get_segment_stocks(
+                    db,
+                    [segment_id] if segment_id else [],
+                    curated_only=True,
+                    limit=13,
+                    ensure_schema=False,
+                ),
+                "global_leaders": _latest_leaders(
+                    db,
+                    [segment_id] if segment_id else [],
+                    ensure_schema=False,
+                ),
+                "metrics": latest_segment_observation(
+                    db,
+                    segment_id,
+                    ensure_schema=False,
+                )
+                if segment_id and segment_id != "unknown"
+                else {},
+                "events": latest_industry_events(
+                    db,
+                    segment_id,
+                    limit=4,
+                    ensure_schema=False,
+                )
+                if segment_id and segment_id != "unknown"
+                else [],
+            }
+            self._segment_common[segment_id] = cached
+            return cached
+
+
+def prepare_supply_chain_export_cache(db: Session) -> SupplyChainExportCache:
+    """Prepare mutable schemas once before read-only per-stock worker sessions."""
+
+    ensure_stock_segment_map_table(db)
+    ensure_transmission_tables(db)
+    ensure_global_indicator_kline_table(db)
+    return SupplyChainExportCache()
+
+
+def _build_segment_view(
+    db: Session,
+    stock_id: str,
+    segment: dict[str, Any],
+    *,
+    export_cache: SupplyChainExportCache | None = None,
+) -> dict[str, Any]:
     """Upstream/downstream names + peer stocks for one selected segment only."""
     seg_map = segment_by_id()
     seg_id = str(segment.get("id") or "")
     meta = seg_map.get(seg_id, {})
     upstream_ids = list(dict.fromkeys(meta.get("upstream") or []))
     downstream_ids = list(dict.fromkeys(meta.get("downstream") or []))
+    common = export_cache.segment_common(db, seg_id) if export_cache is not None else None
+    peers = (
+        [row for row in common["peers"] if str(row.get("stock_id") or "") != stock_id][:12]
+        if common is not None
+        else get_segment_stocks(
+            db,
+            [seg_id] if seg_id else [],
+            exclude_stock_id=stock_id,
+            curated_only=True,
+            limit=12,
+        )
+    )
     return {
         "segment_id": seg_id,
         "stage": segment.get("stage") or meta.get("stage") or "待觀察",
@@ -530,27 +623,30 @@ def _build_segment_view(db: Session, stock_id: str, segment: dict[str, Any]) -> 
         },
         "peers": {
             "segments": _segment_groups([seg_id] if seg_id else []),
-            "stocks": get_segment_stocks(
-                db,
-                [seg_id] if seg_id else [],
-                exclude_stock_id=stock_id,
-                curated_only=True,
-                limit=12,
-            ),
+            "stocks": peers,
         },
         "downstream": {
             "segments": _segment_groups(downstream_ids),
             "stocks": [],
         },
-        "global_leaders": _latest_leaders(db, [seg_id] if seg_id else []),
-        "metrics": latest_segment_observation(db, seg_id) if seg_id and seg_id != "unknown" else {},
-        "events": latest_industry_events(db, seg_id, limit=4) if seg_id and seg_id != "unknown" else [],
+        "global_leaders": common["global_leaders"] if common is not None else _latest_leaders(db, [seg_id] if seg_id else []),
+        "metrics": common["metrics"] if common is not None else (latest_segment_observation(db, seg_id) if seg_id and seg_id != "unknown" else {}),
+        "events": common["events"] if common is not None else (latest_industry_events(db, seg_id, limit=4) if seg_id and seg_id != "unknown" else []),
     }
 
 
-def supply_chain_snapshot(db: Session, stock_id: str) -> dict[str, Any]:
+def supply_chain_snapshot(
+    db: Session,
+    stock_id: str,
+    *,
+    export_cache: SupplyChainExportCache | None = None,
+) -> dict[str, Any]:
     theme = _theme_row(db, stock_id)
-    segments = get_stock_segments(db, stock_id)
+    segments = get_stock_segments(
+        db,
+        stock_id,
+        ensure_schema=export_cache is None,
+    )
     seg_map = segment_by_id()
 
     if not segments:
@@ -592,7 +688,12 @@ def supply_chain_snapshot(db: Session, stock_id: str) -> dict[str, Any]:
         sid = str(seg.get("id") or "")
         if not sid:
             continue
-        view = _build_segment_view(db, stock_id, seg)
+        view = _build_segment_view(
+            db,
+            stock_id,
+            seg,
+            export_cache=export_cache,
+        )
         if segment_membership_is_display_only(seg):
             view.update(
                 {
@@ -619,7 +720,11 @@ def supply_chain_snapshot(db: Session, stock_id: str) -> dict[str, Any]:
         if tag and tag not in segment_names
     ][:8]
 
-    transmission, chokepoint = transmission_for_stock(db, stock_id)
+    transmission, chokepoint = transmission_for_stock(
+        db,
+        stock_id,
+        assume_schema_ready=export_cache is not None,
+    )
     path_ids = (
         (relation_paths_to(primary_id, max_hops=2) or [[primary_id]])[0]
         if primary_id and primary_id != "unknown"

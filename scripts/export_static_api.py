@@ -7,6 +7,8 @@ import math
 import shutil
 import sys
 import time
+from collections import deque
+from concurrent.futures import Future, ThreadPoolExecutor
 from datetime import date, datetime, timezone
 from pathlib import Path
 from typing import Any, Callable
@@ -48,6 +50,7 @@ from backend.services.stock_theme import get_stock_theme, list_stock_themes
 from backend.services.entry_signal import build_entry_signals, integrate_strategy_decision
 from backend.services.strategy_lab import get_strategy_lab_snapshot
 from backend.services.stock_analysis import stock_analysis_payload
+from backend.services.supply_chain_intelligence import prepare_supply_chain_export_cache
 from backend.services.industry_taxonomy import listed_global_leader_symbols, stock_search_index, supply_chain_map_payload
 from backend.services.sql_compat import FOUR_DIGIT_STOCK_SQL
 from backend.services.valuation_engine import list_valuations, valuation_detail_index
@@ -768,6 +771,116 @@ def stock_analysis_fallback_payload(
     }
 
 
+def build_taiwan_stock_export_bundle(
+    stock_id: str,
+    strategy_decision: dict[str, Any] | None,
+    entry_signal: dict[str, Any] | None,
+    supply_chain_export_cache,
+) -> dict[str, Any]:
+    """Compute one stock's four static payloads in an isolated read session."""
+
+    worker_started = time.perf_counter()
+    db = SessionLocal()
+    result: dict[str, Any] = {
+        "stock_id": stock_id,
+        "klines": [],
+        "analysis": None,
+        "prefetch_error": None,
+        "timings": {},
+    }
+    try:
+        analysis_fallback = stock_analysis_fallback_payload(
+            db,
+            stock_id,
+            {stock_id: strategy_decision} if strategy_decision else {},
+            {stock_id: entry_signal} if entry_signal else {},
+        )
+        result["analysis_fallback"] = analysis_fallback
+        prefetch_started = time.perf_counter()
+        try:
+            source_daily_bars = get_kline_series(db, stock_id, limit=2880, tf="D")
+            metadata = get_kline_metadata(db, stock_id)
+            stock_name = get_stock_name(db, stock_id)
+            stock_theme = stock_theme_or_none(db, stock_id)
+            val_row = db.execute(
+                text("SELECT tier FROM valuation_snapshot WHERE stock_id=:sid"),
+                {"sid": stock_id},
+            ).fetchone()
+            valuation_tier = str(val_row[0]) if val_row and val_row[0] else None
+        except Exception as exc:
+            result["prefetch_error"] = str(exc)
+            return result
+        finally:
+            result["timings"]["prefetch"] = time.perf_counter() - prefetch_started
+
+        kline_started = time.perf_counter()
+        for tf, limit in [("D", 360), ("W", 200), ("M", 120)]:
+            try:
+                payload = stock_kline_payload_from_daily(
+                    db,
+                    stock_id,
+                    daily_bars=source_daily_bars,
+                    limit=limit,
+                    tf=tf,
+                    metadata=metadata,
+                    name=stock_name,
+                    theme=stock_theme,
+                    valuation_tier=valuation_tier,
+                )
+                result["klines"].append({"tf": tf, "limit": limit, "payload": payload, "error": None})
+            except Exception as exc:
+                result["klines"].append({"tf": tf, "limit": limit, "payload": None, "error": str(exc)})
+        result["timings"]["klines"] = time.perf_counter() - kline_started
+
+        analysis_started = time.perf_counter()
+        try:
+            integrated_decision = integrate_strategy_decision(strategy_decision, entry_signal)
+            result["analysis"] = stock_analysis_payload(
+                db,
+                stock_id,
+                strategy_decision=integrated_decision,
+                bars=source_daily_bars[-360:],
+                supply_chain_export_cache=supply_chain_export_cache,
+            )
+        except Exception as exc:
+            result["analysis_error"] = str(exc)
+        result["timings"]["analysis"] = time.perf_counter() - analysis_started
+        return result
+    finally:
+        result["timings"]["total"] = time.perf_counter() - worker_started
+        db.close()
+
+
+def ordered_stock_export_bundles(
+    stock_ids: list[str],
+    *,
+    workers: int,
+    producer: Callable[[str], dict[str, Any]],
+):
+    """Yield bounded parallel results in stock order for deterministic manifests."""
+
+    worker_count = max(1, min(int(workers), 8))
+    if worker_count == 1:
+        for stock_id in stock_ids:
+            yield producer(stock_id)
+        return
+
+    iterator = iter(stock_ids)
+    with ThreadPoolExecutor(max_workers=worker_count, thread_name_prefix="static-stock") as pool:
+        pending: deque[Future] = deque()
+        for _ in range(worker_count):
+            try:
+                pending.append(pool.submit(producer, next(iterator)))
+            except StopIteration:
+                break
+        while pending:
+            yield pending.popleft().result()
+            try:
+                pending.append(pool.submit(producer, next(iterator)))
+            except StopIteration:
+                pass
+
+
 def export_static_api(
     out_dir: Path,
     refresh_mode: str,
@@ -776,6 +889,7 @@ def export_static_api(
     min_stock_count: int = 0,
     required_stock_ids: list[str] | None = None,
     require_production_freshness: bool = False,
+    stock_workers: int = 4,
 ) -> dict[str, Any]:
     export_started = time.perf_counter()
     if out_dir.exists():
@@ -1100,25 +1214,35 @@ def export_static_api(
         )
         stock_ids = list(dict.fromkeys([*market_stock_ids, *priority_stock_ids]))
         exported_stocks = 0
-        stock_loop_started = time.perf_counter()
-        for sid in stock_ids:
-            analysis_fallback = stock_analysis_fallback_payload(
-                db,
+        normalized_stock_workers = max(1, min(int(stock_workers), 8))
+        supply_chain_export_cache = prepare_supply_chain_export_cache(db)
+        # Publish schema preparation and the strategy snapshot before worker
+        # sessions enter the read-only hot path.
+        db.commit()
+        phase_seconds = {"prefetch": 0.0, "klines": 0.0, "analysis": 0.0, "total": 0.0}
+
+        def produce_stock_bundle(sid: str) -> dict[str, Any]:
+            return build_taiwan_stock_export_bundle(
                 sid,
-                strategy_decisions,
-                entry_signal_map,
+                strategy_decisions.get(sid),
+                entry_signal_map.get(sid),
+                supply_chain_export_cache,
             )
-            try:
-                source_daily_bars = get_kline_series(db, sid, limit=2880, tf="D")
-                metadata = get_kline_metadata(db, sid)
-                stock_name = get_stock_name(db, sid)
-                stock_theme = stock_theme_or_none(db, sid)
-                val_row = db.execute(
-                    text("SELECT tier FROM valuation_snapshot WHERE stock_id=:sid"),
-                    {"sid": sid},
-                ).fetchone()
-                valuation_tier = str(val_row[0]) if val_row and val_row[0] else None
-            except Exception as exc:
+
+        stock_loop_started = time.perf_counter()
+        for bundle in ordered_stock_export_bundles(
+            stock_ids,
+            workers=normalized_stock_workers,
+            producer=produce_stock_bundle,
+        ):
+            sid = str(bundle["stock_id"])
+            analysis_fallback = bundle["analysis_fallback"]
+            for phase, value in (bundle.get("timings") or {}).items():
+                if phase in phase_seconds:
+                    phase_seconds[phase] += float(value or 0)
+
+            if bundle.get("prefetch_error"):
+                exc = bundle["prefetch_error"]
                 for tf, limit in [("D", 360), ("W", 200), ("M", 120)]:
                     exporter.fallback(
                         f"/api/stocks/{sid}/kline?limit={limit}&tf={tf}",
@@ -1132,44 +1256,36 @@ def export_static_api(
                 )
                 exported_stocks += 1
                 continue
-            for tf, limit in [("D", 360), ("W", 200), ("M", 120)]:
-                exporter.safe(
-                    f"/api/stocks/{sid}/kline?limit={limit}&tf={tf}",
-                    lambda sid=sid, tf=tf, limit=limit, source_daily_bars=source_daily_bars,
-                    metadata=metadata, stock_name=stock_name, stock_theme=stock_theme,
-                    valuation_tier=valuation_tier: stock_kline_payload_from_daily(
-                        db,
-                        sid,
-                        daily_bars=source_daily_bars,
-                        limit=limit,
-                        tf=tf,
-                        metadata=metadata,
-                        name=stock_name,
-                        theme=stock_theme,
-                        valuation_tier=valuation_tier,
-                    ),
-                    fallback={"stock_id": sid, "tf": tf, "count": 0, "bars": []},
+
+            for item in bundle.get("klines") or []:
+                tf = str(item["tf"])
+                limit = int(item["limit"])
+                url = f"/api/stocks/{sid}/kline?limit={limit}&tf={tf}"
+                if item.get("error"):
+                    exporter.fallback(
+                        url,
+                        {"stock_id": sid, "tf": tf, "count": 0, "bars": []},
+                        item["error"],
+                    )
+                else:
+                    exporter.record(url, item["payload"])
+
+            if bundle.get("analysis") is not None:
+                exporter.record(f"/api/stocks/{sid}/analysis", bundle["analysis"])
+            else:
+                exporter.fallback(
+                    f"/api/stocks/{sid}/analysis",
+                    analysis_fallback,
+                    bundle.get("analysis_error") or "stock analysis returned no payload",
                 )
-            analysis_bars = source_daily_bars[-360:]
-            exporter.safe(
-                f"/api/stocks/{sid}/analysis",
-                lambda sid=sid, analysis_bars=analysis_bars: stock_analysis_payload(
-                    db,
-                    sid,
-                    strategy_decision=integrate_strategy_decision(
-                        strategy_decisions.get(sid),
-                        entry_signal_map.get(sid),
-                    ),
-                    bars=analysis_bars,
-                ),
-                fallback=analysis_fallback,
-            )
             exported_stocks += 1
             if exported_stocks % 100 == 0:
                 elapsed = time.perf_counter() - stock_loop_started
                 print(
                     f"[static-export] Taiwan stocks {exported_stocks}/{len(stock_ids)} "
-                    f"elapsed={elapsed:.1f}s avg={elapsed / exported_stocks:.3f}s/stock",
+                    f"elapsed={elapsed:.1f}s avg={elapsed / exported_stocks:.3f}s/stock "
+                    f"workers={normalized_stock_workers} "
+                    f"analysis_cpu={phase_seconds['analysis'] / exported_stocks:.3f}s/stock",
                     flush=True,
                 )
                 # Fail as soon as a wide analysis regression is already over
@@ -1265,6 +1381,10 @@ def export_static_api(
                 "exported_global_stock_count": len(global_symbols),
                 "static_chart_files_per_stock": 4,
                 "static_chart_files_per_global_stock": 3,
+                "static_export_stock_workers": normalized_stock_workers,
+                "static_export_stock_phase_seconds": {
+                    key: round(value, 3) for key, value in phase_seconds.items()
+                },
                 **universe_quality,
                 **global_cache_quality,
                 **required_asset_quality,
@@ -1293,6 +1413,12 @@ def main() -> None:
     parser.add_argument("--min-stock-count", type=int, default=0)
     parser.add_argument("--required-stock-id", action="append", default=[])
     parser.add_argument("--require-production-freshness", action="store_true")
+    parser.add_argument(
+        "--stock-workers",
+        type=int,
+        default=4,
+        help="bounded read-only per-stock export workers (1-8, default: 4)",
+    )
     args = parser.parse_args()
 
     result = export_static_api(
@@ -1302,6 +1428,7 @@ def main() -> None:
         min_stock_count=max(0, args.min_stock_count),
         required_stock_ids=list(args.required_stock_id or []),
         require_production_freshness=bool(args.require_production_freshness),
+        stock_workers=max(1, min(int(args.stock_workers), 8)),
     )
     print(json.dumps(result, ensure_ascii=False, indent=2))
 

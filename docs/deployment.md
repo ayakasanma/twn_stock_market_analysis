@@ -127,7 +127,7 @@ Python/pip 與 npm 依賴均使用 Actions cache。市場 SQLite cache key 是 `
 
 ```bash
 python -m backend.init_db
-python scripts/export_static_api.py --refresh-mode warm --out frontend/public/static-api --min-stock-count 1800 --required-stock-id 8358
+python scripts/export_static_api.py --refresh-mode warm --out frontend/public/static-api --min-stock-count 1800 --required-stock-id 8358 --stock-workers 4
 cd frontend
 VITE_STATIC_API=true npm run build
 npm run preview
