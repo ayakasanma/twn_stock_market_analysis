@@ -385,8 +385,14 @@ def sync_precise_group_from_primary(db: Session) -> int:
     return changed
 
 
-def get_stock_segments(db: Session, stock_id: str) -> list[dict[str, Any]]:
-    ensure_stock_segment_map_table(db)
+def get_stock_segments(
+    db: Session,
+    stock_id: str,
+    *,
+    ensure_schema: bool = True,
+) -> list[dict[str, Any]]:
+    if ensure_schema:
+        ensure_stock_segment_map_table(db)
     seg_map = segment_by_id()
     rows = db.execute(
         text(
@@ -442,10 +448,12 @@ def get_segment_stocks(
     exclude_stock_id: str = "",
     limit: int = 12,
     curated_only: bool = False,
+    ensure_schema: bool = True,
 ) -> list[dict[str, Any]]:
     if not segment_ids:
         return []
-    ensure_stock_segment_map_table(db)
+    if ensure_schema:
+        ensure_stock_segment_map_table(db)
     # Round-robin across segments so one dense segment (e.g. PCB) cannot
     # crowd out thinner but more relevant upstream/downstream peers (e.g. CCL).
     per_seg = max(3, (limit + len(segment_ids) - 1) // len(segment_ids))
