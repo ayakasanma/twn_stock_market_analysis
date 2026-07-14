@@ -776,11 +776,13 @@ def build_taiwan_stock_export_bundle(
     strategy_decision: dict[str, Any] | None,
     entry_signal: dict[str, Any] | None,
     supply_chain_export_cache,
+    db_session=None,
 ) -> dict[str, Any]:
     """Compute one stock's four static payloads in an isolated read session."""
 
     worker_started = time.perf_counter()
-    db = SessionLocal()
+    owns_session = db_session is None
+    db = db_session or SessionLocal()
     result: dict[str, Any] = {
         "stock_id": stock_id,
         "klines": [],
@@ -848,7 +850,8 @@ def build_taiwan_stock_export_bundle(
         return result
     finally:
         result["timings"]["total"] = time.perf_counter() - worker_started
-        db.close()
+        if owns_session:
+            db.close()
 
 
 def ordered_stock_export_bundles(
@@ -889,7 +892,7 @@ def export_static_api(
     min_stock_count: int = 0,
     required_stock_ids: list[str] | None = None,
     require_production_freshness: bool = False,
-    stock_workers: int = 4,
+    stock_workers: int = 1,
 ) -> dict[str, Any]:
     export_started = time.perf_counter()
     if out_dir.exists():
@@ -1227,6 +1230,7 @@ def export_static_api(
                 strategy_decisions.get(sid),
                 entry_signal_map.get(sid),
                 supply_chain_export_cache,
+                db_session=db if normalized_stock_workers == 1 else None,
             )
 
         stock_loop_started = time.perf_counter()
@@ -1416,8 +1420,8 @@ def main() -> None:
     parser.add_argument(
         "--stock-workers",
         type=int,
-        default=4,
-        help="bounded read-only per-stock export workers (1-8, default: 4)",
+        default=1,
+        help="per-stock export workers (1-8, production default: 1)",
     )
     args = parser.parse_args()
 
