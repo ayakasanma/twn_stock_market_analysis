@@ -124,6 +124,8 @@ Coverage 不是固定低比例放行，而是以 target 前五個有效市場日
 
 `scripts/export_static_api.py` 會在 manifest 為每個 fallback URL 保存截短的 `error`。正式 workflow 必須傳 `--min-stock-count 1800 --required-stock-id 8358`，因此殘缺股票池或再次遺失 8358 會在上傳前失敗。`validate_required_stock_assets()` 另要求 8358 的 D/W/M K 線及 `/analysis` 四個 URL 全部為 `computed`，且三個 K 線都 nonempty；required stock 不得落入市場 1% 容錯。市場規模至少 100 檔時，其他台股 `/analysis` fallback 與受空白／fallback D/W/M K 線影響的台股數，各自不得超過 `max(5, ceil(股票數 × 1%))`。海外 expected universe 必須從 `industry_chain.json` 全部上市 leaders 取得，不能反過來以 SQLite 現有 symbols 當母體；`listed_global_leader_symbols()` 統一排除 `market=TW` 重複台股與 `market=COMEX` 商品期貨。正式／全市場匯出對缺少 cache row 與空白／fallback K 線分別套用 `max(1, ceil(設定海外代號數 × 2%))`，因此 cold cache 或大範圍 partial cache 會在上傳前失敗；不足 100 檔台股的本機 fixture 只在 manifest 回報缺口，不啟用正式閘門。manifest 會另記 configured/cached/missing counts 與 gate 是否啟用。2026-07-13 曾因 `_latest_leaders()` 新增 `:market` SQL bind 卻未傳參數，造成 446 檔 analysis 被空殼 fallback 蓋過；修正 bind 後閘門又抓到 36 檔含 NULL OHLC placeholder 的個股在型態運算失敗。不可移除這些閘門或只依 workflow 綠燈判斷分析覆蓋率。
 
+逐股靜態匯出預設使用 `--stock-workers 4`（合法範圍 1–8）。主執行緒先一次完成 `stock_segment_map`、產業傳導與海外指標 schema 準備，再由彼此隔離的 read-only SQLAlchemy sessions 計算每檔 D/W/M 與整合 analysis；產業環節共同的 peers、leaders、metrics、events 只在本次匯出第一次遇到該 segment 時讀取並快取。主執行緒仍按股票順序寫檔與更新 manifest，所以 URL、fallback、8358 與 1% coverage gates 不受平行化影響。不得讓多執行緒共用同一個 Session 或直接改 `StaticApiExporter.urls`。疑難排查可用 `--stock-workers 1` 回到序列模式；manifest 的 `static_export_stock_workers`、`static_export_stock_phase_seconds` 與每 100 檔 log 用來比較正式耗時。2026-07-14 優化前基準 run `29327087825` 為 1,976 檔、逐股 1,232.4 秒、exporter 全程 2,752.4 秒。
+
 ## 集保與衍生商品
 
 `load_custodian_tdcc()` 每次同步 TDCC 官方最新完整週快照。`refresh_custodian_data()` 另外每天挑選最多 240 檔「尚不足兩期」且成交量較高的股票，用個股歷史查詢回補最近兩週；因此新資料庫會漸進取得可比較的集保戶數，不會把單一期快照誤算為 0%。
@@ -259,7 +261,7 @@ SCHEDULER_ENABLED=false ./venv/bin/python -m compileall backend scripts
 SCHEDULER_ENABLED=false ./venv/bin/python -m unittest discover -s tests -v
 
 # 靜態匯出，不抓外部資料
-SCHEDULER_ENABLED=false ./venv/bin/python scripts/export_static_api.py --refresh-mode none --out frontend/public/static-api --min-stock-count 1800 --required-stock-id 8358
+SCHEDULER_ENABLED=false ./venv/bin/python scripts/export_static_api.py --refresh-mode none --out frontend/public/static-api --min-stock-count 1800 --required-stock-id 8358 --stock-workers 4
 
 # 前端正式靜態 build
 cd frontend
@@ -294,7 +296,7 @@ SCHEDULER_ENABLED=false ./venv/bin/uvicorn backend.main:app --host 0.0.0.0 --por
 | 靜態頁 GET 404 | `scripts/export_static_api.py` 是否有匯出前端實際呼叫的 URL slug |
 | 個股 K 線存在但估值／籌碼／供應鏈全空 | 查 `_manifest.json` 對應 `/api/stocks/{id}/analysis` 是否為 `source=fallback` 及其 `error`；正式發布閘門應阻止 fallback 超過 1% |
 | GitHub Actions 超時 | 先確認正式 deploy 的 `DATA_REFRESH_MAINFORCE_BACKFILL_LIMIT` 仍為 `0`，歷史分點應由 22:20／週日獨立 workflow 執行；再查 static export 每股耗時。需要補基礎資料時先跑 `refresh_mode=bootstrap`，也可暫降 `DATA_REFRESH_MAX_WORKERS` |
-| 靜態輸出仍超過 15 分鐘 | 查 log 的 `[static-export] Taiwan stocks ... avg=...s/stock`；確認每股只產 D/W/M+analysis 四檔、沒有重新加入 ETF/chip 三檔，且 `_stock_decision_rows()` 未退回逐股掃全 trades。K 線 D/W/M 必須由單次 2,880 根日線讀取衍生 |
+| 靜態輸出仍超過 15 分鐘 | 查 log 的 `[static-export] Taiwan stocks ... avg=...s/stock`、`workers=`、`analysis_cpu=` 與 manifest 的 phase seconds；確認每股只產 D/W/M+analysis 四檔、沒有重新加入 ETF/chip 三檔，且 `_stock_decision_rows()` 未退回逐股掃全 trades。K 線 D/W/M 必須由單次 2,880 根日線讀取衍生。若四 worker 反而變慢，先以 `--stock-workers 1` 比較；不要以減少資產、移除 strategy `force=True` 或放寬 freshness/coverage gates 換速度。 |
 | Actions cache 接近 10GB／反覆 eviction | 確認 deploy、兩個輕量 refresh、mainforce backfill 與 K-line backfill 五個 workflows 都有 `Retain recent market database caches`，成功後只留約 8 份；不要把 `gh cache delete` 權限降成只讀 |
 | 14:20／16:20 排程沒有準點啟動 | GitHub schedule 不保證準點；先看 workflow 是否延後 queued。target 由台北 cutoff 與官方休市日解析，不會因跨夜才啟動就要求尚未收盤的今天；若整個 run 未出現，可手動 dispatch 相同 workflow，後續一日分點缺口會由 16:20 limited catch-up、平日 22:20 或週日輪替補齊 |
 | 排程整個 run 未建立或上一輪失敗 | 查 `Guard daily market refresh schedules` 在平日 15:05–23:05 每小時的 Step Summary；它每次只補派 default branch 上最早缺失的 14:20 K 線、16:20 分點、17:10 deploy 或 cutoff 後的 22:20 分點歷史回補，active 前置完成後下一輪才會處理下游。23:05 補派 backfill 時必須帶 `stock_limit=60`。若 watchdog 本身也未建立，確認 Actions 已啟用、workflow 在 default branch、`actions: write` 尚在，再手動 dispatch；不可把同屬 GitHub schedule 的 watchdog 當成準點保證或 freshness gate 的替代品 |

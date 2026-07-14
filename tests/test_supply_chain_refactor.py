@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 from sqlalchemy import create_engine, text
 from sqlalchemy.orm import Session
@@ -26,11 +27,40 @@ from backend.services.price_transmission import (
     latest_segment_signal,
     refresh_segment_signals,
 )
-from backend.services.supply_chain_intelligence import classify_trend
+from backend.services.supply_chain_intelligence import SupplyChainExportCache, classify_trend
 from backend.services.stock_theme import secondary_refine_theme_cache
 
 
 class TaxonomyLoadingTests(unittest.TestCase):
+    def test_export_cache_reads_shared_segment_data_once(self):
+        cache = SupplyChainExportCache()
+        with (
+            patch(
+                "backend.services.supply_chain_intelligence.get_segment_stocks",
+                return_value=[{"stock_id": "2330"}],
+            ) as peers,
+            patch(
+                "backend.services.supply_chain_intelligence._latest_leaders",
+                return_value=[{"symbol": "TSM"}],
+            ) as leaders,
+            patch(
+                "backend.services.supply_chain_intelligence.latest_segment_observation",
+                return_value={"date": "2026-07-14"},
+            ) as metrics,
+            patch(
+                "backend.services.supply_chain_intelligence.latest_industry_events",
+                return_value=[{"event_id": "one"}],
+            ) as events,
+        ):
+            first = cache.segment_common(object(), "semiconductor_foundry")
+            second = cache.segment_common(object(), "semiconductor_foundry")
+
+        self.assertIs(first, second)
+        peers.assert_called_once()
+        leaders.assert_called_once()
+        metrics.assert_called_once()
+        events.assert_called_once()
+
     def test_industry_chain_has_segments(self):
         chain = load_industry_chain()
         segments = chain.get("segments") or []

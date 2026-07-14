@@ -1,4 +1,5 @@
 import unittest
+import time
 from unittest.mock import patch
 
 from scripts.export_static_api import (
@@ -12,10 +13,26 @@ from scripts.export_static_api import (
     validate_static_analysis_coverage,
     validate_static_kline_coverage,
     validate_strategy_lab_payload,
+    ordered_stock_export_bundles,
 )
 
 
 class StaticExportQualityTests(unittest.TestCase):
+    def test_parallel_stock_bundles_preserve_manifest_order(self):
+        def producer(stock_id):
+            if stock_id == "1001":
+                time.sleep(0.03)
+            return {"stock_id": stock_id}
+
+        rows = list(
+            ordered_stock_export_bundles(
+                ["1001", "1002", "1003", "1004"],
+                workers=3,
+                producer=producer,
+            )
+        )
+        self.assertEqual([row["stock_id"] for row in rows], ["1001", "1002", "1003", "1004"])
+
     def test_global_export_universe_comes_from_taxonomy_not_cache(self):
         with patch(
             "scripts.export_static_api.listed_global_leader_symbols",
