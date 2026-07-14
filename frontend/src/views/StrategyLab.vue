@@ -168,7 +168,7 @@
                 <tr v-for="item in payload.variants || []" :key="item.id">
                   <td><strong>{{ item.label }}</strong><small>{{ familyLabel(item.family) }}</small></td>
                   <td><span :class="['variant-badge', item.optimized && 'optimized']">{{ variantKindLabel(item) }}</span><small>{{ exitPolicyLabel(item.exit_policy) }}</small></td>
-                  <td>{{ item.primary_horizon_days }} 日<small v-if="item.exit_policy === 'time_or_emergency_stop'">災難停損 {{ pct(item.emergency_stop_pct) }}</small></td>
+                  <td>{{ item.primary_horizon_days }} 日<small v-if="item.exit_policy === 'time_or_emergency_stop'">災難停損 {{ pct(item.emergency_stop_pct) }}</small><small v-else-if="item.exit_policy === 'avoidance_horizon'">固定觀察期，不模擬放空</small></td>
                   <td>{{ integer(item.metrics?.sample_count) }}</td>
                   <td :class="metricTone(item.metrics?.avg_return_pct)">{{ pct(item.metrics?.avg_return_pct) }}</td>
                   <td>{{ pct(item.metrics?.win_rate_pct) }} <small>{{ interval(item.metrics?.win_rate_ci95) }}</small></td>
@@ -356,8 +356,14 @@ function marketThemeOpportunity(view) {
   return themes.sort((left, right) => Number(right?.score || 0) - Number(left?.score || 0))[0] || null;
 }
 function usesTimeExit(item) { return item?.exit?.policy === "time_or_emergency_stop"; }
-function exitPolicyLabel(value) { return value === "time_or_emergency_stop" ? "時間出場＋災難停損" : "停損／停利＋移動停利"; }
-function variantKindLabel(item) { return item?.exit_policy === "time_or_emergency_stop" ? "出場研究" : item?.optimized ? "條件優化" : "基線"; }
+function exitPolicyLabel(value) {
+  return ({ time_or_emergency_stop: "時間出場＋災難停損", avoidance_horizon: "固定觀察期／避跌效益", bracket_trailing: "停損／停利＋移動停利" })[value] || "出場規則未標示";
+}
+function variantKindLabel(item) {
+  if (item?.exit_policy === "time_or_emergency_stop") return "出場研究";
+  if (item?.exit_policy === "avoidance_horizon") return item?.optimized ? "條件優化" : "避跌基線";
+  return item?.optimized ? "條件優化" : "基線";
+}
 function marketThemeStatusLabel(value) {
   return ({ confirmed_product_exposure: "已確認產品曝險", company_disclosed: "公司已揭露", qualification_and_ramp_watch: "驗證／放量觀察", market_narrative_watch: "市場題材觀察" })[value] || "題材觀察";
 }

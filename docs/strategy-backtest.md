@@ -8,7 +8,7 @@
 
 ## 策略家族
 
-每個家族保留公開規則基線與少量事前定義的條件／出場版本，避免只展示調參後最好看的版本。Model v7 不降低樣本外門檻，而是明確比較兩種出場政策：原有 `bracket_trailing` 使用停損、停利與達 5% 浮盈後的 7% peak trailing；新增 `time_or_emergency_stop` 持有到預定日數，只保留災難停損，不設固定目標或移動停利。
+每個家族保留公開規則基線與少量事前定義的條件／出場版本，避免只展示調參後最好看的版本。Model v7 不降低樣本外門檻，而是明確區分三種出場／評估政策：多方既有 `bracket_trailing` 使用停損、停利與達 5% 浮盈後的 7% peak trailing；新增 `time_or_emergency_stop` 持有到預定日數，只保留災難停損，不設固定目標或移動停利；避跌家族固定為 `avoidance_horizon`，只衡量固定觀察期的避跌效益，不模擬放空，也不輸出停損、目標或移動停利。
 
 | 家族 | 基線 | 條件／出場檢驗 |
 | --- | --- | --- |
@@ -29,7 +29,7 @@
 - `open/high/low/close` 必須完整且為正、`volume` 必須大於零；停牌／無成交的零量 placeholder 不得進入 feature、持有期、盤勢或今日決策。
 - 多單成本採買賣各 0.1425% 手續費、賣出 0.3% 證交稅、每邊 10 bps 滑價。這是保守的完整費率假設，不假設券商折扣；修改時需同步 payload、測試與本文件。
 - 同一根日 K 同時碰到停損與停利時採停損先發生；跳空跌破停損用開盤價離場。
-- 決策卡的 stop、target、trailing 與 time stop 必須直接使用該 variant 的回測參數；`time_or_emergency_stop` 顯示災難停損與 20 日 time stop，`targets=[]`、`trailing_stop_pct=null`、`risk_reward=null`，不可偷偷套用另一套 2R/3R 計畫。
+- 決策卡的 stop、target、trailing 與 time stop 必須直接使用該 variant 的回測參數；`time_or_emergency_stop` 顯示災難停損與 20 日 time stop，`targets=[]`、`trailing_stop_pct=null`、`risk_reward=null`，不可偷偷套用另一套 2R/3R 計畫。`avoidance_horizon` 只顯示固定觀察期／避跌效益，entry、stop、targets、trailing 與 risk/reward 都必須為空。
 - 漲停鎖死且無法合理成交的隔日開盤訊號略過，並計入 `coverage.skipped_trades`。
 - `distribution_warning` 的報酬是避開後續跌幅的效益，不扣虛構放空成本，也不可標示成可放空策略。
 - 缺少分點、法人、TDCC 或歷史 K 線時是 `unknown` / `insufficient`，不得補零、降低門檻或用其他來源冒充。

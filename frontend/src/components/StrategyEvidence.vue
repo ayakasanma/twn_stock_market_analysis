@@ -116,7 +116,11 @@ function familyLabel(value) {
 }
 
 function exitPolicyLabel(value) {
-  return value === "time_or_emergency_stop" ? "時間出場＋災難停損" : "停損／停利＋移動停利";
+  return ({
+    time_or_emergency_stop: "時間出場＋災難停損",
+    avoidance_horizon: "固定觀察期／避跌效益",
+    bracket_trailing: "停損／停利＋移動停利",
+  })[value] || "出場規則未標示";
 }
 
 function finite(value) {

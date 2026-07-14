@@ -271,6 +271,50 @@ class StrategyPointInTimeTests(unittest.TestCase):
         self.assertIsNone(row["exit"]["trailing_stop_pct"])
         self.assertIsNone(row["risk_reward"])
 
+    def test_actionable_avoid_signal_exposes_only_fixed_avoidance_horizon(self):
+        features, _ = build_kline_features(_raw_kline())
+        masks = {
+            definition.id: pd.Series(False, index=features.index)
+            for definition in STRATEGIES
+        }
+        latest_idx = features[features["stock_id"] == "2330"].index[-1]
+        masks["distribution_warning_confirmed"].loc[latest_idx] = True
+        family_payloads = {
+            "distribution_warning": {
+                "direction": "avoid",
+                "status": "ready",
+                "selections": [
+                    {
+                        "test_year": 2025,
+                        "selected_strategy_id": "distribution_warning_confirmed",
+                    }
+                ],
+                "metrics": {
+                    "status": "ready",
+                    "sample_count": 80,
+                    "avg_return_pct": 0.8,
+                    "profit_factor": 1.2,
+                    "win_rate_pct": 52.0,
+                },
+            }
+        }
+
+        row = _current_signal_rows(
+            features,
+            masks,
+            pd.DataFrame(columns=["stock_id", "strategy_id", "return_pct"]),
+            family_payloads,
+            {"2330": "台積電"},
+        )[0]
+
+        self.assertEqual(row["decision"], "avoid_or_reduce")
+        self.assertEqual(row["exit"]["policy"], "avoidance_horizon")
+        self.assertEqual(row["exit"]["time_stop_days"], 5)
+        self.assertIsNone(row["exit"]["stop"])
+        self.assertEqual(row["exit"]["targets"], [])
+        self.assertIsNone(row["exit"]["trailing_stop_pct"])
+        self.assertIsNone(row["risk_reward"])
+
     def test_zero_volume_placeholders_are_excluded_from_features(self):
         raw = _raw_kline(days=80)
         raw.loc[raw.index[25], "volume"] = 0

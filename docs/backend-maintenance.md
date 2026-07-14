@@ -228,7 +228,7 @@ ETF 持倉由 `stock_etf_exposure()` 加入個股 `/analysis` payload，包含�
 
 ## 策略實驗室與回測快照
 
-`backend/services/strategy_lab.py` 建立量價突破、布林窄帶、月線拉回、地板反轉、高檔轉弱、報酬持續性動能與 signed-volume 延續七個家族，保留公開規則基線、預先定義的條件過濾與出場版本。Model v7 為突破、地板反轉、持續性動能、signed-volume 增加 20 日時間出場＋15%／20% 災難停損版本；這些版本沒有固定停利或移動停利，既有版本仍用 bracket＋達 5% 浮盈後的 7% peak trailing。完整方法、成本與欄位契約見 `docs/strategy-backtest.md`。
+`backend/services/strategy_lab.py` 建立量價突破、布林窄帶、月線拉回、地板反轉、高檔轉弱、報酬持續性動能與 signed-volume 延續七個家族，保留公開規則基線、預先定義的條件過濾與出場版本。Model v7 為突破、地板反轉、持續性動能、signed-volume 增加 20 日時間出場＋15%／20% 災難停損版本；這些版本沒有固定停利或移動停利，既有多方版本仍用 bracket＋達 5% 浮盈後的 7% peak trailing。高檔轉弱避跌版本明確使用 `avoidance_horizon`：只衡量固定觀察期避跌效益，不模擬放空或輸出 trailing policy。完整方法、成本與欄位契約見 `docs/strategy-backtest.md`。
 
 規則參考只取自 payload `sources` 所列公開文章，交易成本則以 TWSE 與財政部官方頁為準；這些網頁不是每日自動抓取的市場資料來源。匯出階段會在 valuation/review queue 之後先建立 `/api/market/strategy-lab`，再把 `stock_decisions` 傳給 entry signals 與逐股 analysis，順序不可顛倒。
 

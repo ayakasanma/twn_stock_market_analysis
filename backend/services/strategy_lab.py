@@ -152,11 +152,13 @@ STRATEGIES: tuple[StrategyDefinition, ...] = (
         "distribution_warning_base", "distribution_warning", "高檔量價轉弱警示", "avoid", False, 5, 0.0, 0.0, 5,
         "短線漲多後出現爆量黑 K，評估未來下跌率；這是避開訊號，不是假設可放空。",
         (SOURCES["branch"], SOURCES["main_trust"]),
+        "avoidance_horizon",
     ),
     StrategyDefinition(
         "distribution_warning_confirmed", "distribution_warning", "高檔轉弱＋盤勢確認", "avoid", True, 5, 0.0, 0.0, 5,
         "高檔量價轉弱再要求跌破 5MA 或非多頭盤勢，降低過早警示。",
         (SOURCES["branch"], SOURCES["regime"]),
+        "avoidance_horizon",
     ),
     StrategyDefinition(
         "persistent_momentum_base", "persistent_momentum", "報酬持續性動能基線", "long", False, 20, 8.0, 16.0, 21,
@@ -1821,6 +1823,7 @@ def build_strategy_lab_payload(db: Session, as_of: date | None = None) -> dict[s
             "exit_policies": {
                 "bracket_trailing": "predeclared stop and target; after +5% MFE a 7% peak trailing stop may tighten risk",
                 "time_or_emergency_stop": "close on the predeclared time horizon unless an emergency stop occurs first; no fixed target or trailing stop",
+                "avoidance_horizon": "measure the avoided forward decline at a fixed horizon; no short entry, stop, target, or trailing stop",
             },
             "selection": "source_rule_and_predeclared_variant; expanding-window selection then next-year test",
             "win_rate_interval": "Wilson 95%",
