@@ -177,6 +177,7 @@ class StaticExportQualityTests(unittest.TestCase):
                 for family in sorted(EXPECTED_STRATEGY_FAMILIES)
             ],
             "current_count": 17,
+            "evidence_policy": {"actionable_long_family_count": 2},
             "decision_count": len(decisions),
             "stock_decisions": decisions,
         }
@@ -187,11 +188,15 @@ class StaticExportQualityTests(unittest.TestCase):
                 "strategy_lab_ready_variants": 7,
                 "strategy_lab_family_count": 7,
                 "strategy_lab_current_count": 17,
+                "strategy_lab_actionable_long_family_count": 2,
                 "strategy_lab_decision_count": 995,
                 "strategy_lab_market_view_count": 995,
                 "strategy_lab_quarantined_decision_count": 0,
             },
         )
+        payload["evidence_policy"]["actionable_long_family_count"] = 0
+        with self.assertRaisesRegex(RuntimeError, "actionable_long_families=0"):
+            validate_strategy_lab_payload(payload, 1000)
 
     def test_unsafe_quarantined_strategy_decision_blocks_wide_export(self):
         decisions = [

@@ -98,6 +98,7 @@ def _apply_evidence_veto_to_plan(
             "targets": [],
             "time_stop_days": None,
             "trailing_stop_pct": None,
+            "policy": None,
         },
     )
 
@@ -354,6 +355,7 @@ def build_entry_signals(
             "stop": plan["risk_stop"],
             "targets": [],
             "time_stop_days": None,
+            "policy": None,
         }
         if validation:
             chase = str(validation.get("chase") or chase)
@@ -368,6 +370,7 @@ def build_entry_signals(
                 "targets": validated_exit.get("targets") or [],
                 "time_stop_days": validated_exit.get("time_stop_days"),
                 "trailing_stop_pct": validated_exit.get("trailing_stop_pct"),
+                "policy": validated_exit.get("policy"),
             }
             validation_decision = str(validation.get("decision") or "")
             plan, exit_plan = _apply_evidence_veto_to_plan(
@@ -499,6 +502,7 @@ def integrate_strategy_decision(
             "targets": [],
             "time_stop_days": None,
             "trailing_stop_pct": None,
+            "policy": None,
         }
         merged["risk_reward"] = None
     merged["integrated"] = {

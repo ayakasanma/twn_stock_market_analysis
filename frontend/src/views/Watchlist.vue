@@ -78,7 +78,9 @@
                 <strong>{{ r.suggest_buy_range?.[0] }} - {{ r.suggest_buy_range?.[1] }}</strong>
                 <span>{{ trancheLabel(r.entry_plan) }}</span>
                 <small>風險停損 {{ r.suggest_stop_loss }}</small>
-                <small v-if="r.exit_plan?.targets?.length">目標 {{ r.exit_plan.targets.join(" / ") }} · 時間停損 {{ r.exit_plan.time_stop_days || "-" }} 日</small>
+                <small v-if="r.exit_plan?.targets?.length || r.exit_plan?.time_stop_days">
+                  <template v-if="r.exit_plan?.targets?.length">目標 {{ r.exit_plan.targets.join(" / ") }} · </template>時間出場 {{ r.exit_plan.time_stop_days || "-" }} 日
+                </small>
               </template>
               <template v-else>
                 <strong class="muted">不提供進場價</strong>

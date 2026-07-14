@@ -167,6 +167,107 @@ class ProgressiveKlineCandidateTests(unittest.TestCase):
 
         self.assertEqual(candidates, ["2222"])
 
+    def test_unattempted_stocks_prioritize_larger_history_opportunity(self):
+        engine = create_engine("sqlite+pysqlite:///:memory:")
+        with engine.begin() as conn:
+            conn.execute(
+                text(
+                    "CREATE TABLE stock_basic "
+                    "(stock_id TEXT PRIMARY KEY, list_date TEXT)"
+                )
+            )
+            conn.execute(
+                text(
+                    """
+                    CREATE TABLE kline_technical (
+                      stock_id TEXT, date TEXT, open REAL, high REAL, low REAL,
+                      close REAL, volume INTEGER
+                    )
+                    """
+                )
+            )
+            conn.execute(
+                text(
+                    """
+                    INSERT INTO stock_basic VALUES
+                      ('1111', '2025-01-02'),
+                      ('2222', '2000-01-02'),
+                      ('3333', NULL)
+                    """
+                )
+            )
+            conn.execute(
+                text(
+                    """
+                    INSERT INTO kline_technical VALUES
+                      ('1111', '2025-01-02', 10, 11, 9, 10, 100),
+                      ('2222', '2000-01-02', 20, 21, 19, 20, 100),
+                      ('3333', '1998-01-02', 30, 31, 29, 30, 100)
+                    """
+                )
+            )
+
+        with Session(engine) as db:
+            candidates = select_candidates(db, limit=3, target_bars=2520)
+
+        self.assertEqual(candidates, ["3333", "2222", "1111"])
+
+    def test_retry_order_remains_oldest_attempt_first(self):
+        engine = create_engine("sqlite+pysqlite:///:memory:")
+        with engine.begin() as conn:
+            conn.execute(
+                text(
+                    "CREATE TABLE stock_basic "
+                    "(stock_id TEXT PRIMARY KEY, list_date TEXT)"
+                )
+            )
+            conn.execute(
+                text(
+                    """
+                    CREATE TABLE kline_technical (
+                      stock_id TEXT, date TEXT, open REAL, high REAL, low REAL,
+                      close REAL, volume INTEGER
+                    )
+                    """
+                )
+            )
+            conn.execute(
+                text(
+                    """
+                    INSERT INTO stock_basic VALUES
+                      ('1111', '1990-01-02'),
+                      ('2222', '2025-01-02')
+                    """
+                )
+            )
+            conn.execute(
+                text(
+                    """
+                    INSERT INTO kline_technical VALUES
+                      ('1111', '1990-01-02', 10, 11, 9, 10, 100),
+                      ('2222', '2025-01-02', 20, 21, 19, 20, 100)
+                    """
+                )
+            )
+
+        with Session(engine) as db:
+            ensure_history_audit_table(db)
+            db.execute(
+                text(
+                    """
+                    INSERT INTO kline_history_backfill VALUES
+                      ('1111', 'finmind_taiwan_stock_price', '2016-01-01', '2026-07-10', 1, 1,
+                       'failed', '2026-07-13'),
+                      ('2222', 'finmind_taiwan_stock_price', '2016-01-01', '2026-07-10', 1, 1,
+                       'failed', '2026-07-01')
+                    """
+                )
+            )
+            db.commit()
+            candidates = select_candidates(db, limit=2, target_bars=2520)
+
+        self.assertEqual(candidates, ["2222", "1111"])
+
 
 class KlineHistoryCompletenessTests(unittest.TestCase):
     @staticmethod
@@ -192,6 +293,20 @@ class KlineHistoryCompletenessTests(unittest.TestCase):
                     """
                 )
             )
+        # The second symbol supplies a tiny market-calendar fixture only; keep
+        # it out of the candidate rotation so each test exercises 1111.
+        with Session(engine) as db:
+            ensure_history_audit_table(db)
+            db.execute(
+                text(
+                    """
+                    INSERT INTO kline_history_backfill VALUES
+                      ('9999', 'finmind_taiwan_stock_price', '2016-01-01', '2026-07-10', 1, 1,
+                       'recent_listing_complete', '2026-07-13')
+                    """
+                )
+            )
+            db.commit()
         return engine
 
     def test_extremely_sparse_recent_listing_response_stays_partial(self):

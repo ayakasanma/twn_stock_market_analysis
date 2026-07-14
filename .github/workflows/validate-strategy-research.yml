@@ -1,0 +1,131 @@
+name: Validate strategy research against production cache
+
+on:
+  pull_request:
+    paths:
+      - "backend/services/strategy_lab.py"
+      - "backend/services/company_profile.py"
+      - "backend/services/industry_taxonomy.py"
+      - "backend/data/stock_segments.json"
+      - "scripts/export_static_api.py"
+      - "scripts/export_strategy_research.py"
+      - "tests/test_strategy_lab.py"
+      - "tests/test_static_export_quality.py"
+      - "tests/test_strategy_research_export.py"
+      - ".github/workflows/validate-strategy-research.yml"
+      - "requirements.txt"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  actions: read
+
+concurrency:
+  group: strategy-research-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  validate:
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    env:
+      DATABASE_URL: sqlite:////tmp/strategy-research-cache/chip_strategy.db
+      SCHEDULER_ENABLED: "false"
+      AUTO_BOOTSTRAP_ETF_ON_START: "false"
+      PYTHONUNBUFFERED: "1"
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: pip
+          cache-dependency-path: requirements.txt
+
+      - name: Resolve the newest default-branch production cache key
+        id: production-cache
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+        run: |
+          set -euo pipefail
+          cache_key="$(gh cache list \
+            --repo "${GITHUB_REPOSITORY}" \
+            --ref "refs/heads/${DEFAULT_BRANCH}" \
+            --key static-market-db- \
+            --sort created_at \
+            --order desc \
+            --limit 1 \
+            --json key \
+            --jq '.[0].key // empty')"
+          if [ -z "${cache_key}" ]; then
+            echo "No default-branch static-market-db cache is available" >&2
+            exit 1
+          fi
+          echo "key=${cache_key}" >> "${GITHUB_OUTPUT}"
+
+      - name: Restore latest production SQLite cache without a save hook
+        id: market-cache
+        uses: actions/cache/restore@v4
+        with:
+          path: |
+            chip_strategy.db
+            chip_strategy.db-shm
+            chip_strategy.db-wal
+          key: ${{ steps.production-cache.outputs.key }}
+          fail-on-cache-miss: true
+
+      - name: Make a private research copy and fingerprint the restored cache
+        shell: bash
+        run: |
+          set -euo pipefail
+          test -s chip_strategy.db
+          mkdir -p /tmp/strategy-research-cache artifacts/strategy-research
+          : > /tmp/strategy-cache-before.sha256
+          for file in chip_strategy.db chip_strategy.db-wal chip_strategy.db-shm; do
+            if [ -f "${file}" ]; then
+              sha256sum "${file}" >> /tmp/strategy-cache-before.sha256
+              cp --preserve=timestamps "${file}" /tmp/strategy-research-cache/
+            fi
+          done
+
+      - name: Install backend dependencies
+        run: pip install -r requirements.txt
+
+      - name: Run focused strategy and publication-gate tests
+        run: |
+          python -m unittest \
+            tests.test_strategy_lab \
+            tests.test_static_export_quality \
+            tests.test_strategy_research_export -v
+
+      - name: Build and validate strategy research artifacts
+        run: |
+          python scripts/export_strategy_research.py \
+            --database /tmp/strategy-research-cache/chip_strategy.db \
+            --output-dir artifacts/strategy-research \
+            --min-stock-count 1800 \
+            --github-step-summary "${GITHUB_STEP_SUMMARY}"
+
+      - name: Assert the restored production cache was not changed
+        if: always()
+        shell: bash
+        run: |
+          set -euo pipefail
+          : > /tmp/strategy-cache-after.sha256
+          for file in chip_strategy.db chip_strategy.db-wal chip_strategy.db-shm; do
+            if [ -f "${file}" ]; then
+              sha256sum "${file}" >> /tmp/strategy-cache-after.sha256
+            fi
+          done
+          diff -u /tmp/strategy-cache-before.sha256 /tmp/strategy-cache-after.sha256
+
+      - name: Upload strategy research diagnostics
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: strategy-research-${{ github.run_id }}-${{ github.run_attempt }}
+          path: artifacts/strategy-research/*.json
+          if-no-files-found: warn
+          retention-days: 14
