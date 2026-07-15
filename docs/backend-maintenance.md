@@ -17,13 +17,14 @@
 
 `kline_technical.volume` 的唯一合法單位是「張」，不是股。TWSE `MI_INDEX` 與 TPEx `TradingShares` 都回傳股數，必須在來源解析時除以 1000；永豐 DJ 日 K 已是張，不可再除一次。每日 pipeline 會重抓最近 35 個日曆日，以官方資料覆蓋末端舊列，避免只從 `MAX(date)+1` 開始而留下錯誤最後一根。
 
-正式平日拆成三階段（台北時間；GitHub cron 是 best-effort，可能延後啟動）：
+正式平日拆成四個發布／維護階段（台北時間；GitHub cron 是 best-effort，可能延後啟動）：
 
-1. `.github/workflows/refresh-market-close.yml` 於 14:20 執行。只跑官方 TWSE/TPEx 行情重疊補抓與 60 日 K 線品質稽核，不匯出 JSON、不跑 npm／Wrangler。13:30 cutoff 後要求「最新應公布交易日」有有效正 OHLCV；法人欄位會寫入與記錄，但此時不作硬閘門。
+1. `.github/workflows/refresh-market-close.yml` 於 13:45、14:05、14:20 重複嘗試。先跑官方 TWSE/TPEx 行情重疊補抓與 60 日 K 線品質稽核；13:30 cutoff 後要求「最新應公布交易日」有有效正 OHLCV，法人欄位會寫入與記錄但不作此階段硬閘門。成功後還原最後一次成功完整部署保存的 `static-pages-dist-` 快照，以 `scripts/export_incremental_static.py --kind kline` 只重算全台股 D360/W200/M120，通過 1,800 檔與 required stock 8358 閘門後直接 Wrangler 上線。正常排程的操作目標是 14:30 前可見當日 K 線；因 GitHub cron 不保證準點，三次觸發與 14:25／14:35 watchdog 是降低延遲風險，不是 SLA。
 2. `.github/workflows/refresh-mainforce-latest.yml` 於 16:20 執行。先再抓指定交易日的 TWSE/TPEx 行情與上市／上櫃法人並通過 freshness gate，才抓完整有效當日四碼股的永豐最新分點；若緊鄰前一交易日整檔缺資料，另以 history endpoint 修一日缺口。它同樣不做靜態匯出。
 3. `.github/workflows/deploy-cloudflare-pages.yml` 保留 17:10 `daily` 全功能 refresh、static export、build 與 Pages upload；週六 09:30 補跑 TDCC。正式 deploy 固定設 `DATA_REFRESH_MAINFORCE_BACKFILL_LIMIT=0`，所以只沿用／修復最新分點，不在發布 critical path 逐日補歷史。Exporter 的 `--require-production-freshness` 在逐股匯出前再次驗證預期交易日的 K 線、法人與分點，失敗即停止，因此不會花 40 分鐘後才發現舊資料，也不會上傳或保存失敗 run 的新 cache。
+4. `.github/workflows/refresh-etf-holdings.yml` 於 20:40、22:40 更新 TWSE ETF 清單、全部國內主動式與規模前 30 的國內被動式 ETF 持股。它要求至少追蹤 20 檔、本輪成功載入至少 20 檔且達 requested 的 80%、至少 80% 持股揭露距市場日不超過三個日曆日；通過後以 `--kind etf` 更新 ETF 市場資產並發布，不重跑前端 build 或逐股 analysis。MoneyDJ 揭露可能晚於收盤，故不能硬要求每檔都與 K 線同日；實際 target／最新揭露與日期分布保存在 `etf-refresh-*` artifact。
 
-`.github/workflows/daily-refresh-watchdog.yml` 是不寫 SQLite 的獨立自癒守門員，平日 15:05–23:05（台北）每小時重查 14:20、16:20、17:10 任務，並在 22:20 cutoff 後檢查平日分點歷史回補。它只看 default branch；若 cutoff 後沒有成功或仍在執行中的 run，便以 `workflow_dispatch` 在 default branch 補派「最早缺失的前置階段」，每次最多一個，避免共享 SQLite concurrency queue 的 pending writer 互相取代。23:05 若前三個發布前置皆健康，但 `backfill-mainforce.yml` 缺失／失敗，會以 `stock_limit=60` 補派；active 前置任務會讓下游等待下一輪，失敗 run 不算健康。deploy run name 固定帶 `pages:<project>`，守門員只接受 `pages:twn-stock-market-analysis`，測試專案的手動成功不會壓掉正式站復原。手動執行 watchdog 時仍只補派已過 cutoff 的階段。它增加同日最終復原機會，但仍受 GitHub schedule best-effort 限制，只補「任務未建立／已失敗」這一層，不取代各資料 workflow 內的日期、覆蓋率與品質閘門。
+`.github/workflows/daily-refresh-watchdog.yml` 是不寫 SQLite 的獨立自癒守門員，平日 14:25、14:35 先檢查收盤 K 線，15:05–23:05 每小時再依序重查收盤 K 線、16:20 分點、17:10 完整部署，並在各自 cutoff 後檢查 ETF 與分點歷史回補。它只看 default branch；若 cutoff 後沒有成功或仍在執行中的 run，便以 `workflow_dispatch` 在 default branch 補派「最早缺失的前置階段」，每次最多一個，避免共享 SQLite concurrency queue 的 pending writer 互相取代。23:05 會先補缺失／失敗的 ETF 排程，前置皆健康後才以 `stock_limit=60` 補派缺失的 `backfill-mainforce.yml`；active 前置任務會讓下游等待下一輪，失敗 run 不算健康。deploy run name 固定帶 `pages:<project>`，守門員只接受 `pages:twn-stock-market-analysis`，測試專案的手動成功不會壓掉正式站復原。手動執行 watchdog 時仍只補派已過 cutoff 的階段。它增加同日最終復原機會，但仍受 GitHub schedule best-effort 限制，只補「任務未建立／已失敗」這一層，不取代各資料 workflow 內的日期、覆蓋率與品質閘門。
 
 `scripts/refresh_daily_stage.py` 依台北 13:30／16:00 cutoff 與 TWSE 官方 `holidaySchedule` 往前解出「此刻應已公布的最近交易日」；cron 跨夜延遲、週末與官方休市不會拿尚未收盤的今天誤判。官方日曆本身失敗時才退到 weekday 規則，後續資料日期／覆蓋閘門仍會 fail-safe。兩個輕量階段各自失敗會等 10 分鐘再重試一次；JSON diagnostic artifact 保留 14 日，Actions Step Summary 同時列出 target、K 線／法人／分點最新日期、stock/row coverage 及失敗原因。
 
@@ -31,9 +32,11 @@ Coverage 不是固定低比例放行，而是以 target 前五個有效市場日
 
 17:10 `daily + --require-production-freshness` 會把初檢證據傳入 refresh pipeline；股票主檔、行情與品質稽核等可能改寫 SQLite 的階段完成後，必須以當下重新解析的 production target 再驗一次。只有初檢、分點前複檢及 exporter 終檢三者 target 相同且完整通過時，才可沿用 16:20 已驗證的最新分點並跳過重複的全市場 latest HTTP。歷史分點補抓已完全移到獨立 workflow，17:10 不再執行；這不改變最新分點日期、覆蓋率或最終 freshness gate。初檢／複檢失敗、證據不完整，或分點階段前跨過 16:00 造成 target 漂移時，必須回到既有最新資料抓取／修復路徑；若修復完成後到 exporter 終檢之間 target 才改變，則 fail closed 並重跑，不會在同一 exporter 內再次 refresh。兩種情況都不能拿昨日快照冒充今日資料或放寬最終閘門。
 
-另有兩個漸進回補 workflow：`.github/workflows/backfill-mainforce.yml` 平日 22:20（台北）輪替 60 檔、每週日 02:20 輪替 240 檔，兩者都以 60 個實際交易日分點為目標；手動 dispatch 若提供 `stock_limit`，該值優先於排程批次。`.github/workflows/backfill-kline-history.yml` 在十年歷史 backlog 尚未清空期間，平日 19:30 及每週六 11:00 各輪替 240 檔，使用 FinMind `TaiwanStockPrice` 把台股歷史往十年／約 2,520 根擴充。五個 SQLite writer 共用 `market-database-writer` concurrency group，避免同時寫 SQLite；watchdog 不寫資料庫，所以不計入 writer 數。cache key 固定包含 `${{ github.run_id }}` 與 `${{ github.run_attempt }}`，所以同一 run 的 rerun 也不會撞 immutable key；以 `static-market-db-` prefix 還原最近快照。兩個輕量與兩個回補 workflow 使用 `fail-on-cache-miss: true`，只有 deploy 可 cold bootstrap。成功後的 best-effort 清理會先留 7 份舊 cache，post-save 後總數約 8 份；不要移除 `actions: write`、清理步驟或其 `continue-on-error`，否則每份目前約 250MB、且十年資料仍會成長的 cache 可能逼近 repo 10GB 配額。
+另有兩個漸進回補 workflow：`.github/workflows/backfill-mainforce.yml` 平日 22:20（台北）輪替 60 檔、每週日 02:20 輪替 240 檔，兩者都以 60 個實際交易日分點為目標；手動 dispatch 若提供 `stock_limit`，該值優先於排程批次。`.github/workflows/backfill-kline-history.yml` 在十年歷史 backlog 尚未清空期間，平日 19:30 及每週六 11:00 各輪替 240 檔，使用 FinMind `TaiwanStockPrice` 把台股歷史往十年／約 2,520 根擴充。六個 SQLite writer 共用 `market-database-writer` concurrency group，避免同時寫 SQLite；watchdog 不寫資料庫，所以不計入 writer 數。cache key 固定包含 `${{ github.run_id }}` 與 `${{ github.run_attempt }}`，所以同一 run 的 rerun 也不會撞 immutable key；以 `static-market-db-` prefix 還原最近快照。三個輕量與兩個回補 workflow 使用 `fail-on-cache-miss: true`，只有 deploy 可 cold bootstrap。成功後的 best-effort 清理會先留 7 份舊 SQLite cache，post-save 後總數約 8 份；Pages 快照以 `static-pages-dist-` 保存最近 3 份。不要移除 `actions: write`、清理步驟或其 `continue-on-error`，否則 cache 可能逼近 repo 10GB 配額。
 
-使用者開網頁不直接抓市場資料；cache 在 14:20／16:20 先維護，只有 17:10／週六 deploy 成功後 CDN 才會換版。手動重新部署時，在 GitHub Actions 執行 `Deploy static site to Cloudflare Pages`，`refresh_mode` 可用：
+每次成功完整部署會在 Wrangler 成功後保存 `frontend/dist` 為 `static-pages-dist-${run_id}-${run_attempt}`；快速 K 線／ETF 發布必須還原此快照、驗證 `_manifest.json` 的 1,800 檔、8358 四資產與既有 fallback gate，才可覆寫自己的 URL 並合併 manifest。快速發布不是完整匯出的替代品：K 線 patch 不重算 `/analysis`，ETF patch 不重算策略；17:10 完整 deploy 仍是全站契約與 freshness 的權威。若 Pages 快照 cache miss 或基底已超出 gate，必須 fail closed，不可從空 `dist` 部署。
+
+使用者開網頁不直接抓市場資料；正常日 K 會在收盤快速發布成功後先換版，16:20 維護分點，17:10 完整部署刷新全站，ETF 則在晚間持股揭露後再換版。手動重新部署時，在 GitHub Actions 執行 `Deploy static site to Cloudflare Pages`，`refresh_mode` 可用：
 
 | mode | 用途 |
 | --- | --- |
@@ -121,6 +124,8 @@ Coverage 不是固定低比例放行，而是以 target 前五個有效市場日
 ```
 
 前端在靜態模式用這些市場包做搜尋、估值帶排序、本益比排序與標籤篩選；打開個股時讀 `/api/stocks/{stock_id}/analysis`，一次取得估值、籌碼 summary/series、集保、型態、分點、ETF、公司介紹、題材、策略決策與衍生商品。每檔台股只匯出 D/W/M K 線及整合 analysis 四個 JSON；ETF 頁也從 analysis 取 `.etf`，不可再建立 `/api/etf/stock/{id}` 與兩個 `/api/chip-strength/{id}` 冗餘靜態檔。Exporter 對每個 symbol 只讀一次最多 2,880 根日 K，再用與 API 相同的 aggregation 衍生 D360/W200/M120。策略回測只新增單一 `/api/market/strategy-lab` 全市場資產，不可改成每股 × 每策略檔案。這項 7→4 檔／股變更把約 1,974 檔市場的逐股資產從約 13,818 降至約 7,896，並保留 Pages 20,000 asset 餘裕。
+
+ETF 頁的靜態契約包含 `/api/etf/recommendations`、overview 全部／主動／被動、`flow-ranking` 的 1/5/20/60 個快照日 × 主動／被動、top holdings、daily changes，以及每個已追蹤 ETF 的一個 diff。`etf_recommendations()` 以最新持股權重聚合成分股：多空觀點 35%、20 交易日動能 25%、偏多廣度 15%、分散度 15%、持股新鮮度 10%，市場顯著偏空時另減 4 分；`優先布局`／`分批觀察`／`中性配置`／`暫緩` 是相對盤面匹配層級，不是保證報酬。策略覆蓋低於 45% 或持股揭露 stale 必須顯示 `資料待補`。回傳必須保留 `theme`、`score`、`action`、`confidence`、`freshness`、coverage、加權動能、偏多權重、前十大集中度、理由、風險與前五大持股，並明示 ETF 持股增減是經理人調整，不等同投資人申購資金流。
 
 `scripts/export_static_api.py` 會在 manifest 為每個 fallback URL 保存截短的 `error`。正式 workflow 必須傳 `--min-stock-count 1800 --required-stock-id 8358`，因此殘缺股票池或再次遺失 8358 會在上傳前失敗。`validate_required_stock_assets()` 另要求 8358 的 D/W/M K 線及 `/analysis` 四個 URL 全部為 `computed`，且三個 K 線都 nonempty；required stock 不得落入市場 1% 容錯。市場規模至少 100 檔時，其他台股 `/analysis` fallback 與受空白／fallback D/W/M K 線影響的台股數，各自不得超過 `max(5, ceil(股票數 × 1%))`。海外 expected universe 必須從 `industry_chain.json` 全部上市 leaders 取得，不能反過來以 SQLite 現有 symbols 當母體；`listed_global_leader_symbols()` 統一排除 `market=TW` 重複台股與 `market=COMEX` 商品期貨。正式／全市場匯出對缺少 cache row 與空白／fallback K 線分別套用 `max(1, ceil(設定海外代號數 × 2%))`，因此 cold cache 或大範圍 partial cache 會在上傳前失敗；不足 100 檔台股的本機 fixture 只在 manifest 回報缺口，不啟用正式閘門。manifest 會另記 configured/cached/missing counts 與 gate 是否啟用。2026-07-13 曾因 `_latest_leaders()` 新增 `:market` SQL bind 卻未傳參數，造成 446 檔 analysis 被空殼 fallback 蓋過；修正 bind 後閘門又抓到 36 檔含 NULL OHLC placeholder 的個股在型態運算失敗。不可移除這些閘門或只依 workflow 綠燈判斷分析覆蓋率。
 
@@ -216,6 +221,8 @@ Per-stock supply chain 只把非 display-only membership 當 formal segment。�
 
 ETF 持倉由 `stock_etf_exposure()` 加入個股 `/analysis` payload，包含持有 ETF、權重、最近增減與合計方向。只有一期快照時必須回傳 `insufficient_history`，不得把整個持倉誤算成當日買超。
 
+ETF 獨立排程使用 `scripts/refresh_etf_stage.py`：每次先同步 TWSE 清單，再抓全部國內主動式及規模前 30 的國內被動式 ETF；只有 cache 少於兩個快照日時才匯入公開 GitHub 主動式歷史。`load_etf_holdings()` 收到顯式 `etf_ids` 後不得再次依 active flag 縮小清單。驗證以本輪 requested/loaded、三日內揭露率與 active/passive 分布為準；MoneyDJ 某檔延遲應標成近期或 stale 並降分，不可把舊日期覆寫成 target。完整 `daily` 也使用同一個 active + passive 30 universe，避免 17:10 又把 ETF 範圍退回只有主動式。
+
 ## 技術型態母快取
 
 正式站沒有動態 FastAPI，所以 `/api/screen/pattern-rankings` 採一次全市場運算、資料庫保存、瀏覽器即時篩選：
@@ -297,9 +304,11 @@ SCHEDULER_ENABLED=false ./venv/bin/uvicorn backend.main:app --host 0.0.0.0 --por
 | 個股 K 線存在但估值／籌碼／供應鏈全空 | 查 `_manifest.json` 對應 `/api/stocks/{id}/analysis` 是否為 `source=fallback` 及其 `error`；正式發布閘門應阻止 fallback 超過 1% |
 | GitHub Actions 超時 | 先確認正式 deploy 的 `DATA_REFRESH_MAINFORCE_BACKFILL_LIMIT` 仍為 `0`，歷史分點應由 22:20／週日獨立 workflow 執行；再查 static export 每股耗時。需要補基礎資料時先跑 `refresh_mode=bootstrap`，也可暫降 `DATA_REFRESH_MAX_WORKERS` |
 | 靜態輸出仍超過 15 分鐘 | 查 log 的 `[static-export] Taiwan stocks ... avg=...s/stock`、`workers=`、`analysis_cpu=` 與 manifest 的 phase seconds；確認 production 仍是 `--stock-workers 1`、每股只產 D/W/M+analysis 四檔、沒有重新加入 ETF/chip 三檔，且 `_stock_decision_rows()` 未退回逐股掃全 trades。K 線 D/W/M 必須由單次 2,880 根日線讀取衍生。四 worker 已證實會因 contention 退化；不要以增加 worker、減少資產、移除 strategy `force=True` 或放寬 freshness/coverage gates 換速度。 |
-| Actions cache 接近 10GB／反覆 eviction | 確認 deploy、兩個輕量 refresh、mainforce backfill 與 K-line backfill 五個 workflows 都有 `Retain recent market database caches`，成功後只留約 8 份；不要把 `gh cache delete` 權限降成只讀 |
+| Actions cache 接近 10GB／反覆 eviction | 確認 deploy、三個輕量 refresh、mainforce backfill 與 K-line backfill 六個 writers 都有 cache 清理，SQLite 成功後只留約 8 份，`static-pages-dist-` 只留 3 份；不要把 `gh cache delete` 權限降成只讀 |
 | 14:20／16:20 排程沒有準點啟動 | GitHub schedule 不保證準點；先看 workflow 是否延後 queued。target 由台北 cutoff 與官方休市日解析，不會因跨夜才啟動就要求尚未收盤的今天；若整個 run 未出現，可手動 dispatch 相同 workflow，後續一日分點缺口會由 16:20 limited catch-up、平日 22:20 或週日輪替補齊 |
-| 排程整個 run 未建立或上一輪失敗 | 查 `Guard daily market refresh schedules` 在平日 15:05–23:05 每小時的 Step Summary；它每次只補派 default branch 上最早缺失的 14:20 K 線、16:20 分點、17:10 deploy 或 cutoff 後的 22:20 分點歷史回補，active 前置完成後下一輪才會處理下游。23:05 補派 backfill 時必須帶 `stock_limit=60`。若 watchdog 本身也未建立，確認 Actions 已啟用、workflow 在 default branch、`actions: write` 尚在，再手動 dispatch；不可把同屬 GitHub schedule 的 watchdog 當成準點保證或 freshness gate 的替代品 |
+| 排程整個 run 未建立或上一輪失敗 | 查 `Guard daily market refresh schedules` 在平日 14:25／14:35 與 15:05–23:05 的 Step Summary；它每次只補派 default branch 上最早缺失的收盤 K 線、16:20 分點、17:10 deploy、22:40 ETF 或 cutoff 後的 22:20 分點歷史回補，active 前置完成後下一輪才會處理下游。23:05 補派 backfill 時必須帶 `stock_limit=60`。若 watchdog 本身也未建立，確認 Actions 已啟用、workflow 在 default branch、`actions: write` 尚在，再手動 dispatch；不可把同屬 GitHub schedule 的 watchdog 當成準點保證或 freshness gate 的替代品 |
+| SQLite 已有當日 K 線但 14:30 網站仍是昨日 | 查 `Refresh post-close K-lines and institutions` 的 `market-close-kline-patch-*`、Cloudflare deploy 與 `_manifest.json.incremental_updates.kline`。`as_of` 必須等於 target、8358 D/W/M 必須齊全；若 `static-pages-dist-` cache miss，先成功跑一次完整 production deploy 建立可信基底，不可從空 dist 發布 |
+| ETF 排程成功但頁面仍舊／推薦很少 | 查 `etf-refresh-*` 的 requested/loaded、`date_distribution`、active/passive counts，再查 manifest 的 `incremental_updates.etf`。至少要有 20 個推薦且 5 個被動式；來源尚未公布同日持股時允許 recent 但會降分，不能把舊揭露日偽裝成當日。若前端選 5/20/60 日出現 404，確認 exporter 仍輸出四組 flow-ranking URL |
 | 輕量 refresh 或 production freshness gate 失敗 | 下載該 run 的 `market-close-refresh-*`／`mainforce-refresh-*` JSON artifact，先比 `target_date`、`latest_*_date`、前五日中位 coverage、`source_date_counts`、failed/empty、`row_floor_policy`、`row_floor_counts`、`full_density_stocks`／`sparse_valid_stocks`、`stocks_retried`／`retry_recovered_stocks`，以及 `target_mainforce_below_required_stocks`。錯日頁面必須留在 untrusted；不可降低 95%／5% 門檻掩蓋 TWSE/TPEx 單邊遺失或永豐 parser 退化 |
 | 十年 K 線回補一直失敗或只回部分 | 查 `kline_history_backfill.status`、`requested_limit/effective_limit` 與 FinMind 當前帳號額度；沒有 `FINMIND_TOKEN` 時腳本硬限制有效批次不超過 240。候選先跑未嘗試股票，並在首次輪替內依較早 `list_date` 優先（缺值才退到最早已有 K 線），再依最舊 attempt 重試 partial/failed；再比對有效 K 棒數與市場交易日密度，只有首尾日期但中間極稀疏時維持 `partial_retry`，不可假裝完整區間或近期上市。`Trading_Volume` 必須除以 1,000 後寫入 |
 | 上櫃股法人空白 | 檢查 TPEx `dailyTrade` 回傳與 `_fetch_tpex_institutional()` 欄位位置 |
