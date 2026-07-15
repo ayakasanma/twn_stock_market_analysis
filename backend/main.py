@@ -119,6 +119,7 @@ from backend.services.etf_holdings_loader import (
     import_github_active_etf_history,
     daily_etf_changes,
     ensure_etf_history_ready,
+    etf_recommendations,
 )
 from backend.services.data_status import database_status, stock_data_coverage
 from backend.services.data_quality import audit_and_repair_kline_data
@@ -1165,6 +1166,28 @@ def api_etf_overview(
 ):
     """ETF 卡片列表：最新持股日、當日持股淨買賣估值、前三大買賣。"""
     return {"items": etf_overview(db, only_active=only_active)}
+
+
+@app.get("/api/etf/recommendations")
+def api_etf_recommendations(
+    only_active: bool | None = Query(None, description="true=只看主動式；false=只看被動；省略=全部"),
+    limit: int = Query(50, ge=1, le=100),
+    db: Session = Depends(get_db),
+):
+    """依成分股多空、20 日動能、廣度、分散度與新鮮度排序 ETF。"""
+    strategy = get_strategy_lab_snapshot(db, force=False)
+    decisions = {
+        str(row.get("stock_id")): row
+        for row in (strategy.get("stock_decisions") or [])
+        if row.get("stock_id")
+    }
+    return etf_recommendations(
+        db,
+        strategy_decisions=decisions,
+        strategy_as_of=strategy.get("as_of"),
+        only_active=only_active,
+        limit=limit,
+    )
 
 
 @app.get("/api/etf/{etf_id}/diff")

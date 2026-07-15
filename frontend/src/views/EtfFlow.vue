@@ -1,5 +1,121 @@
 <template>
   <div class="etf-flow">
+    <section class="decision-hero">
+      <div class="decision-copy">
+        <p class="eyebrow">ETF MARKET FIT</p>
+        <h1>今天 ETF 怎麼選</h1>
+        <p>
+          先看盤面，再比較 ETF 成分股的多空、20 日動能與集中風險。
+          排名越前代表越貼近目前盤勢，不代表保證獲利。
+        </p>
+      </div>
+      <div class="market-pulse" :class="marketContextTone">
+        <span>當下盤面</span>
+        <strong>{{ recommendations.market_context?.label || "資料整理中" }}</strong>
+        <div>
+          <span>市場分數 {{ fmtScore(recommendations.market_context?.score) }}</span>
+          <span>偏多股票 {{ fmtPct(recommendations.market_context?.bullish_ratio_pct) }}</span>
+        </div>
+        <small>盤面 {{ recommendations.as_of || "-" }}｜ETF 持股 {{ recommendations.holdings_latest_date || "-" }}</small>
+      </div>
+    </section>
+
+    <section class="card recommendation-panel">
+      <div class="recommendation-head">
+        <div>
+          <p class="eyebrow">TODAY'S SHORTLIST</p>
+          <h2>今日 ETF 優先順序</h2>
+          <p class="muted">先看前三名；若持股揭露落後或策略覆蓋不足，系統會自動降分。</p>
+        </div>
+        <div class="recommendation-filters">
+          <label>
+            ETF 類型
+            <select v-model="recommendationType">
+              <option value="all">全部</option>
+              <option value="active">主動式</option>
+              <option value="passive">被動式</option>
+            </select>
+          </label>
+          <label>
+            主題
+            <select v-model="recommendationTheme">
+              <option value="all">全部主題</option>
+              <option v-for="theme in recommendationThemes" :key="theme" :value="theme">{{ theme }}</option>
+            </select>
+          </label>
+        </div>
+      </div>
+
+      <p v-if="loading && !recommendations.items?.length" class="muted">正在計算 ETF 盤面匹配度…</p>
+      <div v-else-if="topRecommendations.length" class="recommendation-grid">
+        <article
+          v-for="item in topRecommendations"
+          :key="item.etf_id"
+          class="recommendation-card"
+          :class="actionClass(item.action)"
+          @click="showDiff(item.etf_id)"
+        >
+          <div class="rank-line">
+            <span class="rank-number">#{{ item.rank }}</span>
+            <span class="action-pill" :class="actionClass(item.action)">{{ item.action }}</span>
+          </div>
+          <div class="etf-title-line">
+            <div>
+              <strong>{{ item.etf_id }}</strong>
+              <h3>{{ item.name }}</h3>
+            </div>
+            <div class="fit-score">
+              <strong>{{ item.score }}</strong>
+              <span>匹配分</span>
+            </div>
+          </div>
+          <div class="theme-line">
+            <span class="theme-pill">{{ item.theme }}</span>
+            <span>{{ item.is_active ? "主動式" : "被動式" }}</span>
+            <span>{{ freshnessLabel(item.freshness) }}</span>
+          </div>
+          <div class="score-track" aria-hidden="true">
+            <span :style="{ width: `${Math.max(0, Math.min(100, item.score || 0))}%` }"></span>
+          </div>
+          <div class="signal-metrics">
+            <div><span>成分股偏多</span><strong>{{ fmtPct(item.bullish_weight_pct) }}</strong></div>
+            <div><span>20 日動能</span><strong :class="metricClass(item.weighted_return_20d_pct)">{{ signedPct(item.weighted_return_20d_pct) }}</strong></div>
+            <div><span>前十大集中</span><strong>{{ fmtPct(item.top10_weight_pct) }}</strong></div>
+          </div>
+          <p class="decision-reason">{{ item.reasons?.[0] }}；{{ item.reasons?.[1] }}</p>
+          <div class="holding-chips">
+            <span v-for="holding in item.top_holdings?.slice(0, 3)" :key="holding.stock_id">
+              {{ holding.stock_name }} {{ fmtPct(holding.weight_pct) }}
+            </span>
+          </div>
+          <p v-if="item.risk_flags?.length" class="risk-note">注意：{{ item.risk_flags.join("、") }}</p>
+        </article>
+      </div>
+      <p v-else class="muted">目前篩選條件沒有可比較的 ETF。</p>
+
+      <div v-if="filteredRecommendations.length" class="ranking-table-wrap">
+        <table class="ranking-table">
+          <thead>
+            <tr><th>順位</th><th>ETF</th><th>主題</th><th>建議</th><th>匹配分</th><th>20 日動能</th><th>偏多權重</th><th>資料</th></tr>
+          </thead>
+          <tbody>
+            <tr v-for="item in filteredRecommendations.slice(0, 12)" :key="`rank-${item.etf_id}`" @click="showDiff(item.etf_id)">
+              <td>#{{ item.rank }}</td>
+              <td><strong>{{ item.etf_id }}</strong><span>{{ item.name }}</span></td>
+              <td>{{ item.theme }}</td>
+              <td><span class="action-pill" :class="actionClass(item.action)">{{ item.action }}</span></td>
+              <td><strong>{{ item.score }}</strong></td>
+              <td :class="metricClass(item.weighted_return_20d_pct)">{{ signedPct(item.weighted_return_20d_pct) }}</td>
+              <td>{{ fmtPct(item.bullish_weight_pct) }}</td>
+              <td>{{ freshnessLabel(item.freshness) }}</td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+      <p class="method-note">{{ recommendations.methodology }}</p>
+      <p class="method-note">{{ recommendations.disclaimer }}</p>
+    </section>
+
     <div class="card">
       <h2>ETF 每日持股進出</h2>
       <p class="muted">
@@ -284,6 +400,9 @@ const jobMessage = ref("");
 const jobError = ref("");
 
 const overview = ref([]);
+const recommendations = ref({ items: [], market_context: {} });
+const recommendationType = ref("all");
+const recommendationTheme = ref("all");
 const cardFilter = ref("");
 const ranking = ref({});
 const rankDays = ref(1);
@@ -296,6 +415,28 @@ const showUnchanged = ref(false);
 const status = ref({ needs_load: false, can_compare: false });
 const dailyChanges = ref({});
 const loadingHistory = ref(false);
+
+const filteredRecommendations = computed(() => {
+  return (recommendations.value.items || []).filter((item) => {
+    const typeOk = recommendationType.value === "all"
+      || (recommendationType.value === "active" && item.is_active)
+      || (recommendationType.value === "passive" && !item.is_active);
+    const themeOk = recommendationTheme.value === "all" || item.theme === recommendationTheme.value;
+    return typeOk && themeOk;
+  });
+});
+
+const topRecommendations = computed(() => filteredRecommendations.value.slice(0, 3));
+const recommendationThemes = computed(() => {
+  return [...new Set((recommendations.value.items || []).map((item) => item.theme).filter(Boolean))].sort();
+});
+const marketContextTone = computed(() => {
+  const score = Number(recommendations.value.market_context?.score);
+  if (!Number.isFinite(score)) return "neutral";
+  if (score >= 12) return "bullish";
+  if (score <= -12) return "bearish";
+  return "neutral";
+});
 
 const diffItemsShown = computed(() => {
   if (!diff.value?.items) return [];
@@ -319,6 +460,43 @@ function fmtShares(v, plain = false) {
   const lots = v / 1000;
   const sign = !plain && lots > 0 ? "+" : "";
   return `${sign}${lots.toLocaleString(undefined, { maximumFractionDigits: 1 })} 張`;
+}
+
+function fmtPct(value) {
+  const number = Number(value);
+  return Number.isFinite(number) ? `${number.toFixed(1)}%` : "-";
+}
+
+function signedPct(value) {
+  const number = Number(value);
+  if (!Number.isFinite(number)) return "-";
+  return `${number > 0 ? "+" : ""}${number.toFixed(1)}%`;
+}
+
+function fmtScore(value) {
+  const number = Number(value);
+  if (!Number.isFinite(number)) return "-";
+  return `${number > 0 ? "+" : ""}${number.toFixed(1)}`;
+}
+
+function metricClass(value) {
+  const number = Number(value);
+  if (!Number.isFinite(number) || number === 0) return "";
+  return number > 0 ? "positive" : "negative";
+}
+
+function actionClass(action) {
+  return {
+    "優先布局": "action-priority",
+    "分批觀察": "action-watch",
+    "中性配置": "action-neutral",
+    "暫緩": "action-hold",
+    "資料待補": "action-data",
+  }[action] || "action-neutral";
+}
+
+function freshnessLabel(value) {
+  return { current: "當日持股", recent: "近期持股", stale: "持股待更新" }[value] || "日期未知";
 }
 
 function statusLabel(s) {
@@ -347,6 +525,14 @@ async function fetchOverview(force = false) {
   const q = cardFilter.value === "active" ? "?only_active=true" : cardFilter.value === "passive" ? "?only_active=false" : "";
   const data = await cachedFetch(`etf/overview${q}`, () => fetchJson(`/api/etf/overview${q}`), { force });
   overview.value = data.items || [];
+}
+
+async function fetchRecommendations(force = false) {
+  recommendations.value = await cachedFetch(
+    "etf/recommendations",
+    () => fetchJson("/api/etf/recommendations"),
+    { force }
+  );
 }
 
 async function fetchRanking(force = false) {
@@ -388,6 +574,7 @@ async function fetchAll(force = false) {
   try {
     if (force) invalidatePrefix("etf/");
     await Promise.all([
+      fetchRecommendations(force),
       fetchOverview(force),
       fetchRanking(force),
       fetchTopHoldings(force),
@@ -481,9 +668,92 @@ onMounted(async () => {
 </script>
 
 <style scoped>
+.decision-hero {
+  display: grid;
+  grid-template-columns: minmax(0, 1.5fr) minmax(280px, 0.7fr);
+  gap: 1rem;
+  margin-bottom: 1rem;
+  padding: clamp(1.2rem, 3vw, 2rem);
+  border: 1px solid color-mix(in srgb, var(--accent) 32%, var(--border));
+  border-radius: var(--radius);
+  background:
+    radial-gradient(circle at 12% 15%, color-mix(in srgb, var(--accent) 16%, transparent), transparent 42%),
+    linear-gradient(135deg, var(--panel), var(--panel-2));
+  box-shadow: var(--shadow);
+}
+.decision-copy h1 { margin: 0.2rem 0 0.55rem; font-size: clamp(1.65rem, 4vw, 2.55rem); letter-spacing: -0.04em; }
+.decision-copy p:last-child { max-width: 680px; margin: 0; color: var(--muted); line-height: 1.7; }
+.eyebrow { margin: 0; color: var(--accent); font-size: 0.7rem; font-weight: 800; letter-spacing: 0.16em; }
+.market-pulse { align-self: stretch; display: flex; flex-direction: column; justify-content: center; gap: 0.45rem; padding: 1rem 1.15rem; border-radius: var(--radius-sm); border: 1px solid var(--border); background: color-mix(in srgb, var(--panel) 78%, transparent); }
+.market-pulse > span { color: var(--muted); font-size: 0.75rem; }
+.market-pulse > strong { font-size: 1.55rem; }
+.market-pulse > div { display: flex; gap: 0.8rem; flex-wrap: wrap; font-size: 0.78rem; }
+.market-pulse small { color: var(--muted); }
+.market-pulse.bullish { border-color: color-mix(in srgb, var(--positive) 46%, var(--border)); }
+.market-pulse.bearish { border-color: color-mix(in srgb, var(--negative) 46%, var(--border)); }
+.recommendation-panel { overflow: hidden; }
+.recommendation-head { display: flex; justify-content: space-between; gap: 1rem; align-items: flex-start; margin-bottom: 1rem; }
+.recommendation-head h2 { margin: 0.15rem 0; }
+.recommendation-filters { display: flex; gap: 0.65rem; flex-wrap: wrap; }
+.recommendation-filters label { display: grid; gap: 0.3rem; color: var(--muted); font-size: 0.72rem; }
+.recommendation-grid { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 0.85rem; }
+.recommendation-card { min-width: 0; padding: 1rem; border: 1px solid var(--border); border-radius: var(--radius-sm); background: var(--panel-2); cursor: pointer; transition: transform 0.15s, border-color 0.15s, box-shadow 0.15s; }
+.recommendation-card:hover { transform: translateY(-2px); border-color: var(--accent); box-shadow: var(--shadow); }
+.recommendation-card.action-priority { border-top: 3px solid var(--positive); }
+.recommendation-card.action-watch { border-top: 3px solid var(--accent); }
+.recommendation-card.action-hold { border-top: 3px solid var(--negative); }
+.rank-line, .etf-title-line, .theme-line { display: flex; align-items: center; justify-content: space-between; gap: 0.55rem; }
+.rank-number { color: var(--muted); font-size: 0.75rem; font-weight: 800; }
+.action-pill { display: inline-flex; align-items: center; white-space: nowrap; padding: 0.2rem 0.58rem; border-radius: 999px; font-size: 0.7rem; font-weight: 800; }
+.action-pill.action-priority { color: var(--positive); background: var(--positive-weak); }
+.action-pill.action-watch { color: var(--accent); background: var(--accent-weak); }
+.action-pill.action-neutral, .action-pill.action-data { color: var(--muted); background: var(--panel-3); }
+.action-pill.action-hold { color: var(--negative); background: var(--negative-weak); }
+.etf-title-line { margin-top: 0.8rem; align-items: flex-start; }
+.etf-title-line > div:first-child { min-width: 0; }
+.etf-title-line > div:first-child > strong { color: var(--accent); font-size: 0.78rem; }
+.etf-title-line h3 { margin: 0.18rem 0 0; overflow-wrap: anywhere; font-size: 1.02rem; }
+.fit-score { flex: 0 0 auto; text-align: right; }
+.fit-score strong { display: block; font-size: 1.65rem; line-height: 1; }
+.fit-score span { color: var(--muted); font-size: 0.65rem; }
+.theme-line { justify-content: flex-start; flex-wrap: wrap; margin-top: 0.65rem; color: var(--muted); font-size: 0.68rem; }
+.theme-pill { color: var(--accent); background: var(--accent-weak); padding: 0.16rem 0.5rem; border-radius: 999px; font-weight: 700; }
+.score-track { height: 5px; margin: 0.72rem 0; overflow: hidden; border-radius: 99px; background: var(--panel-3); }
+.score-track span { display: block; height: 100%; border-radius: inherit; background: linear-gradient(90deg, var(--accent), var(--positive)); }
+.signal-metrics { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); border: 1px solid var(--border); border-radius: 8px; overflow: hidden; }
+.signal-metrics div { min-width: 0; padding: 0.48rem; border-right: 1px solid var(--border); }
+.signal-metrics div:last-child { border-right: 0; }
+.signal-metrics span, .signal-metrics strong { display: block; }
+.signal-metrics span { color: var(--muted); font-size: 0.61rem; }
+.signal-metrics strong { margin-top: 0.12rem; font-size: 0.78rem; }
+.decision-reason { min-height: 2.6em; margin: 0.7rem 0 0.45rem; font-size: 0.72rem; line-height: 1.45; }
+.holding-chips { display: flex; flex-wrap: wrap; gap: 0.3rem; }
+.holding-chips span { padding: 0.15rem 0.4rem; border-radius: 6px; background: var(--panel-3); color: var(--muted); font-size: 0.65rem; }
+.risk-note { margin: 0.55rem 0 0; color: var(--negative); font-size: 0.66rem; }
+.ranking-table-wrap { margin-top: 1rem; overflow-x: auto; }
+.ranking-table tbody tr { cursor: pointer; }
+.ranking-table td:nth-child(2) span { display: block; max-width: 180px; color: var(--muted); font-size: 0.68rem; }
+.method-note { margin: 0.7rem 0 0; color: var(--muted); font-size: 0.68rem; line-height: 1.5; }
 .toolbar { display: flex; align-items: center; gap: 0.75rem; flex-wrap: wrap; margin-bottom: 0.75rem; }
 .two-col { display: grid; grid-template-columns: 1fr 1fr; gap: 1rem; }
-@media (max-width: 900px) { .two-col { grid-template-columns: 1fr; } }
+@media (max-width: 1050px) {
+  .recommendation-grid { grid-template-columns: 1fr 1fr; }
+  .recommendation-card:nth-child(3) { grid-column: 1 / -1; }
+}
+@media (max-width: 900px) {
+  .decision-hero, .two-col { grid-template-columns: 1fr; }
+  .recommendation-head { flex-direction: column; }
+}
+@media (max-width: 650px) {
+  .recommendation-grid { grid-template-columns: 1fr; }
+  .recommendation-card:nth-child(3) { grid-column: auto; }
+  .recommendation-filters { width: 100%; }
+  .recommendation-filters label { flex: 1; }
+  .recommendation-filters select { width: 100%; }
+  .signal-metrics { grid-template-columns: 1fr; }
+  .signal-metrics div { border-right: 0; border-bottom: 1px solid var(--border); }
+  .signal-metrics div:last-child { border-bottom: 0; }
+}
 .cards { display: grid; grid-template-columns: repeat(auto-fill, minmax(300px, 1fr)); gap: 0.75rem; }
 .etf-card {
   background: var(--panel);

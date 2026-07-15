@@ -513,8 +513,8 @@ def refresh_etf_holdings(db: Session, progress_cb: Progress | None = None) -> di
         _report(progress_cb, "更新 ETF 最新持股", 82)
         out["moneydj_load"] = load_etf_holdings(
             db,
-            include_passive=False,
-            passive_limit=0,
+            include_passive=True,
+            passive_limit=30,
             max_workers=min(get_settings().data_refresh_max_workers, 4),
         )
         out["status_after"] = etf_data_status(db)

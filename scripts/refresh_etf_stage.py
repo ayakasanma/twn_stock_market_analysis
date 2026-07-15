@@ -1,0 +1,162 @@
+#!/usr/bin/env python3
+"""Refresh tracked ETF holdings as an independent scheduled SQLite writer."""
+from __future__ import annotations
+
+import argparse
+import json
+import math
+import os
+import sys
+from datetime import date, datetime
+from pathlib import Path
+from typing import Any
+
+from sqlalchemy import text
+
+ROOT = Path(__file__).resolve().parents[1]
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+
+from backend.database import SessionLocal, init_database_schema
+from backend.services.etf_holdings_loader import (
+    etf_data_status,
+    import_github_active_etf_history,
+    load_etf_holdings,
+    load_etf_list,
+    select_tracked_etf_ids,
+)
+from backend.services.scheduled_refresh import TAIPEI_TZ, resolve_scheduled_target
+
+
+def _write_report(report: dict[str, Any], output: Path) -> None:
+    output.parent.mkdir(parents=True, exist_ok=True)
+    output.write_text(json.dumps(report, ensure_ascii=False, indent=2, default=str), encoding="utf-8")
+    print(json.dumps(report, ensure_ascii=False, indent=2, default=str), flush=True)
+    summary_path = os.getenv("GITHUB_STEP_SUMMARY")
+    if not summary_path:
+        return
+    with open(summary_path, "a", encoding="utf-8") as handle:
+        handle.write(
+            "\n".join(
+                [
+                    "## Daily ETF holdings refresh",
+                    "",
+                    f"- Status: **{report.get('status')}**",
+                    f"- Expected market date: `{report.get('target_date')}`",
+                    f"- Requested / loaded: `{report.get('etf_requested', 0)}` / `{report.get('etf_loaded', 0)}`",
+                    f"- Exact-date disclosures: `{report.get('target_date_etfs', 0)}`",
+                    f"- Latest disclosure: `{report.get('latest_date')}`",
+                    f"- Active / passive tracked: `{report.get('active_count', 0)}` / `{report.get('passive_count', 0)}`",
+                ]
+            )
+            + "\n"
+        )
+
+
+def run_refresh(*, passive_limit: int, max_workers: int, min_loaded_ratio: float) -> dict[str, Any]:
+    started_at = datetime.now(TAIPEI_TZ).isoformat(timespec="seconds")
+    target, market_session = resolve_scheduled_target("market-close")
+    init_database_schema()
+    db = SessionLocal()
+    try:
+        before = etf_data_status(db)
+        list_result = load_etf_list(db)
+        if int(before.get("snapshot_days") or 0) < 2:
+            history_result = import_github_active_etf_history(db)
+        else:
+            history_result = None
+        tracked_ids = select_tracked_etf_ids(
+            db,
+            include_passive=True,
+            passive_limit=passive_limit,
+        )
+        basic_rows = db.execute(
+            text("SELECT etf_id, is_active FROM etf_basic")
+        ).fetchall()
+        active_by_id = {str(etf_id): bool(is_active) for etf_id, is_active in basic_rows}
+        load_result = load_etf_holdings(
+            db,
+            etf_ids=tracked_ids,
+            include_passive=False,
+            passive_limit=0,
+            max_workers=max_workers,
+        )
+        date_rows = db.execute(
+            text("SELECT etf_id, MAX(date) FROM etf_holdings GROUP BY etf_id")
+        ).fetchall()
+        latest_by_id = {str(etf_id): str(latest)[:10] for etf_id, latest in date_rows if latest}
+        distribution: dict[str, int] = {}
+        recent_count = 0
+        for etf_id in tracked_ids:
+            latest = latest_by_id.get(etf_id)
+            if not latest:
+                continue
+            distribution[latest] = distribution.get(latest, 0) + 1
+            try:
+                if (target - date.fromisoformat(latest)).days <= 3:
+                    recent_count += 1
+            except ValueError:
+                pass
+        requested = int(load_result.get("etf_requested") or 0)
+        loaded = int(load_result.get("etf_loaded") or 0)
+        minimum_loaded = max(20, math.ceil(max(requested, 1) * min_loaded_ratio))
+        errors: list[str] = []
+        if len(tracked_ids) < 20:
+            errors.append(f"tracked ETF universe {len(tracked_ids)} < 20")
+        if loaded < minimum_loaded:
+            errors.append(f"current refresh loaded {loaded}/{requested}; required {minimum_loaded}")
+        if recent_count < math.ceil(max(len(tracked_ids), 1) * 0.8):
+            errors.append(
+                f"only {recent_count}/{len(tracked_ids)} ETFs have a disclosure within three calendar days"
+            )
+        status_after = etf_data_status(db)
+        return {
+            "status": "failed" if errors else "success",
+            "started_at": started_at,
+            "finished_at": datetime.now(TAIPEI_TZ).isoformat(timespec="seconds"),
+            "target_date": target.isoformat(),
+            "market_session": market_session,
+            "list": list_result,
+            "history": history_result,
+            "status_before": before,
+            "status_after": status_after,
+            **load_result,
+            "tracked_count": len(tracked_ids),
+            "active_count": sum(1 for etf_id in tracked_ids if active_by_id.get(etf_id)),
+            "passive_count": sum(1 for etf_id in tracked_ids if not active_by_id.get(etf_id)),
+            "latest_date": max(latest_by_id.values()) if latest_by_id else None,
+            "target_date_etfs": distribution.get(target.isoformat(), 0),
+            "recent_disclosure_etfs": recent_count,
+            "date_distribution": dict(sorted(distribution.items(), reverse=True)),
+            "minimum_loaded": minimum_loaded,
+            "errors": errors,
+        }
+    finally:
+        db.close()
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description="Refresh active and large passive ETF holdings.")
+    parser.add_argument("--passive-limit", type=int, default=30)
+    parser.add_argument("--max-workers", type=int, default=4)
+    parser.add_argument("--min-loaded-ratio", type=float, default=0.8)
+    parser.add_argument("--output", type=Path, default=Path("artifacts/etf-refresh.json"))
+    args = parser.parse_args()
+    try:
+        report = run_refresh(
+            passive_limit=max(0, args.passive_limit),
+            max_workers=max(1, min(args.max_workers, 6)),
+            min_loaded_ratio=max(0.0, min(args.min_loaded_ratio, 1.0)),
+        )
+    except Exception as exc:
+        report = {
+            "status": "failed",
+            "finished_at": datetime.now(TAIPEI_TZ).isoformat(timespec="seconds"),
+            "errors": [str(exc)[:1000]],
+        }
+    _write_report(report, args.output)
+    return 0 if report.get("status") == "success" else 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
