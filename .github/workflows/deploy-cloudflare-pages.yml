@@ -112,6 +112,12 @@ jobs:
           PROJECT_NAME="${INPUT_PROJECT_NAME:-twn-stock-market-analysis}"
           npx wrangler@latest pages deploy frontend/dist --project-name="${PROJECT_NAME}" --branch=main --commit-dirty=true
 
+      - name: Save successful Pages snapshot for incremental publishers
+        uses: actions/cache/save@v4
+        with:
+          path: frontend/dist
+          key: static-pages-dist-${{ github.run_id }}-${{ github.run_attempt }}
+
       - name: Retain recent market database caches
         if: success()
         continue-on-error: true
@@ -122,5 +128,9 @@ jobs:
           set -euo pipefail
           gh cache list --key static-market-db- --sort created_at --order desc --limit 100 --json id \
             --jq '.[7:] | .[].id' | while read -r cache_id; do
+              [ -n "${cache_id}" ] && gh cache delete "${cache_id}" || true
+            done
+          gh cache list --key static-pages-dist- --sort created_at --order desc --limit 100 --json id \
+            --jq '.[3:] | .[].id' | while read -r cache_id; do
               [ -n "${cache_id}" ] && gh cache delete "${cache_id}" || true
             done

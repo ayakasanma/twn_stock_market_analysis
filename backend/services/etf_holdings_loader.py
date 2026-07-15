@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import csv
 import io
+import math
 import re
 import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
@@ -37,6 +38,17 @@ GITHUB_ACTIVE_ETF_RAW = (
     "https://raw.githubusercontent.com/zrkluke/active-etf-crawler/main/data/{sym}/snapshots/{fname}"
 )
 GITHUB_TRACKED_ETFS = ("00981A", "00991A", "00992A", "00403A")
+
+_ETF_THEME_RULES: tuple[tuple[tuple[str, ...], str], ...] = (
+    (("高股息", "高息", "股利"), "高股息"),
+    (("半導體",), "半導體"),
+    (("AI", "人工智慧"), "AI 與算力"),
+    (("科技", "電子"), "科技成長"),
+    (("金融",), "金融"),
+    (("電動車", "新能源", "綠能"), "電動車與綠能"),
+    (("ESG", "永續", "低碳"), "ESG 永續"),
+    (("台灣50", "臺灣50", "市值", "大盤"), "台灣大型權值"),
+)
 
 _ETF_UPSERT_SQL = """
 INSERT INTO etf_basic(etf_id, name, full_name, issuer, fund_type, is_active, is_domestic,
@@ -427,6 +439,322 @@ def etf_overview(db: Session, only_active: bool | None = None) -> list[dict[str,
             ],
         })
     return out
+
+
+def _clamp(value: float, low: float = 0.0, high: float = 100.0) -> float:
+    return max(low, min(high, value))
+
+
+def _finite_float(value: Any, default: float = 0.0) -> float:
+    try:
+        result = float(value)
+    except (TypeError, ValueError):
+        return default
+    return result if math.isfinite(result) else default
+
+
+def _usable_market_view(view: Any) -> bool:
+    if not isinstance(view, dict) or view.get("stance") not in {"bullish", "bearish"}:
+        return False
+    try:
+        return math.isfinite(float(view.get("score")))
+    except (TypeError, ValueError):
+        return False
+
+
+def _etf_theme(name: str, weighted_groups: dict[str, float], *, is_active: bool) -> str:
+    normalized = str(name or "")
+    upper_name = normalized.upper()
+    for needles, label in _ETF_THEME_RULES:
+        if any(str(needle).upper() in upper_name for needle in needles):
+            return label
+    dominant = max(weighted_groups, key=weighted_groups.get) if weighted_groups else ""
+    if dominant:
+        return f"主動・{dominant}" if is_active else dominant
+    return "主動選股" if is_active else "台股綜合"
+
+
+def _recommendation_action(score: float, coverage_ratio: float, freshness: str) -> str:
+    if coverage_ratio < 0.45 or freshness == "stale":
+        return "資料待補"
+    if score >= 68:
+        return "優先布局"
+    if score >= 58:
+        return "分批觀察"
+    if score >= 48:
+        return "中性配置"
+    return "暫緩"
+
+
+def etf_recommendations(
+    db: Session,
+    *,
+    strategy_decisions: dict[str, dict[str, Any]] | None = None,
+    strategy_as_of: str | None = None,
+    only_active: bool | None = None,
+    limit: int = 50,
+) -> dict[str, Any]:
+    """Rank tracked ETFs by current underlying trend, breadth and data quality.
+
+    The holding-change value is intentionally not treated as investor fund flow:
+    it describes the manager's portfolio adjustment and is shown separately.
+    """
+    decisions = strategy_decisions or {}
+    decision_views = {
+        str(stock_id): (row.get("market_view") or {})
+        for stock_id, row in decisions.items()
+        if isinstance(row, dict)
+    }
+    usable_market_views = [
+        view
+        for view in decision_views.values()
+        if _usable_market_view(view)
+        and str(view.get("quality_status") or "usable") != "quarantined"
+    ]
+    market_score = (
+        sum(_finite_float(view.get("score")) for view in usable_market_views)
+        / len(usable_market_views)
+        if usable_market_views
+        else 0.0
+    )
+    market_bullish_ratio = (
+        sum(1 for view in usable_market_views if view.get("stance") == "bullish")
+        / len(usable_market_views)
+        if usable_market_views
+        else 0.0
+    )
+    if market_score >= 12:
+        market_label = "偏多盤"
+    elif market_score <= -12:
+        market_label = "偏空盤"
+    else:
+        market_label = "震盪盤"
+
+    condition = ""
+    if only_active is True:
+        condition = "AND b.is_active=1"
+    elif only_active is False:
+        condition = "AND b.is_active=0"
+    holdings = db.execute(
+        text(
+            f"""
+            SELECT h.etf_id, b.name, b.issuer, b.is_active, h.date,
+                   h.stock_id, h.stock_name, h.weight_pct
+            FROM etf_holdings h
+            JOIN etf_basic b ON b.etf_id=h.etf_id
+            WHERE h.date=(
+                SELECT MAX(h2.date) FROM etf_holdings h2 WHERE h2.etf_id=h.etf_id
+            ) {condition}
+            ORDER BY h.etf_id, h.weight_pct DESC, h.stock_id
+            """
+        )
+    ).fetchall()
+    if not holdings:
+        return {
+            "as_of": None,
+            "strategy_as_of": strategy_as_of,
+            "market_context": {"label": "資料不足", "score": None, "bullish_ratio_pct": None},
+            "count": 0,
+            "items": [],
+            "methodology": "尚無 ETF 持股快照，無法建立盤面匹配排序。",
+        }
+
+    market_as_of_row = db.execute(
+        text(
+            """
+            SELECT MAX(date) FROM kline_technical
+            WHERE open>0 AND high>0 AND low>0 AND close>0 AND volume>0
+            """
+        )
+    ).fetchone()
+    market_as_of = str(market_as_of_row[0])[:10] if market_as_of_row and market_as_of_row[0] else None
+
+    momentum_rows = db.execute(
+        text(
+            """
+            WITH held AS (
+              SELECT DISTINCT h.stock_id
+              FROM etf_holdings h
+              WHERE h.date=(SELECT MAX(h2.date) FROM etf_holdings h2 WHERE h2.etf_id=h.etf_id)
+            ), ranked AS (
+              SELECT k.stock_id, k.close,
+                     ROW_NUMBER() OVER (PARTITION BY k.stock_id ORDER BY k.date DESC) AS rn
+              FROM kline_technical k
+              JOIN held ON held.stock_id=k.stock_id
+              WHERE k.open>0 AND k.high>0 AND k.low>0 AND k.close>0 AND k.volume>0
+            )
+            SELECT stock_id,
+                   MAX(CASE WHEN rn=1 THEN close END) AS latest_close,
+                   MAX(CASE WHEN rn=21 THEN close END) AS close_20_sessions_ago
+            FROM ranked
+            WHERE rn IN (1, 21)
+            GROUP BY stock_id
+            """
+        )
+    ).fetchall()
+    returns_20d = {
+        str(stock_id): (float(latest_close) / float(old_close) - 1.0) * 100.0
+        for stock_id, latest_close, old_close in momentum_rows
+        if latest_close and old_close and float(old_close) > 0
+    }
+
+    precise_groups: dict[str, str] = {}
+    try:
+        precise_groups = {
+            str(stock_id): str(group_name or "").strip()
+            for stock_id, group_name in db.execute(
+                text("SELECT stock_id, precise_group FROM stock_theme_cache")
+            ).fetchall()
+            if group_name
+        }
+    except Exception:
+        # Recommendation ranking still works when a tiny fixture has no theme cache.
+        precise_groups = {}
+
+    by_etf: dict[str, dict[str, Any]] = {}
+    for etf_id, name, issuer, is_active, holding_date, stock_id, stock_name, weight_pct in holdings:
+        bucket = by_etf.setdefault(
+            str(etf_id),
+            {
+                "etf_id": str(etf_id),
+                "name": str(name or ""),
+                "issuer": str(issuer or ""),
+                "is_active": bool(is_active),
+                "as_of": str(holding_date)[:10],
+                "holdings": [],
+            },
+        )
+        bucket["holdings"].append(
+            {
+                "stock_id": str(stock_id),
+                "stock_name": str(stock_name or ""),
+                "weight_pct": max(0.0, _finite_float(weight_pct)),
+            }
+        )
+
+    recommendation_items: list[dict[str, Any]] = []
+    for bucket in by_etf.values():
+        rows = bucket.pop("holdings")
+        total_weight = sum(row["weight_pct"] for row in rows) or float(len(rows) or 1)
+        decision_weight = 0.0
+        decision_score_sum = 0.0
+        bullish_weight = 0.0
+        momentum_weight = 0.0
+        momentum_sum = 0.0
+        weighted_groups: dict[str, float] = {}
+        for row in rows:
+            weight = row["weight_pct"] if total_weight > 0 else 1.0
+            stock_id = row["stock_id"]
+            view = decision_views.get(stock_id)
+            if _usable_market_view(view) and str(
+                view.get("quality_status") or "usable"
+            ) != "quarantined":
+                decision_weight += weight
+                decision_score_sum += weight * _finite_float(view.get("score"))
+                if view.get("stance") == "bullish":
+                    bullish_weight += weight
+            if stock_id in returns_20d:
+                momentum_weight += weight
+                momentum_sum += weight * returns_20d[stock_id]
+            group = precise_groups.get(stock_id)
+            if group:
+                weighted_groups[group] = weighted_groups.get(group, 0.0) + weight
+
+        coverage_ratio = decision_weight / total_weight if total_weight > 0 else 0.0
+        weighted_view_score = decision_score_sum / decision_weight if decision_weight > 0 else 0.0
+        bullish_weight_pct = bullish_weight / decision_weight * 100.0 if decision_weight > 0 else 0.0
+        momentum_coverage = momentum_weight / total_weight if total_weight > 0 else 0.0
+        weighted_return = momentum_sum / momentum_weight if momentum_weight > 0 else 0.0
+        top_ten_weight = sum(row["weight_pct"] for row in rows[:10])
+
+        view_component = _clamp(50.0 + weighted_view_score * 0.5)
+        momentum_component = _clamp(50.0 + weighted_return * 3.0)
+        breadth_component = _clamp(bullish_weight_pct)
+        diversification_component = _clamp(100.0 - max(0.0, top_ten_weight - 55.0) * 1.5, 35.0, 100.0)
+        try:
+            lag_days = (
+                date.fromisoformat(str(market_as_of)) - date.fromisoformat(bucket["as_of"])
+            ).days if market_as_of else 0
+        except ValueError:
+            lag_days = 99
+        freshness = "current" if lag_days <= 0 else "recent" if lag_days <= 3 else "stale"
+        freshness_component = 100.0 if freshness == "current" else 72.0 if freshness == "recent" else 25.0
+        score = (
+            view_component * 0.35
+            + momentum_component * 0.25
+            + breadth_component * 0.15
+            + diversification_component * 0.15
+            + freshness_component * 0.10
+        )
+        if market_score <= -12:
+            score -= 4.0
+        score = round(_clamp(score), 1)
+        confidence = (
+            "high"
+            if coverage_ratio >= 0.8 and momentum_coverage >= 0.8 and freshness == "current"
+            else "medium"
+            if coverage_ratio >= 0.55 and momentum_coverage >= 0.55 and freshness != "stale"
+            else "low"
+        )
+        theme = _etf_theme(bucket["name"], weighted_groups, is_active=bucket["is_active"])
+        reasons = [
+            f"成分股偏多權重 {bullish_weight_pct:.0f}%",
+            f"成分股近 20 個交易日加權報酬 {weighted_return:+.1f}%",
+            f"前十大持股集中度 {top_ten_weight:.1f}%",
+        ]
+        risk_flags: list[str] = []
+        if freshness != "current":
+            risk_flags.append(f"持股揭露落後盤面 {max(lag_days, 1)} 日")
+        if coverage_ratio < 0.55:
+            risk_flags.append("策略覆蓋不足")
+        if top_ten_weight > 75:
+            risk_flags.append("持股集中度偏高")
+        if weighted_return < 0:
+            risk_flags.append("近 20 日動能為負")
+        recommendation_items.append(
+            {
+                **bucket,
+                "theme": theme,
+                "score": score,
+                "action": _recommendation_action(score, coverage_ratio, freshness),
+                "confidence": confidence,
+                "freshness": freshness,
+                "holding_count": len(rows),
+                "strategy_coverage_pct": round(coverage_ratio * 100.0, 1),
+                "momentum_coverage_pct": round(momentum_coverage * 100.0, 1),
+                "bullish_weight_pct": round(bullish_weight_pct, 1),
+                "weighted_view_score": round(weighted_view_score, 1),
+                "weighted_return_20d_pct": round(weighted_return, 2),
+                "top10_weight_pct": round(top_ten_weight, 1),
+                "top_holdings": rows[:5],
+                "reasons": reasons,
+                "risk_flags": risk_flags,
+            }
+        )
+
+    recommendation_items.sort(key=lambda row: (-row["score"], row["etf_id"]))
+    for rank, row in enumerate(recommendation_items, start=1):
+        row["rank"] = rank
+    if limit > 0:
+        recommendation_items = recommendation_items[:limit]
+    return {
+        "as_of": market_as_of,
+        "strategy_as_of": strategy_as_of or market_as_of,
+        "holdings_latest_date": max(bucket["as_of"] for bucket in by_etf.values()),
+        "market_context": {
+            "label": market_label,
+            "score": round(market_score, 1),
+            "bullish_ratio_pct": round(market_bullish_ratio * 100.0, 1),
+            "decision_count": len(usable_market_views),
+        },
+        "count": len(recommendation_items),
+        "items": recommendation_items,
+        "methodology": (
+            "盤面匹配分數＝成分股多空觀點 35%＋20 日動能 25%＋偏多廣度 15%＋"
+            "分散度 15%＋資料新鮮度 10%；ETF 持股加減碼是經理人調整，不等同投資人申購資金流。"
+        ),
+        "disclaimer": "排序用於盤面比較與優先研究，不是保證報酬或個人化投資建議。",
+    }
 
 
 def stock_flow_ranking(

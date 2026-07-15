@@ -2,8 +2,9 @@ name: Guard daily market refresh schedules
 
 on:
   schedule:
-    # Hourly recovery window, 15:05-23:05 Asia/Taipei. GitHub schedules are
-    # best-effort, so repeated checks provide eventual recovery after delays.
+    # Early close checks at 14:25/14:35 plus the existing hourly recovery
+    # window, 15:05-23:05 Asia/Taipei. GitHub schedules are best-effort.
+    - cron: "25,35 6 * * 1-5"
     - cron: "5 7-15 * * 1-5"
   workflow_dispatch:
 
@@ -93,7 +94,8 @@ jobs:
           # Stop at the first missing, failed, or still-active prerequisite.
           # This dispatches at most one DB writer per watchdog run and prevents
           # GitHub's shared concurrency queue from replacing a pending recovery.
-          guard_workflow refresh-market-close.yml 13:30 "20 6 * * 1-5" "" || exit 0
+          guard_workflow refresh-market-close.yml 13:30 "13:45, 14:05, 14:20 Asia/Taipei" "" || exit 0
           guard_workflow refresh-mainforce-latest.yml 16:00 "20 8 * * 1-5" "" || exit 0
           guard_workflow deploy-cloudflare-pages.yml 17:10 "10 9 * * 1-5" "pages:twn-stock-market-analysis mode:" -f refresh_mode=daily || exit 0
+          guard_workflow refresh-etf-holdings.yml 22:40 "40 12,14 * * 1-5" "" || exit 0
           guard_workflow backfill-mainforce.yml 22:20 "20 14 * * 1-5" "" -f stock_limit=60 || exit 0
