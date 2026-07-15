@@ -385,7 +385,36 @@ class ScheduledRefreshWorkflowContractTests(unittest.TestCase):
                 self.assertIn("--attempts 2", body)
                 self.assertIn("--retry-seconds 600", body)
                 self.assertNotIn("export_static_api.py", body)
-                self.assertNotIn("wrangler", body)
+
+        market_close = (root / ".github" / "workflows" / "refresh-market-close.yml").read_text(
+            encoding="utf-8"
+        )
+        self.assertIn('cron: "45 5 * * 1-5"', market_close)
+        self.assertIn('cron: "5 6 * * 1-5"', market_close)
+        self.assertIn("export_incremental_static.py", market_close)
+        self.assertIn("--kind kline", market_close)
+        self.assertIn("static-pages-dist-", market_close)
+        self.assertIn("wrangler@latest pages deploy", market_close)
+
+        mainforce_latest = (
+            root / ".github" / "workflows" / "refresh-mainforce-latest.yml"
+        ).read_text(encoding="utf-8")
+        self.assertNotIn("wrangler", mainforce_latest)
+
+        etf_refresh = (
+            root / ".github" / "workflows" / "refresh-etf-holdings.yml"
+        ).read_text(encoding="utf-8")
+        for expected in (
+            'cron: "40 12 * * 1-5"',
+            'cron: "40 14 * * 1-5"',
+            "group: market-database-writer",
+            "fail-on-cache-miss: true",
+            "refresh_etf_stage.py",
+            "--kind etf",
+            "static-pages-dist-",
+            "wrangler@latest pages deploy",
+        ):
+            self.assertIn(expected, etf_refresh)
 
         deploy = (root / ".github" / "workflows" / "deploy-cloudflare-pages.yml").read_text(
             encoding="utf-8"
@@ -395,6 +424,8 @@ class ScheduledRefreshWorkflowContractTests(unittest.TestCase):
         self.assertIn("run-name:", deploy)
         self.assertIn("pages:${{ inputs.project_name || 'twn-stock-market-analysis' }}", deploy)
         self.assertIn('DATA_REFRESH_MAINFORCE_BACKFILL_LIMIT: "0"', deploy)
+        self.assertIn("Save successful Pages snapshot", deploy)
+        self.assertIn("static-pages-dist-", deploy)
 
         mainforce_backfill = (
             root / ".github" / "workflows" / "backfill-mainforce.yml"

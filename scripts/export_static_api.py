@@ -31,6 +31,7 @@ from backend.services.etf_holdings_loader import (
     etf_data_status,
     etf_holdings_diff,
     etf_overview,
+    etf_recommendations,
     etf_top_holdings_ranking,
     stock_flow_ranking,
 )
@@ -283,6 +284,83 @@ class StaticApiExporter:
             **extra,
         }
         write_json(self.out_dir / "_manifest.json", manifest)
+
+
+def export_etf_static_assets(
+    exporter: StaticApiExporter,
+    db,
+    *,
+    strategy_decisions: dict[str, dict[str, Any]] | None = None,
+    strategy_as_of: str | None = None,
+) -> dict[str, Any]:
+    """Export the one market-wide ETF contract plus one diff per tracked ETF."""
+    exporter.safe(
+        "/api/etf/status",
+        lambda: etf_data_status(db),
+        fallback={"needs_load": False, "can_compare": False},
+    )
+    overview = exporter.safe(
+        "/api/etf/overview",
+        lambda: {"items": etf_overview(db)},
+        fallback={"items": []},
+    )
+    exporter.safe(
+        "/api/etf/overview?only_active=true",
+        lambda: {"items": etf_overview(db, only_active=True)},
+        fallback={"items": []},
+    )
+    exporter.safe(
+        "/api/etf/overview?only_active=false",
+        lambda: {"items": etf_overview(db, only_active=False)},
+        fallback={"items": []},
+    )
+    recommendations = exporter.safe(
+        "/api/etf/recommendations",
+        lambda: etf_recommendations(
+            db,
+            strategy_decisions=strategy_decisions,
+            strategy_as_of=strategy_as_of,
+        ),
+        fallback={"count": 0, "items": [], "market_context": {"label": "資料不足"}},
+    )
+    for days in (1, 5, 20, 60):
+        for only_active in (True, False):
+            active_text = str(only_active).lower()
+            exporter.safe(
+                f"/api/etf/flow-ranking?days={days}&only_active={active_text}",
+                lambda days=days, only_active=only_active: stock_flow_ranking(
+                    db,
+                    days=days,
+                    only_active=only_active,
+                ),
+                fallback={"buys": [], "sells": []},
+            )
+    exporter.safe(
+        "/api/etf/top-holdings",
+        lambda: etf_top_holdings_ranking(db, only_active=True, limit=50),
+        fallback={"items": []},
+    )
+    for only_active in (True, False):
+        active_text = str(only_active).lower()
+        exporter.safe(
+            f"/api/etf/daily-changes?only_active={active_text}",
+            lambda only_active=only_active: daily_etf_changes(
+                db,
+                only_active=only_active,
+                limit=200,
+            ),
+            fallback={"items": []},
+        )
+
+    for row in overview.get("items") or []:
+        etf_id = str(row.get("etf_id") or row.get("stock_id") or "").strip()
+        if etf_id:
+            exporter.safe(
+                f"/api/etf/{etf_id}/diff",
+                lambda etf_id=etf_id: etf_holdings_diff(db, etf_id),
+                fallback={"items": []},
+            )
+    return recommendations
 
 
 def latest_as_of(db) -> date:
@@ -1179,20 +1257,12 @@ def export_static_api(
                 )
             )
 
-        exporter.safe("/api/etf/status", lambda: etf_data_status(db), fallback={"needs_load": False, "can_compare": True})
-        overview = exporter.safe("/api/etf/overview", lambda: {"items": etf_overview(db)}, fallback={"items": []})
-        exporter.safe("/api/etf/overview?only_active=true", lambda: {"items": etf_overview(db, only_active=True)}, fallback={"items": []})
-        exporter.safe("/api/etf/overview?only_active=false", lambda: {"items": etf_overview(db, only_active=False)}, fallback={"items": []})
-        exporter.safe("/api/etf/flow-ranking?days=1&only_active=true", lambda: stock_flow_ranking(db, days=1, only_active=True), fallback={"buys": [], "sells": []})
-        exporter.safe("/api/etf/flow-ranking?days=1&only_active=false", lambda: stock_flow_ranking(db, days=1, only_active=False), fallback={"buys": [], "sells": []})
-        exporter.safe("/api/etf/top-holdings", lambda: etf_top_holdings_ranking(db, only_active=True, limit=50), fallback={"items": []})
-        exporter.safe("/api/etf/daily-changes?only_active=true", lambda: daily_etf_changes(db, only_active=True, limit=200), fallback={"items": []})
-        exporter.safe("/api/etf/daily-changes?only_active=false", lambda: daily_etf_changes(db, only_active=False, limit=200), fallback={"items": []})
-
-        for row in (overview.get("items") or [])[:20]:
-            etf_id = str(row.get("etf_id") or row.get("stock_id") or "").strip()
-            if etf_id:
-                exporter.safe(f"/api/etf/{etf_id}/diff", lambda etf_id=etf_id: etf_holdings_diff(db, etf_id), fallback={"items": []})
+        export_etf_static_assets(
+            exporter,
+            db,
+            strategy_decisions=strategy_decisions,
+            strategy_as_of=strategy_lab.get("as_of"),
+        )
 
         exporter.safe("/api/themes/stocks?q=&limit=300&offset=0", lambda: list_stock_themes(db, q="", limit=300, offset=0), fallback={"count": 0, "items": []})
         exporter.safe("/api/watchlist", lambda: {"items": list_watchlist(db)}, fallback={"items": []})
