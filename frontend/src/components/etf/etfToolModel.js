@@ -143,6 +143,48 @@ export function performanceValue(item, horizon = "1y", basis = "total_return") {
   return finiteNumber(preferred);
 }
 
+function hasPerformanceReturn(item = {}) {
+  return Object.values(item?.returns || {}).some((bucket) => (
+    finiteNumber(bucket?.price_pct) !== null || finiteNumber(bucket?.total_return_pct) !== null
+  ));
+}
+
+function validWeeklySeriesCount(item = {}) {
+  if (!Array.isArray(item?.weekly_series)) return 0;
+  return item.weekly_series.filter((point) => (
+    Array.isArray(point) && point.length >= 2 && finiteNumber(point[1]) !== null
+  )).length;
+}
+
+export function defaultPerformanceSelectionIds(items = [], limit = 3) {
+  const maximum = Math.max(0, Math.floor(finiteNumber(limit, 3)));
+  if (!Array.isArray(items) || !maximum) return [];
+
+  const seen = new Set();
+  const candidates = items.filter((item) => {
+    const etfId = String(item?.etf_id || "").trim();
+    if (!etfId || seen.has(etfId)) return false;
+    seen.add(etfId);
+    return true;
+  });
+  const comparable = candidates.filter((item) => (
+    item?.status === "ready"
+    && (hasPerformanceReturn(item) || validWeeklySeriesCount(item) >= 2)
+  ));
+  const comparableIds = new Set(comparable.map((item) => String(item.etf_id).trim()));
+  const availableFallbacks = candidates.filter((item) => {
+    if (comparableIds.has(String(item.etf_id).trim())) return false;
+    const status = String(item?.status || "");
+    const latestClose = finiteNumber(item?.latest_close);
+    return !["stale", "unavailable"].includes(status)
+      && ((latestClose !== null && latestClose > 0) || hasPerformanceReturn(item) || validWeeklySeriesCount(item) > 0);
+  });
+
+  return [...comparable, ...availableFallbacks]
+    .slice(0, maximum)
+    .map((item) => String(item.etf_id).trim());
+}
+
 export function formatMoney(value, { compact = false } = {}) {
   const parsed = finiteNumber(value);
   if (parsed === null) return "—";
