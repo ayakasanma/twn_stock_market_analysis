@@ -76,7 +76,7 @@ const groups = [
     label: "籌碼追蹤",
     items: [
       { to: "/key-branch", name: "關鍵分點", icon: markRaw(Search) },
-      { to: "/etf-flow", name: "ETF 進出", icon: markRaw(BriefcaseBusiness) },
+      { to: "/etf-flow", name: "ETF 工作台", icon: markRaw(BriefcaseBusiness) },
     ],
   },
   {

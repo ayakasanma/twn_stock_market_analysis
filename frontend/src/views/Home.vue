@@ -138,7 +138,7 @@ const toolGroups = [
     title: "判讀籌碼", subtitle: "辨識法人、分點與 ETF 動向", icon: markRaw(UsersRound),
     items: [
       { to: "/key-branch", name: "關鍵分點", description: "追蹤主力成本與角力", icon: markRaw(Crosshair) },
-      { to: "/etf-flow", name: "ETF 進出", description: "持倉增減與被動資金", icon: markRaw(BriefcaseBusiness) },
+      { to: "/etf-flow", name: "ETF 工作台", description: "盤面排序、配息、績效與持股比較", icon: markRaw(BriefcaseBusiness) },
       { to: "/high-risk", name: "高風險警示", description: "辨認拉高出貨與賣壓", icon: markRaw(ShieldAlert) },
     ],
   },

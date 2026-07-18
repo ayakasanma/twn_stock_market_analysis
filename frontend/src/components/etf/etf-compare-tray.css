@@ -1,0 +1,170 @@
+.etf-compare {
+  position: sticky;
+  bottom: 0;
+  z-index: 12;
+  border: 1px solid var(--border-strong);
+  border-radius: var(--radius-sm);
+  background: color-mix(in srgb, var(--card) 96%, transparent);
+  box-shadow: 0 -8px 24px rgba(29, 29, 31, 0.08);
+  backdrop-filter: blur(16px);
+}
+
+.etf-compare__header {
+  display: flex;
+  min-height: 44px;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.75rem;
+  padding: 0 0.85rem;
+  border-bottom: 1px solid var(--border);
+}
+
+.etf-compare__toggle,
+.etf-compare__clear,
+.etf-compare-card__remove,
+.etf-compare__add {
+  border-radius: 8px;
+  box-shadow: none;
+}
+
+.etf-compare__toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.45rem;
+  min-height: 40px;
+  padding: 0;
+  color: var(--text);
+  background: transparent;
+}
+
+.etf-compare__toggle:hover,
+.etf-compare__clear:hover,
+.etf-compare-card__remove:hover,
+.etf-compare__add:hover {
+  color: var(--accent);
+  background: var(--accent-weak);
+}
+
+.etf-compare__toggle span,
+.etf-compare__clear {
+  color: var(--muted);
+  font-size: 0.76rem;
+}
+
+.etf-compare__toggle svg { transition: transform 0.18s ease; }
+.etf-compare__toggle svg.is-rotated { transform: rotate(180deg); }
+
+.etf-compare__clear {
+  padding: 0.35rem 0.55rem;
+  background: transparent;
+}
+
+.etf-compare__content {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) 210px;
+  gap: 1rem;
+  padding: 0.8rem;
+}
+
+.etf-compare__items {
+  display: grid;
+  grid-auto-columns: minmax(170px, 1fr);
+  grid-auto-flow: column;
+  gap: 0.65rem;
+  overflow-x: auto;
+  padding-bottom: 0.2rem;
+}
+
+.etf-compare-card {
+  position: relative;
+  min-width: 170px;
+  padding: 0.72rem 0.75rem;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  background: var(--card);
+}
+
+.etf-compare-card > strong {
+  display: block;
+  padding-right: 1.5rem;
+  color: var(--accent);
+  font-size: 0.86rem;
+}
+
+.etf-compare-card__name {
+  display: block;
+  min-height: 2.4em;
+  margin-top: 0.2rem;
+  overflow: hidden;
+  color: var(--text-2);
+  font-size: 0.7rem;
+  line-height: 1.2;
+}
+
+.etf-compare-card__remove {
+  position: absolute;
+  top: 0.4rem;
+  right: 0.4rem;
+  display: grid;
+  width: 28px;
+  height: 28px;
+  place-items: center;
+  padding: 0;
+  color: var(--muted);
+  background: transparent;
+}
+
+.etf-compare-card dl { margin: 0.6rem 0 0; }
+.etf-compare-card dl div { display: flex; justify-content: space-between; gap: 0.6rem; margin-top: 0.24rem; }
+.etf-compare-card dt { color: var(--muted); font-size: 0.67rem; }
+.etf-compare-card dd { margin: 0; font-size: 0.7rem; font-weight: 700; }
+.etf-compare-card .is-positive { color: var(--positive); }
+.etf-compare-card .is-negative { color: var(--negative); }
+
+.etf-compare__add {
+  display: grid;
+  min-width: 170px;
+  min-height: 120px;
+  place-content: center;
+  gap: 0.25rem;
+  border: 1px dashed var(--border-strong);
+  color: var(--accent);
+  background: transparent;
+}
+
+.etf-compare__add svg { margin: auto; }
+.etf-compare__add small { color: var(--muted); }
+
+.etf-compare__action {
+  display: grid;
+  align-content: center;
+  gap: 0.45rem;
+  border-left: 1px solid var(--border);
+  padding-left: 1rem;
+  text-align: center;
+}
+
+.etf-compare__open {
+  display: inline-flex;
+  min-height: 42px;
+  align-items: center;
+  justify-content: center;
+  gap: 0.4rem;
+  border-radius: var(--radius-sm);
+}
+
+.etf-compare__action small { color: var(--muted); font-size: 0.68rem; }
+
+@media (max-width: 780px) {
+  .etf-compare {
+    position: relative;
+    border-radius: 0;
+    border-right: 0;
+    border-left: 0;
+    box-shadow: none;
+  }
+
+  .etf-compare__content { grid-template-columns: 1fr; }
+  .etf-compare__action { border-top: 1px solid var(--border); border-left: 0; padding: 0.8rem 0 0; }
+}
+
