@@ -243,6 +243,7 @@ import {
   canAutoFillRetirementReturn,
   calculateHoldingSimilarity,
   calculateRetirementProjection,
+  defaultPerformanceSelectionIds,
   formatMetricPercent,
   formatMoney,
   isSameEtfPair,
@@ -444,7 +445,9 @@ const retirementChartPoints = computed(() => {
 });
 
 watch(performanceItems, (items) => {
-  if (!performanceSelections.some(Boolean) && items.length) items.slice(0, 3).forEach((item, index) => { performanceSelections[index] = item.etf_id; });
+  if (!performanceSelections.some(Boolean) && items.length) {
+    defaultPerformanceSelectionIds(items).forEach((id, index) => { performanceSelections[index] = id; });
+  }
 }, { immediate: true });
 watch(similarityOptions, (items) => {
   if (!similarityLeft.value && items[0]) similarityLeft.value = items[0].etf_id;

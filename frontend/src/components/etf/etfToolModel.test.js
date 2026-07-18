@@ -4,6 +4,7 @@ import {
   canAutoFillRetirementReturn,
   calculateHoldingSimilarity,
   calculateRetirementProjection,
+  defaultPerformanceSelectionIds,
   isSameEtfPair,
   performanceValue,
 } from "./etfToolModel.js";
@@ -62,4 +63,27 @@ test("performance basis never substitutes price return for missing total return"
   const item = { returns: { "1y": { price_pct: 12.3, total_return_pct: null } } };
   assert.equal(performanceValue(item, "1y", "price"), 12.3);
   assert.equal(performanceValue(item, "1y", "total_return"), null);
+});
+
+test("performance defaults prioritize ready comparable ETFs over new or unavailable funds", () => {
+  const items = [
+    { etf_id: "00981A", status: "limited", latest_close: 10, weekly_series: [["2026-07-17", 10, null]], returns: {} },
+    { etf_id: "00982A", status: "unavailable", latest_close: null, weekly_series: [], returns: {} },
+    { etf_id: "0050", status: "ready", latest_close: 70, weekly_series: [], returns: { "1y": { price_pct: 24, total_return_pct: null } } },
+    { etf_id: "0056", status: "ready", latest_close: 50, weekly_series: [["2026-07-11", 49], ["2026-07-17", 50]], returns: {} },
+    { etf_id: "00878", status: "ready", latest_close: 32, weekly_series: [], returns: { "1m": { price_pct: 0, total_return_pct: 1.2 } } },
+  ];
+
+  assert.deepEqual(defaultPerformanceSelectionIds(items), ["0050", "0056", "00878"]);
+});
+
+test("performance defaults use available limited-history ETFs only as fallbacks", () => {
+  const items = [
+    { etf_id: "00981A", status: "limited", latest_close: 10, weekly_series: [["2026-07-17", 10]], returns: {} },
+    { etf_id: "0050", status: "ready", latest_close: 70, weekly_series: [], returns: { "1m": { price_pct: 3, total_return_pct: null } } },
+    { etf_id: "00982A", status: "stale", latest_close: 9, weekly_series: [["2026-07-17", 9]], returns: {} },
+    { etf_id: "00983A", status: "unavailable", latest_close: null, weekly_series: [], returns: {} },
+  ];
+
+  assert.deepEqual(defaultPerformanceSelectionIds(items), ["0050", "00981A"]);
 });
