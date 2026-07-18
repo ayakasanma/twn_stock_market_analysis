@@ -574,9 +574,126 @@ class EtfToolkitTests(unittest.TestCase):
                 etf_ids=["00999A"],
                 as_of=date(2026, 7, 20),
                 max_workers=1,
+                retry_backoff_seconds=0,
             )
         self.assertEqual(stale_report["status"], "failed")
         self.assertFalse(stale_report["coverage_ok"])
+
+    def test_price_refresh_fetches_target_first_and_recovers_transient_failure(self):
+        self.db.execute(
+            text(
+                """
+                INSERT INTO etf_basic(
+                  etf_id,name,fund_type,is_active,is_domestic,listed_date,units_outstanding
+                ) VALUES
+                  ('00999A','主動測試','國內成分證券指數股票型基金（主動式）',1,1,'2025-01-01',1),
+                  ('0056','被動測試','國內成分證券指數股票型基金',0,1,'2007-01-01',1)
+                """
+            )
+        )
+        self.db.commit()
+        target = date(2026, 7, 17)
+        calls = []
+        target_attempts = {"00999A": 0, "0056": 0}
+
+        def fetch(etf_id, start, end):
+            calls.append((etf_id, start, end))
+            if start == target and end == target:
+                target_attempts[etf_id] += 1
+                if etf_id == "00999A" and target_attempts[etf_id] == 1:
+                    raise RuntimeError("transient TWSE response")
+                row_date = target
+            else:
+                row_date = target - timedelta(days=1)
+            return [
+                {
+                    "date": row_date,
+                    "stock_id": etf_id,
+                    "open": 10,
+                    "high": 11,
+                    "low": 9,
+                    "close": 10.5,
+                    "volume": 100,
+                }
+            ]
+
+        with patch("backend.services.public_data_loader._fetch_twse_stock_day", side_effect=fetch), patch(
+            "backend.services.public_data_loader._recompute_kline_indicators", return_value=2
+        ):
+            report = refresh_etf_price_history(
+                self.db,
+                etf_ids=["00999A", "0056"],
+                as_of=target,
+                max_workers=1,
+                retry_backoff_seconds=0,
+            )
+
+        first_history_call = next(index for index, (_, start, end) in enumerate(calls) if start != end)
+        self.assertTrue(all(start == target and end == target for _, start, end in calls[:first_history_call]))
+        self.assertEqual(report["status"], "success")
+        self.assertTrue(report["coverage_ok"])
+        self.assertTrue(report["target_fetch"]["coverage_ok"])
+        self.assertEqual(report["target_fetch"]["current_etfs"], 2)
+        self.assertEqual(report["target_fetch"]["required_current_etfs"], 2)
+        self.assertEqual(report["target_fetch"]["loaded"], 2)
+        self.assertEqual(report["target_fetch"]["retried_etfs"], 1)
+        self.assertEqual(report["target_fetch"]["retry_recovered_etfs"], 1)
+        self.assertEqual(report["target_fetch"]["failed_etfs"], 0)
+        self.assertEqual(report["history_backfill"]["status"], "success")
+        self.assertEqual(report["history_backfill"]["loaded"], 2)
+        self.assertEqual(report["rows_upserted"], 4)
+
+    def test_price_refresh_keeps_gate_and_skips_history_when_target_retry_exhausted(self):
+        self.db.execute(
+            text(
+                """
+                INSERT INTO etf_basic(
+                  etf_id,name,fund_type,is_active,is_domestic,listed_date,units_outstanding
+                ) VALUES
+                  ('00999A','主動測試','國內成分證券指數股票型基金（主動式）',1,1,'2025-01-01',1),
+                  ('0056','被動測試','國內成分證券指數股票型基金',0,1,'2007-01-01',1)
+                """
+            )
+        )
+        self.db.commit()
+        target = date(2026, 7, 17)
+        calls = []
+
+        def fetch(etf_id, start, end):
+            calls.append((etf_id, start, end))
+            if etf_id == "00999A":
+                return []
+            return [
+                {
+                    "date": target,
+                    "stock_id": etf_id,
+                    "open": 10,
+                    "high": 11,
+                    "low": 9,
+                    "close": 10.5,
+                    "volume": 100,
+                }
+            ]
+
+        with patch("backend.services.public_data_loader._fetch_twse_stock_day", side_effect=fetch), patch(
+            "backend.services.public_data_loader._recompute_kline_indicators", return_value=1
+        ):
+            report = refresh_etf_price_history(
+                self.db,
+                etf_ids=["00999A", "0056"],
+                as_of=target,
+                max_workers=1,
+                retry_backoff_seconds=0,
+            )
+
+        self.assertEqual(report["status"], "failed")
+        self.assertFalse(report["coverage_ok"])
+        self.assertEqual(report["freshness"]["required_current_etf_count"], 2)
+        self.assertEqual(report["freshness"]["current_etf_count"], 1)
+        self.assertEqual(report["target_fetch"]["failed_etfs"], 1)
+        self.assertEqual(report["target_fetch"]["retried_etfs"], 1)
+        self.assertEqual(report["history_backfill"]["status"], "skipped_target_coverage_failed")
+        self.assertTrue(all(start == target and end == target for _, start, end in calls))
 
     def test_price_freshness_ratio_tolerates_non_daily_trade_and_excludes_future_listing(self):
         self.db.execute(
