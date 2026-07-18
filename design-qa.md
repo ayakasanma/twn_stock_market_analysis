@@ -64,6 +64,7 @@
 - Iteration 6 — [P1/P2] Rejected duplicate A/B ETF selectors, matched only the exact unordered holdings pair, repaired the hidden-title accessibility label and removed zero-valued progress semantics when data is unknown.
 - Iteration 6 — [P2] Bound volatility and maximum drawdown to the selected price/total-return basis, and clarified that short-history retirement returns remain user assumptions with history shown only as a reference.
 - Iteration 6 — no remaining P0/P1/P2 findings in the same-viewport comparison.
+- Iteration 7 — [P2] Production data placed newly listed, short-history active ETFs first in the performance selector. Default comparison now prioritizes `ready` funds with actual return history, using limited-history funds only as fallbacks.
 
 ### Interaction Checks
 
@@ -72,6 +73,6 @@
 - The official dividend calendar exposed the TWSE ETF e添富 source, showed a useful no-match state, and bounded the full history list. Performance switched from total return to unadjusted price return without substituting missing values.
 - Similarity rendered same-date/coverage status, normalized weighted overlap, cosine and Jaccard metrics plus five common holdings. Typing `2330` and pressing Enter returned 36 ETF holders from the existing integrated analysis asset.
 - A short-history ETF did not overwrite the retirement form's editable 6% assumption. Changing monthly input from `10,000` to `20,000` immediately changed the projected value.
-- Backend: 208 tests passed. Frontend: 14 tests and the static production build passed. Browser console warnings/errors: none.
+- Backend: 208 tests passed. Frontend: 16 tests and the static production build passed. Browser console warnings/errors: none.
 
 final result: passed
