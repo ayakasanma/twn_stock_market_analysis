@@ -121,6 +121,7 @@ from backend.services.etf_holdings_loader import (
     ensure_etf_history_ready,
     etf_recommendations,
 )
+from backend.services.etf_toolkit import etf_toolkit_payload
 from backend.services.data_status import database_status, stock_data_coverage
 from backend.services.data_quality import audit_and_repair_kline_data
 from backend.services.job_registry import create_job, get_job, run_in_background, update_job
@@ -1188,6 +1189,12 @@ def api_etf_recommendations(
         only_active=only_active,
         limit=limit,
     )
+
+
+@app.get("/api/etf/toolkit")
+def api_etf_toolkit(db: Session = Depends(get_db)):
+    """ETF 績效比較、持股相似度、官方配息行事曆與退休試算輸入。"""
+    return etf_toolkit_payload(db)
 
 
 @app.get("/api/etf/{etf_id}/diff")

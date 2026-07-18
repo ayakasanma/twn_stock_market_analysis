@@ -1,0 +1,1426 @@
+"""Market-wide ETF comparison, similarity, dividend, and calculator contract.
+
+The production site is static, so these related tools deliberately share one
+market-wide payload instead of creating one asset per ETF or comparison pair.
+All calculations read the existing SQLite cache.  Dividend rows and the
+missing active-ETF price history are refreshed from TWSE first-party pages;
+no data is copied from third-party ETF comparison sites.
+"""
+from __future__ import annotations
+
+import json
+import math
+import re
+from collections import defaultdict
+from concurrent.futures import ThreadPoolExecutor, as_completed
+from datetime import date, datetime, timedelta
+from typing import Any, Iterable
+
+import requests
+from lxml import html
+from sqlalchemy import bindparam, text
+from sqlalchemy.orm import Session
+
+from backend.services.bulk_write import upsert_many
+from backend.services.etf_holdings_loader import select_tracked_etf_ids
+
+
+TWSE_ETF_DIVIDEND_URL = "https://wwwc.twse.com.tw/zh/ETFortune-institute/dividendList"
+TWSE_STOCK_DAY_URL = "https://www.twse.com.tw/rwd/zh/afterTrading/STOCK_DAY"
+DIVIDEND_SOURCE_KEY = "twse_etfortune_dividend"
+TOOLKIT_VERSION = 1
+PRICE_CURRENT_RATIO = 0.90
+DIVIDEND_SOURCE_MIN_ROWS = 500
+DIVIDEND_SOURCE_MIN_ETFS = 50
+DIVIDEND_SOURCE_MIN_RETAIN_RATIO = 0.80
+
+_HEADERS = {
+    "User-Agent": (
+        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+        "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0 Safari/537.36"
+    ),
+    "Accept-Language": "zh-TW,zh;q=0.9,en;q=0.8",
+}
+
+_DIVIDEND_UPSERT_SQL = """
+INSERT INTO etf_dividend_calendar(
+  ex_date, etf_id, etf_name, record_date, payment_date, cash_distribution,
+  announced_year, source_url, updated_at
+)
+VALUES(
+  :ex_date, :etf_id, :etf_name, :record_date, :payment_date, :cash_distribution,
+  :announced_year, :source_url, :updated_at
+)
+ON CONFLICT(ex_date, etf_id) DO UPDATE SET
+  etf_name=excluded.etf_name,
+  record_date=excluded.record_date,
+  payment_date=excluded.payment_date,
+  cash_distribution=excluded.cash_distribution,
+  announced_year=excluded.announced_year,
+  source_url=excluded.source_url,
+  updated_at=excluded.updated_at
+"""
+
+_DIVIDEND_STATE_UPSERT_SQL = """
+INSERT INTO etf_dividend_sync_state(
+  source_key, coverage_start, coverage_end, row_count, source_row_count,
+  tracked_etf_count, covered_etf_count, tracked_etf_ids_json, source_url, updated_at
+)
+VALUES(
+  :source_key, :coverage_start, :coverage_end, :row_count, :source_row_count,
+  :tracked_etf_count, :covered_etf_count, :tracked_etf_ids_json, :source_url, :updated_at
+)
+ON CONFLICT(source_key) DO UPDATE SET
+  coverage_start=excluded.coverage_start,
+  coverage_end=excluded.coverage_end,
+  row_count=excluded.row_count,
+  source_row_count=excluded.source_row_count,
+  tracked_etf_count=excluded.tracked_etf_count,
+  covered_etf_count=excluded.covered_etf_count,
+  tracked_etf_ids_json=excluded.tracked_etf_ids_json,
+  source_url=excluded.source_url,
+  updated_at=excluded.updated_at
+"""
+
+_DIVIDEND_COVERAGE_UPSERT_SQL = """
+INSERT INTO etf_dividend_coverage(
+  etf_id, coverage_start, coverage_end, event_count, source_url, updated_at
+)
+VALUES(:etf_id, :coverage_start, :coverage_end, :event_count, :source_url, :updated_at)
+ON CONFLICT(etf_id) DO UPDATE SET
+  coverage_start=excluded.coverage_start,
+  coverage_end=excluded.coverage_end,
+  event_count=excluded.event_count,
+  source_url=excluded.source_url,
+  updated_at=excluded.updated_at
+"""
+
+_PRICE_UPSERT_SQL = """
+INSERT INTO kline_technical(date, stock_id, open, high, low, close, volume)
+VALUES(:date, :stock_id, :open, :high, :low, :close, :volume)
+ON CONFLICT(date, stock_id) DO UPDATE SET
+  open=excluded.open,
+  high=excluded.high,
+  low=excluded.low,
+  close=excluded.close,
+  volume=excluded.volume
+"""
+
+
+def _iso_date(value: Any) -> str | None:
+    if value is None:
+        return None
+    if isinstance(value, datetime):
+        return value.date().isoformat()
+    if isinstance(value, date):
+        return value.isoformat()
+    raw = str(value).strip()[:10]
+    try:
+        return date.fromisoformat(raw).isoformat()
+    except ValueError:
+        return None
+
+
+def _roc_text_date(value: str) -> str | None:
+    match = re.search(r"(\d{2,3})\s*年\s*(\d{1,2})\s*月\s*(\d{1,2})\s*日", str(value or ""))
+    if not match:
+        return None
+    try:
+        return date(
+            int(match.group(1)) + 1911,
+            int(match.group(2)),
+            int(match.group(3)),
+        ).isoformat()
+    except ValueError:
+        return None
+
+
+def _float_or_none(value: Any) -> float | None:
+    raw = str(value or "").strip().replace(",", "")
+    if not raw or raw in {"--", "-", "N/A"}:
+        return None
+    try:
+        out = float(raw)
+    except (TypeError, ValueError):
+        return None
+    return out if math.isfinite(out) else None
+
+
+def parse_twse_etf_dividend_html(page: str) -> list[dict[str, Any]]:
+    """Parse the first-party TWSE ETF dividend table into stable fields."""
+    if not str(page or "").strip():
+        return []
+    tree = html.fromstring(page)
+    rows: list[dict[str, Any]] = []
+    for tr in tree.xpath("//table[@id='myTable']//tbody/tr"):
+        cells = [" ".join(td.itertext()).strip() for td in tr.xpath("./td")]
+        if len(cells) < 8:
+            continue
+        etf_id = cells[0].strip()
+        ex_date = _roc_text_date(cells[2])
+        if not etf_id or not ex_date:
+            continue
+        announced_raw = re.sub(r"\D", "", cells[7])
+        announced_year = None
+        if announced_raw:
+            year = int(announced_raw)
+            announced_year = year + 1911 if year < 1911 else year
+        rows.append(
+            {
+                "etf_id": etf_id,
+                "etf_name": cells[1].strip(),
+                "ex_date": ex_date,
+                "record_date": _roc_text_date(cells[3]),
+                "payment_date": _roc_text_date(cells[4]),
+                "cash_distribution": _float_or_none(cells[5]),
+                "announced_year": announced_year,
+            }
+        )
+    return rows
+
+
+def _resolve_dividend_duplicate(
+    previous: dict[str, Any],
+    candidate: dict[str, Any],
+    *,
+    key: tuple[str, str],
+) -> dict[str, Any]:
+    """Resolve only the known, unambiguous duplicate shape in TWSE e添富.
+
+    The official page can repeat one ex-date with an older incomplete row.  A
+    cash-bearing row whose announced year agrees with the ex-date is the
+    authoritative event.  Conflicting non-null cash amounts remain a hard
+    failure so the refresh cannot silently choose a distribution value.
+    """
+    if previous == candidate:
+        return previous
+
+    try:
+        ex_year = int(str(key[1])[:4])
+    except (TypeError, ValueError):
+        raise ValueError(f"TWSE ETF dividend page returned invalid duplicate key {key}")
+
+    rows = [previous, candidate]
+    cash_rows = [row for row in rows if _float_or_none(row.get("cash_distribution")) is not None]
+    if len(cash_rows) == 2:
+        left_cash = float(cash_rows[0]["cash_distribution"])
+        right_cash = float(cash_rows[1]["cash_distribution"])
+        if not math.isclose(left_cash, right_cash, rel_tol=0.0, abs_tol=1e-9):
+            raise ValueError(f"TWSE ETF dividend page returned conflicting duplicate row for {key}")
+
+    authoritative = [
+        row
+        for row in cash_rows
+        if int(row.get("announced_year") or 0) == ex_year
+    ]
+    if len(authoritative) == 1:
+        return authoritative[0]
+
+    # Same-cash duplicates are harmless only when one row has the clearly
+    # stronger ex-year match or all material fields are otherwise identical.
+    if len(cash_rows) == 2:
+        year_matched = [row for row in cash_rows if int(row.get("announced_year") or 0) == ex_year]
+        if len(year_matched) == 1:
+            return year_matched[0]
+        material_fields = ("etf_name", "record_date", "payment_date", "cash_distribution", "announced_year")
+        if all(previous.get(field) == candidate.get(field) for field in material_fields):
+            return previous
+
+    raise ValueError(f"TWSE ETF dividend page returned conflicting duplicate row for {key}")
+
+
+def load_etf_dividend_calendar(
+    db: Session,
+    *,
+    etf_ids: Iterable[str] | None = None,
+    as_of: date | None = None,
+    history_years: int = 5,
+    timeout: int = 45,
+    min_source_rows: int = DIVIDEND_SOURCE_MIN_ROWS,
+    min_source_etfs: int = DIVIDEND_SOURCE_MIN_ETFS,
+) -> dict[str, Any]:
+    """Refresh tracked ETF cash-distribution events from TWSE ETF e添富."""
+    target = as_of or date.today()
+    ids = {
+        str(value).strip()
+        for value in (etf_ids or select_tracked_etf_ids(db, include_passive=True, passive_limit=30))
+        if str(value).strip()
+    }
+    if not ids:
+        return {
+            "status": "no_tracked_etfs",
+            "source": "TWSE ETF e添富",
+            "source_url": TWSE_ETF_DIVIDEND_URL,
+            "tracked_etfs": 0,
+            "rows_loaded": 0,
+        }
+    known_ids = {
+        str(row[0])
+        for row in db.execute(text("SELECT etf_id FROM etf_basic")).fetchall()
+        if row[0]
+    }
+    unknown_ids = sorted(ids - known_ids)
+    if unknown_ids:
+        raise ValueError(
+            "tracked ETF dividend universe is not present in the current TWSE ETF master: "
+            + ", ".join(unknown_ids[:10])
+        )
+    previous_state = db.execute(
+        text(
+            """
+            SELECT row_count, source_row_count, tracked_etf_count, tracked_etf_ids_json
+            FROM etf_dividend_sync_state WHERE source_key=:source_key
+            """
+        ),
+        {"source_key": DIVIDEND_SOURCE_KEY},
+    ).fetchone()
+    previous_row_count = int(previous_state[0] or 0) if previous_state else 0
+    previous_source_row_count = int(previous_state[1] or 0) if previous_state else 0
+    try:
+        previous_ids = {
+            str(value)
+            for value in json.loads(str(previous_state[3] or "[]"))
+            if str(value)
+        } if previous_state else set()
+    except (TypeError, ValueError, json.JSONDecodeError):
+        previous_ids = set()
+    start_year = target.year - max(1, min(int(history_years), 10))
+    end_year = target.year + 1
+    params = {"startDate": str(start_year), "endDate": str(end_year)}
+    response = requests.get(
+        TWSE_ETF_DIVIDEND_URL,
+        params=params,
+        headers=_HEADERS,
+        timeout=timeout,
+    )
+    response.raise_for_status()
+    response.encoding = "utf-8"
+    parsed = parse_twse_etf_dividend_html(response.text)
+    if not parsed:
+        raise ValueError("TWSE ETF dividend page returned no parseable rows; existing cache preserved")
+    staged_by_key: dict[tuple[str, str], dict[str, Any]] = {}
+    for row in parsed:
+        key = (str(row["etf_id"]), str(row["ex_date"]))
+        previous = staged_by_key.get(key)
+        staged_by_key[key] = (
+            _resolve_dividend_duplicate(previous, row, key=key)
+            if previous is not None
+            else row
+        )
+    parsed = list(staged_by_key.values())
+    filtered = [row for row in parsed if row["etf_id"] in ids]
+    source_etf_count = len({str(row["etf_id"]) for row in parsed})
+    required_source_rows = max(
+        max(1, int(min_source_rows)),
+        math.ceil(previous_source_row_count * DIVIDEND_SOURCE_MIN_RETAIN_RATIO)
+        if previous_source_row_count
+        else 0,
+    )
+    if len(parsed) < required_source_rows:
+        raise ValueError(
+            "TWSE ETF dividend source is incomplete: "
+            f"{len(parsed)} rows; required {required_source_rows} "
+            f"(previous {previous_source_row_count}); "
+            "existing cache preserved"
+        )
+    required_source_etfs = max(1, int(min_source_etfs))
+    if source_etf_count < required_source_etfs:
+        raise ValueError(
+            "TWSE ETF dividend source is incomplete: "
+            f"{source_etf_count} ETF identifiers; required {required_source_etfs}; "
+            "existing cache preserved"
+        )
+    if len(previous_ids) >= 20 and len(ids) < math.ceil(len(previous_ids) * 0.8):
+        raise ValueError(
+            f"tracked ETF dividend universe shrank from {len(previous_ids)} to {len(ids)}; existing cache preserved"
+        )
+    if (
+        previous_ids == ids
+        and previous_row_count >= 10
+        and len(filtered) < math.ceil(previous_row_count * DIVIDEND_SOURCE_MIN_RETAIN_RATIO)
+    ):
+        raise ValueError(
+            f"tracked ETF dividend rows collapsed from {previous_row_count} to {len(filtered)}; "
+            "existing cache preserved"
+        )
+    now_s = datetime.now().isoformat(timespec="seconds")
+    coverage_start = date(start_year, 1, 1).isoformat()
+    coverage_end = date(end_year, 12, 31).isoformat()
+
+    batch = [
+        {
+            **row,
+            "source_url": TWSE_ETF_DIVIDEND_URL,
+            "updated_at": now_s,
+        }
+        for row in filtered
+    ]
+    event_counts: dict[str, int] = defaultdict(int)
+    for row in filtered:
+        event_counts[str(row["etf_id"])] += 1
+    coverage_batch = [
+        {
+            "etf_id": etf_id,
+            "coverage_start": coverage_start,
+            "coverage_end": coverage_end,
+            "event_count": event_counts.get(etf_id, 0),
+            "source_url": TWSE_ETF_DIVIDEND_URL,
+            "updated_at": now_s,
+        }
+        for etf_id in sorted(ids)
+    ]
+
+    # Only after the staged payload and its universe pass every check do we
+    # atomically replace the covered range and its per-ETF authority rows.
+    try:
+        for etf_id in sorted(ids):
+            db.execute(
+                text(
+                    """
+                    DELETE FROM etf_dividend_calendar
+                    WHERE etf_id=:etf_id AND ex_date BETWEEN :start AND :end
+                    """
+                ),
+                {"etf_id": etf_id, "start": coverage_start, "end": coverage_end},
+            )
+        db.execute(text("DELETE FROM etf_dividend_coverage"))
+        if batch:
+            upsert_many(db, _DIVIDEND_UPSERT_SQL, batch, commit=False)
+        upsert_many(db, _DIVIDEND_COVERAGE_UPSERT_SQL, coverage_batch, commit=False)
+        db.execute(
+            text(_DIVIDEND_STATE_UPSERT_SQL),
+            {
+                "source_key": DIVIDEND_SOURCE_KEY,
+                "coverage_start": coverage_start,
+                "coverage_end": coverage_end,
+                "row_count": len(filtered),
+                "source_row_count": len(parsed),
+                "tracked_etf_count": len(ids),
+                "covered_etf_count": len(coverage_batch),
+                "tracked_etf_ids_json": json.dumps(sorted(ids), ensure_ascii=False),
+                "source_url": TWSE_ETF_DIVIDEND_URL,
+                "updated_at": now_s,
+            },
+        )
+        db.commit()
+    except Exception:
+        db.rollback()
+        raise
+    return {
+        "status": "success",
+        "source": "TWSE ETF e添富",
+        "source_url": TWSE_ETF_DIVIDEND_URL,
+        "coverage_start": coverage_start,
+        "coverage_end": coverage_end,
+        "tracked_etfs": len(ids),
+        "covered_etfs": len(coverage_batch),
+        "coverage_ratio": round(len(coverage_batch) / len(ids), 4),
+        "source_rows": len(parsed),
+        "source_etfs": source_etf_count,
+        "required_source_rows": required_source_rows,
+        "required_source_etfs": required_source_etfs,
+        "rows_loaded": len(filtered),
+    }
+
+
+def etf_price_freshness_report(
+    db: Session,
+    *,
+    etf_ids: Iterable[str],
+    target_date: date,
+    min_current_ratio: float = PRICE_CURRENT_RATIO,
+) -> dict[str, Any]:
+    """Validate exact target-session price freshness for each eligible ETF."""
+    ids = list(dict.fromkeys(str(value).strip() for value in etf_ids if str(value).strip()))
+    if not ids:
+        return {
+            "ok": False,
+            "target_date": target_date.isoformat(),
+            "eligible_etf_count": 0,
+            "current_etf_count": 0,
+            "required_current_etf_count": 0,
+            "current_ratio": 0.0,
+            "items": [],
+            "errors": ["no tracked ETFs are eligible for the price freshness gate"],
+        }
+    listed_dates = {
+        str(row[0]): _iso_date(row[1])
+        for row in db.execute(text("SELECT etf_id, listed_date FROM etf_basic")).fetchall()
+        if str(row[0]) in set(ids)
+    }
+    latest_stmt = text(
+        """
+        SELECT stock_id, MAX(date)
+        FROM kline_technical
+        WHERE stock_id IN :ids
+          AND open IS NOT NULL AND high IS NOT NULL AND low IS NOT NULL AND close IS NOT NULL
+          AND open>0 AND high>0 AND low>0 AND close>0 AND volume>0
+        GROUP BY stock_id
+        """
+    ).bindparams(bindparam("ids", expanding=True))
+    latest_by_id = {
+        str(row[0]): _iso_date(row[1])
+        for row in db.execute(latest_stmt, {"ids": ids}).fetchall()
+    }
+    target_iso = target_date.isoformat()
+    items: list[dict[str, Any]] = []
+    current_count = 0
+    eligible_count = 0
+    distribution: dict[str, int] = defaultdict(int)
+    for etf_id in ids:
+        listed = listed_dates.get(etf_id)
+        latest = latest_by_id.get(etf_id)
+        if listed and listed > target_iso:
+            status = "not_yet_listed"
+            eligible = False
+            lag = None
+        else:
+            eligible = True
+            eligible_count += 1
+            if latest == target_iso:
+                status = "current"
+                current_count += 1
+                lag = 0
+            elif latest is None:
+                status = "missing"
+                lag = None
+            elif latest > target_iso:
+                status = "unexpected_future_date"
+                lag = None
+            else:
+                status = "stale"
+                lag = (target_date - date.fromisoformat(latest)).days
+        if latest:
+            distribution[latest] += 1
+        items.append(
+            {
+                "etf_id": etf_id,
+                "listed_date": listed,
+                "eligible": eligible,
+                "target_date": target_iso,
+                "latest_date": latest,
+                "lag_calendar_days": lag,
+                "status": status,
+                "label": "已更新" if status == "current" else ("尚未上市" if status == "not_yet_listed" else "資料待補"),
+            }
+        )
+    ratio = max(0.0, min(float(min_current_ratio), 1.0))
+    required = math.ceil(eligible_count * ratio) if eligible_count else 0
+    ok = eligible_count > 0 and current_count >= required
+    errors = [] if ok else [
+        f"ETF target-session price coverage {current_count}/{eligible_count}; required {required} for {target_iso}"
+    ]
+    return {
+        "ok": ok,
+        "target_date": target_iso,
+        "minimum_current_ratio": ratio,
+        "eligible_etf_count": eligible_count,
+        "current_etf_count": current_count,
+        "required_current_etf_count": required,
+        "current_ratio": round(current_count / eligible_count, 4) if eligible_count else 0.0,
+        "stale_etf_count": sum(1 for item in items if item["status"] == "stale"),
+        "missing_etf_count": sum(1 for item in items if item["status"] == "missing"),
+        "not_yet_listed_etf_count": sum(1 for item in items if item["status"] == "not_yet_listed"),
+        "latest_date_distribution": dict(sorted(distribution.items(), reverse=True)),
+        "items": items,
+        "errors": errors,
+    }
+
+
+def refresh_etf_price_history(
+    db: Session,
+    *,
+    etf_ids: Iterable[str] | None = None,
+    as_of: date | None = None,
+    max_workers: int = 4,
+    bootstrap_years: int = 5,
+    overlap_days: int = 65,
+    min_current_ratio: float = PRICE_CURRENT_RATIO,
+) -> dict[str, Any]:
+    """Backfill/refresh tracked ETF OHLCV from TWSE STOCK_DAY.
+
+    Active ETF identifiers such as ``00981A`` are intentionally absent from
+    the four-digit whole-market loader.  On a cold cache they receive history
+    back to listing (bounded to five years).  An underfilled passive ETF gets
+    a smaller 400-day bootstrap; established symbols refresh a 65-day overlap.
+    """
+    target = as_of or date.today()
+    ids = [
+        str(value).strip()
+        for value in (etf_ids or select_tracked_etf_ids(db, include_passive=True, passive_limit=30))
+        if str(value).strip()
+    ]
+    ids = list(dict.fromkeys(ids))
+    if not ids:
+        return {
+            "status": "failed",
+            "etf_requested": 0,
+            "etf_loaded": 0,
+            "rows_upserted": 0,
+            "coverage_ok": False,
+            "freshness": {"ok": False, "items": [], "errors": ["no tracked ETFs"]},
+            "errors": ["no tracked ETFs"],
+        }
+
+    basic = {
+        str(row[0]): {
+            "listed_date": _iso_date(row[1]),
+            "is_active": bool(row[2]),
+        }
+        for row in db.execute(text("SELECT etf_id, listed_date, is_active FROM etf_basic")).fetchall()
+        if str(row[0]) in set(ids)
+    }
+    existing_stmt = text(
+        """
+        SELECT stock_id, COUNT(*), MAX(date)
+        FROM kline_technical
+        WHERE stock_id IN :ids
+        GROUP BY stock_id
+        """
+    ).bindparams(bindparam("ids", expanding=True))
+    existing = {
+        str(row[0]): {"count": int(row[1] or 0), "latest": _iso_date(row[2])}
+        for row in db.execute(existing_stmt, {"ids": ids}).fetchall()
+    }
+
+    tasks: list[tuple[str, date]] = []
+    for etf_id in ids:
+        info = basic.get(etf_id, {})
+        count = int(existing.get(etf_id, {}).get("count") or 0)
+        if count < 20:
+            days = 366 * max(1, min(int(bootstrap_years), 5)) if info.get("is_active") else 400
+            start = target - timedelta(days=days)
+            listed = _iso_date(info.get("listed_date"))
+            if listed:
+                start = max(start, date.fromisoformat(listed))
+        else:
+            start = target - timedelta(days=max(35, int(overlap_days)))
+        tasks.append((etf_id, start))
+
+    # Import lazily to keep the ETF contract independent of refresh-pipeline
+    # imports and to reuse the project's tested ROC-date/volume conversion.
+    from backend.services.public_data_loader import _fetch_twse_stock_day, _recompute_kline_indicators
+
+    fetched: list[tuple[str, list[dict[str, Any]]]] = []
+    failures: list[dict[str, str]] = []
+    with ThreadPoolExecutor(max_workers=max(1, min(int(max_workers), 6))) as pool:
+        futures = {
+            pool.submit(_fetch_twse_stock_day, etf_id, start, target): etf_id
+            for etf_id, start in tasks
+        }
+        for future in as_completed(futures):
+            etf_id = futures[future]
+            try:
+                fetched.append((etf_id, future.result()))
+            except Exception as exc:
+                failures.append({"etf_id": etf_id, "error": str(exc)[:200]})
+
+    batch: list[dict[str, Any]] = []
+    loaded_ids: list[str] = []
+    for etf_id, rows in fetched:
+        valid_rows: list[dict[str, Any]] = []
+        for row in rows:
+            values = [_float_or_none(row.get(key)) for key in ("open", "high", "low", "close")]
+            volume = _float_or_none(row.get("volume"))
+            if any(value is None or value <= 0 for value in values) or volume is None or volume <= 0:
+                continue
+            valid_rows.append(
+                {
+                    "date": _iso_date(row.get("date")),
+                    "stock_id": etf_id,
+                    "open": values[0],
+                    "high": values[1],
+                    "low": values[2],
+                    "close": values[3],
+                    "volume": int(volume),
+                }
+            )
+        valid_rows = [row for row in valid_rows if row["date"]]
+        if valid_rows:
+            batch.extend(valid_rows)
+            loaded_ids.append(etf_id)
+        else:
+            failures.append({"etf_id": etf_id, "error": "TWSE STOCK_DAY returned no valid positive OHLCV"})
+    if batch:
+        upsert_many(db, _PRICE_UPSERT_SQL, batch)
+        db.commit()
+        _recompute_kline_indicators(db, sorted(set(loaded_ids)))
+    freshness = etf_price_freshness_report(
+        db,
+        etf_ids=ids,
+        target_date=target,
+        min_current_ratio=min_current_ratio,
+    )
+    return {
+        "status": "success" if freshness["ok"] else "failed",
+        "source": "TWSE STOCK_DAY",
+        "source_url": TWSE_STOCK_DAY_URL,
+        "target_date": target.isoformat(),
+        "etf_requested": len(ids),
+        "etf_loaded": len(set(loaded_ids)),
+        "rows_upserted": len(batch),
+        "failed": failures,
+        "coverage_ok": freshness["ok"],
+        "freshness": freshness,
+        "errors": freshness["errors"],
+    }
+
+
+def _round(value: float | None, digits: int = 2) -> float | None:
+    if value is None or not math.isfinite(value):
+        return None
+    return round(value, digits)
+
+
+def _pct_change(start: float | None, end: float | None) -> float | None:
+    if start is None or end is None or start <= 0 or end <= 0:
+        return None
+    return (end / start - 1.0) * 100.0
+
+
+def _max_drawdown(values: list[float]) -> float | None:
+    if len(values) < 2:
+        return None
+    peak = values[0]
+    worst = 0.0
+    for value in values:
+        peak = max(peak, value)
+        if peak > 0:
+            worst = min(worst, value / peak - 1.0)
+    return worst * 100.0
+
+
+def _annualized_volatility(values: list[float]) -> float | None:
+    returns = [values[i] / values[i - 1] - 1.0 for i in range(1, len(values)) if values[i - 1] > 0]
+    if len(returns) < 20:
+        return None
+    mean = sum(returns) / len(returns)
+    variance = sum((value - mean) ** 2 for value in returns) / (len(returns) - 1)
+    return math.sqrt(max(variance, 0.0)) * math.sqrt(252.0) * 100.0
+
+
+def _cagr(start_value: float, end_value: float, start_date: str, end_date: str) -> float | None:
+    try:
+        days = (date.fromisoformat(end_date) - date.fromisoformat(start_date)).days
+    except ValueError:
+        return None
+    if days < 180 or start_value <= 0 or end_value <= 0:
+        return None
+    return ((end_value / start_value) ** (365.25 / days) - 1.0) * 100.0
+
+
+def _performance_payload(
+    bars: list[tuple[str, float]],
+    dividends: dict[str, float],
+    *,
+    dividend_coverage_start: str | None,
+    dividend_coverage_end: str | None,
+) -> dict[str, Any]:
+    if not bars:
+        return {
+            "status": "unavailable",
+            "reason": "no_valid_kline",
+            "first_date": None,
+            "last_date": None,
+            "trading_days": 0,
+            "weekly_series": [],
+            "returns": {},
+        }
+
+    bars = sorted(bars)
+    last_boundary = 0
+    boundary_reasons: list[str] = []
+    for index in range(1, len(bars)):
+        prev_date, prev_close = bars[index - 1]
+        current_date, current_close = bars[index]
+        gap = (date.fromisoformat(current_date) - date.fromisoformat(prev_date)).days
+        raw_return = current_close / prev_close - 1.0 if prev_close > 0 else 0.0
+        if gap > 14 or abs(raw_return) > 0.35:
+            last_boundary = index
+            boundary_reasons.append("calendar_gap" if gap > 14 else "raw_price_discontinuity")
+    continuous = bars[last_boundary:]
+
+    coverage_ready = bool(
+        dividend_coverage_start
+        and dividend_coverage_end
+        and dividend_coverage_start <= continuous[0][0]
+        and dividend_coverage_end >= continuous[-1][0]
+    )
+    total_indices: list[float | None] = []
+    running_total: float | None = 100.0 if coverage_ready else None
+    for index, (bar_date, close) in enumerate(continuous):
+        if index == 0:
+            total_indices.append(running_total)
+            continue
+        prev_close = continuous[index - 1][1]
+        if running_total is not None and prev_close > 0:
+            running_total *= (close + max(0.0, dividends.get(bar_date, 0.0))) / prev_close
+        total_indices.append(running_total)
+
+    weekly: dict[tuple[int, int], list[Any]] = {}
+    for (bar_date, close), total_index in zip(continuous, total_indices):
+        iso = date.fromisoformat(bar_date).isocalendar()
+        weekly[(iso.year, iso.week)] = [bar_date, round(close, 4), _round(total_index, 6)]
+
+    offsets = {"1m": 21, "3m": 63, "6m": 126, "1y": 252, "3y": 756, "5y": 1260}
+    returns: dict[str, dict[str, float | None]] = {}
+    for key, offset in offsets.items():
+        if len(continuous) <= offset:
+            returns[key] = {"price_pct": None, "total_return_pct": None}
+            continue
+        start_index = len(continuous) - 1 - offset
+        price_pct = _pct_change(continuous[start_index][1], continuous[-1][1])
+        total_pct = _pct_change(total_indices[start_index], total_indices[-1])
+        returns[key] = {
+            "price_pct": _round(price_pct),
+            "total_return_pct": _round(total_pct),
+        }
+    current_year = date.fromisoformat(continuous[-1][0]).year
+    first_current_year_index = next(
+        (idx for idx, (bar_date, _close) in enumerate(continuous) if date.fromisoformat(bar_date).year == current_year),
+        len(continuous) - 1,
+    )
+    if first_current_year_index <= 0:
+        returns["ytd"] = {"price_pct": None, "total_return_pct": None}
+    else:
+        ytd_base_index = first_current_year_index - 1
+        returns["ytd"] = {
+            "price_pct": _round(_pct_change(continuous[ytd_base_index][1], continuous[-1][1])),
+            "total_return_pct": _round(_pct_change(total_indices[ytd_base_index], total_indices[-1])),
+        }
+    returns["available_history"] = {
+        "price_pct": _round(_pct_change(continuous[0][1], continuous[-1][1])),
+        "total_return_pct": _round(_pct_change(total_indices[0], total_indices[-1])),
+    }
+
+    price_values = [close for _bar_date, close in continuous]
+    total_values = [value for value in total_indices if value is not None]
+    preferred_values = total_values if coverage_ready else price_values
+    price_volatility = _annualized_volatility(price_values)
+    total_volatility = _annualized_volatility(total_values) if coverage_ready else None
+    price_drawdown = _max_drawdown(price_values)
+    total_drawdown = _max_drawdown(total_values) if coverage_ready else None
+    cagr_price = _cagr(
+        continuous[0][1], continuous[-1][1], continuous[0][0], continuous[-1][0]
+    )
+    cagr_total = (
+        _cagr(total_indices[0], total_indices[-1], continuous[0][0], continuous[-1][0])
+        if coverage_ready and total_indices[0] is not None and total_indices[-1] is not None
+        else None
+    )
+    history_span_days = (
+        date.fromisoformat(continuous[-1][0]) - date.fromisoformat(continuous[0][0])
+    ).days
+    return {
+        "status": "ready" if len(continuous) >= 21 else "limited",
+        "reason": None if len(continuous) >= 21 else "fewer_than_21_trading_days",
+        "first_date": continuous[0][0],
+        "last_date": continuous[-1][0],
+        "trading_days": len(continuous),
+        "history_span_days": history_span_days,
+        "history_span_years": _round(history_span_days / 365.25, 3),
+        "continuity_start": continuous[0][0],
+        "discontinuity_detected": bool(last_boundary),
+        "discontinuity_reasons": sorted(set(boundary_reasons)),
+        "basis": "cash_distribution_total_return" if coverage_ready else "unadjusted_price_return",
+        "cash_distribution_adjusted": coverage_ready,
+        "split_adjusted": False,
+        "latest_close": round(continuous[-1][1], 4),
+        "weekly_series": list(weekly.values()),
+        "returns": returns,
+        "annualized_price_return_pct": _round(cagr_price),
+        "annualized_total_return_pct": _round(cagr_total),
+        "annualized_volatility_pct": _round(_annualized_volatility(preferred_values)),
+        "max_drawdown_pct": _round(_max_drawdown(preferred_values)),
+        "risk_basis": "total_return" if coverage_ready else "price",
+        "price_annualized_volatility_pct": _round(price_volatility),
+        "total_return_annualized_volatility_pct": _round(total_volatility),
+        "price_max_drawdown_pct": _round(price_drawdown),
+        "total_return_max_drawdown_pct": _round(total_drawdown),
+    }
+
+
+def _distribution_frequency(count: int) -> str | None:
+    if count <= 0:
+        return None
+    if count == 1:
+        return "annual"
+    if count == 2:
+        return "semiannual"
+    if 3 <= count <= 4:
+        return "quarterly"
+    if 5 <= count <= 7:
+        return "bimonthly_or_irregular"
+    if count >= 10:
+        return "monthly"
+    return "irregular"
+
+
+def _toolkit_expected_price_date(db: Session, explicit: date | None) -> date:
+    if explicit is not None:
+        return explicit
+    try:
+        row = db.execute(
+            text(
+                """
+                SELECT MAX(k.date)
+                FROM kline_technical k
+                JOIN stock_basic s ON s.stock_id=k.stock_id
+                WHERE LENGTH(k.stock_id)=4 AND k.stock_id GLOB '[0-9][0-9][0-9][0-9]'
+                  AND k.open>0 AND k.high>0 AND k.low>0 AND k.close>0 AND k.volume>0
+                """
+            )
+        ).fetchone()
+        resolved = _iso_date(row[0] if row else None)
+        if resolved:
+            return date.fromisoformat(resolved)
+    except Exception:
+        pass
+    row = db.execute(
+        text(
+            """
+            SELECT MAX(date) FROM kline_technical
+            WHERE open>0 AND high>0 AND low>0 AND close>0 AND volume>0
+            """
+        )
+    ).fetchone()
+    resolved = _iso_date(row[0] if row else None)
+    return date.fromisoformat(resolved) if resolved else date.today()
+
+
+def etf_toolkit_payload(db: Session, *, as_of: date | None = None, max_years: int = 5) -> dict[str, Any]:
+    """Build the one-asset ETF comparison workbench contract."""
+    target = _toolkit_expected_price_date(db, as_of)
+    tracked_ids = select_tracked_etf_ids(db, include_passive=True, passive_limit=30)
+    holding_ids = [
+        str(row[0])
+        for row in db.execute(text("SELECT DISTINCT etf_id FROM etf_holdings ORDER BY etf_id")).fetchall()
+    ]
+    # The current ETF master selection is the product/release universe.  Old
+    # holdings snapshots may contain retired or formerly top-30 funds and must
+    # not silently expand the dividend/freshness denominator.
+    ids = list(dict.fromkeys(tracked_ids or holding_ids))
+    if not ids:
+        return {
+            "version": TOOLKIT_VERSION,
+            "as_of": None,
+            "availability": {
+                "performance": "unavailable",
+                "similarity": "unavailable",
+                "dividend_calendar": "unavailable",
+                "retirement_calculator": "unavailable",
+            },
+            "performance": {"items": []},
+            "similarity": {"pairs": []},
+            "dividend_calendar": {"items": []},
+            "retirement_calculator": {"items": []},
+            "sources": [],
+        }
+    id_set = set(ids)
+
+    basic_rows = db.execute(
+        text(
+            """
+            SELECT etf_id, name, issuer, fund_type, is_active, listed_date, units_outstanding
+            FROM etf_basic ORDER BY is_active DESC, etf_id
+            """
+        )
+    ).fetchall()
+    basics = {
+        str(row[0]): {
+            "etf_id": str(row[0]),
+            "name": str(row[1] or ""),
+            "issuer": str(row[2] or ""),
+            "fund_type": str(row[3] or ""),
+            "is_active": bool(row[4]),
+            "listed_date": _iso_date(row[5]),
+            "units_outstanding": _float_or_none(row[6]),
+        }
+        for row in basic_rows
+        if str(row[0]) in id_set
+    }
+
+    latest_holdings_rows = db.execute(
+        text(
+            """
+            SELECT h.etf_id, h.date, h.stock_id, h.stock_name, h.weight_pct
+            FROM etf_holdings h
+            WHERE h.date=(SELECT MAX(h2.date) FROM etf_holdings h2 WHERE h2.etf_id=h.etf_id)
+            ORDER BY h.etf_id, h.weight_pct DESC, h.stock_id
+            """
+        )
+    ).fetchall()
+    holdings: dict[str, dict[str, Any]] = defaultdict(lambda: {"date": None, "weights": {}, "names": {}})
+    for etf_id, holding_date, stock_id, stock_name, weight_pct in latest_holdings_rows:
+        eid = str(etf_id)
+        if eid not in id_set:
+            continue
+        weight = _float_or_none(weight_pct)
+        if weight is None or weight <= 0:
+            continue
+        holdings[eid]["date"] = _iso_date(holding_date)
+        holdings[eid]["weights"][str(stock_id)] = weight
+        holdings[eid]["names"][str(stock_id)] = str(stock_name or "")
+
+    cutoff = target - timedelta(days=366 * max(1, min(int(max_years), 10)))
+    price_stmt = text(
+        """
+        SELECT stock_id, date, close
+        FROM kline_technical
+        WHERE stock_id IN :ids AND date>=:cutoff
+          AND open IS NOT NULL AND high IS NOT NULL AND low IS NOT NULL AND close IS NOT NULL
+          AND open>0 AND high>0 AND low>0 AND close>0 AND volume>0
+        ORDER BY stock_id, date
+        """
+    ).bindparams(bindparam("ids", expanding=True))
+    price_rows = db.execute(price_stmt, {"ids": ids, "cutoff": cutoff.isoformat()}).fetchall()
+    prices: dict[str, list[tuple[str, float]]] = defaultdict(list)
+    for etf_id, price_date, close in price_rows:
+        close_value = _float_or_none(close)
+        date_value = _iso_date(price_date)
+        if date_value and close_value and close_value > 0:
+            prices[str(etf_id)].append((date_value, close_value))
+
+    try:
+        state_row = db.execute(
+            text(
+                """
+                SELECT coverage_start, coverage_end, row_count, source_row_count,
+                       tracked_etf_count, covered_etf_count, tracked_etf_ids_json,
+                       source_url, updated_at
+                FROM etf_dividend_sync_state WHERE source_key=:source_key
+                """
+            ),
+            {"source_key": DIVIDEND_SOURCE_KEY},
+        ).fetchone()
+        coverage_rows = db.execute(
+            text(
+                """
+                SELECT etf_id, coverage_start, coverage_end, event_count, source_url, updated_at
+                FROM etf_dividend_coverage
+                WHERE etf_id IN :ids
+                ORDER BY etf_id
+                """
+            ).bindparams(bindparam("ids", expanding=True)),
+            {"ids": ids},
+        ).fetchall()
+        dividend_rows = db.execute(
+            text(
+                """
+                SELECT ex_date, etf_id, etf_name, record_date, payment_date,
+                       cash_distribution, announced_year, source_url
+                FROM etf_dividend_calendar
+                WHERE etf_id IN :ids
+                ORDER BY ex_date, etf_id
+                """
+            ).bindparams(bindparam("ids", expanding=True)),
+            {"ids": ids},
+        ).fetchall()
+    except Exception:
+        state_row = None
+        coverage_rows = []
+        dividend_rows = []
+    coverage_start = _iso_date(state_row[0]) if state_row else None
+    coverage_end = _iso_date(state_row[1]) if state_row else None
+    dividend_updated_at = str(state_row[8]) if state_row else None
+    try:
+        state_universe = {
+            str(value)
+            for value in json.loads(str(state_row[6] or "[]"))
+            if str(value)
+        } if state_row else set()
+    except (TypeError, ValueError, json.JSONDecodeError):
+        state_universe = set()
+    coverage_by_etf: dict[str, dict[str, Any]] = {}
+    for row in coverage_rows:
+        etf_id = str(row[0])
+        start = _iso_date(row[1])
+        end = _iso_date(row[2])
+        authoritative = bool(
+            etf_id in state_universe
+            and start
+            and end
+            and start == coverage_start
+            and end == coverage_end
+        )
+        coverage_by_etf[etf_id] = {
+            "etf_id": etf_id,
+            "status": "covered" if authoritative else "missing",
+            "label": "已更新" if authoritative else "資料待補",
+            "coverage_start": start if authoritative else None,
+            "coverage_end": end if authoritative else None,
+            "event_count": int(row[3] or 0) if authoritative else None,
+            "source_url": str(row[4] or TWSE_ETF_DIVIDEND_URL) if authoritative else None,
+            "updated_at": str(row[5]) if authoritative and row[5] else None,
+        }
+    for etf_id in ids:
+        coverage_by_etf.setdefault(
+            etf_id,
+            {
+                "etf_id": etf_id,
+                "status": "missing",
+                "label": "資料待補",
+                "coverage_start": None,
+                "coverage_end": None,
+                "event_count": None,
+                "source_url": None,
+                "updated_at": None,
+            },
+        )
+    dividends_by_etf: dict[str, list[dict[str, Any]]] = defaultdict(list)
+    dividend_cash_by_date: dict[str, dict[str, float]] = defaultdict(dict)
+    for row in dividend_rows:
+        ex_date = _iso_date(row[0])
+        eid = str(row[1])
+        if not ex_date:
+            continue
+        cash = _float_or_none(row[5])
+        event = {
+            "ex_date": ex_date,
+            "etf_id": eid,
+            "etf_name": str(row[2] or basics.get(eid, {}).get("name") or ""),
+            "record_date": _iso_date(row[3]),
+            "payment_date": _iso_date(row[4]),
+            "cash_distribution": cash,
+            "announced_year": int(row[6]) if row[6] is not None else None,
+            "source_url": str(row[7] or TWSE_ETF_DIVIDEND_URL),
+        }
+        dividends_by_etf[eid].append(event)
+        if cash is not None and cash >= 0:
+            dividend_cash_by_date[eid][ex_date] = cash
+
+    performance_items: list[dict[str, Any]] = []
+    performance_by_id: dict[str, dict[str, Any]] = {}
+    calculator_items: list[dict[str, Any]] = []
+    calendar_items: list[dict[str, Any]] = []
+    calendar_floor = target - timedelta(days=90)
+    price_freshness = etf_price_freshness_report(
+        db,
+        etf_ids=ids,
+        target_date=target,
+    )
+    freshness_by_etf = {
+        str(item["etf_id"]): item for item in price_freshness.get("items") or []
+    }
+
+    for etf_id in ids:
+        basic = basics.get(
+            etf_id,
+            {
+                "etf_id": etf_id,
+                "name": "",
+                "issuer": "",
+                "fund_type": "",
+                "is_active": False,
+                "listed_date": None,
+                "units_outstanding": None,
+            },
+        )
+        dividend_coverage = coverage_by_etf[etf_id]
+        perf = _performance_payload(
+            prices.get(etf_id, []),
+            dividend_cash_by_date.get(etf_id, {}),
+            dividend_coverage_start=dividend_coverage.get("coverage_start"),
+            dividend_coverage_end=dividend_coverage.get("coverage_end"),
+        )
+        series_status = str(perf.get("status") or "unavailable")
+        series_reason = perf.get("reason")
+        freshness = freshness_by_etf.get(
+            etf_id,
+            {
+                "etf_id": etf_id,
+                "target_date": target.isoformat(),
+                "latest_date": perf.get("last_date"),
+                "status": "missing",
+                "label": "資料待補",
+            },
+        )
+        freshness_status = str(freshness.get("status") or "missing")
+        if freshness_status == "current":
+            data_status = series_status
+            data_reason = series_reason
+            data_label = "已更新"
+        elif freshness_status == "not_yet_listed":
+            data_status = "not_applicable"
+            data_reason = "not_yet_listed"
+            data_label = "尚未上市"
+        elif freshness_status == "missing":
+            data_status = "unavailable"
+            data_reason = "no_current_price"
+            data_label = "資料待補"
+        else:
+            data_status = "stale"
+            data_reason = f"price_{freshness_status}"
+            data_label = "資料待補"
+        holding = holdings.get(etf_id, {"date": None, "weights": {}, "names": {}})
+        perf.update(
+            {
+                **basic,
+                "status": data_status,
+                "reason": data_reason,
+                "data_label": data_label,
+                "series_status": series_status,
+                "series_reason": series_reason,
+                "freshness": freshness,
+                "dividend_coverage": dividend_coverage,
+                "holding_date": holding.get("date"),
+                "holding_count": len(holding.get("weights") or {}),
+                "holding_weight_coverage_pct": _round(sum((holding.get("weights") or {}).values())),
+            }
+        )
+        latest_close = _float_or_none(perf.get("latest_close"))
+        units = _float_or_none(basic.get("units_outstanding"))
+        perf["estimated_units_market_value_twd"] = (
+            round(units * latest_close) if units and latest_close else None
+        )
+        performance_items.append(perf)
+        performance_by_id[etf_id] = perf
+
+        calculation_as_of = date.fromisoformat(perf["last_date"]) if perf.get("last_date") else target
+        one_year_ago = calculation_as_of - timedelta(days=365)
+        dividend_ttm_covered = bool(
+            dividend_coverage.get("status") == "covered"
+            and dividend_coverage.get("coverage_start")
+            and dividend_coverage.get("coverage_end")
+            and dividend_coverage["coverage_start"] <= one_year_ago.isoformat()
+            and dividend_coverage["coverage_end"] >= calculation_as_of.isoformat()
+        )
+        known_past_year_events = [
+            event
+            for event in dividends_by_etf.get(etf_id, [])
+            if one_year_ago.isoformat() < event["ex_date"] <= calculation_as_of.isoformat()
+            and event.get("cash_distribution") is not None
+        ]
+        past_year_events = known_past_year_events if dividend_ttm_covered else []
+        trailing_cash = sum(float(event["cash_distribution"]) for event in past_year_events)
+        trailing_yield = trailing_cash / latest_close * 100.0 if trailing_cash > 0 and latest_close else None
+        annual_price_return = _float_or_none(perf.get("annualized_price_return_pct"))
+        annual_total_return = _float_or_none(perf.get("annualized_total_return_pct"))
+        history_span_days = int(perf.get("history_span_days") or 0)
+        reference_return = annual_total_return if annual_total_return is not None else annual_price_return
+        reference_basis = (
+            "cash_distribution_total_return_cagr"
+            if annual_total_return is not None
+            else ("unadjusted_price_cagr" if annual_price_return is not None else None)
+        )
+        auto_fill_return = bool(
+            history_span_days >= 1095
+            and freshness_status == "current"
+            and reference_return is not None
+        )
+        suggested_return = reference_return if auto_fill_return else None
+        suggestion_basis = reference_basis if auto_fill_return else None
+        calculator_items.append(
+            {
+                "etf_id": etf_id,
+                "name": basic.get("name"),
+                "calculation_as_of": calculation_as_of.isoformat(),
+                "suggested_annual_return_pct": _round(suggested_return),
+                "suggestion_basis": suggestion_basis,
+                "default_annual_return_pct": 6.0,
+                "minimum_auto_fill_years": 3,
+                "auto_fill_return": auto_fill_return,
+                "suggestion_auto_fill": auto_fill_return,
+                "history_days": history_span_days,
+                "history_years": _round(history_span_days / 365.25, 3),
+                "reference_annual_return_pct": _round(reference_return),
+                "reference_basis": reference_basis,
+                "annual_price_return_pct": _round(annual_price_return),
+                "trailing_cash_distribution_twd": _round(trailing_cash, 4) if past_year_events else None,
+                "trailing_cash_distribution_yield_pct": _round(trailing_yield),
+                "distribution_events_365d": len(past_year_events),
+                "distribution_frequency": _distribution_frequency(len(past_year_events)),
+                "dividend_data_status": "ready" if dividend_ttm_covered else "資料待補",
+                "dividend_coverage": dividend_coverage,
+                "inputs_editable": True,
+            }
+        )
+
+        for event in dividends_by_etf.get(etf_id, []):
+            if event["ex_date"] < calendar_floor.isoformat():
+                continue
+            event_cash = _float_or_none(event.get("cash_distribution"))
+            event_yield = event_cash / latest_close * 100.0 if event_cash is not None and latest_close else None
+            calendar_items.append(
+                {
+                    **event,
+                    "days_until_ex_date": (date.fromisoformat(event["ex_date"]) - target).days,
+                    "cash_distribution_to_latest_close_pct": _round(event_yield),
+                }
+            )
+
+    pairs: list[dict[str, Any]] = []
+    for left_index, left_id in enumerate(ids):
+        left_raw = holdings.get(left_id, {}).get("weights") or {}
+        left_total = sum(left_raw.values())
+        if left_total <= 0:
+            continue
+        left = {key: value / left_total for key, value in left_raw.items()}
+        for right_id in ids[left_index + 1 :]:
+            right_raw = holdings.get(right_id, {}).get("weights") or {}
+            right_total = sum(right_raw.values())
+            if right_total <= 0:
+                continue
+            right = {key: value / right_total for key, value in right_raw.items()}
+            common = set(left) & set(right)
+            union = set(left) | set(right)
+            weighted_overlap = sum(min(left[key], right[key]) for key in common) * 100.0
+            dot = sum(left.get(key, 0.0) * right.get(key, 0.0) for key in union)
+            left_norm = math.sqrt(sum(value * value for value in left.values()))
+            right_norm = math.sqrt(sum(value * value for value in right.values()))
+            cosine = dot / (left_norm * right_norm) * 100.0 if left_norm and right_norm else None
+            common_rows = sorted(
+                (
+                    {
+                        "stock_id": key,
+                        "stock_name": holdings[left_id]["names"].get(key)
+                        or holdings[right_id]["names"].get(key)
+                        or "",
+                        "left_weight_pct": _round(left[key] * 100.0),
+                        "right_weight_pct": _round(right[key] * 100.0),
+                        "left_normalized_weight_pct": _round(left[key] * 100.0),
+                        "right_normalized_weight_pct": _round(right[key] * 100.0),
+                        "raw_left_weight_pct": _round(left_raw.get(key)),
+                        "raw_right_weight_pct": _round(right_raw.get(key)),
+                        "overlap_weight_pct": _round(min(left[key], right[key]) * 100.0),
+                    }
+                    for key in common
+                ),
+                key=lambda row: -(row["overlap_weight_pct"] or 0.0),
+            )
+            pairs.append(
+                {
+                    "left_etf_id": left_id,
+                    "right_etf_id": right_id,
+                    "left_holding_date": holdings[left_id].get("date"),
+                    "right_holding_date": holdings[right_id].get("date"),
+                    "quality": "ready" if min(left_total, right_total) >= 60.0 else "low_weight_coverage",
+                    "left_weight_coverage_pct": _round(left_total),
+                    "right_weight_coverage_pct": _round(right_total),
+                    "weighted_overlap_pct": _round(weighted_overlap),
+                    "cosine_similarity_pct": _round(cosine),
+                    "holding_jaccard_pct": _round(len(common) / len(union) * 100.0 if union else None),
+                    "common_holding_count": len(common),
+                    "union_holding_count": len(union),
+                    "top_common_holdings": common_rows[:5],
+                }
+            )
+    pairs.sort(key=lambda row: (-(row["weighted_overlap_pct"] or 0.0), row["left_etf_id"], row["right_etf_id"]))
+
+    best_matches: dict[str, list[dict[str, Any]]] = defaultdict(list)
+    for pair in pairs:
+        best_matches[pair["left_etf_id"]].append(
+            {"etf_id": pair["right_etf_id"], "weighted_overlap_pct": pair["weighted_overlap_pct"]}
+        )
+        best_matches[pair["right_etf_id"]].append(
+            {"etf_id": pair["left_etf_id"], "weighted_overlap_pct": pair["weighted_overlap_pct"]}
+        )
+    for item in performance_items:
+        item["best_similarity_matches"] = sorted(
+            best_matches.get(item["etf_id"], []),
+            key=lambda row: (-(row["weighted_overlap_pct"] or 0.0), row["etf_id"]),
+        )[:3]
+
+    performance_items.sort(key=lambda row: (not row.get("is_active"), row.get("etf_id") or ""))
+    calculator_items.sort(key=lambda row: row["etf_id"])
+    calendar_items.sort(key=lambda row: (row["ex_date"], row["etf_id"]))
+    latest_dates = [str(row.get("last_date")) for row in performance_items if row.get("last_date")]
+    latest_dates += [str(holdings[eid].get("date")) for eid in ids if holdings.get(eid, {}).get("date")]
+    payload_as_of = max(latest_dates) if latest_dates else None
+    performance_ready = sum(1 for row in performance_items if row.get("status") == "ready")
+    current_price_count = int(price_freshness.get("current_etf_count") or 0)
+    if price_freshness.get("ok") and performance_ready:
+        performance_availability = "ready"
+    elif current_price_count:
+        performance_availability = "limited" if price_freshness.get("ok") else "stale"
+    elif int(price_freshness.get("stale_etf_count") or 0):
+        performance_availability = "stale"
+    else:
+        performance_availability = "unavailable"
+    similarity_ready = len({eid for pair in pairs for eid in (pair["left_etf_id"], pair["right_etf_id"])})
+    similarity_ready_pairs = sum(1 for pair in pairs if pair.get("quality") == "ready")
+    calendar_covered_count = sum(
+        1 for etf_id in ids if coverage_by_etf[etf_id].get("status") == "covered"
+    )
+    calendar_ready = bool(ids) and calendar_covered_count == len(ids)
+    calendar_status = "ready" if calendar_ready else ("partial" if calendar_covered_count else "unavailable")
+    retirement_auto_fill_count = sum(1 for item in calculator_items if item.get("auto_fill_return"))
+
+    return {
+        "version": TOOLKIT_VERSION,
+        "as_of": payload_as_of,
+        "availability": {
+            "performance": performance_availability,
+            "performance_etf_count": performance_ready,
+            "performance_expected_date": target.isoformat(),
+            "performance_current_etf_count": current_price_count,
+            "performance_eligible_etf_count": int(price_freshness.get("eligible_etf_count") or 0),
+            "performance_current_ratio": price_freshness.get("current_ratio"),
+            "similarity": "ready" if similarity_ready_pairs else ("limited" if pairs else "unavailable"),
+            "similarity_etf_count": similarity_ready,
+            "similarity_ready_pair_count": similarity_ready_pairs,
+            "dividend_calendar": calendar_status,
+            "dividend_covered_etf_count": calendar_covered_count,
+            "dividend_tracked_etf_count": len(ids),
+            "retirement_calculator": "ready" if current_price_count else "unavailable",
+            "retirement_auto_fill_etf_count": retirement_auto_fill_count,
+        },
+        "performance": {
+            "series_frequency": "weekly_last_valid_session",
+            "max_history_years": max(1, min(int(max_years), 10)),
+            "default_basis": "cash_distribution_total_return_when_covered_else_unadjusted_price",
+            "expected_price_date": target.isoformat(),
+            "freshness": price_freshness,
+            "items": performance_items,
+        },
+        "similarity": {
+            "method": "latest-holdings normalized weighted overlap; cosine and holding-set Jaccard are supplementary",
+            "pair_count": len(pairs),
+            "pairs": pairs,
+        },
+        "dividend_calendar": {
+            "status": calendar_status,
+            "coverage_start": coverage_start,
+            "coverage_end": coverage_end,
+            "updated_at": dividend_updated_at,
+            "tracked_etf_count": len(ids),
+            "covered_etf_count": calendar_covered_count,
+            "coverage_ratio": _round(calendar_covered_count / len(ids) * 100.0 if ids else None),
+            "coverage_by_etf": [coverage_by_etf[etf_id] for etf_id in sorted(ids)],
+            "item_count": len(calendar_items),
+            "items": calendar_items,
+        },
+        "retirement_calculator": {
+            "method": "client-side compound projection with user-editable assumptions",
+            "contribution_frequencies": ["monthly", "quarterly", "annual"],
+            "return_note": (
+                "A historical CAGR auto-fills only with at least three years of current price history. "
+                "Shorter samples remain a visible reference while the editable default stays at 6%. "
+                "They are historical scenarios, not forecasts."
+            ),
+            "items": calculator_items,
+        },
+        "sources": [
+            {
+                "name": "TWSE STOCK_DAY",
+                "url": TWSE_STOCK_DAY_URL,
+                "covers": ["official ETF OHLCV"],
+            },
+            {
+                "name": "TWSE ETF e添富",
+                "url": TWSE_ETF_DIVIDEND_URL,
+                "covers": ["ex-dividend date", "record date", "payment date", "cash distribution per unit"],
+            },
+            {
+                "name": "stored ETF holdings snapshots",
+                "url": None,
+                "covers": ["latest holdings similarity"],
+                "note": "Holding changes describe manager allocation changes, not investor fund flows.",
+            },
+        ],
+        "caveats": [
+            "Price history is not split-adjusted; a raw move over 35% or a calendar gap over 14 days starts a new comparison segment.",
+            "Cash-distribution total return is available only when the official dividend coverage spans the complete price segment.",
+            "Estimated units market value is units outstanding multiplied by latest close; it is not official NAV or AUM.",
+        ],
+    }

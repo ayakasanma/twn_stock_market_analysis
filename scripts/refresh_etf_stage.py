@@ -25,6 +25,7 @@ from backend.services.etf_holdings_loader import (
     load_etf_list,
     select_tracked_etf_ids,
 )
+from backend.services.etf_toolkit import load_etf_dividend_calendar, refresh_etf_price_history
 from backend.services.scheduled_refresh import TAIPEI_TZ, resolve_scheduled_target
 
 
@@ -47,6 +48,8 @@ def _write_report(report: dict[str, Any], output: Path) -> None:
                     f"- Exact-date disclosures: `{report.get('target_date_etfs', 0)}`",
                     f"- Latest disclosure: `{report.get('latest_date')}`",
                     f"- Active / passive tracked: `{report.get('active_count', 0)}` / `{report.get('passive_count', 0)}`",
+                    f"- Current ETF prices: `{(report.get('price_history') or {}).get('freshness', {}).get('current_etf_count', 0)}` / `{(report.get('price_history') or {}).get('freshness', {}).get('eligible_etf_count', 0)}`",
+                    f"- Dividend coverage: `{(report.get('dividend_calendar') or {}).get('covered_etfs', 0)}` / `{(report.get('dividend_calendar') or {}).get('tracked_etfs', 0)}`",
                 ]
             )
             + "\n"
@@ -81,6 +84,25 @@ def run_refresh(*, passive_limit: int, max_workers: int, min_loaded_ratio: float
             passive_limit=0,
             max_workers=max_workers,
         )
+        try:
+            price_history = refresh_etf_price_history(
+                db,
+                etf_ids=tracked_ids,
+                as_of=target,
+                max_workers=max_workers,
+            )
+        except Exception as exc:
+            db.rollback()
+            price_history = {"status": "failed", "error": str(exc)[:300]}
+        try:
+            dividend_calendar = load_etf_dividend_calendar(
+                db,
+                etf_ids=tracked_ids,
+                as_of=target,
+            )
+        except Exception as exc:
+            db.rollback()
+            dividend_calendar = {"status": "failed", "error": str(exc)[:300]}
         date_rows = db.execute(
             text("SELECT etf_id, MAX(date) FROM etf_holdings GROUP BY etf_id")
         ).fetchall()
@@ -109,6 +131,13 @@ def run_refresh(*, passive_limit: int, max_workers: int, min_loaded_ratio: float
             errors.append(
                 f"only {recent_count}/{len(tracked_ids)} ETFs have a disclosure within three calendar days"
             )
+        if not bool(price_history.get("coverage_ok")):
+            errors.extend(str(value) for value in (price_history.get("errors") or ["ETF price freshness gate failed"]))
+        if dividend_calendar.get("status") != "success" or int(dividend_calendar.get("covered_etfs") or 0) < len(tracked_ids):
+            errors.append(
+                "ETF dividend coverage is incomplete: "
+                f"{int(dividend_calendar.get('covered_etfs') or 0)}/{len(tracked_ids)}"
+            )
         status_after = etf_data_status(db)
         return {
             "status": "failed" if errors else "success",
@@ -118,6 +147,8 @@ def run_refresh(*, passive_limit: int, max_workers: int, min_loaded_ratio: float
             "market_session": market_session,
             "list": list_result,
             "history": history_result,
+            "price_history": price_history,
+            "dividend_calendar": dividend_calendar,
             "status_before": before,
             "status_after": status_after,
             **load_result,
