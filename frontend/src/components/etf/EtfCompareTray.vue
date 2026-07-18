@@ -1,0 +1,88 @@
+<template>
+  <section class="etf-compare" aria-label="ETF 比較清單">
+    <header class="etf-compare__header">
+      <button
+        type="button"
+        class="etf-compare__toggle"
+        :aria-expanded="!collapsed"
+        @click="collapsed = !collapsed"
+      >
+        <GitCompareArrows :size="17" aria-hidden="true" />
+        <strong>已選比較</strong>
+        <span>{{ items.length }}/{{ maxItems }}</span>
+        <ChevronDown :size="16" :class="{ 'is-rotated': !collapsed }" aria-hidden="true" />
+      </button>
+      <button
+        type="button"
+        class="etf-compare__clear"
+        :disabled="!items.length"
+        @click="$emit('clear')"
+      >
+        清除全部
+      </button>
+    </header>
+
+    <div v-show="!collapsed" class="etf-compare__content">
+      <div class="etf-compare__items" aria-live="polite">
+        <article v-for="item in items" :key="item.etfId" class="etf-compare-card">
+          <button
+            type="button"
+            class="etf-compare-card__remove"
+            :aria-label="`移除 ${item.etfId}`"
+            @click="$emit('remove', item.etfId)"
+          >
+            <X :size="15" aria-hidden="true" />
+          </button>
+          <strong>{{ item.etfId }}</strong>
+          <span class="etf-compare-card__name">{{ item.name }}</span>
+          <dl>
+            <div><dt>匹配分</dt><dd>{{ item.score ?? "—" }}</dd></div>
+            <div><dt>成分股 20 日動能</dt><dd :class="`is-${metricTone(item.momentum20d)}`">{{ formatSignedPercent(item.momentum20d) }}</dd></div>
+            <div><dt>前十集中</dt><dd>{{ formatPercent(item.concentration) }}</dd></div>
+          </dl>
+        </article>
+
+        <button
+          v-if="items.length < maxItems"
+          type="button"
+          class="etf-compare__add"
+          @click="$emit('add')"
+        >
+          <Plus :size="20" aria-hidden="true" />
+          <span>新增比較標的</span>
+          <small>最多 {{ maxItems }} 檔</small>
+        </button>
+      </div>
+
+      <div class="etf-compare__action">
+        <button
+          type="button"
+          class="etf-compare__open"
+          :disabled="items.length < 2"
+          @click="$emit('open')"
+        >
+          開啟完整比較
+          <ArrowRight :size="17" aria-hidden="true" />
+        </button>
+        <small>{{ items.length < 2 ? "至少選擇 2 檔 ETF" : "比較績效、盤面與集中度" }}</small>
+      </div>
+    </div>
+  </section>
+</template>
+
+<script setup>
+import { ref } from "vue";
+import { ArrowRight, ChevronDown, GitCompareArrows, Plus, X } from "@lucide/vue";
+import { formatPercent, formatSignedPercent, metricTone } from "./etfWorkbenchModel";
+
+defineProps({
+  items: { type: Array, default: () => [] },
+  maxItems: { type: Number, default: 5 },
+});
+
+defineEmits(["add", "clear", "open", "remove"]);
+
+const collapsed = ref(false);
+</script>
+
+<style src="./etf-compare-tray.css" scoped></style>

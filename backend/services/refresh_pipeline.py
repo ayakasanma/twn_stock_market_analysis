@@ -13,7 +13,9 @@ from backend.services.etf_holdings_loader import (
     import_github_active_etf_history,
     load_etf_holdings,
     load_etf_list,
+    select_tracked_etf_ids,
 )
+from backend.services.etf_toolkit import load_etf_dividend_calendar, refresh_etf_price_history
 from backend.services.derivatives_loader import refresh_derivatives
 from backend.services.data_quality import audit_and_repair_kline_data
 from backend.services.warrant_flow import refresh_warrant_flows
@@ -504,9 +506,11 @@ def refresh_mainforce_latest(
 def refresh_etf_holdings(db: Session, progress_cb: Progress | None = None) -> dict[str, Any]:
     _report(progress_cb, "更新 ETF 持股", 82)
     try:
-        if _table_count(db, "etf_basic") == 0:
-            load_etf_list(db)
         out: dict[str, Any] = {"status_before": etf_data_status(db)}
+        # The current TWSE master is the release universe.  Refresh it on every
+        # mutating production run; load_etf_list() stages and validates the
+        # complete response before atomically pruning retired rows.
+        out["list"] = load_etf_list(db)
         if int(out["status_before"].get("snapshot_days") or 0) < 2:
             _report(progress_cb, "回補 ETF 歷史快照", 81)
             out["github_import"] = import_github_active_etf_history(db)
@@ -517,11 +521,53 @@ def refresh_etf_holdings(db: Session, progress_cb: Progress | None = None) -> di
             passive_limit=30,
             max_workers=min(get_settings().data_refresh_max_workers, 4),
         )
+        tracked_ids = select_tracked_etf_ids(db, include_passive=True, passive_limit=30)
+        price_target = latest_kline_date(db) or date.today()
+        try:
+            out["price_history"] = refresh_etf_price_history(
+                db,
+                etf_ids=tracked_ids,
+                as_of=price_target,
+                max_workers=min(get_settings().data_refresh_max_workers, 4),
+            )
+        except Exception as exc:
+            db.rollback()
+            out["price_history"] = {"status": "failed", "error": str(exc)[:300]}
+        try:
+            out["dividend_calendar"] = load_etf_dividend_calendar(
+                db,
+                etf_ids=tracked_ids,
+                as_of=price_target,
+            )
+        except Exception as exc:
+            db.rollback()
+            out["dividend_calendar"] = {"status": "failed", "error": str(exc)[:300]}
+        price_ok = bool((out.get("price_history") or {}).get("coverage_ok"))
+        dividend_result = out.get("dividend_calendar") or {}
+        dividend_ok = bool(
+            tracked_ids
+            and dividend_result.get("status") == "success"
+            and int(dividend_result.get("covered_etfs") or 0) == len(tracked_ids)
+        )
+        out["tracked_etf_count"] = len(tracked_ids)
+        out["errors"] = [
+            *([] if price_ok else list((out.get("price_history") or {}).get("errors") or ["ETF price freshness gate failed"])),
+            *(
+                []
+                if dividend_ok
+                else [
+                    "ETF dividend coverage gate failed: "
+                    f"{int(dividend_result.get('covered_etfs') or 0)}/{len(tracked_ids)}"
+                ]
+            ),
+        ]
+        out["status"] = "success" if price_ok and dividend_ok else "failed"
         out["status_after"] = etf_data_status(db)
         return out
     except Exception as exc:
         db.rollback()
-        return {"status": "failed", "error": str(exc)[:300]}
+        error = str(exc)[:300]
+        return {"status": "failed", "error": error, "errors": [error]}
 
 
 def refresh_custodian_data(db: Session, progress_cb: Progress | None = None) -> dict[str, Any]:

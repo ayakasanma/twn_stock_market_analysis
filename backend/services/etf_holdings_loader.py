@@ -18,7 +18,7 @@ from datetime import date, datetime, timedelta
 from typing import Any, Callable
 
 import requests
-from sqlalchemy import text
+from sqlalchemy import bindparam, text
 from sqlalchemy.orm import Session
 
 from backend.services.bulk_write import upsert_many
@@ -32,6 +32,8 @@ _HEADERS = {
 }
 
 TWSE_ETF_LIST_URL = "https://openapi.twse.com.tw/v1/opendata/t187ap47_L"
+ETF_MASTER_MIN_ROWS = 100
+ETF_MASTER_MIN_RETAIN_RATIO = 0.80
 MONEYDJ_HOLDINGS_URL = "https://www.moneydj.com/ETF/X/Basic/Basic0007B.xdjhtm?etfid={etf_id}.TW"
 GITHUB_ACTIVE_ETF_REPO = "https://api.github.com/repos/zrkluke/active-etf-crawler/contents/data"
 GITHUB_ACTIVE_ETF_RAW = (
@@ -97,9 +99,15 @@ def _roc_to_iso(raw: str | None) -> str | None:
 def load_etf_list(db: Session) -> dict[str, Any]:
     """從 TWSE OpenAPI 載入上市 ETF 清單（含主動式標記、發行單位數）。"""
     now_s = datetime.now().isoformat(timespec="seconds")
-    arr = requests.get(TWSE_ETF_LIST_URL, timeout=45, headers=_HEADERS).json()
+    response = requests.get(TWSE_ETF_LIST_URL, timeout=45, headers=_HEADERS)
+    response.raise_for_status()
+    arr = response.json()
+    if not isinstance(arr, list):
+        raise ValueError("TWSE ETF master returned a non-list payload; existing cache preserved")
     rows: list[dict[str, Any]] = []
-    for r in arr if isinstance(arr, list) else []:
+    for r in arr:
+        if not isinstance(r, dict):
+            continue
         etf_id = str(r.get("基金代號") or "").strip()
         if not etf_id:
             continue
@@ -127,10 +135,48 @@ def load_etf_list(db: Session) -> dict[str, Any]:
             "units_outstanding": units,
             "updated_at": now_s,
         })
-    if rows:
-        upsert_many(db, _ETF_UPSERT_SQL, rows)
+    staged_by_id: dict[str, dict[str, Any]] = {}
+    for row in rows:
+        etf_id = str(row["etf_id"])
+        previous = staged_by_id.get(etf_id)
+        if previous is not None and previous != row:
+            raise ValueError(f"TWSE ETF master returned conflicting duplicate row for {etf_id}")
+        staged_by_id[etf_id] = row
+    rows = list(staged_by_id.values())
+
+    previous_count = int(db.execute(text("SELECT COUNT(*) FROM etf_basic")).scalar() or 0)
+    minimum_rows = max(
+        ETF_MASTER_MIN_ROWS,
+        math.ceil(previous_count * ETF_MASTER_MIN_RETAIN_RATIO) if previous_count else 0,
+    )
+    if len(rows) < minimum_rows:
+        raise ValueError(
+            f"TWSE ETF master is incomplete: {len(rows)} rows; required {minimum_rows}; "
+            "existing cache preserved"
+        )
+
+    ids = sorted(staged_by_id)
+    delete_stale = text("DELETE FROM etf_basic WHERE etf_id NOT IN :ids").bindparams(
+        bindparam("ids", expanding=True)
+    )
+    try:
+        upsert_many(db, _ETF_UPSERT_SQL, rows, commit=False)
+        deleted = int(db.execute(delete_stale, {"ids": ids}).rowcount or 0)
         db.commit()
-    return {"etf_count": len(rows), "active_count": sum(r["is_active"] for r in rows)}
+    except Exception:
+        db.rollback()
+        raise
+    return {
+        "status": "success",
+        "source": "TWSE OpenAPI t187ap47_L",
+        "source_url": TWSE_ETF_LIST_URL,
+        "etf_count": len(rows),
+        "active_count": sum(r["is_active"] for r in rows),
+        "previous_etf_count": previous_count,
+        "minimum_etf_count": minimum_rows,
+        "stale_rows_pruned": deleted,
+        "updated_at": now_s,
+    }
 
 
 def select_tracked_etf_ids(

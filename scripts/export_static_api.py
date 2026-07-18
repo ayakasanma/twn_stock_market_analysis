@@ -35,6 +35,7 @@ from backend.services.etf_holdings_loader import (
     etf_top_holdings_ranking,
     stock_flow_ranking,
 )
+from backend.services.etf_toolkit import etf_toolkit_payload
 from backend.services.kline_read import aggregate_kline_bars, get_kline_metadata, get_kline_series, get_stock_name
 from backend.services.pattern_catalog import get_catalog
 from backend.services.pattern_ranker import get_pattern_rank_history_dates, get_pattern_rankings
@@ -136,6 +137,36 @@ def require_current_mainforce_run(
         "production freshness gate requires a current mainforce refresh result "
         f"or strictly validated persisted reuse for refresh_mode={refresh_mode}"
     )
+
+
+def require_current_etf_toolkit_run(
+    refresh_result: dict[str, Any] | None,
+    *,
+    refresh_mode: str,
+    skip_refresh: bool,
+) -> dict[str, Any] | None:
+    """Fail a production release when the ETF refresh kept stale/partial data."""
+    if skip_refresh or refresh_mode not in {"daily", "bootstrap", "full"}:
+        return None
+    etf = refresh_result.get("etf") if isinstance(refresh_result, dict) else None
+    price = etf.get("price_history") if isinstance(etf, dict) else None
+    dividend = etf.get("dividend_calendar") if isinstance(etf, dict) else None
+    tracked = int(etf.get("tracked_etf_count") or 0) if isinstance(etf, dict) else 0
+    covered = int(dividend.get("covered_etfs") or 0) if isinstance(dividend, dict) else 0
+    if (
+        isinstance(etf, dict)
+        and etf.get("status") == "success"
+        and isinstance(price, dict)
+        and bool(price.get("coverage_ok"))
+        and isinstance(dividend, dict)
+        and dividend.get("status") == "success"
+        and tracked > 0
+        and covered == tracked
+    ):
+        return etf
+    errors = list(etf.get("errors") or []) if isinstance(etf, dict) else []
+    detail = "; ".join(str(value) for value in errors) or "missing current ETF refresh evidence"
+    raise RuntimeError("production ETF freshness/coverage gate failed: " + detail)
 
 
 def _run_refresh_with_production_preflight(
@@ -292,6 +323,7 @@ def export_etf_static_assets(
     *,
     strategy_decisions: dict[str, dict[str, Any]] | None = None,
     strategy_as_of: str | None = None,
+    require_toolkit: bool = False,
 ) -> dict[str, Any]:
     """Export the one market-wide ETF contract plus one diff per tracked ETF."""
     exporter.safe(
@@ -323,6 +355,58 @@ def export_etf_static_assets(
         ),
         fallback={"count": 0, "items": [], "market_context": {"label": "資料不足"}},
     )
+    toolkit = exporter.safe(
+        "/api/etf/toolkit",
+        lambda: etf_toolkit_payload(db),
+        fallback={
+            "version": 1,
+            "as_of": None,
+            "availability": {},
+            "performance": {"items": []},
+            "similarity": {"pairs": []},
+            "dividend_calendar": {"status": "unavailable", "items": []},
+            "retirement_calculator": {"items": []},
+        },
+    )
+    if require_toolkit:
+        toolkit_entry = next(
+            (
+                entry
+                for entry in reversed(exporter.urls)
+                if isinstance(entry, dict) and entry.get("url") == "/api/etf/toolkit"
+            ),
+            None,
+        )
+        performance = toolkit.get("performance") if isinstance(toolkit, dict) else None
+        dividend = toolkit.get("dividend_calendar") if isinstance(toolkit, dict) else None
+        freshness = performance.get("freshness") if isinstance(performance, dict) else None
+        items = list(performance.get("items") or []) if isinstance(performance, dict) else []
+        tracked = int(dividend.get("tracked_etf_count") or 0) if isinstance(dividend, dict) else 0
+        if (
+            not isinstance(toolkit_entry, dict)
+            or toolkit_entry.get("source") == "fallback"
+            or not isinstance(freshness, dict)
+            or not bool(freshness.get("ok"))
+            or not items
+            or tracked <= 0
+            or len(items) != tracked
+            or not isinstance(dividend, dict)
+            or dividend.get("status") != "ready"
+            or int(dividend.get("covered_etf_count") or 0) != tracked
+        ):
+            error = (
+                str(toolkit_entry.get("error") or "")
+                if isinstance(toolkit_entry, dict)
+                else "missing static manifest entry"
+            )
+            raise RuntimeError(
+                "production ETF toolkit static contract failed: "
+                f"source={(toolkit_entry or {}).get('source') if isinstance(toolkit_entry, dict) else 'missing'}, "
+                f"items={len(items)}, tracked={tracked}, "
+                f"price_current={bool((freshness or {}).get('ok')) if isinstance(freshness, dict) else False}, "
+                f"dividend_status={dividend.get('status') if isinstance(dividend, dict) else 'missing'}"
+                + (f", error={error}" if error else "")
+            )
     for days in (1, 5, 20, 60):
         for only_active in (True, False):
             active_text = str(only_active).lower()
@@ -994,6 +1078,11 @@ def export_static_api(
 
         freshness: dict[str, Any] | None = None
         if require_production_freshness:
+            require_current_etf_toolkit_run(
+                refresh_result,
+                refresh_mode=refresh_mode,
+                skip_refresh=skip_refresh,
+            )
             freshness = production_freshness_report(db)
             current_mainforce_run = require_current_mainforce_run(
                 refresh_result,
@@ -1262,6 +1351,7 @@ def export_static_api(
             db,
             strategy_decisions=strategy_decisions,
             strategy_as_of=strategy_lab.get("as_of"),
+            require_toolkit=bool(require_production_freshness),
         )
 
         exporter.safe("/api/themes/stocks?q=&limit=300&offset=0", lambda: list_stock_themes(db, q="", limit=300, offset=0), fallback={"count": 0, "items": []})
