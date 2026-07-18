@@ -1,0 +1,165 @@
+const finiteNumber = (value, fallback = null) => {
+  if (value === null || value === undefined || value === "") return fallback;
+  const parsed = Number(value);
+  return Number.isFinite(parsed) ? parsed : fallback;
+};
+
+const clamp = (value, minimum, maximum) => Math.min(maximum, Math.max(minimum, value));
+
+export function canAutoFillRetirementReturn(item = {}) {
+  const historyYears = finiteNumber(item.history_years ?? item.available_history_years);
+  const historyDays = finiteNumber(item.history_days ?? item.available_history_days);
+  return item.auto_fill_return === true
+    || item.suggestion_auto_fill === true
+    || (historyYears !== null && historyYears >= 3)
+    || (historyDays !== null && historyDays >= 1095);
+}
+
+export function isSameEtfPair(pair = {}, selectedLeft, selectedRight) {
+  const left = String(pair.left_etf_id || pair.etf_id_a || pair.etf_a || "");
+  const right = String(pair.right_etf_id || pair.etf_id_b || pair.etf_b || "");
+  const selectedA = String(selectedLeft || "");
+  const selectedB = String(selectedRight || "");
+  if (!left || !right || !selectedA || !selectedB || selectedA === selectedB) return false;
+  return (left === selectedA && right === selectedB) || (left === selectedB && right === selectedA);
+}
+
+export function calculateRetirementProjection(input = {}) {
+  const initialCapital = Math.max(0, finiteNumber(input.initialCapital, 0));
+  const monthlyContribution = Math.max(0, finiteNumber(input.monthlyContribution, 0));
+  const years = Math.round(clamp(finiteNumber(input.years, 20), 1, 60));
+  const annualReturnPct = clamp(finiteNumber(input.annualReturnPct, 6), -95, 100);
+  const annualFeePct = clamp(finiteNumber(input.annualFeePct, 0.3), 0, 10);
+  const inflationPct = clamp(finiteNumber(input.inflationPct, 2), -5, 20);
+  const withdrawalRatePct = clamp(finiteNumber(input.withdrawalRatePct, 4), 0, 20);
+  const netAnnualRate = clamp((annualReturnPct - annualFeePct) / 100, -0.95, 10);
+  const monthlyRate = Math.pow(1 + netAnnualRate, 1 / 12) - 1;
+  const months = years * 12;
+
+  let balance = initialCapital;
+  let contributed = initialCapital;
+  const yearly = [{ year: 0, balance, contributed }];
+  for (let month = 1; month <= months; month += 1) {
+    balance = balance * (1 + monthlyRate) + monthlyContribution;
+    contributed += monthlyContribution;
+    if (month % 12 === 0) yearly.push({ year: month / 12, balance, contributed });
+  }
+
+  const inflationFactor = Math.pow(1 + inflationPct / 100, years);
+  const realValue = inflationFactor > 0 ? balance / inflationFactor : balance;
+  return {
+    initialCapital,
+    monthlyContribution,
+    years,
+    annualReturnPct,
+    annualFeePct,
+    inflationPct,
+    withdrawalRatePct,
+    netAnnualReturnPct: netAnnualRate * 100,
+    totalContribution: contributed,
+    projectedValue: balance,
+    projectedGain: balance - contributed,
+    realValue,
+    monthlyWithdrawal: balance * (withdrawalRatePct / 100) / 12,
+    yearly,
+  };
+}
+
+function holdingRows(diff) {
+  const rows = Array.isArray(diff?.items) ? diff.items : [];
+  const merged = new Map();
+  for (const row of rows) {
+    const stockId = String(row?.stock_id ?? "").trim();
+    const weight = finiteNumber(row?.cur_weight_pct ?? row?.weight_pct, 0);
+    if (!stockId || weight <= 0) continue;
+    const current = merged.get(stockId) || { stockId, stockName: row?.stock_name || stockId, weight: 0 };
+    current.weight += weight;
+    if (row?.stock_name) current.stockName = row.stock_name;
+    merged.set(stockId, current);
+  }
+  const total = [...merged.values()].reduce((sum, row) => sum + row.weight, 0);
+  if (total <= 0) return new Map();
+  return new Map([...merged.entries()].map(([id, row]) => [id, { ...row, normalizedWeight: row.weight / total }]));
+}
+
+export function calculateHoldingSimilarity(leftDiff, rightDiff) {
+  const left = holdingRows(leftDiff);
+  const right = holdingRows(rightDiff);
+  if (!left.size || !right.size) {
+    return {
+      available: false,
+      weightedOverlapPct: null,
+      cosineSimilarityPct: null,
+      holdingJaccardPct: null,
+      commonHoldingCount: 0,
+      topCommonHoldings: [],
+    };
+  }
+
+  const union = new Set([...left.keys(), ...right.keys()]);
+  const commonIds = [...left.keys()].filter((id) => right.has(id));
+  let weightedOverlap = 0;
+  let dot = 0;
+  let leftSquares = 0;
+  let rightSquares = 0;
+  for (const id of union) {
+    const leftWeight = left.get(id)?.normalizedWeight || 0;
+    const rightWeight = right.get(id)?.normalizedWeight || 0;
+    weightedOverlap += Math.min(leftWeight, rightWeight);
+    dot += leftWeight * rightWeight;
+    leftSquares += leftWeight ** 2;
+    rightSquares += rightWeight ** 2;
+  }
+
+  const topCommonHoldings = commonIds
+    .map((id) => {
+      const leftRow = left.get(id);
+      const rightRow = right.get(id);
+      return {
+        stock_id: id,
+        stock_name: leftRow.stockName || rightRow.stockName || id,
+        left_weight_pct: leftRow.normalizedWeight * 100,
+        right_weight_pct: rightRow.normalizedWeight * 100,
+        shared_weight_pct: Math.min(leftRow.normalizedWeight, rightRow.normalizedWeight) * 100,
+      };
+    })
+    .sort((a, b) => b.shared_weight_pct - a.shared_weight_pct);
+
+  const cosine = leftSquares > 0 && rightSquares > 0 ? dot / Math.sqrt(leftSquares * rightSquares) : null;
+  return {
+    available: true,
+    weightedOverlapPct: weightedOverlap * 100,
+    cosineSimilarityPct: cosine === null ? null : cosine * 100,
+    holdingJaccardPct: union.size ? (commonIds.length / union.size) * 100 : null,
+    commonHoldingCount: commonIds.length,
+    topCommonHoldings,
+  };
+}
+
+export function performanceValue(item, horizon = "1y", basis = "total_return") {
+  const bucket = item?.returns?.[horizon];
+  if (!bucket) return null;
+  const preferred = basis === "price" ? bucket.price_pct : bucket.total_return_pct;
+  return finiteNumber(preferred);
+}
+
+export function formatMoney(value, { compact = false } = {}) {
+  const parsed = finiteNumber(value);
+  if (parsed === null) return "—";
+  if (compact && Math.abs(parsed) >= 100_000_000) return `${(parsed / 100_000_000).toFixed(1)} 億`;
+  if (compact && Math.abs(parsed) >= 10_000) return `${(parsed / 10_000).toFixed(1)} 萬`;
+  return Math.round(parsed).toLocaleString("zh-TW");
+}
+
+export function formatMetricPercent(value, digits = 1) {
+  const parsed = finiteNumber(value);
+  if (parsed === null) return "—";
+  return `${parsed > 0 ? "+" : ""}${parsed.toFixed(digits)}%`;
+}
+
+export function normalizedBarWidth(value, values = []) {
+  const parsed = finiteNumber(value);
+  if (parsed === null) return 0;
+  const maximum = Math.max(1, ...values.map((candidate) => Math.abs(finiteNumber(candidate, 0))));
+  return Math.max(2, Math.abs(parsed) / maximum * 100);
+}

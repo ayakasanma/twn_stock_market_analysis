@@ -39,6 +39,9 @@ INDEXES = [
     "CREATE INDEX IF NOT EXISTS idx_screen_cache_lookup ON screen_result_cache(screen_type, as_of, params_hash)",
     "CREATE INDEX IF NOT EXISTS idx_etf_holdings_etf_date ON etf_holdings(etf_id, date)",
     "CREATE INDEX IF NOT EXISTS idx_etf_holdings_stock_date ON etf_holdings(stock_id, date)",
+    "CREATE INDEX IF NOT EXISTS idx_etf_dividend_ex_date ON etf_dividend_calendar(ex_date, etf_id)",
+    "CREATE INDEX IF NOT EXISTS idx_etf_dividend_etf_date ON etf_dividend_calendar(etf_id, ex_date)",
+    "CREATE INDEX IF NOT EXISTS idx_etf_dividend_coverage_end ON etf_dividend_coverage(coverage_end, etf_id)",
     "CREATE INDEX IF NOT EXISTS idx_cb_stock_date ON convertible_bond_snapshot(stock_id, date)",
     "CREATE INDEX IF NOT EXISTS idx_futures_stock_date ON stock_futures_snapshot(stock_id, date)",
     "CREATE INDEX IF NOT EXISTS idx_warrant_flow_stock_date ON warrant_flow_snapshot(stock_id, date)",
@@ -259,6 +262,64 @@ def ensure_etf_tables(conn) -> None:
               listed_date TEXT,
               units_outstanding REAL,
               updated_at TEXT
+            )
+            """
+        )
+    )
+    conn.execute(
+        text(
+            """
+            CREATE TABLE IF NOT EXISTS etf_dividend_calendar (
+              ex_date TEXT NOT NULL,
+              etf_id TEXT NOT NULL,
+              etf_name TEXT,
+              record_date TEXT,
+              payment_date TEXT,
+              cash_distribution REAL,
+              announced_year INTEGER,
+              source_url TEXT NOT NULL,
+              updated_at TEXT NOT NULL,
+              PRIMARY KEY (ex_date, etf_id)
+            )
+            """
+        )
+    )
+    conn.execute(
+        text(
+            """
+            CREATE TABLE IF NOT EXISTS etf_dividend_sync_state (
+              source_key TEXT PRIMARY KEY,
+              coverage_start TEXT NOT NULL,
+              coverage_end TEXT NOT NULL,
+              row_count INTEGER NOT NULL DEFAULT 0,
+              source_row_count INTEGER NOT NULL DEFAULT 0,
+              tracked_etf_count INTEGER NOT NULL DEFAULT 0,
+              covered_etf_count INTEGER NOT NULL DEFAULT 0,
+              tracked_etf_ids_json TEXT NOT NULL DEFAULT '[]',
+              source_url TEXT NOT NULL,
+              updated_at TEXT NOT NULL
+            )
+            """
+        )
+    )
+    for name, typ in [
+        ("source_row_count", "INTEGER NOT NULL DEFAULT 0"),
+        ("tracked_etf_count", "INTEGER NOT NULL DEFAULT 0"),
+        ("covered_etf_count", "INTEGER NOT NULL DEFAULT 0"),
+        ("tracked_etf_ids_json", "TEXT NOT NULL DEFAULT '[]'"),
+    ]:
+        if not _column_exists(conn, "etf_dividend_sync_state", name):
+            conn.execute(text(f"ALTER TABLE etf_dividend_sync_state ADD COLUMN {name} {typ}"))
+    conn.execute(
+        text(
+            """
+            CREATE TABLE IF NOT EXISTS etf_dividend_coverage (
+              etf_id TEXT PRIMARY KEY,
+              coverage_start TEXT NOT NULL,
+              coverage_end TEXT NOT NULL,
+              event_count INTEGER NOT NULL DEFAULT 0,
+              source_url TEXT NOT NULL,
+              updated_at TEXT NOT NULL
             )
             """
         )

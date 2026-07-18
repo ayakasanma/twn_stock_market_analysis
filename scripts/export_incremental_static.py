@@ -209,6 +209,7 @@ def export_etf_patch(db, static_dir: Path, manifest: dict[str, Any]) -> dict[str
         db,
         strategy_decisions=strategy_decisions,
         strategy_as_of=strategy.get("as_of"),
+        require_toolkit=True,
     )
     fallback_entries = [entry for entry in exporter.urls if entry.get("source") == "fallback"]
     if fallback_entries:
