@@ -11,6 +11,7 @@ from __future__ import annotations
 import json
 import math
 import re
+import time
 from collections import defaultdict
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import date, datetime, timedelta
@@ -536,6 +537,8 @@ def refresh_etf_price_history(
     bootstrap_years: int = 5,
     overlap_days: int = 65,
     min_current_ratio: float = PRICE_CURRENT_RATIO,
+    target_retry_attempts: int = 2,
+    retry_backoff_seconds: float = 1.0,
 ) -> dict[str, Any]:
     """Backfill/refresh tracked ETF OHLCV from TWSE STOCK_DAY.
 
@@ -601,32 +604,25 @@ def refresh_etf_price_history(
     # imports and to reuse the project's tested ROC-date/volume conversion.
     from backend.services.public_data_loader import _fetch_twse_stock_day, _recompute_kline_indicators
 
-    fetched: list[tuple[str, list[dict[str, Any]]]] = []
-    failures: list[dict[str, str]] = []
-    with ThreadPoolExecutor(max_workers=max(1, min(int(max_workers), 6))) as pool:
-        futures = {
-            pool.submit(_fetch_twse_stock_day, etf_id, start, target): etf_id
-            for etf_id, start in tasks
-        }
-        for future in as_completed(futures):
-            etf_id = futures[future]
-            try:
-                fetched.append((etf_id, future.result()))
-            except Exception as exc:
-                failures.append({"etf_id": etf_id, "error": str(exc)[:200]})
-
-    batch: list[dict[str, Any]] = []
-    loaded_ids: list[str] = []
-    for etf_id, rows in fetched:
+    def _validated_rows(
+        etf_id: str,
+        rows: Iterable[dict[str, Any]],
+        *,
+        start: date,
+        end: date,
+    ) -> list[dict[str, Any]]:
         valid_rows: list[dict[str, Any]] = []
         for row in rows:
             values = [_float_or_none(row.get(key)) for key in ("open", "high", "low", "close")]
             volume = _float_or_none(row.get("volume"))
             if any(value is None or value <= 0 for value in values) or volume is None or volume <= 0:
                 continue
+            row_date = _iso_date(row.get("date"))
+            if not row_date or row_date < start.isoformat() or row_date > end.isoformat():
+                continue
             valid_rows.append(
                 {
-                    "date": _iso_date(row.get("date")),
+                    "date": row_date,
                     "stock_id": etf_id,
                     "open": values[0],
                     "high": values[1],
@@ -635,31 +631,174 @@ def refresh_etf_price_history(
                     "volume": int(volume),
                 }
             )
-        valid_rows = [row for row in valid_rows if row["date"]]
-        if valid_rows:
-            batch.extend(valid_rows)
-            loaded_ids.append(etf_id)
-        else:
-            failures.append({"etf_id": etf_id, "error": "TWSE STOCK_DAY returned no valid positive OHLCV"})
-    if batch:
-        upsert_many(db, _PRICE_UPSERT_SQL, batch)
+        return valid_rows
+
+    def _fetch_requests(
+        requests_to_run: list[tuple[str, date, date]],
+        *,
+        workers: int,
+    ) -> tuple[dict[str, list[dict[str, Any]]], dict[str, str]]:
+        fetched_rows: dict[str, list[dict[str, Any]]] = {}
+        fetch_errors: dict[str, str] = {}
+        if not requests_to_run:
+            return fetched_rows, fetch_errors
+        with ThreadPoolExecutor(max_workers=max(1, min(int(workers), 6))) as pool:
+            futures = {
+                pool.submit(_fetch_twse_stock_day, etf_id, start, end): (etf_id, start, end)
+                for etf_id, start, end in requests_to_run
+            }
+            for future in as_completed(futures):
+                etf_id, start, end = futures[future]
+                try:
+                    rows = _validated_rows(etf_id, future.result(), start=start, end=end)
+                    if rows:
+                        fetched_rows[etf_id] = rows
+                    else:
+                        fetch_errors[etf_id] = "TWSE STOCK_DAY returned no valid positive OHLCV"
+                except Exception as exc:
+                    fetch_errors[etf_id] = str(exc)[:200]
+        return fetched_rows, fetch_errors
+
+    # Fetch the exact target session first.  A cold multi-year request can issue
+    # dozens of monthly calls per symbol and make the target month the first
+    # casualty of TWSE throttling.  Keeping this phase to one monthly request per
+    # ETF also lets transient empty/non-JSON responses be retried without
+    # repeating the optional history backfill.
+    pending_target = list(ids)
+    target_rows_by_id: dict[str, list[dict[str, Any]]] = {}
+    target_errors: dict[str, str] = {}
+    target_attempt_counts = {etf_id: 0 for etf_id in ids}
+    retry_recovered_ids: set[str] = set()
+    retries = max(0, min(int(target_retry_attempts), 3))
+    target_workers = max(1, min(int(max_workers), 2))
+    for attempt in range(retries + 1):
+        if not pending_target:
+            break
+        if attempt and retry_backoff_seconds > 0:
+            time.sleep(float(retry_backoff_seconds) * (2 ** (attempt - 1)))
+        attempt_workers = target_workers if attempt == 0 else 1
+        for etf_id in pending_target:
+            target_attempt_counts[etf_id] += 1
+        fetched_now, errors_now = _fetch_requests(
+            [(etf_id, target, target) for etf_id in pending_target],
+            workers=attempt_workers,
+        )
+        for etf_id, rows in fetched_now.items():
+            target_rows_by_id[etf_id] = rows
+            target_errors.pop(etf_id, None)
+            if attempt:
+                retry_recovered_ids.add(etf_id)
+        for etf_id, error in errors_now.items():
+            target_errors[etf_id] = error
+        pending_target = [etf_id for etf_id in pending_target if etf_id not in target_rows_by_id]
+
+    target_batch = [row for rows in target_rows_by_id.values() for row in rows]
+    if target_batch:
+        upsert_many(db, _PRICE_UPSERT_SQL, target_batch, commit=False)
         db.commit()
-        _recompute_kline_indicators(db, sorted(set(loaded_ids)))
+    target_freshness = etf_price_freshness_report(
+        db,
+        etf_ids=ids,
+        target_date=target,
+        min_current_ratio=min_current_ratio,
+    )
+
+    target_failures = [
+        {"phase": "target", "etf_id": etf_id, "error": target_errors.get(etf_id, "target row unavailable")}
+        for etf_id in pending_target
+    ]
+    target_report = {
+        "requested": len(ids),
+        "loaded": len(target_rows_by_id),
+        "rows_upserted": len(target_batch),
+        "coverage_ok": target_freshness["ok"],
+        "current_etfs": target_freshness["current_etf_count"],
+        "required_current_etfs": target_freshness["required_current_etf_count"],
+        "attempts_completed": max(target_attempt_counts.values(), default=0),
+        "retried_etfs": sum(1 for count in target_attempt_counts.values() if count > 1),
+        "retry_recovered_etfs": len(retry_recovered_ids),
+        "failed_etfs": len(pending_target),
+        "failed": target_failures,
+    }
+
+    # If exact-session coverage still fails after targeted retries, stop before
+    # the expensive history phase.  This preserves the 90% publication gate and
+    # leaves the successful target rows ready for the next retrying workflow.
+    if not target_freshness["ok"]:
+        if target_rows_by_id:
+            _recompute_kline_indicators(db, sorted(target_rows_by_id))
+        return {
+            "status": "failed",
+            "source": "TWSE STOCK_DAY",
+            "source_url": TWSE_STOCK_DAY_URL,
+            "target_date": target.isoformat(),
+            "etf_requested": len(ids),
+            "etf_loaded": len(target_rows_by_id),
+            "rows_upserted": len(target_batch),
+            "target_fetch": target_report,
+            "history_backfill": {
+                "status": "skipped_target_coverage_failed",
+                "requested": 0,
+                "loaded": 0,
+                "rows_upserted": 0,
+                "failed": [],
+            },
+            "failed": target_failures,
+            "coverage_ok": False,
+            "freshness": target_freshness,
+            "errors": target_freshness["errors"],
+        }
+
+    # The target day is already durable.  History ends on the preceding day so
+    # a slow/partial backfill cannot overwrite or delay the freshness-critical
+    # row.  It remains best-effort and is bounded by the existing listing/five-
+    # year/400-day/65-day windows above.
+    history_end = target - timedelta(days=1)
+    history_requests = [
+        (etf_id, start, history_end)
+        for etf_id, start in tasks
+        if start <= history_end
+    ]
+    history_rows_by_id, history_errors = _fetch_requests(
+        history_requests,
+        workers=max_workers,
+    )
+    history_batch = [row for rows in history_rows_by_id.values() for row in rows]
+    if history_batch:
+        upsert_many(db, _PRICE_UPSERT_SQL, history_batch, commit=False)
+        db.commit()
+    loaded_ids = set(target_rows_by_id) | set(history_rows_by_id)
+    if loaded_ids:
+        _recompute_kline_indicators(db, sorted(loaded_ids))
     freshness = etf_price_freshness_report(
         db,
         etf_ids=ids,
         target_date=target,
         min_current_ratio=min_current_ratio,
     )
+    history_failures = [
+        {"phase": "history", "etf_id": etf_id, "error": error}
+        for etf_id, error in sorted(history_errors.items())
+    ]
+    history_report = {
+        "status": "success" if not history_failures else "partial",
+        "requested": len(history_requests),
+        "loaded": len(history_rows_by_id),
+        "rows_upserted": len(history_batch),
+        "failed": history_failures,
+    }
+    all_failures = target_failures + history_failures
     return {
         "status": "success" if freshness["ok"] else "failed",
         "source": "TWSE STOCK_DAY",
         "source_url": TWSE_STOCK_DAY_URL,
         "target_date": target.isoformat(),
         "etf_requested": len(ids),
-        "etf_loaded": len(set(loaded_ids)),
-        "rows_upserted": len(batch),
-        "failed": failures,
+        "etf_loaded": len(loaded_ids),
+        "rows_upserted": len(target_batch) + len(history_batch),
+        "target_fetch": target_report,
+        "history_backfill": history_report,
+        "failed": all_failures,
         "coverage_ok": freshness["ok"],
         "freshness": freshness,
         "errors": freshness["errors"],
