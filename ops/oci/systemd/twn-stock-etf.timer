@@ -1,0 +1,13 @@
+[Unit]
+Description=Refresh and publish ETF holdings and toolkit
+
+[Timer]
+OnCalendar=Mon..Fri *-*-* 20:40:00
+OnCalendar=Mon..Fri *-*-* 22:40:00
+Unit=twn-stock@etf.service
+AccuracySec=15s
+RandomizedDelaySec=0
+Persistent=true
+
+[Install]
+WantedBy=timers.target

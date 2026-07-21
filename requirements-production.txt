@@ -1,0 +1,20 @@
+# Reproducible OCI ARM64 production environment (Python 3.11.15).
+# Regenerate deliberately and run the full backend suite before changing pins.
+FastAPI==0.109.2
+uvicorn[standard]==0.27.1
+python-multipart==0.0.9
+pydantic==2.6.1
+pydantic-settings==2.1.0
+SQLAlchemy==2.0.51
+psycopg[binary]==3.3.4
+pandas==3.0.3
+numpy==2.4.6
+FinMind==1.9.11
+ta==0.5.25
+requests==2.31.0
+tqdm==4.68.4
+APScheduler==3.10.4
+python-dotenv==1.0.1
+playwright==1.61.0
+lxml==6.1.1
+html5lib==1.1

@@ -29,6 +29,40 @@ from backend.services.etf_toolkit import load_etf_dividend_calendar, refresh_etf
 from backend.services.scheduled_refresh import TAIPEI_TZ, resolve_scheduled_target
 
 
+def persistence_contract(
+    *,
+    errors: list[str],
+    holdings_ok: bool,
+    dividend_ok: bool,
+    price_ok: bool,
+    target_rows_committed: int,
+) -> dict[str, Any]:
+    """Classify an ETF candidate without weakening the publication gate."""
+    publishable = not errors
+    safe_partial = bool(
+        not publishable
+        and holdings_ok
+        and dividend_ok
+        and not price_ok
+        and target_rows_committed > 0
+    )
+    return {
+        "persistence_class": (
+            "publishable" if publishable else ("cacheable_partial" if safe_partial else "reject")
+        ),
+        "safe_partial_persist": safe_partial,
+        "safe_partial_reasons": (
+            [
+                "ETF target-session rows were committed, but the 90% price freshness gate "
+                "did not pass; retain the candidate database for the next retry without publishing it"
+            ]
+            if safe_partial
+            else []
+        ),
+        "target_rows_committed": max(0, int(target_rows_committed)),
+    }
+
+
 def _write_report(report: dict[str, Any], output: Path) -> None:
     output.parent.mkdir(parents=True, exist_ok=True)
     output.write_text(json.dumps(report, ensure_ascii=False, indent=2, default=str), encoding="utf-8")
@@ -50,6 +84,7 @@ def _write_report(report: dict[str, Any], output: Path) -> None:
                     f"- Active / passive tracked: `{report.get('active_count', 0)}` / `{report.get('passive_count', 0)}`",
                     f"- Current ETF prices: `{(report.get('price_history') or {}).get('freshness', {}).get('current_etf_count', 0)}` / `{(report.get('price_history') or {}).get('freshness', {}).get('eligible_etf_count', 0)}`",
                     f"- Dividend coverage: `{(report.get('dividend_calendar') or {}).get('covered_etfs', 0)}` / `{(report.get('dividend_calendar') or {}).get('tracked_etfs', 0)}`",
+                    f"- Persistence: `{report.get('persistence_class', 'reject')}`",
                 ]
             )
             + "\n"
@@ -139,8 +174,29 @@ def run_refresh(*, passive_limit: int, max_workers: int, min_loaded_ratio: float
                 f"{int(dividend_calendar.get('covered_etfs') or 0)}/{len(tracked_ids)}"
             )
         status_after = etf_data_status(db)
+        target_rows_committed = int(
+            ((price_history.get("target_fetch") or {}).get("rows_upserted")) or 0
+        )
+        holdings_ok = (
+            len(tracked_ids) >= 20
+            and loaded >= minimum_loaded
+            and recent_count >= math.ceil(max(len(tracked_ids), 1) * 0.8)
+        )
+        dividend_ok = (
+            dividend_calendar.get("status") == "success"
+            and int(dividend_calendar.get("covered_etfs") or 0) >= len(tracked_ids)
+        )
+        price_ok = bool(price_history.get("coverage_ok"))
+        persistence = persistence_contract(
+            errors=errors,
+            holdings_ok=holdings_ok,
+            dividend_ok=dividend_ok,
+            price_ok=price_ok,
+            target_rows_committed=target_rows_committed,
+        )
         return {
             "status": "failed" if errors else "success",
+            **persistence,
             "started_at": started_at,
             "finished_at": datetime.now(TAIPEI_TZ).isoformat(timespec="seconds"),
             "target_date": target.isoformat(),
@@ -182,6 +238,10 @@ def main() -> int:
     except Exception as exc:
         report = {
             "status": "failed",
+            "persistence_class": "reject",
+            "safe_partial_persist": False,
+            "safe_partial_reasons": [],
+            "target_rows_committed": 0,
             "finished_at": datetime.now(TAIPEI_TZ).isoformat(timespec="seconds"),
             "errors": [str(exc)[:1000]],
         }

@@ -1,0 +1,12 @@
+[Unit]
+Description=Refresh latest broker branch data after 16:00 publication
+
+[Timer]
+OnCalendar=Mon..Fri *-*-* 16:20:00
+Unit=twn-stock@mainforce.service
+AccuracySec=15s
+RandomizedDelaySec=0
+Persistent=true
+
+[Install]
+WantedBy=timers.target
