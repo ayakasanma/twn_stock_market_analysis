@@ -2,10 +2,13 @@
 Description=Install and atomically activate the latest reviewed main release
 After=network-online.target
 Wants=network-online.target
+RequiresMountsFor=/srv/twn-stock
 OnFailure=twn-stock-alert@release-sync.service
 
 [Service]
 Type=oneshot
-EnvironmentFile=-/etc/twn-stock/pipeline.env
+EnvironmentFile=/etc/twn-stock/pipeline.env
+ExecStartPre=/usr/bin/mountpoint -q /srv/twn-stock
+ExecStartPre=/usr/bin/test -f /srv/twn-stock/.twn-stock-data-volume
 ExecStart=/bin/bash /opt/twn-stock/current/ops/oci/bin/sync-release.sh
 TimeoutStartSec=2h

@@ -17,10 +17,18 @@ jobs:
     runs-on: [self-hosted, Linux, ARM64, oci-bootstrap]
     timeout-minutes: 60
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+
+      - name: Clean persistent runner workspace before cache restore
+        run: |
+          set -euo pipefail
+          rm -f chip_strategy.db chip_strategy.db-shm chip_strategy.db-wal
+          rm -rf frontend/dist
 
       - name: Restore newest production SQLite cache
-        uses: actions/cache/restore@v4
+        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
         with:
           path: |
             chip_strategy.db
@@ -32,7 +40,7 @@ jobs:
           fail-on-cache-miss: true
 
       - name: Restore newest validated Pages snapshot
-        uses: actions/cache/restore@v4
+        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
         with:
           path: frontend/dist
           key: oci-bootstrap-pages-${{ github.run_id }}
@@ -41,15 +49,65 @@ jobs:
           fail-on-cache-miss: true
 
       - name: Stage and validate immutable authorities
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          FINMIND_TOKEN: ${{ secrets.FINMIND_TOKEN }}
         run: |
           set -euo pipefail
-          rm -rf /srv/twn-stock/import/dist
-          mkdir -p /srv/twn-stock/import
-          sqlite3 chip_strategy.db ".backup '/srv/twn-stock/import/chip_strategy.db'"
-          cp -a frontend/dist /srv/twn-stock/import/dist
-          sudo /usr/local/sbin/twn-stock-bootstrap-authorities /srv/twn-stock/import
+          IMPORT=/var/lib/twn-stock-bootstrap/import
+          rm -rf "${IMPORT}/dist"
+          rm -f "${IMPORT}/chip_strategy.db" "${IMPORT}/pipeline.env" "${IMPORT}/secrets.env"
+          mkdir -p "${IMPORT}"
+          cleanup_sensitive_files() {
+            rm -f "${IMPORT}/pipeline.env" "${IMPORT}/secrets.env"
+          }
+          trap cleanup_sensitive_files EXIT
+          sqlite3 chip_strategy.db ".backup '${IMPORT}/chip_strategy.db'"
+          cp -a frontend/dist "${IMPORT}/dist"
+          umask 077
+          python3 - "${IMPORT}/pipeline.env" "${IMPORT}/secrets.env" <<'PY'
+          import os
+          import shlex
+          import sys
 
-      - name: Verify activated authorities
+          public_values = {
+              "CLOUDFLARE_PAGES_PROJECT": "twn-stock-market-analysis",
+              "CLOUDFLARE_SHADOW_BRANCH": "oracle-shadow",
+              "CLOUDFLARE_SHADOW_URL": "https://oracle-shadow.twn-stock-market-analysis.pages.dev",
+              "CLOUDFLARE_PRODUCTION_URL": "https://twn-stock-market-analysis.pages.dev",
+              "TWN_STOCK_PUBLISH": "shadow",
+              "TWN_STOCK_BROWSER_SMOKE": "true",
+              "TWN_STOCK_MIN_FREE_GB": "8",
+              "PLAYWRIGHT_BROWSERS_PATH": "/opt/twn-stock/runtime/playwright",
+              "SCHEDULER_ENABLED": "false",
+              "AUTO_BOOTSTRAP_ETF_ON_START": "false",
+              "DATA_REFRESH_BOOTSTRAP_LIMIT": "0",
+              "DATA_REFRESH_BOOTSTRAP_BARS": "1280",
+              "DATA_REFRESH_MAX_WORKERS": "4",
+              "DATA_REFRESH_MAINFORCE_LIMIT": "0",
+              "DATA_REFRESH_MAINFORCE_MIN_VOLUME": "0",
+              "DATA_REFRESH_MAINFORCE_HISTORY_DAYS": "60",
+              "DATA_REFRESH_MAINFORCE_MIN_HISTORY_DAYS": "60",
+              "DATA_REFRESH_MAINFORCE_BACKFILL_LIMIT": "0",
+          }
+          secret_values = {
+              "CLOUDFLARE_API_TOKEN": os.environ.get("CLOUDFLARE_API_TOKEN", ""),
+              "CLOUDFLARE_ACCOUNT_ID": os.environ.get("CLOUDFLARE_ACCOUNT_ID", ""),
+              "FINMIND_TOKEN": os.environ.get("FINMIND_TOKEN", ""),
+          }
+          if not secret_values["CLOUDFLARE_API_TOKEN"] or not secret_values["CLOUDFLARE_ACCOUNT_ID"]:
+              raise SystemExit("Cloudflare repository secrets are required for OCI bootstrap")
+          for path, values in ((sys.argv[1], public_values), (sys.argv[2], secret_values)):
+              with open(path, "w", encoding="utf-8") as handle:
+                  for key, value in values.items():
+                      handle.write(f"{key}={shlex.quote(value)}\n")
+          PY
+          sudo /usr/local/sbin/twn-stock-bootstrap-authorities
+
+      - name: Clean restored cache and bootstrap staging files
+        if: always()
         run: |
-          /opt/twn-stock/runtime/venv/bin/python \
-            /opt/twn-stock/current/scripts/ops/oci_pipeline.py verify --required-stage none
+          rm -f chip_strategy.db chip_strategy.db-shm chip_strategy.db-wal
+          rm -rf frontend/dist
+          rm -rf /var/lib/twn-stock-bootstrap/import/*

@@ -56,3 +56,6 @@ Thumbs.db
 *.tfplan
 tfplan*
 ops/oci/terraform/terraform.tfvars
+ops/oci/terraform/backend.hcl
+ops/oci/pipeline.env
+ops/oci/secrets.env

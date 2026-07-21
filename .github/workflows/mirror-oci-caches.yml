@@ -21,24 +21,44 @@ jobs:
     timeout-minutes: 60
     steps:
       - name: Snapshot current authorities
+        id: snapshot
         run: |
           set -euo pipefail
           rm -f chip_strategy.db chip_strategy.db-shm chip_strategy.db-wal
           rm -rf frontend/dist
           mkdir -p frontend/dist
-          sqlite3 /srv/twn-stock/db/current/chip_strategy.db \
-            ".backup '${GITHUB_WORKSPACE}/chip_strategy.db'"
+          # The fixed helper maps PUBLISH_MODE=shadow to
+          # oci-shadow-market-db / oci-shadow-pages, and production to
+          # static-market-db-oci / static-pages-dist-oci.
+          sudo -u twnstock /usr/local/sbin/twn-stock-mirror-authorities
+          SNAPSHOT="$(readlink -f /var/lib/twn-stock-mirror/current)"
+          case "${SNAPSHOT}" in
+            /var/lib/twn-stock-mirror/releases/*) ;;
+            *) echo "Invalid mirror snapshot path: ${SNAPSHOT}" >&2; exit 1 ;;
+          esac
+          # snapshot.env contains only the two non-secret cache prefixes.
+          # shellcheck disable=SC1090
+          source "${SNAPSHOT}/snapshot.env"
+          echo "db_prefix=${db_prefix}" >>"${GITHUB_OUTPUT}"
+          echo "site_prefix=${site_prefix}" >>"${GITHUB_OUTPUT}"
+          cp "${SNAPSHOT}/chip_strategy.db" chip_strategy.db
+          cp -a "${SNAPSHOT}/dist/." frontend/dist/
           sqlite3 chip_strategy.db 'PRAGMA quick_check;' | grep -qx ok
-          cp -aL /srv/twn-stock/site/current/. frontend/dist/
 
       - name: Save database rescue cache
-        uses: actions/cache/save@v4
+        uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
         with:
           path: chip_strategy.db
-          key: static-market-db-oci-${{ github.run_id }}-${{ github.run_attempt }}
+          key: ${{ steps.snapshot.outputs.db_prefix }}-${{ github.run_id }}-${{ github.run_attempt }}
 
       - name: Save Pages rescue cache
-        uses: actions/cache/save@v4
+        uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
         with:
           path: frontend/dist
-          key: static-pages-dist-oci-${{ github.run_id }}-${{ github.run_attempt }}
+          key: ${{ steps.snapshot.outputs.site_prefix }}-${{ github.run_id }}-${{ github.run_attempt }}
+
+      - name: Clean mirrored authorities from the persistent runner workspace
+        if: always()
+        run: |
+          rm -f chip_strategy.db chip_strategy.db-shm chip_strategy.db-wal
+          rm -rf frontend/dist

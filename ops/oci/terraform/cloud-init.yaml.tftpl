@@ -27,7 +27,9 @@ write_files:
       #!/usr/bin/env bash
       set -euo pipefail
       DEVICE=/dev/oracleoci/oraclevdb
-      for _ in $(seq 1 60); do
+      # The capacity waiter launches the VM before it creates and attaches the
+      # data volume.  Allow thirty minutes for that asynchronous hand-off.
+      for _ in $(seq 1 180); do
         [ -b "$${DEVICE}" ] && break
         sleep 10
       done
@@ -39,10 +41,15 @@ write_files:
       UUID="$(blkid -s UUID -o value "$${DEVICE}")"
       grep -q "$${UUID}" /etc/fstab || echo "UUID=$${UUID} /srv/twn-stock ext4 defaults,nofail 0 2" >> /etc/fstab
       mount /srv/twn-stock
+      touch /srv/twn-stock/.twn-stock-data-volume
+      chown twnstock:twnstock /srv/twn-stock/.twn-stock-data-volume
       install -d -o twnstock -g twnstock \
         /srv/twn-stock/db/releases /srv/twn-stock/site/releases \
         /srv/twn-stock/runs /srv/twn-stock/diagnostics /srv/twn-stock/state \
         /srv/twn-stock/mirror /srv/twn-stock/backup /srv/twn-stock/import
+      install -d -o twnstock -g twnstock \
+        /srv/twn-stock/state/service-home /srv/twn-stock/state/service-home/.config \
+        /srv/twn-stock/state/service-home/.cache
       if [ ! -f /srv/twn-stock/swapfile ]; then
         fallocate -l 4G /srv/twn-stock/swapfile
         chmod 600 /srv/twn-stock/swapfile
