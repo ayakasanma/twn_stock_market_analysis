@@ -1,0 +1,9 @@
+[Unit]
+Description=Back up SQLite authority and Pages snapshot
+OnFailure=twn-stock-alert@backup.service
+
+[Service]
+Type=oneshot
+EnvironmentFile=-/etc/twn-stock/pipeline.env
+ExecStart=/usr/local/sbin/twn-stock-backup
+TimeoutStartSec=2h

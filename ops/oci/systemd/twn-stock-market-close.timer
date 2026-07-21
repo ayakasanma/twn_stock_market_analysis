@@ -1,0 +1,15 @@
+[Unit]
+Description=Refresh and publish Taiwan market-close K-lines before 14:30
+
+[Timer]
+OnCalendar=Mon..Fri *-*-* 13:35:00
+OnCalendar=Mon..Fri *-*-* 13:50:00
+OnCalendar=Mon..Fri *-*-* 14:05:00
+OnCalendar=Mon..Fri *-*-* 14:15:00
+Unit=twn-stock@market-close.service
+AccuracySec=15s
+RandomizedDelaySec=0
+Persistent=true
+
+[Install]
+WantedBy=timers.target

@@ -1,0 +1,13 @@
+[Unit]
+Description=Authoritative full static export and Cloudflare deployment
+
+[Timer]
+OnCalendar=Mon..Fri *-*-* 17:10:00
+OnCalendar=Sat *-*-* 09:30:00
+Unit=twn-stock@full.service
+AccuracySec=15s
+RandomizedDelaySec=0
+Persistent=true
+
+[Install]
+WantedBy=timers.target

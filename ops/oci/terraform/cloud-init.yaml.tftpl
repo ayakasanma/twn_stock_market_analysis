@@ -1,0 +1,98 @@
+#cloud-config
+timezone: Asia/Taipei
+package_update: true
+packages:
+  - ca-certificates
+  - curl
+  - git
+  - jq
+  - rclone
+  - sqlite3
+  - zstd
+  - xz-utils
+  - build-essential
+
+users:
+  - default
+  - name: twnstock
+    system: true
+    shell: /bin/bash
+    home: /home/twnstock
+    create_home: true
+
+write_files:
+  - path: /usr/local/sbin/bootstrap-twn-stock-host
+    permissions: "0755"
+    content: |
+      #!/usr/bin/env bash
+      set -euo pipefail
+      DEVICE=/dev/oracleoci/oraclevdb
+      for _ in $(seq 1 60); do
+        [ -b "$${DEVICE}" ] && break
+        sleep 10
+      done
+      test -b "$${DEVICE}"
+      if ! blkid "$${DEVICE}" >/dev/null 2>&1; then
+        mkfs.ext4 -L twn-stock-data "$${DEVICE}"
+      fi
+      mkdir -p /srv/twn-stock
+      UUID="$(blkid -s UUID -o value "$${DEVICE}")"
+      grep -q "$${UUID}" /etc/fstab || echo "UUID=$${UUID} /srv/twn-stock ext4 defaults,nofail 0 2" >> /etc/fstab
+      mount /srv/twn-stock
+      install -d -o twnstock -g twnstock \
+        /srv/twn-stock/db/releases /srv/twn-stock/site/releases \
+        /srv/twn-stock/runs /srv/twn-stock/diagnostics /srv/twn-stock/state \
+        /srv/twn-stock/mirror /srv/twn-stock/backup /srv/twn-stock/import
+      if [ ! -f /srv/twn-stock/swapfile ]; then
+        fallocate -l 4G /srv/twn-stock/swapfile
+        chmod 600 /srv/twn-stock/swapfile
+        mkswap /srv/twn-stock/swapfile
+      fi
+      grep -q '/srv/twn-stock/swapfile' /etc/fstab || echo '/srv/twn-stock/swapfile none swap sw 0 0' >> /etc/fstab
+      swapon -a
+
+      curl -LsSf https://astral.sh/uv/0.8.15/install.sh | env UV_INSTALL_DIR=/root/.local/bin sh
+      /root/.local/bin/uv python install 3.11.15
+
+      NODE_VERSION=22.23.1
+      curl -fLO "https://nodejs.org/dist/v$${NODE_VERSION}/node-v$${NODE_VERSION}-linux-arm64.tar.xz"
+      curl -fLO "https://nodejs.org/dist/v$${NODE_VERSION}/SHASUMS256.txt"
+      grep " node-v$${NODE_VERSION}-linux-arm64.tar.xz$" SHASUMS256.txt | sha256sum -c -
+      tar -C /usr/local --strip-components=1 -xJf "node-v$${NODE_VERSION}-linux-arm64.tar.xz"
+      rm "node-v$${NODE_VERSION}-linux-arm64.tar.xz" SHASUMS256.txt
+      npm install -g wrangler@4.112.0
+
+      install -d /opt/twn-stock /etc/twn-stock
+      install -d -m 0700 /root/.ssh
+      if [ ! -f /root/.ssh/twn-stock-deploy ]; then
+        ssh-keygen -q -t ed25519 -N '' -C twn-stock-oci-readonly -f /root/.ssh/twn-stock-deploy
+      fi
+      curl -fsSL https://api.github.com/meta | jq -r '.ssh_keys[] | "github.com " + .' >/root/.ssh/known_hosts
+      chmod 0600 /root/.ssh/known_hosts
+      cat >/root/.ssh/config <<'EOF'
+      Host github.com
+        IdentityFile /root/.ssh/twn-stock-deploy
+        IdentitiesOnly yes
+      EOF
+      chmod 0600 /root/.ssh/config
+      cat >/usr/local/sbin/finish-twn-stock-bootstrap <<'EOF'
+      #!/usr/bin/env bash
+      set -euo pipefail
+      if [ ! -d /opt/twn-stock/repository/.git ]; then
+        git clone --filter=blob:none ${repository_url} /opt/twn-stock/repository
+      fi
+      bash /opt/twn-stock/repository/ops/oci/bin/sync-release.sh
+      if [ ! -f /etc/twn-stock/pipeline.env ]; then
+        cp /opt/twn-stock/current/ops/oci/pipeline.env.example /etc/twn-stock/pipeline.env
+      fi
+      chown root:twnstock /etc/twn-stock/pipeline.env
+      chmod 0640 /etc/twn-stock/pipeline.env
+      EOF
+      chmod 0755 /usr/local/sbin/finish-twn-stock-bootstrap
+      echo 'Add this read-only deploy key to the private GitHub repository, then run finish-twn-stock-bootstrap:'
+      cat /root/.ssh/twn-stock-deploy.pub
+
+runcmd:
+  - [bash, /usr/local/sbin/bootstrap-twn-stock-host]
+
+final_message: "Base host prepared; add /root/.ssh/twn-stock-deploy.pub as a read-only GitHub deploy key, run finish-twn-stock-bootstrap, then restore cache authorities"

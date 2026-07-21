@@ -1,0 +1,44 @@
+name: Mirror OCI authorities to GitHub cache
+
+on:
+  schedule:
+    # 03:30 Asia/Taipei. This runs on the free self-hosted runner and is not a writer.
+    - cron: "30 19 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  actions: write
+
+concurrency:
+  group: oci-cache-mirror
+  cancel-in-progress: false
+
+jobs:
+  mirror:
+    if: github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
+    runs-on: [self-hosted, Linux, ARM64, oci-bootstrap]
+    timeout-minutes: 60
+    steps:
+      - name: Snapshot current authorities
+        run: |
+          set -euo pipefail
+          rm -f chip_strategy.db chip_strategy.db-shm chip_strategy.db-wal
+          rm -rf frontend/dist
+          mkdir -p frontend/dist
+          sqlite3 /srv/twn-stock/db/current/chip_strategy.db \
+            ".backup '${GITHUB_WORKSPACE}/chip_strategy.db'"
+          sqlite3 chip_strategy.db 'PRAGMA quick_check;' | grep -qx ok
+          cp -aL /srv/twn-stock/site/current/. frontend/dist/
+
+      - name: Save database rescue cache
+        uses: actions/cache/save@v4
+        with:
+          path: chip_strategy.db
+          key: static-market-db-oci-${{ github.run_id }}-${{ github.run_attempt }}
+
+      - name: Save Pages rescue cache
+        uses: actions/cache/save@v4
+        with:
+          path: frontend/dist
+          key: static-pages-dist-oci-${{ github.run_id }}-${{ github.run_attempt }}
