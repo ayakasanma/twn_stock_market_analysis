@@ -17,8 +17,9 @@ REPOSITORY_URL="https://github.com/ayakasanma/twn_stock_market_analysis"
 SERVICE_NAME="twn-stock-cache-stager-runner.service"
 ARCHIVE=""
 TOKEN="${RUNNER_TOKEN:-}"
-REGISTRATION_ATTEMPTED=false
+CONFIGURED=false
 FIREWALL_RULE_ADDED=false
+RUNTIME_OWNED=false
 unset RUNNER_TOKEN || true
 
 cleanup() {
@@ -29,12 +30,12 @@ cleanup() {
   if [ -n "${ARCHIVE}" ]; then
     rm -f -- "${ARCHIVE}"
   fi
-  if [ "${status}" -ne 0 ] && [ "${REGISTRATION_ATTEMPTED}" = true ]; then
-    rm -f -- \
-      "${RUNNER_ROOT}/.runner" \
-      "${RUNNER_ROOT}/.credentials" \
-      "${RUNNER_ROOT}/.credentials_rsaparams"
-    rm -rf -- "${RUNNER_ROOT}/_diag"
+  if [ "${status}" -ne 0 ]; then
+    if [ "${CONFIGURED}" = true ]; then
+      echo "configured runner retained for explicit GitHub deregistration after startup failure" >&2
+    elif [ "${RUNTIME_OWNED}" = true ] && [ "${RUNNER_ROOT}" = "/opt/actions-runner-cache-stager" ] && [ ! -L "${RUNNER_ROOT}" ]; then
+      rm -rf -- "${RUNNER_ROOT}"
+    fi
   fi
   if [ "${status}" -ne 0 ] && [ "${FIREWALL_RULE_ADDED}" = true ]; then
     iptables -D OUTPUT -d 169.254.169.254 -p tcp --dport 80 \
@@ -50,6 +51,26 @@ if [ -L "${RUNNER_ROOT}" ] || [ -L "${TRANSFER_ROOT}" ]; then
 fi
 if [ -d "${RUNNER_ROOT}" ] && find "${RUNNER_ROOT}" -mindepth 1 -print -quit | grep -q .; then
   echo "${RUNNER_ROOT} is not empty; remove the previous temporary runner before reinstalling" >&2
+  exit 1
+fi
+RUNTIME_OWNED=true
+
+if [ -z "${TOKEN}" ]; then
+  if [ -t 0 ]; then
+    read -r -s -p "Short-lived GitHub runner registration token: " TOKEN </dev/tty
+    printf '\n' >/dev/tty
+  else
+    IFS= read -r TOKEN
+  fi
+fi
+# Windows PowerShell 5 writes a UTF-8 BOM and CRLF when piping to a native
+# process. Accept that transport without changing the actual GitHub token.
+UTF8_BOM=$'\xEF\xBB\xBF'
+TOKEN="${TOKEN#"${UTF8_BOM}"}"
+TOKEN="$(printf '%s' "${TOKEN}" | tr -d '\015')"
+unset UTF8_BOM
+if [ -z "${TOKEN}" ]; then
+  echo "GitHub runner registration token is empty" >&2
   exit 1
 fi
 
@@ -106,20 +127,6 @@ chown -R "${RUNNER_USER}:${RUNNER_GROUP}" "${RUNNER_ROOT}"
 install -d -o "${RUNNER_USER}" -g "${RUNNER_GROUP}" -m 0700 \
   "${RUNNER_ROOT}/.home" "${RUNNER_ROOT}/.home/.cache" "${RUNNER_ROOT}/.home/.config"
 
-if [ -z "${TOKEN}" ]; then
-  if [ ! -r /dev/tty ]; then
-    echo "a short-lived GitHub runner registration token is required on a TTY" >&2
-    exit 1
-  fi
-  read -r -s -p "Short-lived GitHub runner registration token: " TOKEN </dev/tty
-  printf '\n' >/dev/tty
-fi
-if [ -z "${TOKEN}" ]; then
-  echo "GitHub runner registration token is empty" >&2
-  exit 1
-fi
-
-REGISTRATION_ATTEMPTED=true
 if ! (
   cd "${RUNNER_ROOT}"
   runuser -u "${RUNNER_USER}" -- env \
@@ -134,6 +141,7 @@ if ! (
   echo "GitHub ephemeral runner registration failed" >&2
   exit 1
 fi
+CONFIGURED=true
 TOKEN=""
 unset TOKEN || true
 
