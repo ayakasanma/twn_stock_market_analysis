@@ -11,6 +11,15 @@ data "oci_core_images" "ubuntu_arm64" {
   sort_order               = "DESC"
 }
 
+data "oci_core_images" "ubuntu_x86" {
+  compartment_id           = var.compartment_ocid
+  operating_system         = "Canonical Ubuntu"
+  operating_system_version = "24.04"
+  shape                    = "VM.Standard.E2.1.Micro"
+  sort_by                  = "TIMECREATED"
+  sort_order               = "DESC"
+}
+
 resource "oci_core_vcn" "pipeline" {
   compartment_id = var.compartment_ocid
   cidr_blocks    = ["10.42.0.0/16"]
@@ -71,6 +80,8 @@ resource "oci_core_subnet" "pipeline" {
 }
 
 resource "oci_core_instance" "pipeline" {
+  count = var.capacity_waiter_enabled ? 0 : 1
+
   availability_domain = data.oci_identity_availability_domains.available.availability_domains[0].name
   fault_domain        = var.instance_fault_domain
   compartment_id      = var.compartment_ocid
@@ -109,17 +120,88 @@ resource "oci_core_instance" "pipeline" {
 }
 
 resource "oci_core_volume" "data" {
-  availability_domain = oci_core_instance.pipeline.availability_domain
+  count = var.capacity_waiter_enabled ? 0 : 1
+
+  availability_domain = oci_core_instance.pipeline[0].availability_domain
   compartment_id      = var.compartment_ocid
   display_name        = "twn-stock-data"
   size_in_gbs         = 50
 }
 
 resource "oci_core_volume_attachment" "data" {
+  count = var.capacity_waiter_enabled ? 0 : 1
+
   attachment_type = "paravirtualized"
-  instance_id     = oci_core_instance.pipeline.id
-  volume_id       = oci_core_volume.data.id
+  instance_id     = oci_core_instance.pipeline[0].id
+  volume_id       = oci_core_volume.data[0].id
   display_name    = "twn-stock-data"
+}
+
+resource "oci_core_instance" "capacity_waiter" {
+  count = var.capacity_waiter_enabled ? 1 : 0
+
+  availability_domain = data.oci_identity_availability_domains.available.availability_domains[0].name
+  compartment_id      = var.compartment_ocid
+  display_name        = "twn-stock-capacity-waiter"
+  shape               = "VM.Standard.E2.1.Micro"
+
+  create_vnic_details {
+    assign_public_ip = true
+    subnet_id        = oci_core_subnet.pipeline.id
+    display_name     = "twn-stock-capacity-waiter"
+    hostname_label   = "capacity-waiter"
+  }
+
+  source_details {
+    source_type             = "image"
+    source_id               = data.oci_core_images.ubuntu_x86.images[0].id
+    boot_volume_size_in_gbs = 50
+  }
+
+  metadata = {
+    ssh_authorized_keys = var.ssh_public_key
+    user_data = base64encode(templatefile("${path.module}/capacity-waiter-cloud-init.yaml.tftpl", {
+      availability_domain = data.oci_identity_availability_domains.available.availability_domains[0].name
+      compartment_ocid    = var.compartment_ocid
+      subnet_ocid         = oci_core_subnet.pipeline.id
+      arm_image_ocid      = data.oci_core_images.ubuntu_arm64.images[0].id
+      target_ocpus        = var.instance_ocpus
+      target_memory_gb    = var.instance_memory_gb
+      target_metadata_json = jsonencode({
+        ssh_authorized_keys = var.ssh_public_key
+        user_data = base64encode(templatefile("${path.module}/cloud-init.yaml.tftpl", {
+          repository_url = var.repository_url
+        }))
+      })
+    }))
+  }
+
+  freeform_tags = {
+    workload = "twn-stock-capacity-waiter"
+    cost     = "always-free-temporary"
+  }
+}
+
+resource "oci_identity_dynamic_group" "capacity_waiter" {
+  count = var.capacity_waiter_enabled ? 1 : 0
+
+  compartment_id = var.tenancy_ocid
+  name           = "twn-stock-capacity-waiter"
+  description    = "Temporary instance principal used only to launch the Always Free A1 shadow host and its data volume."
+  matching_rule  = "instance.id = '${oci_core_instance.capacity_waiter[0].id}'"
+}
+
+resource "oci_identity_policy" "capacity_waiter" {
+  count = var.capacity_waiter_enabled ? 1 : 0
+
+  compartment_id = var.tenancy_ocid
+  name           = "twn-stock-capacity-waiter"
+  description    = "Temporary principal policy for the A1 capacity waiter; remove after import."
+  statements = [
+    "Allow dynamic-group ${oci_identity_dynamic_group.capacity_waiter[0].name} to manage instance-family in compartment id ${var.compartment_ocid}",
+    "Allow dynamic-group ${oci_identity_dynamic_group.capacity_waiter[0].name} to manage volume-family in compartment id ${var.compartment_ocid}",
+    "Allow dynamic-group ${oci_identity_dynamic_group.capacity_waiter[0].name} to use virtual-network-family in compartment id ${var.compartment_ocid}",
+  ]
 }
 
 resource "oci_bastion_bastion" "pipeline" {

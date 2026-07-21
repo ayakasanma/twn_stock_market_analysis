@@ -12,6 +12,8 @@
 
 Oracle 路徑由 `scripts/ops/oci_pipeline.py` 統一協調，IaC 與 systemd 在 `ops/oci/`。主機為 Ubuntu 24.04 ARM64、A1 Flex 正式目標 2 OCPU／12 GB、50 GB boot 加 50 GB data volume；若 home region 無 2 OCPU host capacity，只允許 shadow bootstrap 暫用 1 OCPU／12 GB，完整 exporter 耗時未通過前不得切 production，容量恢復後再原地擴容。Python 固定 3.11.15、Node 22.23.1、Wrangler 4.112.0，Python production pins 在 `requirements-production.txt`。FastAPI 內建 APScheduler 在主機仍固定 `SCHEDULER_ENABLED=false`，唯一排程 authority 是 systemd timers，避免重複 writer。
 
+2026-07-22 Tokyo AD-1 的 2 OCPU、1 OCPU 與三個 fault domain 全部實測 `Out of host capacity`。`capacity_waiter_enabled=true` 是唯一核准的無人值守容量事故模式：暫用一台 Always Free E2.1.Micro instance principal 每十分鐘輪替 A1 fault domain，成功後建立並 attach 50 GB data volume、寫入 `success.json` 並自行停 timer。它沒有使用者 API key、沒有公開 ingress，也不是資料 pipeline。接手者必須先按 `docs/deployment.md` import A1／volume／attachment，確認無 replace/destroy，再以 Terraform 移除 waiter、dynamic group 與臨時 policy；不得把該 policy 留到 shadow 或 production。
+
 持久化目錄契約：
 
 ```text
