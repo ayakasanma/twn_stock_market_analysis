@@ -93,6 +93,13 @@ resource "oci_core_instance" "pipeline" {
     memory_in_gbs = var.instance_memory_gb
   }
 
+  agent_config {
+    plugins_config {
+      desired_state = "ENABLED"
+      name          = "Bastion"
+    }
+  }
+
   create_vnic_details {
     assign_public_ip = true
     subnet_id        = oci_core_subnet.pipeline.id
@@ -144,6 +151,13 @@ resource "oci_core_instance" "capacity_waiter" {
   compartment_id      = var.compartment_ocid
   display_name        = "twn-stock-capacity-waiter"
   shape               = "VM.Standard.E2.1.Micro"
+
+  agent_config {
+    plugins_config {
+      desired_state = "ENABLED"
+      name          = "Bastion"
+    }
+  }
 
   create_vnic_details {
     assign_public_ip = true

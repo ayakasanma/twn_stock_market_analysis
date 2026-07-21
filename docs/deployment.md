@@ -11,7 +11,7 @@ GitHub-hosted Actions 月額度用完時，正式替代架構是 Oracle Cloud A1
 - Home region：新帳號選東京 `ap-tokyo-1`；既有帳號 home region 不可改，沿用既有區域。
 - Compute：`VM.Standard.A1.Flex`，正式目標 2 OCPU、12 GB RAM，Ubuntu 24.04 ARM64。若 home region 持續回覆 `Out of host capacity`，可只在 shadow bootstrap 將 `instance_ocpus=1`、記憶體維持 12 GB；先驗證排程耗時且不切正式 authority，容量恢復後再原地擴回 2 OCPU。
 - Storage：50 GB boot + 50 GB block volume，保留其餘 Always Free block 配額作復原空間。
-- Network：VM 有 ephemeral public IP 只供 outbound；security list 沒有 Internet ingress。管理連線走同 subnet 的 OCI Bastion private endpoint，只允許 VCN 內 TCP/22。
+- Network：VM 有 ephemeral public IP 只供 outbound；security list 沒有 Internet ingress。管理連線走同 subnet 的 OCI Bastion private endpoint，只允許 VCN 內 TCP/22；Terraform 必須在 A1 與臨時 waiter 的 `agent_config` 明確把 `Bastion` plugin 設為 `ENABLED`，不能依賴映像檔預設值。
 - IaC：`ops/oci/terraform/`。不要把 Cloudflare、GitHub、FinMind、R2 或 SMTP secret 傳進 Terraform variable 或 user-data；Terraform state 仍要視為敏感檔並保存在加密磁碟。
 
 先建立 OCI API key、取得 tenancy/user/compartment OCID 與 fingerprint，複製 example（實際 tfvars 已被 `.gitignore` 的 `*.tfvars` 規則排除前，務必確認不要 commit）：
