@@ -1,0 +1,154 @@
+name: Stage production caches on the temporary OCI transfer runner
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  actions: read
+
+concurrency:
+  group: oci-cache-transfer
+  cancel-in-progress: false
+
+jobs:
+  stage:
+    if: github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
+    runs-on: [self-hosted, Linux, X64, oci-cache-stager]
+    timeout-minutes: 90
+    steps:
+      - name: Verify dedicated cache-stager isolation
+        run: |
+          set -euo pipefail
+          ROOT=/var/lib/twn-stock-authority-transfer
+          test "$(/usr/bin/id -un)" = twnrunner
+          test -d "${ROOT}"
+          test ! -L "${ROOT}"
+          test "$(/usr/bin/stat -c '%U:%G:%a' "${ROOT}")" = "twnrunner:twnrunner:700"
+
+      - name: Clean persistent runner workspace before cache restore
+        run: |
+          set -euo pipefail
+          rm -f chip_strategy.db chip_strategy.db-shm chip_strategy.db-wal
+          rm -rf frontend/dist
+
+      - name: Restore newest production SQLite cache
+        id: database
+        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: |
+            chip_strategy.db
+            chip_strategy.db-shm
+            chip_strategy.db-wal
+          key: oci-transfer-db-${{ github.run_id }}
+          restore-keys: |
+            static-market-db-
+          fail-on-cache-miss: true
+
+      - name: Restore newest validated Pages snapshot
+        id: pages
+        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: frontend/dist
+          key: oci-transfer-pages-${{ github.run_id }}
+          restore-keys: |
+            static-pages-dist-
+          fail-on-cache-miss: true
+
+      - name: Validate and stage a portable authority bundle
+        env:
+          DB_CACHE_KEY: ${{ steps.database.outputs.cache-matched-key }}
+          SITE_CACHE_KEY: ${{ steps.pages.outputs.cache-matched-key }}
+        run: |
+          set -euo pipefail
+          ROOT=/var/lib/twn-stock-authority-transfer
+          RELEASE="${ROOT}/releases/${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+          rm -rf "${RELEASE}"
+          mkdir -p "${RELEASE}"
+          committed=false
+          cleanup_partial_release() {
+            if [ "${committed}" != true ]; then
+              rm -rf -- "${RELEASE}"
+            fi
+          }
+          trap cleanup_partial_release EXIT
+          test ! -L chip_strategy.db
+          sqlite3 chip_strategy.db ".backup '${RELEASE}/chip_strategy.db'"
+          sqlite3 "${RELEASE}/chip_strategy.db" 'PRAGMA quick_check;' | grep -qx ok
+          test "$(sqlite3 "${RELEASE}/chip_strategy.db" 'SELECT COUNT(*) FROM stock_basic;')" -ge 1800
+          test "$(sqlite3 "${RELEASE}/chip_strategy.db" "SELECT COUNT(*) FROM kline_technical WHERE stock_id='8358';")" -gt 0
+          python3 - frontend/dist <<'PY'
+          import json
+          import pathlib
+          import sys
+
+          site = pathlib.Path(sys.argv[1]).resolve()
+          static = (site / "static-api").resolve()
+          assert (site / "index.html").is_file()
+          assert not any(path.is_symlink() for path in site.rglob("*"))
+          manifest = json.load(open(static / "_manifest.json", encoding="utf-8"))
+          assert int(manifest.get("exported_stock_count") or 0) >= 1800
+          assert int(manifest.get("count") or 0) == len(manifest.get("urls") or [])
+          rows = manifest.get("urls") or []
+          urls = [row.get("url") for row in rows]
+          assert len(urls) == len(set(urls))
+          files = [row.get("file") for row in rows]
+          assert len(files) == len(set(files))
+          for filename in files:
+              assert isinstance(filename, str) and filename.endswith(".json")
+              assert pathlib.Path(filename).name == filename
+              asset = (static / filename).resolve(strict=True)
+              assert asset.parent == static and asset.is_file() and asset.stat().st_size > 0
+              json.load(open(asset, encoding="utf-8"))
+          by_url = {row.get("url"): row for row in rows}
+          for url in (
+              "/api/stocks/8358/kline?limit=360&tf=D",
+              "/api/stocks/8358/kline?limit=200&tf=W",
+              "/api/stocks/8358/kline?limit=120&tf=M",
+          ):
+              row = by_url.get(url)
+              assert row and row.get("source") in {"computed", "incremental_kline"}
+              assert not row.get("empty") and not row.get("error")
+              asset = (static / row["file"]).resolve()
+              assert static in asset.parents and asset.is_file()
+              payload = json.load(open(asset, encoding="utf-8"))
+              assert int(payload.get("count") or 0) > 0 and payload.get("bars")
+          analysis = by_url.get("/api/stocks/8358/analysis")
+          assert analysis and analysis.get("source") == "computed"
+          assert not analysis.get("empty") and not analysis.get("error")
+          analysis_asset = (static / analysis["file"]).resolve()
+          assert static in analysis_asset.parents and analysis_asset.is_file()
+          assert isinstance(json.load(open(analysis_asset, encoding="utf-8")), dict)
+          PY
+          tar -C frontend/dist -cf - . | zstd -T0 -10 -o "${RELEASE}/site.tar.zst"
+          zstd -T0 -10 --rm "${RELEASE}/chip_strategy.db"
+          DB_CACHE_KEY="${DB_CACHE_KEY}" SITE_CACHE_KEY="${SITE_CACHE_KEY}" \
+            python3 - "${RELEASE}/authority.json" <<'PY'
+          import json
+          import os
+          import sys
+          from datetime import datetime, timezone
+
+          payload = {
+              "created_at": datetime.now(timezone.utc).isoformat(),
+              "git_sha": os.environ["GITHUB_SHA"],
+              "run_id": os.environ["GITHUB_RUN_ID"],
+              "run_attempt": os.environ["GITHUB_RUN_ATTEMPT"],
+              "database_cache_key": os.environ["DB_CACHE_KEY"],
+              "site_cache_key": os.environ["SITE_CACHE_KEY"],
+          }
+          with open(sys.argv[1], "w", encoding="utf-8") as handle:
+              json.dump(payload, handle, ensure_ascii=False, indent=2)
+          PY
+          (cd "${RELEASE}" && sha256sum authority.json chip_strategy.db.zst site.tar.zst >SHA256SUMS)
+          ln -sfn "releases/${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}" "${ROOT}/.current-new"
+          mv -Tf "${ROOT}/.current-new" "${ROOT}/current"
+          committed=true
+          find "${ROOT}/releases" -mindepth 1 -maxdepth 1 -type d -mtime +7 -exec rm -rf -- {} +
+          echo "Portable authority bundle staged from ${DB_CACHE_KEY} and ${SITE_CACHE_KEY}" >>"${GITHUB_STEP_SUMMARY}"
+
+      - name: Clean restored cache files from the persistent runner workspace
+        if: always()
+        run: |
+          rm -f chip_strategy.db chip_strategy.db-shm chip_strategy.db-wal
+          rm -rf frontend/dist

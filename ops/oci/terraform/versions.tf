@@ -1,5 +1,10 @@
 terraform {
-  required_version = ">= 1.7.0"
+  required_version = ">= 1.12.0"
+
+  # Supply bucket/namespace/key/region from the ignored backend.hcl.  The OCI
+  # native backend provides Object Storage versioning plus state locking.
+  backend "oci" {}
+
   required_providers {
     oci = {
       source  = "oracle/oci"

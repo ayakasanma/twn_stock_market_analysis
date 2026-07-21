@@ -61,6 +61,12 @@ variable "instance_fault_domain" {
   }
 }
 
+variable "arm_image_ocid" {
+  description = "Optional immutable Ubuntu ARM64 image OCID. Set this to the capacity waiter's recorded image before importing an acquired A1 instance so a newer image lookup cannot force replacement."
+  type        = string
+  default     = null
+}
+
 variable "capacity_waiter_enabled" {
   description = "Create a temporary Always Free E2.1.Micro instance-principal controller instead of directly launching A1. It retries A1 capacity and must be removed after import."
   type        = bool
@@ -73,9 +79,16 @@ variable "ssh_public_key" {
 }
 
 variable "bastion_client_cidrs" {
-  description = "Operator source CIDRs allowed to create Bastion sessions. Narrow after bootstrap."
+  description = "Operator source CIDRs allowed to create Bastion sessions. Use explicit /32 or trusted network CIDRs; the world-open default is intentionally forbidden."
   type        = list(string)
-  default     = ["0.0.0.0/0"]
+
+  validation {
+    condition = (
+      length(var.bastion_client_cidrs) > 0 &&
+      alltrue([for cidr in var.bastion_client_cidrs : cidr != "0.0.0.0/0" && cidr != "::/0"])
+    )
+    error_message = "bastion_client_cidrs must contain at least one explicit trusted CIDR and may not include 0.0.0.0/0 or ::/0."
+  }
 }
 
 variable "repository_url" {
