@@ -1,0 +1,5 @@
+bucket              = "twn-stock-terraform-state"
+namespace           = "replace-with-your-object-storage-namespace"
+key                 = "oracle-pipeline/terraform.tfstate"
+region              = "ap-tokyo-1"
+config_file_profile = "DEFAULT"

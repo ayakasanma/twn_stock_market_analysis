@@ -1,9 +1,27 @@
 [Unit]
 Description=Back up SQLite authority and Pages snapshot
+RequiresMountsFor=/srv/twn-stock
 OnFailure=twn-stock-alert@backup.service
 
 [Service]
 Type=oneshot
-EnvironmentFile=-/etc/twn-stock/pipeline.env
+User=twnstock
+Group=twnstock
+EnvironmentFile=/etc/twn-stock/pipeline.env
+EnvironmentFile=/etc/twn-stock/secrets.env
+Environment=HOME=/srv/twn-stock/state/service-home
+Environment=XDG_CONFIG_HOME=/srv/twn-stock/state/service-home/.config
+Environment=XDG_CACHE_HOME=/srv/twn-stock/state/service-home/.cache
+ExecStartPre=/usr/bin/mountpoint -q /srv/twn-stock
+ExecStartPre=/usr/bin/test -f /srv/twn-stock/.twn-stock-data-volume
 ExecStart=/usr/local/sbin/twn-stock-backup
 TimeoutStartSec=2h
+UMask=0027
+Nice=10
+IOSchedulingClass=best-effort
+IOSchedulingPriority=7
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectHome=true
+ProtectSystem=full
+ReadWritePaths=/srv/twn-stock

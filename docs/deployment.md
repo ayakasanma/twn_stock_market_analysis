@@ -12,25 +12,31 @@ GitHub-hosted Actions 月額度用完時，正式替代架構是 Oracle Cloud A1
 - Compute：`VM.Standard.A1.Flex`，正式目標 2 OCPU、12 GB RAM，Ubuntu 24.04 ARM64。若 home region 持續回覆 `Out of host capacity`，可只在 shadow bootstrap 將 `instance_ocpus=1`、記憶體維持 12 GB；先驗證排程耗時且不切正式 authority，容量恢復後再原地擴回 2 OCPU。
 - Storage：50 GB boot + 50 GB block volume，保留其餘 Always Free block 配額作復原空間。
 - Network：VM 有 ephemeral public IP 只供 outbound；security list 沒有 Internet ingress。管理連線走同 subnet 的 OCI Bastion private endpoint，只允許 VCN 內 TCP/22；Terraform 必須在 A1 與臨時 waiter 的 `agent_config` 明確把 `Bastion` plugin 設為 `ENABLED`，不能依賴映像檔預設值。
-- IaC：`ops/oci/terraform/`。不要把 Cloudflare、GitHub、FinMind、R2 或 SMTP secret 傳進 Terraform variable 或 user-data；Terraform state 仍要視為敏感檔並保存在加密磁碟。
+- IaC：`ops/oci/terraform/`。不要把 Cloudflare、GitHub、FinMind、R2 或 SMTP secret 傳進 Terraform variable 或 user-data；Terraform 1.12+ state 使用 OCI native backend，bucket 必須 private、versioning enabled，`backend.hcl` 只放 bucket/namespace/key/region，credential 只由 `~/.oci/config` 或環境提供。
 
 先建立 OCI API key、取得 tenancy/user/compartment OCID 與 fingerprint，複製 example（實際 tfvars 已被 `.gitignore` 的 `*.tfvars` 規則排除前，務必確認不要 commit）：
 
 ```bash
 cd ops/oci/terraform
 cp terraform.tfvars.example terraform.tfvars
-terraform init
+cp backend.hcl.example backend.hcl
+# 先建立啟用 versioning 的 private Object Storage bucket，再填入 namespace。
+terraform init -backend-config=backend.hcl -migrate-state
 terraform fmt -check
 terraform validate
 terraform plan -out oracle-a1.tfplan
 terraform apply oracle-a1.tfplan
 ```
 
+Terraform 需 1.12 以上，state authority 是 OCI native backend，不再是單一本機 ignored `terraform.tfstate`。Bucket 必須 private 並啟用 object versioning；OCI backend會鎖定 state。API credential 只從 `~/.oci/config`／環境取得，不能寫入 `backend.hcl`、plan 或 repo。初次 `-migrate-state` 後，以 `terraform state pull` 保存一份加密離線演練副本並確認 Object Storage有 state與歷史版本，再做 A1 import。
+
 若 A1 顯示 out of capacity，不要改付費 shape 或提高資源；先換同 home region 的 availability domain（若該 region 有多個 AD）重試。像 Tokyo 只有單一 AD 時，可用 `instance_fault_domain=FAULT-DOMAIN-1..3` 做一次有界重試，再暫以 `instance_ocpus=1`、`instance_memory_gb=12` 建立 shadow；所有 fault domain 仍無容量時屬 Oracle 外部容量阻塞，不得改用付費 shape。1 OCPU 的完整 exporter 時間必須實測，未達盤後時限不得切 production，容量恢復後再改回 2 OCPU。`cloud-init` 會格式化新 50 GB data volume、掛載 `/srv/twn-stock`、建立 4 GB swap、安裝 Python 3.11.15、Node 22.23.1 與 Wrangler 4.112.0，並在主機產生 read-only GitHub deploy key。repository 是 private，故 cloud-init 不含 GitHub credential、也不直接 clone；systemd 與 Chromium 會在 deploy key 授權後的 release install 完成，排程仍保持 disabled，直到可信 cache bootstrap 成功。
 
 #### Tokyo A1 容量重試器（僅限容量事故）
 
 若 1／2 OCPU、未指定 fault domain 與三個 fault domain 都實測 `Out of host capacity`，可暫設 `capacity_waiter_enabled=true`。Terraform 此時不直接建立 A1／data volume，而建立一台 Always Free `VM.Standard.E2.1.Micro`（50 GB boot）、只匹配其 instance OCID 的 dynamic group，以及三條 launch 所需 policy（`manage instance-family`、`manage volume-family`、`use virtual-network-family`）。Waiter 沒有公開 ingress，也不保存使用者 API key；它用 instance principal 每十分鐘輪替 fault domain，目標固定為 1 OCPU／12 GB A1、50 GB boot + 50 GB data。總 block volume 峰值 150 GB，仍低於 Always Free 200 GB。A1 與 data volume 成功且 attachment 成為 `ATTACHED` 後 timer 自動停用，結果寫在 `/var/lib/twn-stock-capacity/success.json`。
+
+重試 placement 依 `AUTO`（交給 OCI 選 FD）→ FD1 → FD2 → FD3 輪替，region 不可寫死。每輪只可重用一筆同名 instance／volume／attachment，並逐欄比對實際 A1 shape/image/OCPU/memory/AD/required tags、50 GB volume/AD/tags 與 paravirtualized attachment/device；多筆、錯規格或錯 tag 一律 fail，不可把第一筆當成功。`success.json` 原子寫入實際觀測 image、shape、容量、AD/FD/tags/volume/attachment；import 前把 `arm_image_ocid` 設為該 image，避免等待期間 Ubuntu latest image 更新造成 Terraform 想 replacement。A1 cloud-init 會等候 waiter 後掛的 data volume 最多 30 分鐘。`bastion_client_cidrs` 必須是目前管理端 `/32` 或可信網段，Terraform 會拒絕 `0.0.0.0/0`／`::/0`。
 
 成功後不可直接 `terraform apply`，否則 Terraform 尚未接管 waiter 建立的三個資源。先從 waiter 讀取 `success.json`，把 `instance_fault_domain` 設為檔內實值、`capacity_waiter_enabled=false`，再依序 import：
 
@@ -58,7 +64,7 @@ systemctl list-timers 'twn-stock-*'
 
 repository 是 private。先在主機執行 `sudo cat /root/.ssh/twn-stock-deploy.pub`，把公鑰以 **read-only deploy key** 加到 GitHub repository（不要勾 Allow write access），再執行 `sudo /usr/local/sbin/finish-twn-stock-bootstrap`。私鑰只留在主機 `/root/.ssh/twn-stock-deploy`，不複製回本機、不進 Terraform state。完成後才會出現 `/opt/twn-stock/current`、runtime、Chromium 與 systemd units。
 
-接著將 `ops/oci/pipeline.env.example` 的值安全寫入 `/etc/twn-stock/pipeline.env`，權限必須是 `root:twnstock 0640`。`TWN_STOCK_PUBLISH=shadow` 不可漏；Cloudflare token 只需該 Pages 專案的 edit 權限。若啟用 R2 備份，使用專用 bucket token；若啟用 OCI Email Delivery，SMTP credential 也只放此檔。修改後不要把檔案內容貼進 issue、Actions log 或 shell history。
+非機密控制依 `ops/oci/pipeline.env.example` 放在 `/etc/twn-stock/pipeline.env`，權限 `root:twnstock 0640`，`TWN_STOCK_PUBLISH=shadow` 不可漏。Cloudflare、FinMind、R2 與 SMTP credentials 依 `ops/oci/secrets.env.example` 另放 `/etc/twn-stock/secrets.env`，權限固定 `root:root 0600`；systemd 以 `EnvironmentFile` 在降權前載入，任何 root script 都不得 `source` runner-controlled env。Cloudflare token 只需該 Pages 專案 edit 權限，R2 使用專用 bucket token。修改後不要把內容貼進 issue、Actions log 或 shell history。
 
 ### 3. 救出 GitHub cache 並建立第一個 authority
 
@@ -69,13 +75,13 @@ bash /opt/twn-stock/current/ops/oci/bin/install-github-runner.sh
 # Paste the short-lived token only at the hidden prompt.
 ```
 
-runner 固定版本 2.336.0，label 是 `self-hosted,Linux,ARM64,oci-bootstrap`。相關程式合併至 default branch 後，手動 dispatch `Bootstrap OCI authorities from the last good GitHub caches`。該 workflow 只在這台 self-hosted runner 執行，依序：
+runner 固定版本 2.336.0，使用獨立 `twnrunner`（不是 `twnstock` authority owner），label 是 `self-hosted,Linux,ARM64,oci-bootstrap`。相關程式合併至 default branch 後，手動 dispatch `Bootstrap OCI authorities from the last good GitHub caches`。Runner 只有兩條無參數 sudo：bootstrap 成功前的一次性 root helper，以及永久 sudo-as-`twnstock` 的固定路徑 mirror snapshot helper；不可增加任意 shell/path。Workflow 只在這台 self-hosted runner 執行，依序：
 
-1. 用 `actions/cache/restore@v4` 還原最新 default-branch `static-market-db-`。
+1. 清空 persistent workspace，用 SHA-pinned `actions/cache/restore` 還原最新 default-branch `static-market-db-`。
 2. 還原最新 `static-pages-dist-`。
 3. 以 SQLite `.backup` 消除 WAL 依賴並跑 `quick_check`。
-4. 驗證 manifest 至少 1,800 檔、`required_stock_asset_count>=4`，且 8358 的 D/W/M/analysis 全為 computed。
-5. 建立 immutable DB/site release、原子 current symlink，最後才 enable timers。
+4. Root helper 以 closed env whitelist、mount/sentinel 與完整 manifest/file contract 驗證全部台股 analysis+D/W/M、海外 D/W/M；bootstrap snapshot 的 8358 analysis 必須 computed，K 線可為 computed 或已驗證的 incremental snapshot。
+5. 建立 immutable DB/site release與原子 current symlink，重新驗 activated authority，最後才 enable Persistent timers、寫 one-shot marker並移除 bootstrap sudo rule。
 
 可用 CLI 觸發及觀察：
 
@@ -86,9 +92,24 @@ gh run list --workflow bootstrap-oci-authorities.yml --limit 3
 
 若 runner 無法還原 cache，不可從空 DB 建正式站。保留 hosted workflow，等待 GitHub 額度重置後產生可攜 artifact，或最後才以 `full/bootstrap` cold build；cold build 仍必須通過完全相同的 production gates。
 
+若 A1 尚未取得，可先把 repository 內單一檔案 `ops/oci/bin/install-cache-stager-runner.sh` 經 Bastion 上傳到 E2 waiter 的 `/tmp`，再在 E2 執行：
+
+```bash
+sudo bash /tmp/install-cache-stager-runner.sh
+# 只在隱藏 prompt 貼上短效 repository runner registration token。
+```
+
+這是獨立的 E2 安裝器，不能改用 A1 的 ARM installer。它固定驗證官方 Actions runner `2.336.0` Linux X64 SHA-256，建立無 sudo、無 `twnstock` 群組的 system user `twnrunner`，並以 `twnrunner:twnrunner 0700` 建立 `/var/lib/twn-stock-authority-transfer`。Runner label 固定為 `oci-cache-stager`，使用 `--ephemeral --disableupdate`，systemd 只啟動這一次而不 enable；installer 以 UID-scoped iptables 只拒絕 `twnrunner` 連 OCI metadata HTTP/80，避免 job 取得 waiter instance principal，但保留同 IP 的 OCI DNS/53，不能改成封鎖整個 `169.254.169.254`。處理一個 job 後 runner 會停止並刪除本機 credentials。Registration token 不接受 positional argument、不寫 EnvironmentFile／unit／log，若沒有預先提供 `RUNNER_TOKEN` 就只從 `/dev/tty` 隱藏讀取；安裝器在註冊後立即 unset，並刪除 configure diagnostics。
+
+接著手動執行 `Stage production caches on the temporary OCI transfer runner`。Workflow 第一個 step 會硬性要求執行帳號正是 `twnrunner`、transfer root 不是 symlink，且 owner/mode 精確為 `twnrunner:twnrunner 0700`；用 root、`ubuntu` 或寬鬆目錄手裝都會 fail closed。它不讀 repository secrets，先清理 workspace，再逐一驗 DB stock/K-line count、manifest 全部實體 JSON、8358 與 SHA256，最後將 production cache 壓縮到 `/var/lib/twn-stock-authority-transfer/current`；不執行 pipeline、不啟 timer、不發布。
+
+Job 完成後先以 root 讀 `current/SHA256SUMS` 並在 E2 原地執行 `sha256sum -c`。A1 建好後才以 VCN/Bastion 搬到 data volume，在 A1 再驗一次 SHA256；確認 A1 已收到完整 bundle 後，停止並移除 `twn-stock-cache-stager-runner.service`、`/opt/actions-runner-cache-stager`、transfer 目錄與 E2 `twnrunner`，最後依 Terraform import 流程銷毀 E2 waiter。這是縮短 bootstrap 的 secret-free transfer bridge，不是讓 1 GB E2 接手網站。
+
 ### 4. Candidate、promotion 與排程契約
 
 所有 timer 都呼叫 `scripts/ops/oci_pipeline.py`。全域 `flock` 等價鎖確保任何時刻只有一個 writer；每輪從 `/srv/twn-stock/db/current` online-backup 到 `/srv/twn-stock/db/releases/<run-id>`，只對 candidate 執行原有腳本。DB 與 site 有兩個 promotion point：資料 gate + `quick_check` 通過即可提升 DB；site 必須再通過 exporter、Wrangler 與線上 8358 四資產 smoke。這讓 Cloudflare 暫時失敗時不會丟失當天行情，也不會拿半套網站蓋掉上一版。
+
+主機必須先通過 data volume mount sentinel 與至少 8 GiB free-space gate。Pages upload 後以 candidate manifest SHA-256 確認讀到本次版本，再檢查 exact expected session、market-wide assets、策略、ETF 與 8358；最後用共用 Chromium 實際載入首頁、chart canvas、ETF 工作台。若已上傳的 candidate 失敗，coordinator 會立即 Direct Upload `site/current` 回同一 branch 並 hash 驗證。Shadow mirror 只用 `oci-shadow-*` cache prefix；它永遠不能被舊 hosted production restore。切成 production 後才允許 mirror 產生 `static-*-oci-*` rescue cache。
 
 排程（Asia/Taipei）：
 
@@ -123,11 +144,11 @@ ETF report 的 `persistence_class=publishable` 才能 export；`cacheable_partia
 1. 把 `/etc/twn-stock/pipeline.env` 改成 `TWN_STOCK_PUBLISH=production`。
 2. 手動跑一次 `full`，確認 <https://twn-stock-market-analysis.pages.dev/> 的 smoke 與 8358 頁。
 3. 再以獨立 PR 移除六個 hosted writer 與 `daily-refresh-watchdog` 的 `schedule`，保留 `workflow_dispatch`；`validate-strategy-research` 仍可留 hosted，OCI mirror 是 self-hosted。
-4. `.github/workflows/mirror-oci-caches.yml` 每日 03:30 把 current DB/site 保存成既有 prefix 的 rescue cache；不執行市場抓取或部署。
+4. `.github/workflows/mirror-oci-caches.yml` 每日 03:30 透過固定路徑、無參數、sudo-as-`twnstock` helper 取得 validated immutable snapshot；shadow 使用不可能匹配 production restore 的 `oci-shadow-*`，production 才寫 `static-market-db-oci-*`／`static-pages-dist-oci-*` rescue cache，不執行市場抓取或部署。
 
-回復時先把 `TWN_STOCK_PUBLISH` 改回 `shadow`，再手動 dispatch 舊 hosted workflow。由於 Oracle 每日 mirror 使用相同 `static-market-db-`／`static-pages-dist-` prefix，hosted rescue 可接續最後可信資料。不要同時讓 OCI production 與 hosted writer 發布；Cloudflare 失敗只回退 site symlink，資料錯誤則把 DB symlink 指回上一個已驗證 release，再重跑 `verify`。
+回復時先把 `TWN_STOCK_PUBLISH` 改回 `shadow`，再手動 dispatch 舊 hosted workflow。Production mirror 的 `static-market-db-oci-*`／`static-pages-dist-oci-*` 仍以既有 `static-market-db-`／`static-pages-dist-` 開頭，所以 hosted rescue 可接續最後可信資料；shadow 的 `oci-shadow-*` 絕不會被 production restore。不要同時讓 OCI production 與 hosted writer 發布；Cloudflare 失敗會 Direct Upload 舊 `site/current` 並 hash 驗證，資料錯誤才把 DB symlink 指回上一個已驗證 release，再重跑 `verify`。
 
-本機備份保留 7 日，內容是 checkpoint 後 SQLite zstd、site tar 與 SHA256；設定 R2 後再 immutable copy。R2 僅是第三份備援，不是 live database。每月實做一次還原演練；沒有通過 `quick_check`、manifest 與 8358 gates 的備份不算可用。
+本機備份保留 7 日，內容是 checkpoint 後 SQLite zstd、site tar 與相對路徑 SHA256。每輪建立後立即由 `twn-stock-verify-backup` 在 `/srv/twn-stock/restore-drills` 隔離解壓，拒絕 archive link/path escape，並重跑 DB quick-check 與完整 site contract；結果原子寫入 `/srv/twn-stock/state/last-backup-verify.json`，失敗備份會刪除且整個 backup service 失敗。設定 R2 後只在演練通過後 immutable copy；R2 是第三份備援，不是 live database。切換前仍要實做一次從該 bundle 建立候選 release 的人工還原演練，沒有通過完整 gates 的備份不算可用。
 
 ### 6. 免費額度與未來 AI 邊界
 
