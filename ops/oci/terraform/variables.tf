@@ -28,6 +28,39 @@ variable "region" {
   default = "ap-tokyo-1"
 }
 
+variable "instance_ocpus" {
+  description = "Ampere A1 OCPUs. Keep within the tenancy's Always Free aggregate; a 1-OCPU shadow bootstrap is allowed when the home region has no 2-OCPU capacity."
+  type        = number
+  default     = 2
+
+  validation {
+    condition     = var.instance_ocpus >= 1 && var.instance_ocpus <= 4
+    error_message = "instance_ocpus must remain between 1 and the Always Free aggregate limit of 4."
+  }
+}
+
+variable "instance_memory_gb" {
+  description = "Ampere A1 memory in GB. The production target is 12 GB and the tenancy-wide Always Free aggregate limit is 24 GB."
+  type        = number
+  default     = 12
+
+  validation {
+    condition     = var.instance_memory_gb >= 6 && var.instance_memory_gb <= 24
+    error_message = "instance_memory_gb must remain between 6 and the Always Free aggregate limit of 24 GB."
+  }
+}
+
+variable "instance_fault_domain" {
+  description = "Optional A1 fault domain override for capacity retries inside a single-AD home region."
+  type        = string
+  default     = null
+
+  validation {
+    condition     = var.instance_fault_domain == null || contains(["FAULT-DOMAIN-1", "FAULT-DOMAIN-2", "FAULT-DOMAIN-3"], var.instance_fault_domain)
+    error_message = "instance_fault_domain must be null or FAULT-DOMAIN-1, FAULT-DOMAIN-2, or FAULT-DOMAIN-3."
+  }
+}
+
 variable "ssh_public_key" {
   type      = string
   sensitive = true

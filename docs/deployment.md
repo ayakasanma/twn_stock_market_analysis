@@ -9,7 +9,7 @@ GitHub-hosted Actions 月額度用完時，正式替代架構是 Oracle Cloud A1
 ### 1. 免費資源與網路配置
 
 - Home region：新帳號選東京 `ap-tokyo-1`；既有帳號 home region 不可改，沿用既有區域。
-- Compute：`VM.Standard.A1.Flex`，2 OCPU、12 GB RAM，Ubuntu 24.04 ARM64。
+- Compute：`VM.Standard.A1.Flex`，正式目標 2 OCPU、12 GB RAM，Ubuntu 24.04 ARM64。若 home region 持續回覆 `Out of host capacity`，可只在 shadow bootstrap 將 `instance_ocpus=1`、記憶體維持 12 GB；先驗證排程耗時且不切正式 authority，容量恢復後再原地擴回 2 OCPU。
 - Storage：50 GB boot + 50 GB block volume，保留其餘 Always Free block 配額作復原空間。
 - Network：VM 有 ephemeral public IP 只供 outbound；security list 沒有 Internet ingress。管理連線走同 subnet 的 OCI Bastion private endpoint，只允許 VCN 內 TCP/22。
 - IaC：`ops/oci/terraform/`。不要把 Cloudflare、GitHub、FinMind、R2 或 SMTP secret 傳進 Terraform variable 或 user-data；Terraform state 仍要視為敏感檔並保存在加密磁碟。
@@ -26,7 +26,7 @@ terraform plan -out oracle-a1.tfplan
 terraform apply oracle-a1.tfplan
 ```
 
-若 A1 顯示 out of capacity，不要改付費 shape 或提高資源；可換同 home region 的 availability domain 重試。`cloud-init` 會格式化新 50 GB data volume、掛載 `/srv/twn-stock`、建立 4 GB swap、安裝 Python 3.11.15、Node 22.23.1 與 Wrangler 4.112.0，並在主機產生 read-only GitHub deploy key。repository 是 private，故 cloud-init 不含 GitHub credential、也不直接 clone；systemd 與 Chromium 會在 deploy key 授權後的 release install 完成，排程仍保持 disabled，直到可信 cache bootstrap 成功。
+若 A1 顯示 out of capacity，不要改付費 shape 或提高資源；先換同 home region 的 availability domain（若該 region 有多個 AD）重試。像 Tokyo 只有單一 AD 時，可用 `instance_fault_domain=FAULT-DOMAIN-1..3` 做一次有界重試，再暫以 `instance_ocpus=1`、`instance_memory_gb=12` 建立 shadow；所有 fault domain 仍無容量時屬 Oracle 外部容量阻塞，不得改用付費 shape。1 OCPU 的完整 exporter 時間必須實測，未達盤後時限不得切 production，容量恢復後再改回 2 OCPU。`cloud-init` 會格式化新 50 GB data volume、掛載 `/srv/twn-stock`、建立 4 GB swap、安裝 Python 3.11.15、Node 22.23.1 與 Wrangler 4.112.0，並在主機產生 read-only GitHub deploy key。repository 是 private，故 cloud-init 不含 GitHub credential、也不直接 clone；systemd 與 Chromium 會在 deploy key 授權後的 release install 完成，排程仍保持 disabled，直到可信 cache bootstrap 成功。
 
 ### 2. Bastion、secret 與 runtime 檢查
 

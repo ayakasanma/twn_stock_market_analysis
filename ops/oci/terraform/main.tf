@@ -72,13 +72,14 @@ resource "oci_core_subnet" "pipeline" {
 
 resource "oci_core_instance" "pipeline" {
   availability_domain = data.oci_identity_availability_domains.available.availability_domains[0].name
+  fault_domain        = var.instance_fault_domain
   compartment_id      = var.compartment_ocid
   display_name        = "twn-stock-pipeline"
   shape               = "VM.Standard.A1.Flex"
 
   shape_config {
-    ocpus         = 2
-    memory_in_gbs = 12
+    ocpus         = var.instance_ocpus
+    memory_in_gbs = var.instance_memory_gb
   }
 
   create_vnic_details {
