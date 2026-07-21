@@ -61,6 +61,12 @@ variable "instance_fault_domain" {
   }
 }
 
+variable "capacity_waiter_enabled" {
+  description = "Create a temporary Always Free E2.1.Micro instance-principal controller instead of directly launching A1. It retries A1 capacity and must be removed after import."
+  type        = bool
+  default     = false
+}
+
 variable "ssh_public_key" {
   type      = string
   sensitive = true

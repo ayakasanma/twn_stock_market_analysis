@@ -11,7 +11,7 @@ GitHub-hosted Actions 月額度用完時，正式替代架構是 Oracle Cloud A1
 - Home region：新帳號選東京 `ap-tokyo-1`；既有帳號 home region 不可改，沿用既有區域。
 - Compute：`VM.Standard.A1.Flex`，正式目標 2 OCPU、12 GB RAM，Ubuntu 24.04 ARM64。若 home region 持續回覆 `Out of host capacity`，可只在 shadow bootstrap 將 `instance_ocpus=1`、記憶體維持 12 GB；先驗證排程耗時且不切正式 authority，容量恢復後再原地擴回 2 OCPU。
 - Storage：50 GB boot + 50 GB block volume，保留其餘 Always Free block 配額作復原空間。
-- Network：VM 有 ephemeral public IP 只供 outbound；security list 沒有 Internet ingress。管理連線走同 subnet 的 OCI Bastion private endpoint，只允許 VCN 內 TCP/22。
+- Network：VM 有 ephemeral public IP 只供 outbound；security list 沒有 Internet ingress。管理連線走同 subnet 的 OCI Bastion private endpoint，只允許 VCN 內 TCP/22；Terraform 必須在 A1 與臨時 waiter 的 `agent_config` 明確把 `Bastion` plugin 設為 `ENABLED`，不能依賴映像檔預設值。
 - IaC：`ops/oci/terraform/`。不要把 Cloudflare、GitHub、FinMind、R2 或 SMTP secret 傳進 Terraform variable 或 user-data；Terraform state 仍要視為敏感檔並保存在加密磁碟。
 
 先建立 OCI API key、取得 tenancy/user/compartment OCID 與 fingerprint，複製 example（實際 tfvars 已被 `.gitignore` 的 `*.tfvars` 規則排除前，務必確認不要 commit）：
@@ -27,6 +27,21 @@ terraform apply oracle-a1.tfplan
 ```
 
 若 A1 顯示 out of capacity，不要改付費 shape 或提高資源；先換同 home region 的 availability domain（若該 region 有多個 AD）重試。像 Tokyo 只有單一 AD 時，可用 `instance_fault_domain=FAULT-DOMAIN-1..3` 做一次有界重試，再暫以 `instance_ocpus=1`、`instance_memory_gb=12` 建立 shadow；所有 fault domain 仍無容量時屬 Oracle 外部容量阻塞，不得改用付費 shape。1 OCPU 的完整 exporter 時間必須實測，未達盤後時限不得切 production，容量恢復後再改回 2 OCPU。`cloud-init` 會格式化新 50 GB data volume、掛載 `/srv/twn-stock`、建立 4 GB swap、安裝 Python 3.11.15、Node 22.23.1 與 Wrangler 4.112.0，並在主機產生 read-only GitHub deploy key。repository 是 private，故 cloud-init 不含 GitHub credential、也不直接 clone；systemd 與 Chromium 會在 deploy key 授權後的 release install 完成，排程仍保持 disabled，直到可信 cache bootstrap 成功。
+
+#### Tokyo A1 容量重試器（僅限容量事故）
+
+若 1／2 OCPU、未指定 fault domain 與三個 fault domain 都實測 `Out of host capacity`，可暫設 `capacity_waiter_enabled=true`。Terraform 此時不直接建立 A1／data volume，而建立一台 Always Free `VM.Standard.E2.1.Micro`（50 GB boot）、只匹配其 instance OCID 的 dynamic group，以及三條 launch 所需 policy（`manage instance-family`、`manage volume-family`、`use virtual-network-family`）。Waiter 沒有公開 ingress，也不保存使用者 API key；它用 instance principal 每十分鐘輪替 fault domain，目標固定為 1 OCPU／12 GB A1、50 GB boot + 50 GB data。總 block volume 峰值 150 GB，仍低於 Always Free 200 GB。A1 與 data volume 成功且 attachment 成為 `ATTACHED` 後 timer 自動停用，結果寫在 `/var/lib/twn-stock-capacity/success.json`。
+
+成功後不可直接 `terraform apply`，否則 Terraform 尚未接管 waiter 建立的三個資源。先從 waiter 讀取 `success.json`，把 `instance_fault_domain` 設為檔內實值、`capacity_waiter_enabled=false`，再依序 import：
+
+```bash
+terraform import 'oci_core_instance.pipeline[0]' <instance_id>
+terraform import 'oci_core_volume.data[0]' <volume_id>
+terraform import 'oci_core_volume_attachment.data[0]' <attachment_id>
+terraform plan -out oracle-a1-import.tfplan
+```
+
+只有 plan 顯示 A1／data／attachment 不會 replace 或 destroy，才可 apply。Apply 會移除 E2 waiter、dynamic group 與臨時 policy；確認 waiter boot volume 一併刪除，總儲存回到 100 GB。Waiter 是容量取得工具，不是 pipeline runner；不得在 1 GB RAM 上跑 exporter，不得讓臨時 IAM policy 留存到 shadow 觀察期。
 
 ### 2. Bastion、secret 與 runtime 檢查
 
