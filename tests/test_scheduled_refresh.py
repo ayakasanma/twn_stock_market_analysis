@@ -577,6 +577,103 @@ class ProductionExportPreflightTests(unittest.TestCase):
         self.assertIn("group: market-database-writer", history_backfill)
         self.assertIn('default: "240"', history_backfill)
 
+    def test_oracle_shadow_cache_namespace_cannot_match_production_restore_prefix(self):
+        root = Path(__file__).resolve().parents[1]
+        mirror = (root / ".github" / "workflows" / "mirror-oci-caches.yml").read_text(
+            encoding="utf-8"
+        )
+        helper = (root / "ops" / "oci" / "bin" / "mirror-authorities.sh").read_text(
+            encoding="utf-8"
+        )
+        self.assertIn("oci-shadow-market-db", mirror)
+        self.assertIn("oci-shadow-pages", mirror)
+        self.assertIn("static-market-db-oci", mirror)
+        self.assertIn("static-pages-dist-oci", mirror)
+        self.assertFalse("oci-shadow-market-db".startswith("static-market-db-"))
+        self.assertFalse("oci-shadow-pages".startswith("static-pages-dist-"))
+        self.assertIn("sudo -u twnstock /usr/local/sbin/twn-stock-mirror-authorities", mirror)
+        self.assertNotIn('/srv/twn-stock/db/current/chip_strategy.db', mirror)
+        self.assertIn('PUBLISH_MODE=', helper)
+        self.assertIn('exec 9>"${DATA_ROOT}/state/pipeline.lock"', helper)
+
+    def test_oracle_runner_secrets_and_backup_restore_are_isolated(self):
+        root = Path(__file__).resolve().parents[1]
+        public_env = (root / "ops" / "oci" / "pipeline.env.example").read_text(
+            encoding="utf-8"
+        )
+        secret_env = (root / "ops" / "oci" / "secrets.env.example").read_text(
+            encoding="utf-8"
+        )
+        bootstrap = (root / "ops" / "oci" / "bin" / "bootstrap-authorities.sh").read_text(
+            encoding="utf-8"
+        )
+        release_sync = (root / "ops" / "oci" / "bin" / "sync-release.sh").read_text(
+            encoding="utf-8"
+        )
+        backup = (root / "ops" / "oci" / "bin" / "backup.sh").read_text(
+            encoding="utf-8"
+        )
+        restore_drill = (root / "ops" / "oci" / "bin" / "verify-backup.sh").read_text(
+            encoding="utf-8"
+        )
+
+        for key in ("CLOUDFLARE_API_TOKEN", "FINMIND_TOKEN", "ALERT_SMTP_PASSWORD"):
+            self.assertNotIn(f"{key}=", public_env)
+            self.assertIn(f"{key}=", secret_env)
+        self.assertNotIn("source /etc/twn-stock/pipeline.env", bootstrap)
+        self.assertIn("closed production whitelist", bootstrap)
+        self.assertIn("twnrunner ALL=(twnstock) NOPASSWD: /usr/local/sbin/twn-stock-mirror-authorities", release_sync)
+        self.assertNotIn("twnrunner ALL=(root) NOPASSWD: ALL", release_sync)
+        self.assertIn("twn-stock-verify-backup", backup)
+        self.assertIn("validate_site_directory", restore_drill)
+        self.assertIn("backup archive path escapes restore root", restore_drill)
+
+    def test_temporary_cache_stager_runner_is_x64_ephemeral_and_fail_closed(self):
+        root = Path(__file__).resolve().parents[1]
+        installer = (
+            root / "ops" / "oci" / "bin" / "install-cache-stager-runner.sh"
+        ).read_text(encoding="utf-8")
+        arm_installer = (
+            root / "ops" / "oci" / "bin" / "install-github-runner.sh"
+        ).read_text(encoding="utf-8")
+        workflow = (
+            root / ".github" / "workflows" / "stage-oci-cache-transfer.yml"
+        ).read_text(encoding="utf-8")
+
+        self.assertIn('RUNNER_VERSION="2.336.0"', installer)
+        self.assertIn(
+            'RUNNER_SHA256="04cf0be1aff4c3ec3554466c39124ca250e3effd8873bb7e8d68535aa9505d5d"',
+            installer,
+        )
+        self.assertIn("actions-runner-linux-x64-${RUNNER_VERSION}.tar.gz", installer)
+        self.assertNotIn("actions-runner-linux-arm64", installer)
+        self.assertIn('RUNNER_USER="twnrunner"', installer)
+        self.assertIn('TRANSFER_ROOT="/var/lib/twn-stock-authority-transfer"', installer)
+        self.assertIn('-m 0700 "${TRANSFER_ROOT}"', installer)
+        self.assertIn("--ephemeral --disableupdate", installer)
+        self.assertIn('--labels "oci-cache-stager"', installer)
+        self.assertIn("set +x", installer)
+        self.assertIn('if [ "$#" -ne 0 ]', installer)
+        self.assertNotIn('${1:-}', installer)
+        self.assertIn("unset RUNNER_TOKEN", installer)
+        self.assertIn("read -r -s", installer)
+        self.assertIn("ExecStopPost=-/usr/bin/rm -f", installer)
+        self.assertIn("iptables -I OUTPUT -d 169.254.169.254 -p tcp --dport 80", installer)
+        self.assertIn("--uid-owner \"${RUNNER_USER}\" -j REJECT", installer)
+        self.assertNotIn("IPAddressDeny=169.254.169.254", installer)
+        self.assertIn("User=twnrunner", installer)
+        self.assertIn("Group=twnrunner", installer)
+
+        self.assertIn('test "$(/usr/bin/id -un)" = twnrunner', workflow)
+        self.assertIn('test ! -L "${ROOT}"', workflow)
+        self.assertIn(
+            'test "$(/usr/bin/stat -c \'%U:%G:%a\' "${ROOT}")" = "twnrunner:twnrunner:700"',
+            workflow,
+        )
+        self.assertNotIn("secrets.", workflow)
+        self.assertIn("actions-runner-linux-arm64", arm_installer)
+        self.assertIn('--labels "oci-bootstrap"', arm_installer)
+
 
 if __name__ == "__main__":
     unittest.main()

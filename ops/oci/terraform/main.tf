@@ -20,6 +20,10 @@ data "oci_core_images" "ubuntu_x86" {
   sort_order               = "DESC"
 }
 
+locals {
+  arm_image_ocid = var.arm_image_ocid != null ? var.arm_image_ocid : data.oci_core_images.ubuntu_arm64.images[0].id
+}
+
 resource "oci_core_vcn" "pipeline" {
   compartment_id = var.compartment_ocid
   cidr_blocks    = ["10.42.0.0/16"]
@@ -109,7 +113,7 @@ resource "oci_core_instance" "pipeline" {
 
   source_details {
     source_type             = "image"
-    source_id               = data.oci_core_images.ubuntu_arm64.images[0].id
+    source_id               = local.arm_image_ocid
     boot_volume_size_in_gbs = 50
   }
 
@@ -141,6 +145,7 @@ resource "oci_core_volume_attachment" "data" {
   attachment_type = "paravirtualized"
   instance_id     = oci_core_instance.pipeline[0].id
   volume_id       = oci_core_volume.data[0].id
+  device          = "/dev/oracleoci/oraclevdb"
   display_name    = "twn-stock-data"
 }
 
@@ -175,12 +180,14 @@ resource "oci_core_instance" "capacity_waiter" {
   metadata = {
     ssh_authorized_keys = var.ssh_public_key
     user_data = base64encode(templatefile("${path.module}/capacity-waiter-cloud-init.yaml.tftpl", {
-      availability_domain = data.oci_identity_availability_domains.available.availability_domains[0].name
-      compartment_ocid    = var.compartment_ocid
-      subnet_ocid         = oci_core_subnet.pipeline.id
-      arm_image_ocid      = data.oci_core_images.ubuntu_arm64.images[0].id
-      target_ocpus        = var.instance_ocpus
-      target_memory_gb    = var.instance_memory_gb
+      availability_domain   = data.oci_identity_availability_domains.available.availability_domains[0].name
+      compartment_ocid      = var.compartment_ocid
+      region                = var.region
+      subnet_ocid           = oci_core_subnet.pipeline.id
+      arm_image_ocid        = local.arm_image_ocid
+      target_ocpus          = var.instance_ocpus
+      target_memory_gb      = var.instance_memory_gb
+      retry_script_gzip_b64 = base64gzip(replace(file("${path.module}/capacity-waiter-retry.sh"), "\r\n", "\n"))
       target_metadata_json = jsonencode({
         ssh_authorized_keys = var.ssh_public_key
         user_data = base64encode(templatefile("${path.module}/cloud-init.yaml.tftpl", {
