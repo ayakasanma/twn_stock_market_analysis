@@ -7,5 +7,6 @@ region           = "ap-tokyo-1"
 instance_ocpus     = 2
 instance_memory_gb = 12
 # instance_fault_domain = "FAULT-DOMAIN-1" # only for bounded capacity retries
+capacity_waiter_enabled = false
 ssh_public_key   = "ssh-ed25519 AAAA... operator"
 bastion_client_cidrs = ["203.0.113.10/32"]
