@@ -10,7 +10,7 @@
 
 ### Oracle A1 目標資料流與切換狀態
 
-Oracle 路徑由 `scripts/ops/oci_pipeline.py` 統一協調，IaC 與 systemd 在 `ops/oci/`。主機為 Ubuntu 24.04 ARM64、A1 Flex 2 OCPU／12 GB、50 GB boot 加 50 GB data volume；Python 固定 3.11.15、Node 22.23.1、Wrangler 4.112.0，Python production pins 在 `requirements-production.txt`。FastAPI 內建 APScheduler 在主機仍固定 `SCHEDULER_ENABLED=false`，唯一排程 authority 是 systemd timers，避免重複 writer。
+Oracle 路徑由 `scripts/ops/oci_pipeline.py` 統一協調，IaC 與 systemd 在 `ops/oci/`。主機為 Ubuntu 24.04 ARM64、A1 Flex 正式目標 2 OCPU／12 GB、50 GB boot 加 50 GB data volume；若 home region 無 2 OCPU host capacity，只允許 shadow bootstrap 暫用 1 OCPU／12 GB，完整 exporter 耗時未通過前不得切 production，容量恢復後再原地擴容。Python 固定 3.11.15、Node 22.23.1、Wrangler 4.112.0，Python production pins 在 `requirements-production.txt`。FastAPI 內建 APScheduler 在主機仍固定 `SCHEDULER_ENABLED=false`，唯一排程 authority 是 systemd timers，避免重複 writer。
 
 持久化目錄契約：
 
