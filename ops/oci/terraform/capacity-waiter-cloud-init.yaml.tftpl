@@ -70,7 +70,6 @@ write_files:
           --boot-volume-size-in-gbs 50 \
           --metadata file:///etc/twn-stock-capacity/target-metadata.json \
           --freeform-tags file:///etc/twn-stock-capacity/tags.json \
-          --opc-retry-token "$(cat /proc/sys/kernel/random/uuid)" \
           --wait-for-state RUNNING \
           --max-wait-seconds 600 2>&1)"
         launch_rc=$?
