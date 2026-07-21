@@ -695,6 +695,11 @@ class EtfToolkitTests(unittest.TestCase):
         self.assertEqual(report["history_backfill"]["status"], "skipped_target_coverage_failed")
         self.assertTrue(all(start == target and end == target for _, start, end in calls))
 
+        # The lower-level loader reports durable target rows.  The scheduled
+        # stage uses this count to distinguish a retryable cache from a
+        # publishable ETF snapshot; it never weakens this freshness gate.
+        self.assertEqual(report["target_fetch"]["rows_upserted"], 1)
+
     def test_price_freshness_ratio_tolerates_non_daily_trade_and_excludes_future_listing(self):
         self.db.execute(
             text(

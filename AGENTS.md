@@ -4,7 +4,15 @@
 
 This repo is a Taiwan stock "chip strategy" screener: a **FastAPI backend** (`backend/`, Python) plus a **Vue 3 + Vite frontend** (`frontend/`). Data lives in an embedded SQLite file (`chip_strategy.db`). Standard setup/run commands are in `README.md`; only the non-obvious caveats are captured here.
 
-Before changing production data refresh, valuation, static export, or theme-label behavior, read `docs/backend-maintenance.md`. It documents the GitHub Actions -> SQLite cache -> static API -> Cloudflare Pages flow and the handoff rules for later agents.
+Before changing production data refresh, valuation, static export, or theme-label behavior, read `docs/backend-maintenance.md`. It documents both the legacy GitHub Actions cache flow and the Oracle A1 candidate SQLite -> static API -> Cloudflare Pages migration, plus the handoff rules for later agents.
+
+### Oracle production migration caveats
+
+`scripts/ops/oci_pipeline.py` is the only supported persistent-host writer coordinator. Every mutating systemd stage must clone `/srv/twn-stock/db/current/chip_strategy.db` with SQLite online backup, run against the candidate URL, pass `wal_checkpoint(TRUNCATE)` plus `quick_check`, and atomically promote the DB symlink. The Pages symlink is independent and advances only after static gates, Wrangler deploy, and online 8358 D/W/M/analysis smoke pass. Never point an existing refresh script directly at the persistent authority.
+
+The host uses Python 3.11.15 from `requirements-production.txt`, Node 22.23.1, Wrangler 4.112.0 and `SCHEDULER_ENABLED=false`. Secrets live only in `/etc/twn-stock/pipeline.env`; Terraform/cloud-init must remain secret-free. Because the repo is private, cloud-init creates a host-local read-only deploy key and stops before clone; authorize only its public key in GitHub, then run `finish-twn-stock-bootstrap`. The initial DB and Pages snapshot are restored by the temporary `oci-bootstrap` self-hosted ARM64 runner and `.github/workflows/bootstrap-oci-authorities.yml`, because normal GitHub cache APIs do not expose archive downloads. Do not enable timers before `bootstrap-authorities.sh` validates SQLite, the 1,800-stock manifest and all four 8358 assets.
+
+During migration, `TWN_STOCK_PUBLISH=shadow` deploys to the `oracle-shadow` preview and may advance only the host-local site base. Keep all legacy hosted schedules active until five trading days pass and a production deploy smoke succeeds. Only then remove their `schedule` triggers while retaining manual rescue dispatch. ETF `cacheable_partial` may advance DB only when the report says safe partial and target rows were committed; it must never patch or deploy the toolkit.
 
 ### Handover documentation (keep in sync)
 

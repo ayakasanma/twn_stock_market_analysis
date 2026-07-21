@@ -2,11 +2,41 @@
 
 > **維護者請注意**：修改資料管線、靜態匯出、估值／分點／型態邏輯、排程、環境變數或排錯流程時，請**同步更新本文件**（以及 `AGENTS.md`／`README.md`／`docs/deployment.md` 中相關章節），讓後續 agent 能接手而不靠口頭傳承。細節請見 `AGENTS.md` 的「Handover documentation」一節。
 
-本專案正式站 <https://twn-stock-market-analysis.pages.dev/> 採「GitHub Actions 背景更新 SQLite cache，再匯出 Cloudflare Pages 靜態 JSON」架構。線上使用者開頁只讀 CDN 靜態檔，不會即時觸發抓資料。
+本專案正式站 <https://twn-stock-market-analysis.pages.dev/> 採「背景主機更新 SQLite，再匯出 Cloudflare Pages 靜態 JSON」架構。線上使用者開頁只讀 CDN 靜態檔，不會即時觸發抓資料。2026-07 起正在由 GitHub-hosted Actions 遷移到 Oracle Cloud Always Free A1；在 Oracle shadow 完成五個交易日觀察且 `TWN_STOCK_PUBLISH` 尚未改為 `production` 前，GitHub writers 仍是 production authority，不能提早移除其 schedule。
 
 這是免費額度下的刻意選擇，不是忘了接資料庫。全市場約 2,000 檔、每檔多年 K 線與逐分點資料，不適合在每次頁面請求時用 Cloudflare D1 Free 掃描。D1 Free 的每日 row read/write 與 5 GB 帳戶儲存額度應留給精簡事件或使用者狀態；原始歷史與全市場運算由 GitHub Actions 的 SQLite 完成，結果再由 Pages CDN 提供。若未來改為付費動態 Worker，可把每日摘要表搬到 D1，但不要把逐筆歷史無條件全鏡像。
 
 ## 正式資料流
+
+### Oracle A1 目標資料流與切換狀態
+
+Oracle 路徑由 `scripts/ops/oci_pipeline.py` 統一協調，IaC 與 systemd 在 `ops/oci/`。主機為 Ubuntu 24.04 ARM64、A1 Flex 2 OCPU／12 GB、50 GB boot 加 50 GB data volume；Python 固定 3.11.15、Node 22.23.1、Wrangler 4.112.0，Python production pins 在 `requirements-production.txt`。FastAPI 內建 APScheduler 在主機仍固定 `SCHEDULER_ENABLED=false`，唯一排程 authority 是 systemd timers，避免重複 writer。
+
+持久化目錄契約：
+
+```text
+/opt/twn-stock/releases/<git-sha>          # 程式 release
+/opt/twn-stock/current                     # 原子程式 symlink
+/srv/twn-stock/db/releases/<run-id>/chip_strategy.db
+/srv/twn-stock/db/current                  # 原子 DB authority symlink
+/srv/twn-stock/site/releases/<run-id>/dist
+/srv/twn-stock/site/current                # 原子 Pages base symlink
+/srv/twn-stock/runs/<run-id>                # log/report/workspace
+/srv/twn-stock/state/ops.db                 # 僅維運狀態，不是前端 API
+/srv/twn-stock/backup                       # 本機壓縮備份
+```
+
+任何 mutating stage 都先用 SQLite online backup 建 candidate，並持有 `/srv/twn-stock/state/pipeline.lock` 全域鎖。子程序只收到 candidate 的 `DATABASE_URL`；退出後執行 `wal_checkpoint(TRUNCATE)` 與 `PRAGMA quick_check`。資料 gate 通過才以同檔案系統 symlink rename 提升 DB；增量／完整 static gate、Wrangler upload 及 production/preview URL 上 8358 D/W/M+analysis smoke 都通過，才另行提升 site。DB 已成功而 Cloudflare 失敗時保留新 DB、舊 site；資料 gate 失敗則 candidate 不得成為 authority。
+
+ETF 額外回傳 `persistence_class`、`safe_partial_persist`、`safe_partial_reasons`、`target_rows_committed`：只有持股與配息 gate 皆通過、且確實已 commit 正確 target-session 價格列，但 90% 價格 freshness 尚未通過時，才是 `cacheable_partial`。這種 candidate 可提升 DB 供下一輪補齊，但不得 export/deploy；`publishable` 才能發布，其他錯誤都是 `reject`。此分類不改 `/api/etf/*` 公開契約，也沒有放寬 toolkit freshness gate。
+
+Oracle timers 使用台北時區：平日 13:35／13:50／14:05／14:15 market close、16:20 mainforce、17:10 full、20:40／22:40 ETF；Tue–Sat 02:30 與 Sat 11:00 K-line backfill；平日 23:30／週日 02:20 mainforce backfill；04:30 release sync、01:30 backup，並於 14:25／14:35／17:05／19:15／23:05 驗證當日應完成階段。`AccuracySec` 小且不加 randomized delay；仍以來源實際發布時間與既有 freshness gate 為準。
+
+遷移 bootstrap 不能靠 GitHub cache REST API 下載 archive。先在 OCI 安裝帶 `oci-bootstrap` label 的 repository self-hosted ARM64 runner，再手動 dispatch `.github/workflows/bootstrap-oci-authorities.yml`；它在 default branch 上用 `actions/cache/restore` 取得最新 `static-market-db-` 與 `static-pages-dist-`，驗證 1,800／8358／quick-check 後才啟用 timers。`.github/workflows/mirror-oci-caches.yml` 每日 03:30 在同一免費 self-hosted runner建 rescue cache，沒有市場資料寫入或部署權限。runner registration token 必須是短效 token；Cloudflare、FinMind、R2 與 SMTP secrets 只放 `/etc/twn-stock/pipeline.env`（root:twnstock 0640），不得進 Terraform state、cloud-init、Git 或 Actions log。
+
+切換順序固定為：bootstrap → `TWN_STOCK_PUBLISH=shadow` → `oracle-shadow` Pages preview 五個交易日 → 手動將主機改為 `production` → 確認 production smoke → 才移除六個舊 hosted writer 與 GitHub watchdog 的 `schedule`，但保留 `workflow_dispatch` 作救援。任何 shadow gate 未過都不能停用舊排程。
+
+### 舊 GitHub-hosted 路徑（切換前 production／切換後 rescue）
 
 1. GitHub Actions workflow：`.github/workflows/deploy-cloudflare-pages.yml`
 2. 入口腳本：`python scripts/export_static_api.py --refresh-mode daily --out frontend/public/static-api`
@@ -302,6 +332,10 @@ SCHEDULER_ENABLED=false ./venv/bin/uvicorn backend.main:app --host 0.0.0.0 --por
 | 個股頁有產業但公司介紹仍是分類暫補 | 查 `company_profile_cache.source_status`、`stock_profile` 的官方網址及 `stock_profile_web.meta_desc`；`daily` 每次只補 400 家，需等待輪替或以 `full` 完整刷新。若 AI reference 應存在，再查現行名稱是否通過 gate、摘要是否全被動態財務句清洗，以及 `external_reference_notice`；不要移除「未逐檔覆核」標示或把 reference 塞入 themes |
 | 靜態頁 GET 404 | `scripts/export_static_api.py` 是否有匯出前端實際呼叫的 URL slug |
 | 個股 K 線存在但估值／籌碼／供應鏈全空 | 查 `_manifest.json` 對應 `/api/stocks/{id}/analysis` 是否為 `source=fallback` 及其 `error`；正式發布閘門應阻止 fallback 超過 1% |
+| Oracle timer 有執行但 authority 未前進 | 查 `journalctl -u 'twn-stock@<stage>.service'`、`/srv/twn-stock/runs/<run-id>/result.json` 與 `state/ops.db`；`status=failed` 的 candidate 不可手動改 symlink。若 DB promoted 但 site 未 promoted，優先查 Wrangler 與線上 8358 smoke，資料不需回退 |
+| Oracle ETF 顯示 `cacheable_partial` | 確認 `safe_partial_persist=true`、`target_rows_committed>0`、持股與配息 gate 均正常；這輪 DB 可前進但 site 必須不變，等待 22:40 重試。其他 failure 一律應為 `reject` |
+| OCI 主機可 outbound 但無法 SSH | 這是預期的 no-public-ingress 設計；從 OCI Bastion 建 managed SSH 到 instance private IP，並確認 security list 只允許 VCN CIDR TCP/22。不要臨時開 `0.0.0.0/0:22` |
+| OCI bootstrap 找不到 cache | 確認 runner 有 `oci-bootstrap` label、workflow 在 default branch、cache prefix 仍為 `static-market-db-`／`static-pages-dist-`。不可用空 DB 啟用 timers；保留 hosted rescue 或等待額度重置 |
 | GitHub Actions 超時 | 先確認正式 deploy 的 `DATA_REFRESH_MAINFORCE_BACKFILL_LIMIT` 仍為 `0`，歷史分點應由 22:20／週日獨立 workflow 執行；再查 static export 每股耗時。需要補基礎資料時先跑 `refresh_mode=bootstrap`，也可暫降 `DATA_REFRESH_MAX_WORKERS` |
 | 靜態輸出仍超過 15 分鐘 | 查 log 的 `[static-export] Taiwan stocks ... avg=...s/stock`、`workers=`、`analysis_cpu=` 與 manifest 的 phase seconds；確認 production 仍是 `--stock-workers 1`、每股只產 D/W/M+analysis 四檔、沒有重新加入 ETF/chip 三檔，且 `_stock_decision_rows()` 未退回逐股掃全 trades。K 線 D/W/M 必須由單次 2,880 根日線讀取衍生。四 worker 已證實會因 contention 退化；不要以增加 worker、減少資產、移除 strategy `force=True` 或放寬 freshness/coverage gates 換速度。 |
 | Actions cache 接近 10GB／反覆 eviction | 確認 deploy、三個輕量 refresh、mainforce backfill 與 K-line backfill 六個 writers 都有 cache 清理，SQLite 成功後只留約 8 份，`static-pages-dist-` 只留 3 份；不要把 `gh cache delete` 權限降成只讀 |
@@ -332,7 +366,7 @@ SCHEDULER_ENABLED=false ./venv/bin/uvicorn backend.main:app --host 0.0.0.0 --por
 
 ## 注意事項
 
-- 正式靜態版不能從瀏覽器直接寫 DB 或觸發 GitHub Actions，避免暴露 token。
+- 正式靜態版不能從瀏覽器直接寫 DB、觸發 Oracle systemd 或 GitHub Actions，避免暴露 token。
 - 不要把 Cloudflare/GitHub token 寫入 repo。
 - `chip_strategy.db` 是 cache，不應提交到 git。
 - 若改 static API URL，需確認 `frontend/src/stores/apiCache.js` 的 slug 規則與 `scripts/export_static_api.py` 一致。

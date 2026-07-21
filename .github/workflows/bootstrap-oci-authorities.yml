@@ -1,0 +1,55 @@
+name: Bootstrap OCI authorities from the last good GitHub caches
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  actions: read
+
+concurrency:
+  group: oci-authority-bootstrap
+  cancel-in-progress: false
+
+jobs:
+  bootstrap:
+    if: github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
+    runs-on: [self-hosted, Linux, ARM64, oci-bootstrap]
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Restore newest production SQLite cache
+        uses: actions/cache/restore@v4
+        with:
+          path: |
+            chip_strategy.db
+            chip_strategy.db-shm
+            chip_strategy.db-wal
+          key: oci-bootstrap-db-${{ github.run_id }}
+          restore-keys: |
+            static-market-db-
+          fail-on-cache-miss: true
+
+      - name: Restore newest validated Pages snapshot
+        uses: actions/cache/restore@v4
+        with:
+          path: frontend/dist
+          key: oci-bootstrap-pages-${{ github.run_id }}
+          restore-keys: |
+            static-pages-dist-
+          fail-on-cache-miss: true
+
+      - name: Stage and validate immutable authorities
+        run: |
+          set -euo pipefail
+          rm -rf /srv/twn-stock/import/dist
+          mkdir -p /srv/twn-stock/import
+          sqlite3 chip_strategy.db ".backup '/srv/twn-stock/import/chip_strategy.db'"
+          cp -a frontend/dist /srv/twn-stock/import/dist
+          sudo /usr/local/sbin/twn-stock-bootstrap-authorities /srv/twn-stock/import
+
+      - name: Verify activated authorities
+        run: |
+          /opt/twn-stock/runtime/venv/bin/python \
+            /opt/twn-stock/current/scripts/ops/oci_pipeline.py verify --required-stage none

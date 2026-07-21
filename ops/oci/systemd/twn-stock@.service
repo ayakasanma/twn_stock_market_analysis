@@ -1,0 +1,18 @@
+[Unit]
+Description=Taiwan stock pipeline stage %i
+After=network-online.target
+Wants=network-online.target
+OnFailure=twn-stock-alert@%i.service
+
+[Service]
+Type=oneshot
+User=twnstock
+Group=twnstock
+EnvironmentFile=-/etc/twn-stock/pipeline.env
+ExecStart=/usr/local/sbin/twn-stock-run-stage %i
+WorkingDirectory=/opt/twn-stock/current
+UMask=0027
+Nice=5
+IOSchedulingClass=best-effort
+IOSchedulingPriority=6
+TimeoutStartSec=6h

@@ -1,0 +1,9 @@
+[Unit]
+Description=Notify operator that %i failed
+
+[Service]
+Type=oneshot
+User=twnstock
+Group=twnstock
+EnvironmentFile=-/etc/twn-stock/pipeline.env
+ExecStart=/usr/local/sbin/twn-stock-notify-failure %i

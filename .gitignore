@@ -48,3 +48,10 @@ Thumbs.db
 # Editor / workspace local state
 .vscode/
 .idea/
+
+# Terraform local state and plans (may contain OCI identifiers)
+**/.terraform/
+*.tfstate
+*.tfstate.*
+*.tfplan
+ops/oci/terraform/terraform.tfvars

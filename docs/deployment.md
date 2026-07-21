@@ -1,18 +1,136 @@
 # 完全免費靜態部署方案
 
+## Oracle Always Free 遷移執行手冊（2026-07）
+
+GitHub-hosted Actions 月額度用完時，正式替代架構是 Oracle Cloud A1 常駐排程主機 + 原有 Cloudflare Pages CDN。這不是把網站搬離 Pages：使用者仍讀靜態 CDN，Oracle 只負責盤後 SQLite 計算、匯出與 Direct Upload；未來低延遲 AI POST 請求應另放 Cloudflare Worker（並用 Durable Object／D1／KV 保存精簡狀態），不要開放 A1 的 FastAPI 到公網，也不要讓 AI 請求直接掃 400MB 級 SQLite。
+
+遷移目前採雙軌：Oracle 的 `TWN_STOCK_PUBLISH=shadow` 只寫 `oracle-shadow` preview；GitHub-hosted writers 在五個交易日驗證完成前仍維持正式排程。不可為了省分鐘先停掉舊 schedule，因為未完成 bootstrap 的 Oracle 沒有 production authority。
+
+### 1. 免費資源與網路配置
+
+- Home region：新帳號選東京 `ap-tokyo-1`；既有帳號 home region 不可改，沿用既有區域。
+- Compute：`VM.Standard.A1.Flex`，2 OCPU、12 GB RAM，Ubuntu 24.04 ARM64。
+- Storage：50 GB boot + 50 GB block volume，保留其餘 Always Free block 配額作復原空間。
+- Network：VM 有 ephemeral public IP 只供 outbound；security list 沒有 Internet ingress。管理連線走同 subnet 的 OCI Bastion private endpoint，只允許 VCN 內 TCP/22。
+- IaC：`ops/oci/terraform/`。不要把 Cloudflare、GitHub、FinMind、R2 或 SMTP secret 傳進 Terraform variable 或 user-data；Terraform state 仍要視為敏感檔並保存在加密磁碟。
+
+先建立 OCI API key、取得 tenancy/user/compartment OCID 與 fingerprint，複製 example（實際 tfvars 已被 `.gitignore` 的 `*.tfvars` 規則排除前，務必確認不要 commit）：
+
+```bash
+cd ops/oci/terraform
+cp terraform.tfvars.example terraform.tfvars
+terraform init
+terraform fmt -check
+terraform validate
+terraform plan -out oracle-a1.tfplan
+terraform apply oracle-a1.tfplan
+```
+
+若 A1 顯示 out of capacity，不要改付費 shape 或提高資源；可換同 home region 的 availability domain 重試。`cloud-init` 會格式化新 50 GB data volume、掛載 `/srv/twn-stock`、建立 4 GB swap、安裝 Python 3.11.15、Node 22.23.1 與 Wrangler 4.112.0，並在主機產生 read-only GitHub deploy key。repository 是 private，故 cloud-init 不含 GitHub credential、也不直接 clone；systemd 與 Chromium 會在 deploy key 授權後的 release install 完成，排程仍保持 disabled，直到可信 cache bootstrap 成功。
+
+### 2. Bastion、secret 與 runtime 檢查
+
+用 Terraform output 的 bastion ID、instance private IP 建立 managed SSH session。登入後先檢查：
+
+```bash
+cloud-init status --wait
+node --version
+wrangler --version
+/opt/twn-stock/runtime/venv/bin/python --version
+findmnt /srv/twn-stock
+systemctl list-timers 'twn-stock-*'
+```
+
+repository 是 private。先在主機執行 `sudo cat /root/.ssh/twn-stock-deploy.pub`，把公鑰以 **read-only deploy key** 加到 GitHub repository（不要勾 Allow write access），再執行 `sudo /usr/local/sbin/finish-twn-stock-bootstrap`。私鑰只留在主機 `/root/.ssh/twn-stock-deploy`，不複製回本機、不進 Terraform state。完成後才會出現 `/opt/twn-stock/current`、runtime、Chromium 與 systemd units。
+
+接著將 `ops/oci/pipeline.env.example` 的值安全寫入 `/etc/twn-stock/pipeline.env`，權限必須是 `root:twnstock 0640`。`TWN_STOCK_PUBLISH=shadow` 不可漏；Cloudflare token 只需該 Pages 專案的 edit 權限。若啟用 R2 備份，使用專用 bucket token；若啟用 OCI Email Delivery，SMTP credential 也只放此檔。修改後不要把檔案內容貼進 issue、Actions log 或 shell history。
+
+### 3. 救出 GitHub cache 並建立第一個 authority
+
+GitHub Actions cache 的 archive 不能用一般 cache REST endpoint 直接下載。因此先產生一個短效 repository runner registration token，透過 Bastion 執行：
+
+```bash
+bash /opt/twn-stock/current/ops/oci/bin/install-github-runner.sh
+# Paste the short-lived token only at the hidden prompt.
+```
+
+runner 固定版本 2.336.0，label 是 `self-hosted,Linux,ARM64,oci-bootstrap`。相關程式合併至 default branch 後，手動 dispatch `Bootstrap OCI authorities from the last good GitHub caches`。該 workflow 只在這台 self-hosted runner 執行，依序：
+
+1. 用 `actions/cache/restore@v4` 還原最新 default-branch `static-market-db-`。
+2. 還原最新 `static-pages-dist-`。
+3. 以 SQLite `.backup` 消除 WAL 依賴並跑 `quick_check`。
+4. 驗證 manifest 至少 1,800 檔、`required_stock_asset_count>=4`，且 8358 的 D/W/M/analysis 全為 computed。
+5. 建立 immutable DB/site release、原子 current symlink，最後才 enable timers。
+
+可用 CLI 觸發及觀察：
+
+```bash
+gh workflow run bootstrap-oci-authorities.yml --ref main
+gh run list --workflow bootstrap-oci-authorities.yml --limit 3
+```
+
+若 runner 無法還原 cache，不可從空 DB 建正式站。保留 hosted workflow，等待 GitHub 額度重置後產生可攜 artifact，或最後才以 `full/bootstrap` cold build；cold build 仍必須通過完全相同的 production gates。
+
+### 4. Candidate、promotion 與排程契約
+
+所有 timer 都呼叫 `scripts/ops/oci_pipeline.py`。全域 `flock` 等價鎖確保任何時刻只有一個 writer；每輪從 `/srv/twn-stock/db/current` online-backup 到 `/srv/twn-stock/db/releases/<run-id>`，只對 candidate 執行原有腳本。DB 與 site 有兩個 promotion point：資料 gate + `quick_check` 通過即可提升 DB；site 必須再通過 exporter、Wrangler 與線上 8358 四資產 smoke。這讓 Cloudflare 暫時失敗時不會丟失當天行情，也不會拿半套網站蓋掉上一版。
+
+排程（Asia/Taipei）：
+
+| 時間 | stage | 發布／驗證 |
+| --- | --- | --- |
+| 平日 13:35、13:50、14:05、14:15 | `market-close` | K-line candidate、D/W/M incremental、目標 14:30 前 |
+| 平日 14:25、14:35 | `verify` | authority 與當日 market-close run |
+| 平日 16:20／17:05 | `mainforce`／verify | 法人 + 最新分點 |
+| 平日 17:10／19:15；週六 09:30 | `full`／verify | 全站 authoritative export |
+| 平日 20:40、22:40／23:05 | `etf`／verify | ETF 持股、價格、配息、toolkit |
+| Tue–Sat 02:30；Sat 11:00 | `kline-backfill` | 每批 240；無 token 仍硬上限 240 |
+| 平日 23:30；Sun 02:20 | `mainforce-backfill` | 平日 60、週日 240 |
+| 每日 01:30／04:30 | backup／release sync | SQLite+site 備份；reviewed main 原子 release |
+
+手動測試指令：
+
+```bash
+sudo -u twnstock /usr/local/sbin/twn-stock-run-stage verify
+sudo -u twnstock /usr/local/sbin/twn-stock-run-stage market-close
+sudo -u twnstock /usr/local/sbin/twn-stock-run-stage full
+journalctl -u 'twn-stock@full.service' -n 200 --no-pager
+```
+
+ETF report 的 `persistence_class=publishable` 才能 export；`cacheable_partial` 僅表示持股、配息都正常且已有可驗證 target price rows，可提升 DB 讓下一輪接續，但絕不部署；`reject` 丟棄 candidate。不要把安全 partial 解讀為放寬 90% freshness。
+
+### 5. Shadow、正式切換與回復
+
+保持 `TWN_STOCK_PUBLISH=shadow` 至少五個交易日。每日比對 preview 與 production 的 `_manifest.json`、target date、8358 D/W/M/analysis、ETF toolkit freshness、主力 coverage、完整 exporter 時間與磁碟成長。任何 target 漂移、fallback 超標、排程重疊、Cloudflare smoke 失敗或 A1 記憶體壓力都重置觀察期。
+
+通過後：
+
+1. 把 `/etc/twn-stock/pipeline.env` 改成 `TWN_STOCK_PUBLISH=production`。
+2. 手動跑一次 `full`，確認 <https://twn-stock-market-analysis.pages.dev/> 的 smoke 與 8358 頁。
+3. 再以獨立 PR 移除六個 hosted writer 與 `daily-refresh-watchdog` 的 `schedule`，保留 `workflow_dispatch`；`validate-strategy-research` 仍可留 hosted，OCI mirror 是 self-hosted。
+4. `.github/workflows/mirror-oci-caches.yml` 每日 03:30 把 current DB/site 保存成既有 prefix 的 rescue cache；不執行市場抓取或部署。
+
+回復時先把 `TWN_STOCK_PUBLISH` 改回 `shadow`，再手動 dispatch 舊 hosted workflow。由於 Oracle 每日 mirror 使用相同 `static-market-db-`／`static-pages-dist-` prefix，hosted rescue 可接續最後可信資料。不要同時讓 OCI production 與 hosted writer 發布；Cloudflare 失敗只回退 site symlink，資料錯誤則把 DB symlink 指回上一個已驗證 release，再重跑 `verify`。
+
+本機備份保留 7 日，內容是 checkpoint 後 SQLite zstd、site tar 與 SHA256；設定 R2 後再 immutable copy。R2 僅是第三份備援，不是 live database。每月實做一次還原演練；沒有通過 `quick_check`、manifest 與 8358 gates 的備份不算可用。
+
+### 6. 免費額度與未來 AI 邊界
+
+Terraform 不建立 load balancer、NAT Gateway、Database service 或付費 shape。A1 Always Free 可能有區域容量不足與閒置回收政策，因此 production 必須保留 GitHub rescue 與 R2/本機備份。Cloudflare Pages 保持前端 authority；未來 AI 功能用 Worker 接收短請求、驗證使用者與限流，再呼叫模型 API。模型金鑰只在 Worker secret，Oracle 不開 inbound web service；需要的市場摘要應從小型已匯出資料或專用精簡索引讀取，不能讓每次聊天觸發全市場 refresh。
+
 ## 結論
 
-若硬條件是「完全免費」且要讓網頁最快，首選是：
+若硬條件是「完全免費」且要讓網頁最快，前台首選仍是：
 
 - 平台：Cloudflare Pages Free
-- 資料更新：GitHub Actions 排程
-- 資料儲存：GitHub Actions cache 內的 SQLite
+- 資料更新：切換前為 GitHub-hosted Actions；切換後為 Oracle A1 systemd
+- 資料儲存：切換前為 Actions cache；切換後為 Oracle immutable SQLite releases，並鏡像回 Actions cache
 - 前端資料：排程預先匯出 `frontend/public/static-api/*.json`
 - 網頁：Vue/Vite 靜態檔，由 Cloudflare 全球 CDN 提供
 
 正式站：<https://twn-stock-market-analysis.pages.dev/>
 
-這個方案沒有常駐 backend、沒有 Postgres、沒有 Koyeb instance，因此不會因為 DB compute、container uptime 或冷啟動產生費用。使用者開頁時只讀 Cloudflare 靜態檔與 JSON cache，不等待資料抓取。
+前台沒有常駐 backend、沒有 Postgres、沒有 Koyeb instance；Oracle A1 僅做背景批次且限制在 Always Free 配額。使用者開頁時只讀 Cloudflare 靜態檔與 JSON cache，不等待資料抓取。
 
 ## 為什麼不是 Koyeb
 
@@ -83,13 +201,13 @@ Python/pip 與 npm 依賴均使用 Actions cache。市場 SQLite cache key 是 `
 - 產業地圖：排程重建跨產業 taxonomy（電子／AI、金融、運輸、生技醫療、綠能環工、機械自動化、資訊服務、基礎材料等）、海外指標、族群動能與價格／供需事件，再匯出單一 v2 地圖 JSON。目前為 83 個 segment、170 條明列 relation；CPO 細分 III-V／InP 磊晶、光主動元件、矽光子 PIC、光引擎封裝四節點，並有 12 檔第一方修正。自動化來源限開放資料；財報狗、櫃買產業價值鏈頁與 AI Stock Map 不得由排程爬取。使用者提供的離線 AI／TPEx 快照只可顯示為 `external_unverified`，不構成 signal 或 evidence。
 - 股票搜尋：全市場台股及已有 K 線的海外上市領先股預先匯出成單一 `/api/market/stock-index`，K 線、分點、自選、估值與 ETF 查詢都在瀏覽器本地比對，不增加即時後端負擔。海外代號使用相同 `/api/stocks/{symbol}/kline?limit=...&tf=D|W|M` 契約，但不匯出台股專用 `/analysis`、籌碼與 ETF 檔案。
 
-使用者開頁時不會觸發資料抓取；資料抓取只在 GitHub Actions 背景執行。集保「最新總戶數」在每次成功排程後可顯示；「週變化」需要 SQLite cache 至少累積兩期 TDCC 資料。
+使用者開頁時不會觸發資料抓取；資料抓取只在目前的 production scheduler（切換前 GitHub-hosted Actions，切換後 Oracle systemd）背景執行。集保「最新總戶數」在每次成功排程後可顯示；「週變化」需要 SQLite cache 至少累積兩期 TDCC 資料。
 
 資料庫管理頁 `/data-manager` 會顯示目前 static API 匯出的資料分類、逐股覆蓋率與缺口。線上靜態版不會從瀏覽器直接觸發 GitHub Actions，避免把 GitHub/Cloudflare token 暴露到前端；本機或動態後端模式可在此頁啟動背景 job 並看進度條。
 
 ## 儲存容量
 
-目前雲端資料儲存在 GitHub Actions cache 內的 SQLite，再匯出成 Cloudflare Pages 靜態 JSON。這不是 Cloudflare D1。
+切換前雲端資料儲存在 GitHub Actions cache 內的 SQLite；切換後 authority 是 Oracle data volume 上的 immutable SQLite releases，並每日鏡像回 Actions cache，再匯出成 Cloudflare Pages 靜態 JSON。這不是 Cloudflare D1。
 
 - GitHub Actions cache：repo cache 預設可到 10GB，適合保存 SQLite 快取。
 - Cloudflare D1 Free：帳號 5GB，但單一 D1 database 免費層上限 500MB。
@@ -141,5 +259,9 @@ npm run preview
 
 - Cloudflare Pages pricing: https://pages.cloudflare.com/
 - Cloudflare Pages Direct Upload CI: https://developers.cloudflare.com/pages/how-to/use-direct-upload-with-continuous-integration/
+- Oracle Cloud Free Tier / Always Free resources: https://docs.oracle.com/en-us/iaas/Content/FreeTier/freetier_topic-Always_Free_Resources.htm
+- OCI Bastion overview: https://docs.oracle.com/en-us/iaas/Content/Bastion/Concepts/bastionoverview.htm
 - GitHub Actions billing: https://docs.github.com/billing/managing-billing-for-github-actions/about-billing-for-github-actions
+- GitHub self-hosted runner billing: https://docs.github.com/en/billing/managing-billing-for-your-products/managing-billing-for-github-actions/about-billing-for-github-actions#how-use-of-self-hosted-runners-is-measured
+- Cloudflare R2 pricing: https://developers.cloudflare.com/r2/pricing/
 - TDCC 集保戶股權分散表: https://data.gov.tw/dataset/11452
