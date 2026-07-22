@@ -20,6 +20,25 @@ jobs:
     runs-on: [self-hosted, Linux, ARM64, oci-bootstrap]
     timeout-minutes: 60
     steps:
+      - name: Verify dedicated A1 runner isolation
+        run: |
+          set -euo pipefail
+          test "$(id -un)" = twnrunner
+          test "$(id -u)" -ne 0
+          test "$(id -gn)" = twnrunner
+          groups="$(id -Gn | tr ' ' '\n' | sed '/^$/d' | LC_ALL=C sort -u | paste -sd: -)"
+          test "${groups}" = "twnrunner:twnstock"
+          assert_directory() {
+            path="$1"
+            metadata="$2"
+            test -d "${path}"
+            test ! -L "${path}"
+            test "$(realpath -e -- "${path}")" = "${path}"
+            test "$(stat -c '%U:%G:%a' "${path}")" = "${metadata}"
+          }
+          assert_directory /opt/actions-runner twnrunner:twnrunner:700
+          assert_directory /var/lib/twn-stock-mirror twnstock:twnstock:750
+
       - name: Snapshot current authorities
         id: snapshot
         run: |

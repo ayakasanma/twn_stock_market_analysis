@@ -8,12 +8,15 @@ fi
 
 ROOT="/srv/twn-stock"
 IMPORT="/var/lib/twn-stock-bootstrap/import"
+SEALED_BASE="${ROOT}/bootstrap-sealed"
+SEALED_ROOT=""
+DB_RELEASE=""
+SITE_RELEASE_ROOT=""
+PROMOTION_STARTED=false
+PROMOTION_COMMITTED=false
 MARKER="${ROOT}/state/bootstrap-complete"
-STAMP="bootstrap-$(date -u +%Y%m%dT%H%M%SZ)"
-DB_SOURCE="${IMPORT}/chip_strategy.db"
-SITE_SOURCE="${IMPORT}/dist"
-PIPELINE_SOURCE="${IMPORT}/pipeline.env"
-SECRETS_SOURCE="${IMPORT}/secrets.env"
+BOOTSTRAP_LOCK="/run/lock/twn-stock-bootstrap.lock"
+STAMP="bootstrap-$(date -u +%Y%m%dT%H%M%SZ)-$$"
 LOCK="${ROOT}/state/pipeline.lock"
 TIMERS=(
   twn-stock-release-sync.timer
@@ -29,15 +32,346 @@ TIMERS=(
 
 mountpoint -q "${ROOT}"
 test -f "${ROOT}/.twn-stock-data-volume"
+if [ -L "${BOOTSTRAP_LOCK}" ]; then
+  echo "bootstrap lock may not be a symbolic link" >&2
+  exit 1
+fi
+exec 8>"${BOOTSTRAP_LOCK}"
+chmod 0600 "${BOOTSTRAP_LOCK}"
+if ! flock -n 8; then
+  echo "another authority bootstrap is already running" >&2
+  exit 1
+fi
+# Recheck only after acquiring the independent bootstrap single-flight lock.
 test ! -e "${MARKER}"
+
+cleanup_bootstrap() {
+  local status=$?
+  set +e
+  if [ "${PROMOTION_STARTED}" = false ] && [ "${PROMOTION_COMMITTED}" = false ]; then
+    if [ -n "${DB_RELEASE}" ]; then
+      rm -rf -- "${DB_RELEASE}"
+    fi
+    if [ -n "${SITE_RELEASE_ROOT}" ]; then
+      rm -rf -- "${SITE_RELEASE_ROOT}"
+    fi
+  fi
+  if [ -n "${SEALED_ROOT}" ] && [ -d "${SEALED_ROOT}" ] && [ ! -L "${SEALED_ROOT}" ]; then
+    rm -rf -- "${SEALED_ROOT}"
+  fi
+  exit "${status}"
+}
+trap cleanup_bootstrap EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+trap 'exit 129' HUP
+
+# The import directory belongs to the unprivileged repository runner.  Seal a
+# closed, root-only snapshot before parsing or validating anything so later
+# checks and installs cannot observe different bytes after a runner-side race.
+if [ -L "${SEALED_BASE}" ]; then
+  echo "bootstrap sealed base may not be a symbolic link" >&2
+  exit 1
+fi
+install -d -o root -g root -m 0700 "${SEALED_BASE}"
+test "$(stat -c '%U:%G:%a' -- "${SEALED_BASE}")" = "root:root:700"
+while IFS= read -r -d '' stale_snapshot; do
+  if [ -L "${stale_snapshot}" ] || [ ! -d "${stale_snapshot}" ] || \
+    [ "$(stat -c '%U:%G:%a' -- "${stale_snapshot}")" != "root:root:700" ]; then
+    echo "unsafe stale bootstrap snapshot: ${stale_snapshot}" >&2
+    exit 1
+  fi
+  rm -rf -- "${stale_snapshot}"
+done < <(
+  find "${SEALED_BASE}" -xdev -mindepth 1 -maxdepth 1 \
+    -type d -name 'snapshot.*' -print0
+)
+unexpected_sealed_entry="$(
+  find "${SEALED_BASE}" -xdev -mindepth 1 -maxdepth 1 -print -quit
+)"
+if [ -n "${unexpected_sealed_entry}" ]; then
+  echo "bootstrap sealed base contains an unexpected entry" >&2
+  exit 1
+fi
+unset unexpected_sealed_entry
+SEALED_ROOT="$(mktemp -d "${SEALED_BASE}/snapshot.XXXXXXXX")"
+chown root:root "${SEALED_ROOT}"
+chmod 0700 "${SEALED_ROOT}"
+
+python3 - "${IMPORT}" "${SEALED_ROOT}" <<'PY'
+import os
+import stat
+import sys
+
+source_path = sys.argv[1]
+destination_path = sys.argv[2]
+expected_root = {"chip_strategy.db", "dist", "pipeline.env", "secrets.env"}
+read_flags = os.O_RDONLY | os.O_CLOEXEC | os.O_NOFOLLOW | os.O_NONBLOCK
+directory_flags = read_flags | os.O_DIRECTORY
+max_entries = 30_000
+max_site_files = 20_000
+max_depth = 64
+max_database_bytes = 8 * 1024**3
+max_site_bytes = 4 * 1024**3
+max_environment_file_bytes = 1024**2
+max_total_bytes = max_database_bytes + max_site_bytes + 2 * max_environment_file_bytes
+min_free_bytes = 8 * 1024**3
+metadata_allowance_per_entry_bytes = 16 * 1024
+
+
+def fail(message: str) -> None:
+    raise SystemExit(f"unsafe bootstrap import: {message}")
+
+
+def component(name: str, relative: tuple[str, ...]) -> str:
+    if not name or name in {".", ".."} or "/" in name or "\x00" in name:
+        fail(f"invalid path component at {'/'.join(relative) or '.'}")
+    return name
+
+
+class CopyBudget:
+    def __init__(self) -> None:
+        self.entries = 0
+        self.total_bytes = 0
+        self.promotion_bytes = 0
+        self.site_files = 0
+        self.site_bytes = 0
+
+    def _reserve_entry(self, relative: tuple[str, ...]) -> None:
+        if len(relative) > max_depth:
+            fail(f"{'/'.join(relative)} exceeds the maximum directory depth")
+        self.entries += 1
+        if self.entries > max_entries:
+            fail(f"bootstrap import exceeds {max_entries} entries")
+
+    def reserve_directory(self, relative: tuple[str, ...]) -> None:
+        self._reserve_entry(relative)
+
+    def reserve_file(
+        self,
+        size: int,
+        relative: tuple[str, ...],
+        destination_directory_fd: int,
+    ) -> None:
+        self._reserve_entry(relative)
+        label = "/".join(relative)
+        if relative == ("chip_strategy.db",):
+            if size > max_database_bytes:
+                fail(f"{label} exceeds the database byte budget")
+        elif relative and relative[0] == "dist":
+            self.site_files += 1
+            self.site_bytes += size
+            if self.site_files > max_site_files or self.site_bytes > max_site_bytes:
+                fail("dist exceeds the Pages file or byte budget")
+        elif size > max_environment_file_bytes:
+            fail(f"{label} exceeds the environment-file byte budget")
+        self.total_bytes += size
+        if self.total_bytes > max_total_bytes:
+            fail("bootstrap import exceeds the total byte budget")
+        filesystem = os.fstatvfs(destination_directory_fd)
+        available = filesystem.f_bavail * filesystem.f_frsize
+        fragment_size = max(1, filesystem.f_frsize)
+        allocated_size = ((size + fragment_size - 1) // fragment_size) * fragment_size
+        self.promotion_bytes += allocated_size
+        if available < min_free_bytes or allocated_size > available - min_free_bytes:
+            fail(f"sealing {label} would violate the 8 GiB free-space reserve")
+
+    def require_promotion_headroom(self, destination_directory_fd: int) -> None:
+        filesystem = os.fstatvfs(destination_directory_fd)
+        available = filesystem.f_bavail * filesystem.f_frsize
+        # A later cp creates another fully allocated authority release.  Round
+        # every file to the destination fragment size and reserve a deliberately
+        # conservative metadata/directory allowance so a boundary-size import
+        # cannot pass here and then consume the operational 8 GiB floor.
+        metadata_bytes = (self.entries + 4) * metadata_allowance_per_entry_bytes
+        required = min_free_bytes + self.promotion_bytes + metadata_bytes
+        if available < required:
+            fail(
+                "sealed import lacks headroom for a second authority copy "
+                "plus the 8 GiB reserve"
+            )
+
+
+budget = CopyBudget()
+
+
+def directory_state(fd: int) -> tuple[int, int, int, int, int, int]:
+    value = os.fstat(fd)
+    if not stat.S_ISDIR(value.st_mode):
+        fail("directory was replaced by a non-directory")
+    return (
+        value.st_dev,
+        value.st_ino,
+        value.st_mode,
+        value.st_nlink,
+        value.st_mtime_ns,
+        value.st_ctime_ns,
+    )
+
+
+def file_state(fd: int, relative: tuple[str, ...]) -> tuple[int, ...]:
+    value = os.fstat(fd)
+    label = "/".join(relative)
+    if not stat.S_ISREG(value.st_mode):
+        fail(f"{label} is not a regular file")
+    if value.st_nlink != 1:
+        fail(f"{label} is hard-linked")
+    return (
+        value.st_dev,
+        value.st_ino,
+        value.st_mode,
+        value.st_nlink,
+        value.st_size,
+        value.st_mtime_ns,
+        value.st_ctime_ns,
+    )
+
+
+def copy_regular(
+    source_directory_fd: int,
+    destination_directory_fd: int,
+    name: str,
+    relative: tuple[str, ...],
+) -> None:
+    try:
+        source_fd = os.open(name, read_flags, dir_fd=source_directory_fd)
+    except OSError as error:
+        fail(f"cannot open {'/'.join(relative)} without following links: {error}")
+    try:
+        before = file_state(source_fd, relative)
+        budget.reserve_file(before[4], relative, destination_directory_fd)
+        destination_fd = os.open(
+            name,
+            os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_CLOEXEC | os.O_NOFOLLOW,
+            0o600,
+            dir_fd=destination_directory_fd,
+        )
+        try:
+            remaining = before[4]
+            while remaining:
+                block = os.read(source_fd, min(1024 * 1024, remaining))
+                if not block:
+                    fail(f"{'/'.join(relative)} became shorter while it was being sealed")
+                view = memoryview(block)
+                while view:
+                    written = os.write(destination_fd, view)
+                    if written <= 0:
+                        fail(f"short write while sealing {'/'.join(relative)}")
+                    view = view[written:]
+                remaining -= len(block)
+            if os.read(source_fd, 1):
+                fail(f"{'/'.join(relative)} grew while it was being sealed")
+        finally:
+            os.close(destination_fd)
+        if file_state(source_fd, relative) != before:
+            fail(f"{'/'.join(relative)} changed while it was being sealed")
+    finally:
+        os.close(source_fd)
+
+
+def copy_directory(
+    source_directory_fd: int,
+    destination_directory_fd: int,
+    relative: tuple[str, ...],
+) -> None:
+    before = directory_state(source_directory_fd)
+    try:
+        names = sorted(os.listdir(source_directory_fd))
+    except OSError as error:
+        fail(f"cannot list {'/'.join(relative) or '.'}: {error}")
+    for raw_name in names:
+        name = component(raw_name, relative)
+        child_relative = (*relative, name)
+        try:
+            value = os.stat(name, dir_fd=source_directory_fd, follow_symlinks=False)
+        except OSError as error:
+            fail(f"cannot inspect {'/'.join(child_relative)}: {error}")
+        if stat.S_ISLNK(value.st_mode):
+            fail(f"{'/'.join(child_relative)} is a symbolic link")
+        if stat.S_ISREG(value.st_mode):
+            copy_regular(source_directory_fd, destination_directory_fd, name, child_relative)
+            continue
+        if not stat.S_ISDIR(value.st_mode):
+            fail(f"{'/'.join(child_relative)} is not a regular file or directory")
+        budget.reserve_directory(child_relative)
+        try:
+            source_child_fd = os.open(name, directory_flags, dir_fd=source_directory_fd)
+        except OSError as error:
+            fail(f"cannot open {'/'.join(child_relative)} without following links: {error}")
+        try:
+            if not stat.S_ISDIR(os.fstat(source_child_fd).st_mode):
+                fail(f"{'/'.join(child_relative)} was replaced by a non-directory")
+            os.mkdir(name, 0o700, dir_fd=destination_directory_fd)
+            destination_child_fd = os.open(
+                name, directory_flags, dir_fd=destination_directory_fd
+            )
+            try:
+                copy_directory(source_child_fd, destination_child_fd, child_relative)
+            finally:
+                os.close(destination_child_fd)
+        finally:
+            os.close(source_child_fd)
+    if directory_state(source_directory_fd) != before:
+        fail(f"{'/'.join(relative) or '.'} changed while it was being sealed")
+
+
+try:
+    source_root_fd = os.open(source_path, directory_flags)
+except OSError as error:
+    fail(f"cannot open import directory without following links: {error}")
+destination_root_fd = os.open(destination_path, directory_flags)
+try:
+    filesystem = os.fstatvfs(destination_root_fd)
+    if filesystem.f_bavail * filesystem.f_frsize < min_free_bytes:
+        fail("bootstrap sealed volume has less than 8 GiB free")
+    root_before = directory_state(source_root_fd)
+    try:
+        root_names = set(os.listdir(source_root_fd))
+    except OSError as error:
+        fail(f"cannot list import directory: {error}")
+    if root_names != expected_root:
+        missing = sorted(expected_root - root_names)
+        unexpected = sorted(root_names - expected_root)
+        fail(f"root entries do not match closed set; missing={missing}, unexpected={unexpected}")
+
+    for name in ("chip_strategy.db", "pipeline.env", "secrets.env"):
+        copy_regular(source_root_fd, destination_root_fd, name, (name,))
+
+    try:
+        source_site_fd = os.open("dist", directory_flags, dir_fd=source_root_fd)
+    except OSError as error:
+        fail(f"cannot open dist without following links: {error}")
+    try:
+        budget.reserve_directory(("dist",))
+        os.mkdir("dist", 0o700, dir_fd=destination_root_fd)
+        destination_site_fd = os.open("dist", directory_flags, dir_fd=destination_root_fd)
+        try:
+            copy_directory(source_site_fd, destination_site_fd, ("dist",))
+        finally:
+            os.close(destination_site_fd)
+    finally:
+        os.close(source_site_fd)
+
+    if directory_state(source_root_fd) != root_before:
+        fail("import root changed while it was being sealed")
+    budget.require_promotion_headroom(destination_root_fd)
+finally:
+    os.close(destination_root_fd)
+    os.close(source_root_fd)
+PY
+
+DB_SOURCE="${SEALED_ROOT}/chip_strategy.db"
+SITE_SOURCE="${SEALED_ROOT}/dist"
+PIPELINE_SOURCE="${SEALED_ROOT}/pipeline.env"
+SECRETS_SOURCE="${SEALED_ROOT}/secrets.env"
 test -f "${DB_SOURCE}"
 test ! -L "${DB_SOURCE}"
 test -f "${SITE_SOURCE}/static-api/_manifest.json"
 test -f "${PIPELINE_SOURCE}"
 test -f "${SECRETS_SOURCE}"
 
-# Both files were staged by an unprivileged runner.  Parse a closed whitelist
-# before installing them; never source runner-controlled text as root.
+# Both files were copied into the root-only sealed snapshot.  Parse a closed
+# whitelist before installing them; never source runner-controlled text as root.
 python3 - "${PIPELINE_SOURCE}" "${SECRETS_SOURCE}" <<'PY'
 import shlex
 import sys
@@ -132,7 +466,12 @@ PY
 )
 
 DB_RELEASE="${ROOT}/db/releases/${STAMP}"
-SITE_RELEASE="${ROOT}/site/releases/${STAMP}/dist"
+SITE_RELEASE_ROOT="${ROOT}/site/releases/${STAMP}"
+SITE_RELEASE="${SITE_RELEASE_ROOT}/dist"
+test ! -e "${DB_RELEASE}"
+test ! -L "${DB_RELEASE}"
+test ! -e "${SITE_RELEASE_ROOT}"
+test ! -L "${SITE_RELEASE_ROOT}"
 install -d -o twnstock -g twnstock -m 0750 "${DB_RELEASE}" "${SITE_RELEASE}"
 cp "${DB_SOURCE}" "${DB_RELEASE}/chip_strategy.db"
 cp -a "${SITE_SOURCE}/." "${SITE_RELEASE}/"
@@ -140,10 +479,22 @@ chown -R twnstock:twnstock "${ROOT}/db/releases/${STAMP}" "${ROOT}/site/releases
 chmod 0640 "${DB_RELEASE}/chip_strategy.db"
 chmod -R u=rwX,g=rX,o= "${ROOT}/site/releases/${STAMP}"
 
+# The sealer's rounded forecast is deliberately conservative, but recheck the
+# real filesystem after cp/chown/chmod while the pipeline lock is still held.
+# A failed gate leaves current untouched and the EXIT trap removes this release.
+read -r available_blocks fragment_size < <(stat -f -c '%a %S' "${ROOT}")
+if (( available_blocks * fragment_size < 8 * 1024 * 1024 * 1024 + 1024 * 1024 )); then
+  echo "authority copy would leave less than 8 GiB free" >&2
+  exit 1
+fi
+unset available_blocks fragment_size
+
+PROMOTION_STARTED=true
 ln -sfn "releases/${STAMP}" "${ROOT}/db/.current-new"
 mv -Tf "${ROOT}/db/.current-new" "${ROOT}/db/current"
 ln -sfn "releases/${STAMP}/dist" "${ROOT}/site/.current-new"
 mv -Tf "${ROOT}/site/.current-new" "${ROOT}/site/current"
+PROMOTION_COMMITTED=true
 flock -u 9
 exec 9>&-
 

@@ -26,6 +26,26 @@ jobs:
     runs-on: [self-hosted, Linux, ARM64, oci-bootstrap]
     timeout-minutes: 60
     steps:
+      - name: Verify dedicated A1 runner isolation
+        run: |
+          set -euo pipefail
+          test "$(id -un)" = twnrunner
+          test "$(id -u)" -ne 0
+          test "$(id -gn)" = twnrunner
+          groups="$(id -Gn | tr ' ' '\n' | sed '/^$/d' | LC_ALL=C sort -u | paste -sd: -)"
+          test "${groups}" = "twnrunner:twnstock"
+          assert_directory() {
+            path="$1"
+            metadata="$2"
+            test -d "${path}"
+            test ! -L "${path}"
+            test "$(realpath -e -- "${path}")" = "${path}"
+            test "$(stat -c '%U:%G:%a' "${path}")" = "${metadata}"
+          }
+          assert_directory /opt/actions-runner twnrunner:twnrunner:700
+          assert_directory /var/lib/twn-stock-bootstrap root:twnstock:750
+          assert_directory /var/lib/twn-stock-bootstrap/import twnrunner:twnstock:750
+
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           persist-credentials: false
@@ -104,9 +124,10 @@ jobs:
         run: |
           set -euo pipefail
           IMPORT=/var/lib/twn-stock-bootstrap/import
-          rm -rf "${IMPORT}/dist"
-          rm -f "${IMPORT}/chip_strategy.db" "${IMPORT}/pipeline.env" "${IMPORT}/secrets.env"
-          mkdir -p "${IMPORT}"
+          test -d "${IMPORT}"
+          test ! -L "${IMPORT}"
+          test "$(stat -c '%U:%G:%a' "${IMPORT}")" = "twnrunner:twnstock:750"
+          find "${IMPORT}" -mindepth 1 -maxdepth 1 -exec rm -rf -- {} +
           cleanup_sensitive_files() {
             rm -f "${IMPORT}/pipeline.env" "${IMPORT}/secrets.env"
           }
@@ -158,4 +179,7 @@ jobs:
         run: |
           rm -f chip_strategy.db chip_strategy.db-shm chip_strategy.db-wal
           rm -rf frontend/dist
-          rm -rf /var/lib/twn-stock-bootstrap/import/*
+          IMPORT=/var/lib/twn-stock-bootstrap/import
+          if test -d "${IMPORT}" && test ! -L "${IMPORT}"; then
+            find "${IMPORT}" -mindepth 1 -maxdepth 1 -exec rm -rf -- {} +
+          fi

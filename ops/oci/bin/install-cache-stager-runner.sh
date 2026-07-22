@@ -15,11 +15,15 @@ RUNNER_ROOT="/opt/actions-runner-cache-stager"
 TRANSFER_ROOT="/var/lib/twn-stock-authority-transfer"
 REPOSITORY_URL="https://github.com/ayakasanma/twn_stock_market_analysis"
 SERVICE_NAME="twn-stock-cache-stager-runner.service"
+SERVICE_PATH="/etc/systemd/system/${SERVICE_NAME}"
 ARCHIVE=""
 TOKEN="${RUNNER_TOKEN:-}"
+export -n TOKEN 2>/dev/null || true
 CONFIGURED=false
+CONFIG_ATTEMPTED=false
 FIREWALL_RULE_ADDED=false
 RUNTIME_OWNED=false
+SERVICE_INSTALLED=false
 unset RUNNER_TOKEN || true
 
 cleanup() {
@@ -31,36 +35,46 @@ cleanup() {
     rm -f -- "${ARCHIVE}"
   fi
   if [ "${status}" -ne 0 ]; then
-    if [ "${CONFIGURED}" = true ]; then
-      echo "configured runner retained for explicit GitHub deregistration after startup failure" >&2
+    if [ "${SERVICE_INSTALLED}" = true ]; then
+      systemctl disable --now "${SERVICE_NAME}" >/dev/null 2>&1 || true
+    fi
+    if [ "${CONFIGURED}" = true ] || [ "${CONFIG_ATTEMPTED}" = true ]; then
+      echo "runner runtime retained because registration may have reached GitHub" >&2
+      echo "inspect the repository runner list and explicitly deregister before deleting it" >&2
     elif [ "${RUNTIME_OWNED}" = true ] && [ "${RUNNER_ROOT}" = "/opt/actions-runner-cache-stager" ] && [ ! -L "${RUNNER_ROOT}" ]; then
       rm -rf -- "${RUNNER_ROOT}"
     fi
   fi
-  if [ "${status}" -ne 0 ] && [ "${FIREWALL_RULE_ADDED}" = true ]; then
+  if [ "${status}" -ne 0 ] && [ "${FIREWALL_RULE_ADDED}" = true ] && \
+    [ "${CONFIG_ATTEMPTED}" = false ]; then
     iptables -D OUTPUT -d 169.254.169.254 -p tcp --dport 80 \
       -m owner --uid-owner "${RUNNER_USER}" -j REJECT || true
+  elif [ "${status}" -ne 0 ] && [ "${FIREWALL_RULE_ADDED}" = true ]; then
+    echo "metadata firewall retained until explicit runner teardown" >&2
   fi
   exit "${status}"
 }
 trap cleanup EXIT
 
-if [ -L "${RUNNER_ROOT}" ] || [ -L "${TRANSFER_ROOT}" ]; then
-  echo "runner and transfer roots must not be symbolic links" >&2
+if [ -L "${RUNNER_ROOT}" ] || [ -e "${RUNNER_ROOT}" ]; then
+  echo "${RUNNER_ROOT} must be absent before installing a fresh runner" >&2
   exit 1
 fi
-if [ -d "${RUNNER_ROOT}" ] && find "${RUNNER_ROOT}" -mindepth 1 -print -quit | grep -q .; then
-  echo "${RUNNER_ROOT} is not empty; remove the previous temporary runner before reinstalling" >&2
+if [ -L "${SERVICE_PATH}" ] || [ -e "${SERVICE_PATH}" ]; then
+  echo "${SERVICE_PATH} already exists; deregister and remove the previous runner first" >&2
   exit 1
 fi
-RUNTIME_OWNED=true
+if [ -L "${TRANSFER_ROOT}" ] || { [ -e "${TRANSFER_ROOT}" ] && [ ! -d "${TRANSFER_ROOT}" ]; }; then
+  echo "${TRANSFER_ROOT} must be a real directory, not a symlink or other file type" >&2
+  exit 1
+fi
 
 if [ -z "${TOKEN}" ]; then
   if [ -t 0 ]; then
     read -r -s -p "Short-lived GitHub runner registration token: " TOKEN </dev/tty
     printf '\n' >/dev/tty
   else
-    IFS= read -r TOKEN
+    IFS= read -r TOKEN || [ -n "${TOKEN}" ]
   fi
 fi
 # Windows PowerShell 5 writes a UTF-8 BOM and CRLF when piping to a native
@@ -90,12 +104,11 @@ if [ "$(id -u "${RUNNER_USER}")" -eq 0 ] || [ "$(id -gn "${RUNNER_USER}")" != "$
   echo "${RUNNER_USER} is not the dedicated unprivileged cache-stager account" >&2
   exit 1
 fi
-for forbidden_group in root sudo adm twnstock; do
-  if id -nG "${RUNNER_USER}" | tr ' ' '\n' | grep -Fxq "${forbidden_group}"; then
-    echo "${RUNNER_USER} must not belong to privileged or authority-owner group ${forbidden_group}" >&2
-    exit 1
-  fi
-done
+if [ "$(id -nG "${RUNNER_USER}" | tr ' ' '\n' | LC_ALL=C sort -u | paste -sd: -)" != \
+  "${RUNNER_GROUP}" ]; then
+  echo "${RUNNER_USER} must belong only to primary group ${RUNNER_GROUP}" >&2
+  exit 1
+fi
 
 # OCI uses 169.254.169.254 for both IMDS HTTP and VCN DNS. Block only HTTP/80
 # for the runner UID so it cannot obtain the waiter's instance-principal
@@ -110,6 +123,7 @@ iptables -C OUTPUT -d 169.254.169.254 -p tcp --dport 80 \
   -m owner --uid-owner "${RUNNER_USER}" -j REJECT
 
 install -d -o "${RUNNER_USER}" -g "${RUNNER_GROUP}" -m 0700 "${RUNNER_ROOT}"
+RUNTIME_OWNED=true
 install -d -o "${RUNNER_USER}" -g "${RUNNER_GROUP}" -m 0700 "${TRANSFER_ROOT}"
 if [ "$(stat -c '%U:%G:%a' "${TRANSFER_ROOT}")" != "${RUNNER_USER}:${RUNNER_GROUP}:700" ]; then
   echo "${TRANSFER_ROOT} ownership or mode is not isolated" >&2
@@ -127,17 +141,37 @@ chown -R "${RUNNER_USER}:${RUNNER_GROUP}" "${RUNNER_ROOT}"
 install -d -o "${RUNNER_USER}" -g "${RUNNER_GROUP}" -m 0700 \
   "${RUNNER_ROOT}/.home" "${RUNNER_ROOT}/.home/.cache" "${RUNNER_ROOT}/.home/.config"
 
+if pgrep -u "${RUNNER_USER}" >/dev/null 2>&1; then
+  echo "${RUNNER_USER} must have no running processes during registration" >&2
+  exit 1
+fi
+
+CONFIG_ATTEMPTED=true
 if ! (
   cd "${RUNNER_ROOT}"
-  runuser -u "${RUNNER_USER}" -- env \
-    HOME="${RUNNER_ROOT}/.home" \
-    XDG_CACHE_HOME="${RUNNER_ROOT}/.home/.cache" \
-    XDG_CONFIG_HOME="${RUNNER_ROOT}/.home/.config" \
+  # Pass the supported secret input through a minimal inherited environment,
+  # never argv.  With no other process running as twnrunner, the short-lived
+  # value cannot be inspected by a concurrent process under that account.
+  while IFS= read -r exported_name; do
+    unset "${exported_name}" 2>/dev/null || true
+  done < <(compgen -e)
+  export HOME="${RUNNER_ROOT}/.home"
+  export XDG_CACHE_HOME="${RUNNER_ROOT}/.home/.cache"
+  export XDG_CONFIG_HOME="${RUNNER_ROOT}/.home/.config"
+  export PATH="/usr/local/bin:/usr/bin:/bin"
+  export LANG="C.UTF-8"
+  export ACTIONS_RUNNER_INPUT_TOKEN="${TOKEN}"
+  /usr/sbin/runuser --preserve-environment -u "${RUNNER_USER}" -- \
     ./config.sh --unattended --ephemeral --disableupdate --replace \
-      --url "${REPOSITORY_URL}" --token "${TOKEN}" \
+      --url "${REPOSITORY_URL}" \
       --name "oci-cache-stager-e2" --labels "oci-cache-stager" --work "_work" \
       >/dev/null 2>&1
 ); then
+  TOKEN=""
+  unset TOKEN || true
+  rm -rf -- "${RUNNER_ROOT}/_diag"
+  install -d -o "${RUNNER_USER}" -g "${RUNNER_GROUP}" -m 0700 \
+    "${RUNNER_ROOT}/_diag"
   echo "GitHub ephemeral runner registration failed" >&2
   exit 1
 fi
@@ -150,7 +184,7 @@ unset TOKEN || true
 rm -rf -- "${RUNNER_ROOT}/_diag"
 install -d -o "${RUNNER_USER}" -g "${RUNNER_GROUP}" -m 0700 "${RUNNER_ROOT}/_diag"
 
-install -o root -g root -m 0644 /dev/stdin "/etc/systemd/system/${SERVICE_NAME}" <<'UNIT'
+install -o root -g root -m 0644 /dev/stdin "${SERVICE_PATH}" <<'UNIT'
 [Unit]
 Description=One-job GitHub cache-stager runner for the temporary OCI E2 host
 After=network-online.target
@@ -178,7 +212,9 @@ ReadWritePaths=/opt/actions-runner-cache-stager /var/lib/twn-stock-authority-tra
 [Install]
 WantedBy=multi-user.target
 UNIT
+SERVICE_INSTALLED=true
 
 systemctl daemon-reload
 systemctl start "${SERVICE_NAME}"
+systemctl is-active --quiet "${SERVICE_NAME}"
 echo "Started isolated one-job runner oci-cache-stager-e2; dispatch stage-oci-cache-transfer.yml on main."
