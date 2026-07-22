@@ -48,10 +48,10 @@ Terraform 需 1.12 以上，state authority 是 OCI native backend，不再是�
 terraform import 'oci_core_instance.pipeline[0]' <instance_id>
 terraform import 'oci_core_volume.data[0]' <volume_id>
 terraform import 'oci_core_volume_attachment.data[0]' <attachment_id>
-terraform plan -out oracle-a1-import.tfplan
+terraform plan
 ```
 
-只有 plan 顯示 A1／data／attachment 不會 replace 或 destroy，才可 apply。Apply 會移除 E2 waiter、dynamic group 與臨時 policy；確認 waiter boot volume 一併刪除，總儲存回到 100 GB。Waiter 是容量取得工具，不是 pipeline runner；不得在 1 GB RAM 上跑 exporter，不得讓臨時 IAM policy 留存到 shadow 觀察期。
+Plan 必須證明 A1／data／attachment 都不會 replace 或 destroy，但此時**不可 apply**：先保留 E2 waiter、已驗證 transfer bundle、dynamic group 與臨時 policy，直到 A1 收到同 hash bundle、authority bootstrap 成功，而且第一份 backup 通過隔離還原演練。Waiter timer 已在成功時自行停止；E2 只能保存 transport bundle，不得在 1 GB RAM 上跑 exporter。達到上述三項 gate 後才重跑新的 plan／apply 清除 E2 與臨時 IAM，不能套用這裡保存的舊 plan。
 
 ### 2. Bastion、secret 與 runtime 檢查
 
@@ -61,14 +61,20 @@ terraform plan -out oracle-a1-import.tfplan
 cloud-init status --wait
 node --version
 wrangler --version
-/opt/twn-stock/runtime/venv/bin/python --version
 findmnt /srv/twn-stock
-systemctl list-timers 'twn-stock-*'
 ```
 
 repository 是 private。先在主機執行 `sudo cat /root/.ssh/twn-stock-deploy.pub`，把公鑰以 **read-only deploy key** 加到 GitHub repository（不要勾 Allow write access），再執行 `sudo /usr/local/sbin/finish-twn-stock-bootstrap`。私鑰只留在主機 `/root/.ssh/twn-stock-deploy`，不複製回本機、不進 Terraform state。完成後才會出現 `/opt/twn-stock/current`、runtime、Chromium 與 systemd units。
 
-非機密控制依 `ops/oci/pipeline.env.example` 放在 `/etc/twn-stock/pipeline.env`，權限 `root:twnstock 0640`，`TWN_STOCK_PUBLISH=shadow` 不可漏。Cloudflare、FinMind、R2 與 SMTP credentials 依 `ops/oci/secrets.env.example` 另放 `/etc/twn-stock/secrets.env`，權限固定 `root:root 0600`；systemd 以 `EnvironmentFile` 在降權前載入，任何 root script 都不得 `source` runner-controlled env。Cloudflare token 只需該 Pages 專案 edit 權限，R2 使用專用 bucket token。修改後不要把內容貼進 issue、Actions log 或 shell history。
+`finish-twn-stock-bootstrap` 成功後才檢查 runtime 與 units：
+
+```bash
+/opt/twn-stock/runtime/venv/bin/python --version
+systemctl list-unit-files 'twn-stock-*'
+systemctl list-timers 'twn-stock-*'
+```
+
+第一次 authority bootstrap 會從 repository Actions secrets 建立封閉的 shadow 設定：只接受 Cloudflare token/account 與可選的 FinMind token，並覆寫 `/etc/twn-stock/pipeline.env`、`/etc/twn-stock/secrets.env`。因此 bootstrap 前不要先加入 R2／SMTP 或自訂 public controls，否則會被有意移除。先確認 repository 的 `CLOUDFLARE_API_TOKEN`、`CLOUDFLARE_ACCOUNT_ID`（以及需要時的 `FINMIND_TOKEN`）正確；bootstrap 成功後，再依 `ops/oci/pipeline.env.example`／`ops/oci/secrets.env.example` 補回 R2、SMTP 與其非機密控制，並固定權限為 `root:twnstock 0640`、`root:root 0600`。`TWN_STOCK_PUBLISH=shadow` 不可漏；systemd 以 `EnvironmentFile` 在降權前載入，root script 不得 `source` runner-controlled env。Cloudflare token 只需 Pages 專案 edit 權限，R2 使用專用 bucket token，內容不可貼進 issue、Actions log 或 shell history。
 
 ### 3. 救出 GitHub cache 並建立第一個 authority
 
@@ -88,16 +94,18 @@ gh run list --status queued --workflow bootstrap-oci-authorities.yml
 然後產生一個短效 repository runner registration token，透過 Bastion 執行：
 
 ```bash
-bash /opt/twn-stock/current/ops/oci/bin/install-github-runner.sh
+sudo bash /opt/twn-stock/current/ops/oci/bin/install-github-runner.sh
 # Paste the short-lived token only at the hidden prompt.
 ```
 
-runner 固定版本 2.336.0，使用獨立 `twnrunner`（不是 `twnstock` authority owner），label 是 `self-hosted,Linux,ARM64,oci-bootstrap`。相關程式合併至 default branch 後，手動 dispatch `Bootstrap OCI authorities from the last good GitHub caches`。Runner 只有兩條無參數 sudo：bootstrap 成功前的一次性 root helper，以及永久 sudo-as-`twnstock` 的固定路徑 mirror snapshot helper；不可增加任意 shell/path。Workflow 只在這台 self-hosted runner 執行，依序：
+installer 只能由 root 執行且不接受 positional argument；token 可由隱藏 prompt、短命 `RUNNER_TOKEN` 或非互動 stdin 傳入，環境變數會立即 unset，stdin 會清掉 PowerShell 5 的 UTF-8 BOM／CRLF。Installer 以 runner 官方支援的 `ACTIONS_RUNNER_INPUT_TOKEN` 經最小化 environment 交給 `config.sh`，不使用 `--token` argv，且註冊時要求 `twnrunner` 沒有其他程序。不要把 token 放在 command line、EnvironmentFile、unit 或 log。`/opt/actions-runner` 必須完全不存在且不是 symlink；若已有 runtime／fixed service，先到 GitHub repository Settings 明確移除舊 runner，再停用並移除本機 `twn-stock-github-runner.service` 與 runtime，不要直接重跑覆蓋。只要已開始呼叫 GitHub registration，即使 config 回傳失敗也屬遠端狀態不確定，installer 會保留 runtime 供檢查 repository runner list 與明確 deregistration；只有 registration 前失敗才清除本輪新建 runtime。
+
+runner 固定版本 2.336.0，使用獨立 `twnrunner`（不是 `twnstock` authority owner），label 是 `self-hosted,Linux,ARM64,oci-bootstrap`。它以 root-owned `twn-stock-github-runner.service` 固定降權成 `twnrunner`，不執行可被 job 改寫的 `svc.sh`；primary group 只能是 `twnrunner`，唯一 supplemental group 是讀取 bootstrap bundle 所需的 `twnstock`。設定含 `--disableupdate` 以維持 version/hash pin；依 [GitHub self-hosted runner update contract](https://docs.github.com/en/actions/reference/runners/self-hosted-runners)，新版本可用後 30 日內必須人工更新 pin 與 SHA，critical security update 則可能更早停止派 job。這是後續每日 mirror 仍會使用的 persistent runner，不可改成 ephemeral，也不可在每個 job 後刪除 credentials。相關程式合併至 default branch 後，手動 dispatch `Bootstrap OCI authorities from the last good GitHub caches`。Runner 只有兩條無參數 sudo：bootstrap 成功前的一次性 root helper，以及永久 sudo-as-`twnstock` 的固定路徑 mirror snapshot helper；不可增加任意 shell/path。Workflow 只在這台 self-hosted runner 執行，依序：
 
 1. 清空 persistent workspace，用 SHA-pinned `actions/cache/restore` 還原最新 default-branch `static-market-db-`。
 2. 還原最新 `static-pages-dist-`。
 3. 以 SQLite `.backup` 消除 WAL 依賴並跑 `quick_check`。
-4. Root helper 以 closed env whitelist、mount/sentinel 與完整 manifest/file contract 驗證全部台股 analysis+D/W/M、海外 D/W/M；bootstrap snapshot 的 8358 analysis 必須 computed，K 線可為 computed 或已驗證的 incremental snapshot。
+4. Root helper 先把 runner staging 的 DB、site、public env 與 secret env 封閉集合複製進新建的 root:root 0700 sealed snapshot，拒絕 symlink、hardlink、special file 與 path escape；DB 上限 8 GiB、site 上限 20,000 files／4 GiB、每份 env 上限 1 MiB，封存完成後還必須按 filesystem block rounding 與 metadata allowance 保有「第二份 promotion copy + 8 GiB」空間。之後只對 sealed bytes 套用 closed env whitelist、mount/sentinel 與完整 manifest/file contract，驗證全部台股 analysis+D/W/M、海外 D/W/M。實際複製 immutable release 後、切換 current symlink 前，會在 pipeline lock 內再查一次真實 free space；不足 8 GiB 就刪除本輪 partial DB/site release 並 fail closed。Bootstrap snapshot 的 8358 analysis 必須 computed，K 線可為 computed 或已驗證的 incremental snapshot；不可驗完 runner 可改寫來源後再延遲複製。
 5. 建立 immutable DB/site release與原子 current symlink，重新驗 activated authority，最後才 enable Persistent timers、寫 one-shot marker並移除 bootstrap sudo rule。
 
 可用 CLI 觸發及觀察：
@@ -116,11 +124,13 @@ sudo bash /tmp/install-cache-stager-runner.sh
 # 只在隱藏 prompt 貼上短效 repository runner registration token。
 ```
 
-這是獨立的 E2 安裝器，不能改用 A1 的 ARM installer。它固定驗證官方 Actions runner `2.336.0` Linux X64 SHA-256，建立無 sudo、無 `twnstock` 群組的 system user `twnrunner`，並以 `twnrunner:twnrunner 0700` 建立 `/var/lib/twn-stock-authority-transfer`。Runner label 固定為 `oci-cache-stager`，使用 `--ephemeral --disableupdate`，systemd 只啟動這一次而不 enable；installer 以 UID-scoped iptables 只拒絕 `twnrunner` 連 OCI metadata HTTP/80，避免 job 取得 waiter instance principal，但保留同 IP 的 OCI DNS/53，不能改成封鎖整個 `169.254.169.254`。處理一個 job 後 runner 會停止並刪除本機 credentials。Registration token 不接受 positional argument、不寫 EnvironmentFile／unit／log；可從 `/dev/tty` 隱藏讀取、短命的 `RUNNER_TOKEN` shell environment，或非互動 stdin 傳入。stdin 路徑會移除 Windows PowerShell 5 自動加入的 UTF-8 BOM／CRLF；註冊後立即 unset 並刪除 configure diagnostics。註冊前失敗會清除 installer 專用 runtime root 以便安全重試；若已註冊後才啟動失敗，則保留 credentials 供明確 deregister，不製造無法移除的 orphan runner。
+這是獨立的 E2 安裝器，不能改用 A1 的 ARM installer。它固定驗證官方 Actions runner `2.336.0` Linux X64 SHA-256，建立無 sudo、無 `twnstock` 群組的 system user `twnrunner`，並以 `twnrunner:twnrunner 0700` 建立 `/var/lib/twn-stock-authority-transfer`。Runner label 固定為 `oci-cache-stager`，使用 `--ephemeral --disableupdate`，systemd 只啟動這一次而不 enable；installer 以 UID-scoped iptables 只拒絕 `twnrunner` 連 OCI metadata HTTP/80，避免 job 取得 waiter instance principal，但保留同 IP 的 OCI DNS/53，不能改成封鎖整個 `169.254.169.254`。處理一個 job 後 runner 會停止並刪除本機 credentials。Registration token 不接受 positional argument、不寫 EnvironmentFile／unit／log；可從 `/dev/tty` 隱藏讀取、短命的 `RUNNER_TOKEN` shell environment，或非互動 stdin 傳入。stdin 路徑會移除 Windows PowerShell 5 自動加入的 UTF-8 BOM／CRLF；註冊時同樣透過官方 `ACTIONS_RUNNER_INPUT_TOKEN` 而非 argv，且必須沒有其他 `twnrunner` 程序。註冊後立即 unset 並刪除 configure diagnostics。註冊前失敗會清除 installer 專用 runtime root 以便安全重試；一旦開始註冊，即使 config 回傳失敗也保留 runtime 供明確 deregister，不製造無法移除的 orphan runner。
+
+E2 的 `/opt/actions-runner-cache-stager` 與 fixed service 必須在安裝前完全不存在；`twnrunner` 的群組集合必須精確只有 primary `twnrunner`，不能加入 `docker`、`lxd`、`disk` 或任何 supplemental group，workflow 第一個 step 也會重驗。註冊開始後若 config/start 中斷，cleanup 會先停 fixed service，但保留 runtime 與 UID-scoped metadata deny，直到 operator 明確檢查 GitHub runner list、deregister 並 teardown；不可先移除 firewall 讓可能仍在線的 runner 取得 instance principal。
 
 接著手動執行 `Stage production caches on the temporary OCI transfer runner`。Workflow 第一個 step 會硬性要求執行帳號正是 `twnrunner`、transfer root 不是 symlink，且 owner/mode 精確為 `twnrunner:twnrunner 0700`；用 root、`ubuntu` 或寬鬆目錄手裝都會 fail closed。它不讀 repository secrets，先清理 workspace，再逐一驗 DB stock/K-line count、manifest 全部實體 JSON、8358 與 SHA256，最後將 production cache 壓縮到 `/var/lib/twn-stock-authority-transfer/current`；不執行 pipeline、不啟 timer、不發布。
 
-Job 完成後先以 root 讀 `current/SHA256SUMS` 並在 E2 原地執行 `sha256sum -c`。A1 建好後才以 VCN/Bastion 搬到 data volume，在 A1 再驗一次 SHA256；確認 A1 已收到完整 bundle 後，停止並移除 `twn-stock-cache-stager-runner.service`、`/opt/actions-runner-cache-stager`、transfer 目錄與 E2 `twnrunner`，最後依 Terraform import 流程銷毀 E2 waiter。這是縮短 bootstrap 的 secret-free transfer bridge，不是讓 1 GB E2 接手網站。
+Job 完成後先以 root 讀 `current/SHA256SUMS` 並在 E2 原地執行 `sha256sum -c`。A1 建好後才以 VCN/Bastion 搬到 data volume，在 A1 再驗一次 SHA256。即使 A1 已收到 bundle，也要保留 E2 instance 與 transfer 目錄，直到 authority bootstrap 及第一份 restore-tested backup 都成功；之後才停止並移除 `twn-stock-cache-stager-runner.service`、`/opt/actions-runner-cache-stager`、transfer 目錄與 E2 `twnrunner`，並依下方 cleanup gate 透過 Terraform 銷毀 E2 waiter。這是縮短 bootstrap 的 secret-free transfer bridge，不是讓 1 GB E2 接手網站。
 
 若 A1 建立時 GitHub cache 仍存在，維持預設來源即可：
 
@@ -145,6 +155,24 @@ gh workflow run bootstrap-oci-authorities.yml --ref main -f authority_source=pre
 ```
 
 Workflow 會先要求 `/srv/twn-stock` 確為 data volume、sentinel 存在，bundle 目錄精確為 `root:twnstock 0750`、四個 regular files 精確為 `root:twnstock 0640` 且沒有第五個檔案。`scripts/ops/restore_authority_bundle.py` 再驗 cache key 只能是 production `static-market-db-`／`static-pages-dist-`、三個 SHA-256、兩個 zstd stream、SQLite quick-check／1,800 股票／8358，以及 tar 只能含正規 regular files/directories；路徑逃逸、link、device、重複檔名或過量內容一律 fail closed。通過後也只是建立 unprivileged import staging，仍須由同一個 root bootstrap helper 跑完整 DB/site/8358 contract、原子提升 authority 並啟用 timer。第一個 restore-tested backup 成功前，保留 E2或本機至少一份相同 hash bundle；之後才清除 `/srv/twn-stock/bootstrap-transfer/current`。
+
+Bootstrap 成功後，先按上一節補回可選的 R2／SMTP 設定（沒有 R2／SMTP 也可執行本機演練），再立即建立第一份備份並要求實際隔離還原成功：
+
+```bash
+sudo systemctl start twn-stock-backup.service
+sudo jq -e '.status == "success" and (.backup_release | length > 0)' \
+  /srv/twn-stock/state/last-backup-verify.json
+```
+
+只有 A1 上的 bundle hash、authority bootstrap、上述 restore drill 三者全數通過，才可在 Terraform 目錄重新產生 cleanup plan。逐項確認它保留已 import 的 A1／data volume／attachment與既有網路，只移除 E2 waiter、其 boot volume、instance-ID dynamic group 和三條臨時 policy，然後才 apply；完成後再確認 A1 data volume 仍掛載且 E2 boot volume 已消失：
+
+```bash
+terraform plan -out oracle-a1-cleanup.tfplan
+terraform show oracle-a1-cleanup.tfplan
+terraform apply oracle-a1-cleanup.tfplan
+```
+
+不要在第一份可還原備份前刪除 E2 transfer 或套用 cleanup，也不要讓臨時 IAM 留到五個交易日 shadow 驗收期。
 
 ### 4. Candidate、promotion 與排程契約
 
