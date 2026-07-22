@@ -70,7 +70,20 @@ repository 是 private。先在主機執行 `sudo cat /root/.ssh/twn-stock-deplo
 
 ### 3. 救出 GitHub cache 並建立第一個 authority
 
-GitHub Actions cache 的 archive 不能用一般 cache REST endpoint 直接下載。因此先產生一個短效 repository runner registration token，透過 Bastion 執行：
+GitHub Actions cache 的 archive 不能用一般 cache REST endpoint 直接下載。
+
+先清掉在 A1 不存在時累積的舊 self-hosted queue。特別是每日 03:30 的 `mirror-oci-caches.yml`：舊 mirror job 比 bootstrap 早排隊時，GitHub 可能在 runner 剛上線就先指派它。只取消已確認 stale／零 step 的 queued mirror 與過期 bootstrap，不取消 hosted production writers；安裝 runner 前再確認 mirror 與 bootstrap 兩個 workflow 的 queued 清單都為空，不要把整個 repository 的其他 queue 當成必須清除的目標：
+
+```bash
+gh run list --status queued --limit 100
+gh run list --status queued --workflow mirror-oci-caches.yml
+gh run view <stale-run-id> --json status,jobs,url
+gh run cancel <stale-run-id>
+gh run list --status queued --workflow mirror-oci-caches.yml
+gh run list --status queued --workflow bootstrap-oci-authorities.yml
+```
+
+然後產生一個短效 repository runner registration token，透過 Bastion 執行：
 
 ```bash
 bash /opt/twn-stock/current/ops/oci/bin/install-github-runner.sh
