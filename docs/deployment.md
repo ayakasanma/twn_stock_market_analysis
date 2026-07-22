@@ -105,6 +105,30 @@ sudo bash /tmp/install-cache-stager-runner.sh
 
 Job 完成後先以 root 讀 `current/SHA256SUMS` 並在 E2 原地執行 `sha256sum -c`。A1 建好後才以 VCN/Bastion 搬到 data volume，在 A1 再驗一次 SHA256；確認 A1 已收到完整 bundle 後，停止並移除 `twn-stock-cache-stager-runner.service`、`/opt/actions-runner-cache-stager`、transfer 目錄與 E2 `twnrunner`，最後依 Terraform import 流程銷毀 E2 waiter。這是縮短 bootstrap 的 secret-free transfer bridge，不是讓 1 GB E2 接手網站。
 
+若 A1 建立時 GitHub cache 仍存在，維持預設來源即可：
+
+```bash
+gh workflow run bootstrap-oci-authorities.yml --ref main -f authority_source=github-cache
+```
+
+若 cache 已過期或要明確使用先前驗證的 portable bundle，先經 Bastion 把 E2 的實際 release（不是 `current` symlink 本身）或本機同 hash 副本放到 A1 暫存目錄，再用 root 固定到 data volume；不要直接把 transfer 目錄設成 DB/site authority：
+
+```bash
+sudo install -d -o root -g twnstock -m 0750 \
+  /srv/twn-stock/bootstrap-transfer \
+  /srv/twn-stock/bootstrap-transfer/current
+sudo install -o root -g twnstock -m 0640 \
+  /home/ubuntu/authority-transfer/SHA256SUMS \
+  /home/ubuntu/authority-transfer/authority.json \
+  /home/ubuntu/authority-transfer/chip_strategy.db.zst \
+  /home/ubuntu/authority-transfer/site.tar.zst \
+  /srv/twn-stock/bootstrap-transfer/current/
+sudo bash -lc 'cd /srv/twn-stock/bootstrap-transfer/current && sha256sum -c SHA256SUMS'
+gh workflow run bootstrap-oci-authorities.yml --ref main -f authority_source=preloaded-bundle
+```
+
+Workflow 會先要求 `/srv/twn-stock` 確為 data volume、sentinel 存在，bundle 目錄精確為 `root:twnstock 0750`、四個 regular files 精確為 `root:twnstock 0640` 且沒有第五個檔案。`scripts/ops/restore_authority_bundle.py` 再驗 cache key 只能是 production `static-market-db-`／`static-pages-dist-`、三個 SHA-256、兩個 zstd stream、SQLite quick-check／1,800 股票／8358，以及 tar 只能含正規 regular files/directories；路徑逃逸、link、device、重複檔名或過量內容一律 fail closed。通過後也只是建立 unprivileged import staging，仍須由同一個 root bootstrap helper 跑完整 DB/site/8358 contract、原子提升 authority 並啟用 timer。第一個 restore-tested backup 成功前，保留 E2或本機至少一份相同 hash bundle；之後才清除 `/srv/twn-stock/bootstrap-transfer/current`。
+
 ### 4. Candidate、promotion 與排程契約
 
 所有 timer 都呼叫 `scripts/ops/oci_pipeline.py`。全域 `flock` 等價鎖確保任何時刻只有一個 writer；每輪從 `/srv/twn-stock/db/current` online-backup 到 `/srv/twn-stock/db/releases/<run-id>`，只對 candidate 執行原有腳本。DB 與 site 有兩個 promotion point：資料 gate + `quick_check` 通過即可提升 DB；site 必須再通過 exporter、Wrangler 與線上 8358 四資產 smoke。這讓 Cloudflare 暫時失敗時不會丟失當天行情，也不會拿半套網站蓋掉上一版。

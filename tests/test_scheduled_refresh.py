@@ -680,6 +680,28 @@ class ProductionExportPreflightTests(unittest.TestCase):
         self.assertIn("actions-runner-linux-arm64", arm_installer)
         self.assertIn('--labels "oci-bootstrap"', arm_installer)
 
+    def test_oci_bootstrap_can_restore_a_preloaded_portable_bundle(self):
+        root = Path(__file__).resolve().parents[1]
+        workflow = (
+            root / ".github" / "workflows" / "bootstrap-oci-authorities.yml"
+        ).read_text(encoding="utf-8")
+        restore = (
+            root / "scripts" / "ops" / "restore_authority_bundle.py"
+        ).read_text(encoding="utf-8")
+
+        self.assertIn("authority_source:", workflow)
+        self.assertIn("preloaded-bundle", workflow)
+        self.assertIn("/srv/twn-stock/bootstrap-transfer/current", workflow)
+        self.assertIn('root:twnstock:750', workflow)
+        self.assertIn('root:twnstock:640', workflow)
+        self.assertIn('realpath -e "${BUNDLE}"', workflow)
+        self.assertIn("restore_authority_bundle.py", workflow)
+        self.assertIn("if: inputs.authority_source == 'github-cache'", workflow)
+        self.assertIn("if: inputs.authority_source == 'preloaded-bundle'", workflow)
+        self.assertIn("site archive may contain only regular files/directories", restore)
+        self.assertIn("static-market-db-", restore)
+        self.assertIn("static-pages-dist-", restore)
+
 
 if __name__ == "__main__":
     unittest.main()
