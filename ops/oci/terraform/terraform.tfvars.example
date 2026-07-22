@@ -6,6 +6,7 @@ compartment_ocid = "ocid1.compartment.oc1..example"
 region           = "ap-tokyo-1"
 instance_ocpus     = 2
 instance_memory_gb = 12
+# 6 GB is acquisition/shadow-only after repeated A1 host-capacity failures; do not approve production without full timing and memory validation.
 # instance_fault_domain = "FAULT-DOMAIN-1" # only for bounded capacity retries
 # arm_image_ocid = "ocid1.image..." # pin to success.json before importing a waiter-created A1
 capacity_waiter_enabled = false
