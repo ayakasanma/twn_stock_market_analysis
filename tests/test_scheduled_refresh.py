@@ -1,5 +1,10 @@
 from __future__ import annotations
 
+import os
+import shutil
+import subprocess
+import sys
+import tempfile
 import unittest
 from datetime import date, datetime
 from pathlib import Path
@@ -650,18 +655,36 @@ class ProductionExportPreflightTests(unittest.TestCase):
         self.assertIn('RUNNER_USER="twnrunner"', installer)
         self.assertIn('TRANSFER_ROOT="/var/lib/twn-stock-authority-transfer"', installer)
         self.assertIn('-m 0700 "${TRANSFER_ROOT}"', installer)
+        self.assertIn('${RUNNER_ROOT} must be absent before installing a fresh runner', installer)
+        self.assertLess(
+            installer.index('install -d -o "${RUNNER_USER}" -g "${RUNNER_GROUP}" -m 0700 "${RUNNER_ROOT}"'),
+            installer.index("RUNTIME_OWNED=true", installer.index("cleanup()")),
+        )
         self.assertIn("--ephemeral --disableupdate", installer)
         self.assertIn('--labels "oci-cache-stager"', installer)
         self.assertIn("set +x", installer)
         self.assertIn('if [ "$#" -ne 0 ]', installer)
         self.assertNotIn('${1:-}', installer)
         self.assertIn("unset RUNNER_TOKEN", installer)
+        self.assertIn("export -n TOKEN", installer)
         self.assertIn("read -r -s", installer)
-        self.assertIn("IFS= read -r TOKEN", installer)
+        self.assertIn('IFS= read -r TOKEN || [ -n "${TOKEN}" ]', installer)
         self.assertIn("UTF8_BOM=$'\\xEF\\xBB\\xBF'", installer)
         self.assertIn('TOKEN="${TOKEN#"${UTF8_BOM}"}"', installer)
         self.assertIn("tr -d '\\015'", installer)
         self.assertIn('RUNTIME_OWNED=false', installer)
+        self.assertIn('CONFIG_ATTEMPTED=false', installer)
+        self.assertIn('SERVICE_INSTALLED=false', installer)
+        self.assertIn('${SERVICE_PATH} already exists; deregister and remove', installer)
+        self.assertIn('systemctl disable --now "${SERVICE_NAME}"', installer)
+        self.assertIn('systemctl is-active --quiet "${SERVICE_NAME}"', installer)
+        self.assertIn('[ "${CONFIG_ATTEMPTED}" = false ]', installer)
+        self.assertIn("metadata firewall retained until explicit runner teardown", installer)
+        self.assertIn("must belong only to primary group", installer)
+        self.assertIn('pgrep -u "${RUNNER_USER}"', installer)
+        self.assertIn('export ACTIONS_RUNNER_INPUT_TOKEN="${TOKEN}"', installer)
+        self.assertIn("/usr/sbin/runuser --preserve-environment", installer)
+        self.assertNotIn('--token "${TOKEN}"', installer)
         self.assertIn('elif [ "${RUNTIME_OWNED}" = true ]', installer)
         self.assertIn("ExecStopPost=-/usr/bin/rm -f", installer)
         self.assertIn("iptables -I OUTPUT -d 169.254.169.254 -p tcp --dport 80", installer)
@@ -671,6 +694,9 @@ class ProductionExportPreflightTests(unittest.TestCase):
         self.assertIn("Group=twnrunner", installer)
 
         self.assertIn('test "$(/usr/bin/id -un)" = twnrunner', workflow)
+        self.assertIn('test "$(/usr/bin/id -u)" -ne 0', workflow)
+        self.assertIn('test "$(/usr/bin/id -gn)" = twnrunner', workflow)
+        self.assertIn('test "${groups}" = twnrunner', workflow)
         self.assertIn('test ! -L "${ROOT}"', workflow)
         self.assertIn(
             'test "$(/usr/bin/stat -c \'%U:%G:%a\' "${ROOT}")" = "twnrunner:twnrunner:700"',
@@ -679,6 +705,272 @@ class ProductionExportPreflightTests(unittest.TestCase):
         self.assertNotIn("secrets.", workflow)
         self.assertIn("actions-runner-linux-arm64", arm_installer)
         self.assertIn('--labels "oci-bootstrap"', arm_installer)
+
+    def test_persistent_arm_runner_install_is_pinned_and_fail_closed(self):
+        root = Path(__file__).resolve().parents[1]
+        installer = (
+            root / "ops" / "oci" / "bin" / "install-github-runner.sh"
+        ).read_text(encoding="utf-8")
+
+        self.assertIn("set +x", installer)
+        self.assertIn('if [ "$#" -ne 0 ] || [ "$(id -u)" -ne 0 ]', installer)
+        self.assertNotIn("${1:-}", installer)
+        self.assertIn("unset RUNNER_TOKEN", installer)
+        self.assertIn("export -n TOKEN", installer)
+        self.assertIn("read -r -s", installer)
+        self.assertIn('IFS= read -r TOKEN || [ -n "${TOKEN}" ]', installer)
+        self.assertIn("UTF8_BOM=$'\\xEF\\xBB\\xBF'", installer)
+        self.assertIn('TOKEN="${TOKEN#"${UTF8_BOM}"}"', installer)
+        self.assertIn("tr -d '\\015'", installer)
+        self.assertIn('RUNNER_VERSION="2.336.0"', installer)
+        self.assertIn(
+            'RUNNER_SHA256="58b758e420b87093fbd4bfddd368074960053e2f1388f01848c82624b90f27d1"',
+            installer,
+        )
+        self.assertIn("curl --proto '=https' --tlsv1.2 -fL", installer)
+        self.assertIn("root:root:600", installer)
+        self.assertIn("--unattended --disableupdate --replace", installer)
+        self.assertNotIn("--ephemeral", installer)
+        self.assertNotIn("./svc.sh", installer)
+        self.assertIn('SERVICE_NAME="twn-stock-github-runner.service"', installer)
+        self.assertIn("User=twnrunner", installer)
+        self.assertIn("Group=twnrunner", installer)
+        self.assertIn("SupplementaryGroups=twnstock", installer)
+        self.assertIn("UMask=0077", installer)
+        self.assertIn("KillMode=control-group", installer)
+        self.assertNotIn("NoNewPrivileges", installer)
+        self.assertNotIn("ExecStopPost", installer)
+        self.assertIn("/usr/sbin/nologin", installer)
+        self.assertIn('"${BOOTSTRAP_ROOT}|root:twnstock:750"', installer)
+        self.assertIn('"${BOOTSTRAP_ROOT}/import|${RUNNER_USER}:twnstock:750"', installer)
+        self.assertIn("CONFIGURED=false", installer)
+        self.assertIn("CONFIG_ATTEMPTED=false", installer)
+        self.assertIn('pgrep -u "${RUNNER_USER}"', installer)
+        self.assertIn('export ACTIONS_RUNNER_INPUT_TOKEN="${TOKEN}"', installer)
+        self.assertIn("/usr/sbin/runuser --preserve-environment", installer)
+        self.assertNotIn('--token "${TOKEN}"', installer)
+        self.assertIn("RUNTIME_OWNED=false", installer)
+        self.assertIn("SERVICE_INSTALLED=false", installer)
+        self.assertIn("runner runtime was retained because registration may have reached GitHub", installer)
+        self.assertIn("explicitly deregister", installer)
+        self.assertIn('rm -rf -- "${RUNNER_ROOT}/_diag"', installer)
+        self.assertIn('>/dev/null 2>&1', installer)
+
+    def test_runner_token_stdin_accepts_a_final_line_without_newline(self):
+        root = Path(__file__).resolve().parents[1]
+        bash = shutil.which("bash")
+        if not bash and os.name == "nt":
+            git_bash = Path(r"C:\Program Files\Git\bin\bash.exe")
+            bash = str(git_bash) if git_bash.is_file() else None
+        if not bash:
+            self.skipTest("bash is required for stdin transport test")
+        safe_read = 'IFS= read -r TOKEN || [ -n "${TOKEN}" ]'
+        for relative in (
+            "ops/oci/bin/install-github-runner.sh",
+            "ops/oci/bin/install-cache-stager-runner.sh",
+        ):
+            installer = (root / relative).read_text(encoding="utf-8")
+            self.assertIn(safe_read, installer)
+            self.assertIn("export -n TOKEN", installer)
+
+        result = subprocess.run(
+            [
+                bash,
+                "-c",
+                'set -euo pipefail; TOKEN=""; '
+                'IFS= read -r TOKEN || [ -n "${TOKEN}" ]; '
+                'test "${TOKEN}" = "token-without-newline"',
+            ],
+            input="token-without-newline",
+            text=True,
+            capture_output=True,
+            check=False,
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+
+        environment = dict(os.environ)
+        environment.update(TOKEN="ambient-export", RUNNER_TOKEN="registration-secret")
+        result = subprocess.run(
+            [
+                bash,
+                "-c",
+                'set -euo pipefail; TOKEN="${RUNNER_TOKEN:-}"; '
+                'export -n TOKEN; unset RUNNER_TOKEN; '
+                'while IFS= read -r name; do unset "${name}" 2>/dev/null || true; '
+                'done < <(compgen -e); '
+                'test "${TOKEN}" = "registration-secret"',
+            ],
+            env=environment,
+            text=True,
+            capture_output=True,
+            check=False,
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+
+    def test_persistent_runner_workflows_gate_identity_before_sensitive_steps(self):
+        root = Path(__file__).resolve().parents[1]
+        bootstrap = (
+            root / ".github" / "workflows" / "bootstrap-oci-authorities.yml"
+        ).read_text(encoding="utf-8")
+        mirror = (
+            root / ".github" / "workflows" / "mirror-oci-caches.yml"
+        ).read_text(encoding="utf-8")
+
+        self.assertLess(
+            bootstrap.index("Verify dedicated A1 runner isolation"),
+            bootstrap.index("actions/checkout@"),
+        )
+        self.assertLess(
+            mirror.index("Verify dedicated A1 runner isolation"),
+            mirror.index("Snapshot current authorities"),
+        )
+        for workflow in (bootstrap, mirror):
+            self.assertIn('test "$(id -un)" = twnrunner', workflow)
+            self.assertIn('test "$(id -u)" -ne 0', workflow)
+            self.assertIn('test "$(id -gn)" = twnrunner', workflow)
+            self.assertIn('test "${groups}" = "twnrunner:twnstock"', workflow)
+            self.assertIn("test ! -L", workflow)
+            self.assertIn('test "$(realpath -e -- "${path}")" = "${path}"', workflow)
+            self.assertIn("assert_directory /opt/actions-runner twnrunner:twnrunner:700", workflow)
+        self.assertIn(
+            "assert_directory /var/lib/twn-stock-bootstrap root:twnstock:750",
+            bootstrap,
+        )
+        self.assertIn(
+            "assert_directory /var/lib/twn-stock-bootstrap/import twnrunner:twnstock:750",
+            bootstrap,
+        )
+        self.assertIn(
+            "assert_directory /var/lib/twn-stock-mirror twnstock:twnstock:750",
+            mirror,
+        )
+
+    def test_bootstrap_root_helper_uses_only_a_sealed_snapshot(self):
+        root = Path(__file__).resolve().parents[1]
+        bootstrap = (
+            root / "ops" / "oci" / "bin" / "bootstrap-authorities.sh"
+        ).read_text(encoding="utf-8")
+
+        seal_start = bootstrap.index('python3 - "${IMPORT}" "${SEALED_ROOT}"')
+        sealed_sources = bootstrap.index('DB_SOURCE="${SEALED_ROOT}/chip_strategy.db"')
+        whitelist_parse = bootstrap.index('python3 - "${PIPELINE_SOURCE}" "${SECRETS_SOURCE}"')
+        self.assertLess(seal_start, sealed_sources)
+        self.assertLess(sealed_sources, whitelist_parse)
+        self.assertNotIn('DB_SOURCE="${IMPORT}', bootstrap)
+        self.assertNotIn('SITE_SOURCE="${IMPORT}', bootstrap)
+        self.assertIn('SEALED_BASE="${ROOT}/bootstrap-sealed"', bootstrap)
+        self.assertIn('install -d -o root -g root -m 0700 "${SEALED_BASE}"', bootstrap)
+        self.assertIn('test "$(stat -c \'%U:%G:%a\' -- "${SEALED_BASE}")" = "root:root:700"', bootstrap)
+        self.assertIn('expected_root = {"chip_strategy.db", "dist", "pipeline.env", "secrets.env"}', bootstrap)
+        self.assertIn("os.O_NOFOLLOW", bootstrap)
+        self.assertIn("os.O_NONBLOCK", bootstrap)
+        self.assertIn("value.st_nlink != 1", bootstrap)
+        self.assertIn("is not a regular file or directory", bootstrap)
+        self.assertIn("changed while it was being sealed", bootstrap)
+        self.assertIn("trap cleanup_bootstrap EXIT", bootstrap)
+        self.assertIn('BOOTSTRAP_LOCK="/run/lock/twn-stock-bootstrap.lock"', bootstrap)
+        self.assertIn("if ! flock -n 8", bootstrap)
+        self.assertIn("test ! -e \"${MARKER}\"", bootstrap)
+        self.assertIn('STAMP="bootstrap-$(date -u +%Y%m%dT%H%M%SZ)-$$"', bootstrap)
+        self.assertIn("max_entries = 30_000", bootstrap)
+        self.assertIn("max_site_files = 20_000", bootstrap)
+        self.assertIn("max_depth = 64", bootstrap)
+        self.assertIn("max_database_bytes = 8 * 1024**3", bootstrap)
+        self.assertIn("max_site_bytes = 4 * 1024**3", bootstrap)
+        self.assertIn("max_environment_file_bytes = 1024**2", bootstrap)
+        self.assertIn("max_total_bytes = max_database_bytes + max_site_bytes", bootstrap)
+        self.assertIn("min_free_bytes = 8 * 1024**3", bootstrap)
+        self.assertIn("metadata_allowance_per_entry_bytes = 16 * 1024", bootstrap)
+        self.assertIn("self.promotion_bytes", bootstrap)
+        self.assertIn("allocated_size = ((size + fragment_size - 1)", bootstrap)
+        self.assertIn("os.fstatvfs", bootstrap)
+        self.assertIn("def require_promotion_headroom", bootstrap)
+        self.assertIn("budget.require_promotion_headroom(destination_root_fd)", bootstrap)
+        self.assertIn("PROMOTION_STARTED=true", bootstrap)
+        self.assertIn("PROMOTION_COMMITTED=true", bootstrap)
+        self.assertIn('rm -rf -- "${DB_RELEASE}"', bootstrap)
+        self.assertIn('rm -rf -- "${SITE_RELEASE_ROOT}"', bootstrap)
+        self.assertIn("authority copy would leave less than 8 GiB free", bootstrap)
+        self.assertLess(
+            bootstrap.index("authority copy would leave less than 8 GiB free"),
+            bootstrap.index("PROMOTION_STARTED=true"),
+        )
+        self.assertIn("unsafe stale bootstrap snapshot", bootstrap)
+
+    @unittest.skipUnless(os.name == "posix", "bootstrap dirfd sealing requires POSIX")
+    def test_bootstrap_sealer_copies_closed_tree_and_rejects_links(self):
+        root = Path(__file__).resolve().parents[1]
+        bootstrap = (
+            root / "ops" / "oci" / "bin" / "bootstrap-authorities.sh"
+        ).read_text(encoding="utf-8")
+        marker = 'python3 - "${IMPORT}" "${SEALED_ROOT}" <<\'PY\'\n'
+        start = bootstrap.index(marker) + len(marker)
+        program = bootstrap[start : bootstrap.index("\nPY\n\nDB_SOURCE=", start)]
+
+        def make_source(base: Path) -> Path:
+            source = base / "import"
+            (source / "dist" / "static-api").mkdir(parents=True)
+            (source / "chip_strategy.db").write_bytes(b"sqlite")
+            (source / "pipeline.env").write_text("TWN_STOCK_PUBLISH=shadow\n", encoding="utf-8")
+            (source / "secrets.env").write_text("TOKEN=value\n", encoding="utf-8")
+            (source / "dist" / "static-api" / "_manifest.json").write_text(
+                "{}", encoding="utf-8"
+            )
+            return source
+
+        with tempfile.TemporaryDirectory() as temporary:
+            base = Path(temporary)
+            source = make_source(base / "valid")
+            destination = base / "sealed"
+            destination.mkdir()
+            result = subprocess.run(
+                [sys.executable, "-", str(source), str(destination)],
+                input=program,
+                text=True,
+                capture_output=True,
+                check=False,
+            )
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual((destination / "chip_strategy.db").read_bytes(), b"sqlite")
+            self.assertEqual(
+                (destination / "dist" / "static-api" / "_manifest.json").read_text(
+                    encoding="utf-8"
+                ),
+                "{}",
+            )
+
+            source = make_source(base / "symlink")
+            outside = base / "outside"
+            outside.write_text("outside", encoding="utf-8")
+            os.symlink(outside, source / "dist" / "escape")
+            destination = base / "sealed-symlink"
+            destination.mkdir()
+            result = subprocess.run(
+                [sys.executable, "-", str(source), str(destination)],
+                input=program,
+                text=True,
+                capture_output=True,
+                check=False,
+            )
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn("symbolic link", result.stderr)
+
+            source = make_source(base / "hardlink")
+            first = source / "dist" / "first.json"
+            second = source / "dist" / "second.json"
+            first.write_text("{}", encoding="utf-8")
+            os.link(first, second)
+            destination = base / "sealed-hardlink"
+            destination.mkdir()
+            result = subprocess.run(
+                [sys.executable, "-", str(source), str(destination)],
+                input=program,
+                text=True,
+                capture_output=True,
+                check=False,
+            )
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn("hard-linked", result.stderr)
 
     def test_oci_bootstrap_can_restore_a_preloaded_portable_bundle(self):
         root = Path(__file__).resolve().parents[1]

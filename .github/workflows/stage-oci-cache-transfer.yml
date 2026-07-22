@@ -22,6 +22,10 @@ jobs:
           set -euo pipefail
           ROOT=/var/lib/twn-stock-authority-transfer
           test "$(/usr/bin/id -un)" = twnrunner
+          test "$(/usr/bin/id -u)" -ne 0
+          test "$(/usr/bin/id -gn)" = twnrunner
+          groups="$(/usr/bin/id -Gn | tr ' ' '\n' | sed '/^$/d' | LC_ALL=C sort -u | paste -sd: -)"
+          test "${groups}" = twnrunner
           test -d "${ROOT}"
           test ! -L "${ROOT}"
           test "$(/usr/bin/stat -c '%U:%G:%a' "${ROOT}")" = "twnrunner:twnrunner:700"
