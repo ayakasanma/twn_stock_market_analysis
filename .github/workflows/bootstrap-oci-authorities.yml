@@ -2,6 +2,15 @@ name: Bootstrap OCI authorities from the last good GitHub caches
 
 on:
   workflow_dispatch:
+    inputs:
+      authority_source:
+        description: Initial authority source on the A1 host
+        required: true
+        default: github-cache
+        type: choice
+        options:
+          - github-cache
+          - preloaded-bundle
 
 permissions:
   contents: read
@@ -28,6 +37,7 @@ jobs:
           rm -rf frontend/dist
 
       - name: Restore newest production SQLite cache
+        if: inputs.authority_source == 'github-cache'
         uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
         with:
           path: |
@@ -40,6 +50,7 @@ jobs:
           fail-on-cache-miss: true
 
       - name: Restore newest validated Pages snapshot
+        if: inputs.authority_source == 'github-cache'
         uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
         with:
           path: frontend/dist
@@ -47,6 +58,43 @@ jobs:
           restore-keys: |
             static-pages-dist-
           fail-on-cache-miss: true
+
+      - name: Verify immutable preloaded bundle permissions
+        if: inputs.authority_source == 'preloaded-bundle'
+        run: |
+          set -euo pipefail
+          DATA_ROOT=/srv/twn-stock
+          TRANSFER_ROOT=${DATA_ROOT}/bootstrap-transfer
+          BUNDLE=${TRANSFER_ROOT}/current
+          mountpoint -q "${DATA_ROOT}"
+          test -f "${DATA_ROOT}/.twn-stock-data-volume"
+          test -d "${TRANSFER_ROOT}"
+          test ! -L "${TRANSFER_ROOT}"
+          test "$(stat -c '%U:%G:%a' "${TRANSFER_ROOT}")" = "root:twnstock:750"
+          test -d "${BUNDLE}"
+          test ! -L "${BUNDLE}"
+          test "$(realpath -e "${BUNDLE}")" = "${BUNDLE}"
+          test "$(stat -c '%U:%G:%a' "${BUNDLE}")" = "root:twnstock:750"
+          expected=(SHA256SUMS authority.json chip_strategy.db.zst site.tar.zst)
+          mapfile -t observed < <(find "${BUNDLE}" -mindepth 1 -maxdepth 1 -printf '%f\n' | sort)
+          mapfile -t wanted < <(printf '%s\n' "${expected[@]}" | sort)
+          test "${observed[*]}" = "${wanted[*]}"
+          for filename in "${expected[@]}"; do
+            path="${BUNDLE}/${filename}"
+            test -f "${path}"
+            test ! -L "${path}"
+            test "$(stat -c '%U:%G:%a' "${path}")" = "root:twnstock:640"
+          done
+
+      - name: Restore validated preloaded authority bundle
+        if: inputs.authority_source == 'preloaded-bundle'
+        run: |
+          set -euo pipefail
+          umask 077
+          python3 scripts/ops/restore_authority_bundle.py \
+            --bundle /srv/twn-stock/bootstrap-transfer/current \
+            --database chip_strategy.db \
+            --site frontend/dist
 
       - name: Stage and validate immutable authorities
         env:
