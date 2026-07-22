@@ -40,13 +40,13 @@ variable "instance_ocpus" {
 }
 
 variable "instance_memory_gb" {
-  description = "Ampere A1 memory in GB. The production target is 12 GB and the tenancy-wide Always Free aggregate limit is 24 GB."
+  description = "Ampere A1 memory in GB. Production targets 12 GB; 6 GB is incident-only for acquisition and shadow validation, within the 24 GB Always Free aggregate limit."
   type        = number
   default     = 12
 
   validation {
-    condition     = var.instance_memory_gb >= 6 && var.instance_memory_gb <= 24
-    error_message = "instance_memory_gb must remain between 6 and the Always Free aggregate limit of 24 GB."
+    condition     = var.instance_memory_gb >= 6 && var.instance_memory_gb <= 24 && (var.instance_memory_gb != 6 || var.instance_ocpus == 1)
+    error_message = "instance_memory_gb must remain between 6 and the Always Free aggregate limit of 24 GB; the 6 GB incident fallback requires exactly 1 OCPU."
   }
 }
 
