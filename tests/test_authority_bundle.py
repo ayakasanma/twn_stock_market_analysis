@@ -13,6 +13,7 @@ from unittest.mock import patch
 from scripts.ops.restore_authority_bundle import (
     BundleError,
     decompress_zstd,
+    run_zstd_test,
     safe_extract_site,
     validate_bundle,
     validate_database,
@@ -133,6 +134,17 @@ class AuthorityBundleTest(unittest.TestCase):
                     decompress_zstd(source, destination, max_bytes=5)
             self.assertTrue(fake.killed)
             self.assertFalse(destination.exists())
+
+    def test_zstd_test_reports_a_missing_binary_as_a_bundle_error(self):
+        with tempfile.TemporaryDirectory() as directory:
+            payload = Path(directory) / "payload.zst"
+            payload.write_bytes(b"placeholder")
+            with patch(
+                "scripts.ops.restore_authority_bundle.subprocess.run",
+                side_effect=FileNotFoundError("zstd"),
+            ):
+                with self.assertRaisesRegex(BundleError, "zstd is required"):
+                    run_zstd_test(payload)
 
     def test_database_and_site_skeleton_keep_minimum_bootstrap_gates(self):
         with tempfile.TemporaryDirectory() as directory:
