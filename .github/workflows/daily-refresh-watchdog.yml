@@ -1,11 +1,6 @@
 name: Guard daily market refresh schedules
 
 on:
-  schedule:
-    # Early close checks at 14:25/14:35 plus the existing hourly recovery
-    # window, 15:05-23:05 Asia/Taipei. GitHub schedules are best-effort.
-    - cron: "25,35 6 * * 1-5"
-    - cron: "5 7-15 * * 1-5"
   workflow_dispatch:
 
 permissions:

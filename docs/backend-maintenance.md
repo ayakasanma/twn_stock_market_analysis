@@ -60,6 +60,8 @@ E2 runner root 與 fixed service 安裝前都必須不存在；其群組集合�
 
 Shadow acceptance 對備份只認 historical JSON 與其獨立 `.commit` marker 的完整 pair；marker 必須精確綁定 JSON SHA-256、release、guarded time、elapsed 與最後 cgroup sample。它還會重驗 current DB 在 exact manifest target 上有正值 8358 K 線。較晚的 unchanged-authority scheduled backup 可作 current latest，但每個交易日仍必須保留自己的 first-next-morning historical proof；這條規則取代任何把 JSON 本身 `committed` 字樣或 `evidence_committed_at` 當成 final commit 的舊說明。
 
+Hosted cutover patch 固定只移除七個 schedule：`deploy-cloudflare-pages.yml`、`refresh-market-close.yml`、`refresh-mainforce-latest.yml`、`refresh-etf-holdings.yml`、`backfill-kline-history.yml`、`backfill-mainforce.yml` 與 `daily-refresh-watchdog.yml`；七者的 `workflow_dispatch` 必須保留。`mirror-oci-caches.yml` 的每日 03:30 self-hosted schedule 不能移除。該 patch 在 Oracle production full、exact manifest hash 與瀏覽器 smoke 尚未全部成功前只能維持 draft，不得提前合併。
+
 ### 舊 GitHub-hosted 路徑（切換前 production／切換後 rescue）
 
 1. GitHub Actions workflow：`.github/workflows/deploy-cloudflare-pages.yml`

@@ -1,11 +1,6 @@
 name: Backfill all-market broker history
 
 on:
-  schedule:
-    # Weekdays 22:20 Asia/Taipei: move the 60-stock history batch out of deploy.
-    - cron: "20 14 * * 1-5"
-    # Sunday 02:20 Asia/Taipei. The cache is consumed by the next site deploy.
-    - cron: "20 18 * * 6"
   workflow_dispatch:
     inputs:
       stock_limit:
