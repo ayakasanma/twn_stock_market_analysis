@@ -141,7 +141,6 @@ def run_zstd_test(path: Path) -> None:
             stdin=subprocess.DEVNULL,
         )
     except FileNotFoundError as exc:
-        destination.unlink(missing_ok=True)
         raise BundleError("zstd is required to restore the authority bundle") from exc
     except subprocess.CalledProcessError as exc:
         raise BundleError(f"invalid zstd stream: {path.name}") from exc

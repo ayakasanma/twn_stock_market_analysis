@@ -1,7 +1,10 @@
 import hashlib
+import json
 import os
 import sqlite3
+import sys
 import tempfile
+import time
 import unittest
 from contextlib import closing, contextmanager
 from pathlib import Path
@@ -9,18 +12,29 @@ from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
 from scripts.ops.oci_pipeline import (
+    _cutover_report_fingerprint,
+    _persistent_publish_mode,
+    _validate_data_volume_identity,
     _validate_local_manifest_files,
     _validate_site_contract,
+    _validated_minimum_free_gb,
     browser_smoke_pages,
     build_runtime_environments,
+    capture_resource_usage,
     deploy_candidate_with_rollback,
     main,
     record_state,
+    require_shadow_cutover_acceptance,
+    require_shadow_cutover_quiescence,
+    require_shadow_cutover_systemd_identity,
+    run_pipeline,
     sqlite_backup,
     utc_now,
     validate_database,
     validate_site_directory,
     verify_authority,
+    verify_cutover_authority_fingerprint,
+    verify_cutover_runtime_fingerprint,
 )
 
 
@@ -108,6 +122,158 @@ def site_fixture(*, source: str = "computed", date: str = "2026-07-21"):
 
 
 class OciPipelineTests(unittest.TestCase):
+    def test_minimum_free_space_control_is_finite_and_cannot_drop_below_eight(self):
+        self.assertEqual(_validated_minimum_free_gb(8), 8.0)
+        self.assertEqual(_validated_minimum_free_gb(12.5), 12.5)
+        for invalid in ("nan", "inf", "-inf", "7.99", "garbage", 0, -1):
+            with self.subTest(invalid=invalid):
+                with self.assertRaisesRegex(RuntimeError, "finite|below 8"):
+                    _validated_minimum_free_gb(invalid)
+        with patch.dict(os.environ, {"TWN_STOCK_MIN_FREE_GB": "1"}):
+            with self.assertRaisesRegex(RuntimeError, "below 8"):
+                _validated_minimum_free_gb(None)
+
+    @unittest.skipUnless(sys.platform.startswith("linux"), "findmnt identity is a Linux contract")
+    def test_data_volume_sentinel_must_match_mounted_uuid_and_label(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            sentinel = root / ".twn-stock-data-volume"
+            sentinel.write_text(
+                "filesystem_uuid=volume-uuid\nfilesystem_label=twn-stock-data\n",
+                encoding="utf-8",
+            )
+            sentinel.chmod(0o640)
+            metadata = sentinel.stat()
+            completed = SimpleNamespace(
+                returncode=0,
+                stdout="ext4 volume-uuid twn-stock-data\n",
+                stderr="",
+            )
+            with patch("pwd.getpwnam", return_value=SimpleNamespace(pw_uid=metadata.st_uid)), patch(
+                "grp.getgrnam", return_value=SimpleNamespace(gr_gid=metadata.st_gid)
+            ), patch("scripts.ops.oci_pipeline.subprocess.run", return_value=completed):
+                report = _validate_data_volume_identity(root)
+                self.assertEqual(report["filesystem_uuid"], "volume-uuid")
+
+                sentinel.write_text(
+                    "filesystem_uuid=other-volume\nfilesystem_label=twn-stock-data\n",
+                    encoding="utf-8",
+                )
+                sentinel.chmod(0o640)
+                with self.assertRaisesRegex(RuntimeError, "does not match"):
+                    _validate_data_volume_identity(root)
+
+    def _relative_symlink_or_skip(
+        self,
+        link: Path,
+        target: Path,
+        *,
+        target_is_directory: bool,
+    ) -> None:
+        try:
+            link.symlink_to(
+                os.path.relpath(target, link.parent),
+                target_is_directory=target_is_directory,
+            )
+        except OSError as exc:
+            if os.name == "nt":
+                self.skipTest(f"symlinks are unavailable on this Windows host: {exc}")
+            raise
+
+    def _cutover_temp_tree(self, directory: str) -> tuple[Path, dict[str, str]]:
+        root = Path(directory)
+        database_release = root / "db" / "releases" / "db-run"
+        site_release = root / "site" / "releases" / "site-run" / "dist"
+        static_api = site_release / "static-api"
+        state = root / "state"
+        database_release.mkdir(parents=True)
+        static_api.mkdir(parents=True)
+        state.mkdir(parents=True)
+
+        database = database_release / "chip_strategy.db"
+        manifest = static_api / "_manifest.json"
+        database.write_bytes(b"sqlite-authority-v1")
+        manifest.write_bytes(b'{"deployment":"shadow-v1"}\n')
+        self._relative_symlink_or_skip(
+            root / "db" / "current",
+            database_release,
+            target_is_directory=True,
+        )
+        self._relative_symlink_or_skip(
+            root / "site" / "current",
+            site_release,
+            target_is_directory=True,
+        )
+
+        report_payload = {
+            "status": "ready",
+            "errors": [],
+            "expected_latest_session": "2026-07-21",
+            "current_authority": {
+                "status": "success",
+                "remote_verified": True,
+                "database_release": database_release.name,
+                "database_sha256": hashlib.sha256(database.read_bytes()).hexdigest(),
+                "site_release": site_release.parent.name,
+                "site_manifest_sha256": hashlib.sha256(manifest.read_bytes()).hexdigest(),
+            },
+        }
+        (state / "shadow-acceptance.json").write_text(
+            json.dumps(report_payload, sort_keys=True),
+            encoding="utf-8",
+        )
+        expected = _cutover_report_fingerprint(root, not_older_than_ns=0)
+        verify_cutover_authority_fingerprint(root, expected)
+        return root, expected
+
+    def test_resource_usage_captures_unit_wide_cgroup_peaks(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            proc = root / "proc"
+            cgroup = root / "cgroup"
+            (proc / "self").mkdir(parents=True)
+            (cgroup / "system.slice" / "unit").mkdir(parents=True)
+            (proc / "meminfo").write_text(
+                "MemTotal:       6291456 kB\nSwapTotal:      4194304 kB\n",
+                encoding="utf-8",
+            )
+            (proc / "self" / "cgroup").write_text(
+                "0::/system.slice/unit\n",
+                encoding="utf-8",
+            )
+            group = cgroup / "system.slice" / "unit"
+            (group / "memory.peak").write_text(str(3 * 1024**3), encoding="utf-8")
+            (group / "memory.current").write_text(str(512 * 1024**2), encoding="utf-8")
+            (group / "memory.max").write_text(str(6 * 1024**3), encoding="utf-8")
+            (group / "memory.swap.peak").write_text(str(128 * 1024**2), encoding="utf-8")
+            (group / "memory.events").write_text(
+                "low 0\nhigh 0\nmax 0\noom 0\noom_kill 0\noom_group_kill 0\n",
+                encoding="utf-8",
+            )
+            (group / "cpu.stat").write_text("usage_usec 1250000\n", encoding="utf-8")
+
+            report = capture_resource_usage(proc_root=proc, cgroup_root=cgroup)
+
+            self.assertTrue(report["available"])
+            self.assertEqual(report["scope"], "cgroup-v2")
+            self.assertEqual(report["memory_peak_ratio"], 0.5)
+            self.assertEqual(report["cpu_usage_seconds"], 1.25)
+            self.assertEqual(report["oom_kill_count"], 0)
+
+    def test_resource_usage_malformed_cgroup_is_fail_soft(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / "proc" / "self").mkdir(parents=True)
+            (root / "cgroup").mkdir()
+            (root / "proc" / "meminfo").write_text("MemTotal: 1024 kB\n", encoding="utf-8")
+            (root / "proc" / "self" / "cgroup").write_text("malformed\n", encoding="utf-8")
+            report = capture_resource_usage(
+                proc_root=root / "proc",
+                cgroup_root=root / "cgroup",
+            )
+            self.assertFalse(report["available"])
+            self.assertIn("unified cgroup", report["error"])
+
     def test_sqlite_online_backup_is_independent(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
@@ -496,6 +662,384 @@ class OciPipelineTests(unittest.TestCase):
         ):
             self.assertEqual(main([]), 0)
         self.assertEqual(events, ["validate", "lock", "run"])
+
+    def test_main_rechecks_cutover_quiescence_and_fingerprint_inside_writer_lock(self):
+        events: list[str] = []
+        fingerprint = {
+            "database_release": "db-run",
+            "database_sha256": "a" * 64,
+            "site_release": "site-run",
+            "site_manifest_sha256": "b" * 64,
+        }
+        args = SimpleNamespace(root=Path("/srv/twn-stock"), command="run")
+
+        @contextmanager
+        def fake_lock(_path):
+            events.append("lock-enter")
+            yield
+            events.append("lock-exit")
+
+        def prelock(value):
+            events.append("prelock-gate")
+            value._shadow_cutover_fingerprint = fingerprint
+
+        with patch("scripts.ops.oci_pipeline.parse_args", return_value=args), patch(
+            "scripts.ops.oci_pipeline.validate_data_root"
+        ), patch(
+            "scripts.ops.oci_pipeline.require_shadow_cutover_acceptance",
+            side_effect=prelock,
+        ), patch(
+            "scripts.ops.oci_pipeline.exclusive_lock",
+            new=fake_lock,
+        ), patch(
+            "scripts.ops.oci_pipeline.require_shadow_cutover_quiescence",
+            side_effect=lambda: events.append("inside-quiescence"),
+        ), patch(
+            "scripts.ops.oci_pipeline.verify_cutover_authority_fingerprint",
+            side_effect=lambda _root, _fingerprint: events.append("inside-fingerprint"),
+        ), patch(
+            "scripts.ops.oci_pipeline.verify_cutover_runtime_fingerprint",
+            side_effect=lambda _args, _fingerprint: events.append("inside-runtime"),
+        ), patch(
+            "scripts.ops.oci_pipeline.run_pipeline",
+            side_effect=lambda _args: events.append("run") or 0,
+        ):
+            self.assertEqual(main([]), 0)
+        self.assertEqual(
+            events,
+            [
+                "prelock-gate",
+                "lock-enter",
+                "inside-quiescence",
+                "inside-fingerprint",
+                "inside-runtime",
+                "run",
+                "lock-exit",
+            ],
+        )
+
+    def test_one_shot_production_cutover_requires_fresh_shadow_acceptance(self):
+        args = SimpleNamespace(
+            command="run",
+            stage="full",
+            publish="production",
+            root=Path("/srv/twn-stock"),
+            repo=Path("/opt/twn-stock/current"),
+            python=Path("/opt/twn-stock/runtime/venv/bin/python"),
+        )
+        with patch(
+            "scripts.ops.oci_pipeline._persistent_publish_mode", return_value="shadow"
+        ), patch(
+            "scripts.ops.oci_pipeline.require_shadow_cutover_systemd_identity"
+        ), patch(
+            "scripts.ops.oci_pipeline.require_shadow_cutover_quiescence"
+        ), patch(
+            "scripts.ops.oci_pipeline.subprocess.run",
+            return_value=SimpleNamespace(returncode=1),
+        ) as run:
+            with self.assertRaisesRegex(RuntimeError, "five-session shadow acceptance"):
+                require_shadow_cutover_acceptance(args)
+        command = run.call_args.args[0]
+        self.assertIn("oci_shadow_acceptance.py", command[1])
+        self.assertEqual(command[2], "require-ready")
+
+        with patch(
+            "scripts.ops.oci_pipeline._persistent_publish_mode", return_value="production"
+        ), patch(
+            "scripts.ops.oci_pipeline.subprocess.run"
+        ) as run:
+            require_shadow_cutover_acceptance(args)
+            run.assert_not_called()
+
+        with patch(
+            "scripts.ops.oci_pipeline._persistent_publish_mode", return_value="none"
+        ):
+            with self.assertRaisesRegex(RuntimeError, "must be shadow"):
+                require_shadow_cutover_acceptance(args)
+
+        args.stage = "market-close"
+        with patch(
+            "scripts.ops.oci_pipeline._persistent_publish_mode", return_value="shadow"
+        ), patch(
+            "scripts.ops.oci_pipeline.subprocess.run"
+        ) as run:
+            with self.assertRaisesRegex(RuntimeError, "must use the full stage"):
+                require_shadow_cutover_acceptance(args)
+            run.assert_not_called()
+
+        args.stage = "full"
+        fingerprint = {
+            "database_release": "db-run",
+            "database_sha256": "a" * 64,
+            "site_release": "site-run",
+            "site_manifest_sha256": "b" * 64,
+        }
+        with patch(
+            "scripts.ops.oci_pipeline._persistent_publish_mode", return_value="shadow"
+        ), patch(
+            "scripts.ops.oci_pipeline.require_shadow_cutover_systemd_identity"
+        ), patch(
+            "scripts.ops.oci_pipeline.require_shadow_cutover_quiescence"
+        ), patch(
+            "scripts.ops.oci_pipeline.subprocess.run",
+            return_value=SimpleNamespace(returncode=0),
+        ), patch(
+            "scripts.ops.oci_pipeline._cutover_report_fingerprint",
+            return_value=fingerprint,
+        ), patch(
+            "scripts.ops.oci_pipeline.verify_cutover_authority_fingerprint"
+        ) as verify:
+            require_shadow_cutover_acceptance(args)
+        self.assertEqual(args._shadow_cutover_fingerprint, fingerprint)
+        verify.assert_called_once()
+
+    def test_cutover_run_persists_the_consumed_acceptance_fingerprint(self):
+        fingerprint = {
+            "acceptance_report_sha256": "c" * 64,
+            "expected_latest_session": "2026-07-21",
+            "database_release": "db-run",
+            "database_sha256": "a" * 64,
+            "site_release": "site-run",
+            "site_manifest_sha256": "b" * 64,
+            "repo_path": "/opt/twn-stock/releases/reviewed-sha",
+            "python_path": "/opt/twn-stock/runtime/releases/reviewed-sha/venv/bin/python",
+        }
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory) / "data"
+            repo = Path(directory) / "repo"
+            root.mkdir()
+            repo.mkdir()
+            args = SimpleNamespace(
+                root=root,
+                repo=repo,
+                stage="full",
+                publish="production",
+                _shadow_cutover_fingerprint=fingerprint,
+                _lock_wait_seconds=0.25,
+            )
+            with patch(
+                "scripts.ops.oci_pipeline.validate_data_root", return_value={"free_gb": 20}
+            ), patch(
+                "scripts.ops.oci_pipeline.sqlite_backup",
+                side_effect=RuntimeError("stop after the initial record"),
+            ), patch(
+                "scripts.ops.oci_pipeline.capture_resource_usage",
+                return_value={"available": False},
+            ), patch(
+                "builtins.print"
+            ):
+                self.assertEqual(run_pipeline(args), 1)
+            with closing(sqlite3.connect(root / "state" / "ops.db")) as db:
+                stored = json.loads(
+                    db.execute("SELECT report_json FROM pipeline_runs").fetchone()[0]
+                )
+            self.assertEqual(stored["status"], "failed")
+            self.assertEqual(stored["cutover_acceptance_fingerprint"], fingerprint)
+
+    def test_persistent_publish_mode_requires_one_safe_declared_value(self):
+        with tempfile.TemporaryDirectory() as directory:
+            controls = Path(directory) / "pipeline.env"
+            controls.write_text("TWN_STOCK_PUBLISH=shadow\n", encoding="utf-8")
+            self.assertEqual(_persistent_publish_mode(controls), "shadow")
+
+            controls.write_text(
+                "TWN_STOCK_PUBLISH=shadow\nTWN_STOCK_PUBLISH=production\n",
+                encoding="utf-8",
+            )
+            with self.assertRaisesRegex(RuntimeError, "unique valid"):
+                _persistent_publish_mode(controls)
+
+            controls.write_text("TWN_STOCK_PUBLISH=invalid\n", encoding="utf-8")
+            with self.assertRaisesRegex(RuntimeError, "unique valid"):
+                _persistent_publish_mode(controls)
+
+    def test_cutover_quiescence_rejects_pending_systemd_jobs(self):
+        def unit_state(command, **_kwargs):
+            unit = command[2]
+            timer = unit.endswith(".timer")
+            job = "42 start" if unit == "twn-stock-backup.timer" else ""
+            return SimpleNamespace(
+                returncode=0,
+                stdout=(
+                    "LoadState=loaded\nActiveState=inactive\n"
+                    f"UnitFileState={'disabled' if timer else 'static'}\nJob={job}\n"
+                ),
+            )
+
+        with patch("scripts.ops.oci_pipeline.subprocess.run", side_effect=unit_state):
+            with self.assertRaisesRegex(RuntimeError, "unavailable"):
+                require_shadow_cutover_quiescence()
+
+    def test_cutover_requires_the_dedicated_systemd_cgroup(self):
+        with patch(
+            "scripts.ops.oci_pipeline.capture_resource_usage",
+            return_value={
+                "available": True,
+                "scope": "cgroup-v2",
+                "cgroup_path": "/system.slice/twn-stock@cutover.service",
+            },
+        ):
+            require_shadow_cutover_systemd_identity()
+        with patch(
+            "scripts.ops.oci_pipeline.capture_resource_usage",
+            return_value={
+                "available": True,
+                "scope": "cgroup-v2",
+                "cgroup_path": "/user.slice/session.scope",
+            },
+        ):
+            with self.assertRaisesRegex(RuntimeError, "dedicated"):
+                require_shadow_cutover_systemd_identity()
+
+    def test_cutover_quiescence_requires_disabled_inactive_writer_timers(self):
+        def unit_state(command, **_kwargs):
+            unit = command[2]
+            timer = unit.endswith(".timer")
+            return SimpleNamespace(
+                returncode=0,
+                stdout=(
+                    "LoadState=loaded\nActiveState=inactive\n"
+                    f"UnitFileState={'disabled' if timer else 'static'}\nJob=\n"
+                ),
+            )
+
+        with patch("scripts.ops.oci_pipeline.subprocess.run", side_effect=unit_state):
+            require_shadow_cutover_quiescence()
+
+        def one_active(command, **kwargs):
+            result = unit_state(command, **kwargs)
+            if command[2] == "twn-stock-full.timer":
+                result.stdout = "LoadState=loaded\nActiveState=active\nUnitFileState=enabled\nJob=\n"
+            return result
+
+        with patch("scripts.ops.oci_pipeline.subprocess.run", side_effect=one_active):
+            with self.assertRaisesRegex(RuntimeError, "disable and stop"):
+                require_shadow_cutover_quiescence()
+
+    def test_cutover_authority_fingerprint_rejects_relative_symlink_escape(self):
+        for authority in ("database", "site"):
+            with self.subTest(authority=authority), tempfile.TemporaryDirectory() as directory:
+                root, expected = self._cutover_temp_tree(directory)
+                if authority == "database":
+                    link = root / "db" / "current"
+                    escaped = root / "outside-db-release"
+                    escaped.mkdir()
+                    (escaped / "chip_strategy.db").write_bytes(b"sqlite-authority-v1")
+                else:
+                    link = root / "site" / "current"
+                    escaped = root / "outside-site-release" / "dist"
+                    (escaped / "static-api").mkdir(parents=True)
+                    (escaped / "static-api" / "_manifest.json").write_bytes(
+                        b'{"deployment":"shadow-v1"}\n'
+                    )
+                link.unlink()
+                self._relative_symlink_or_skip(
+                    link,
+                    escaped,
+                    target_is_directory=True,
+                )
+                with self.assertRaisesRegex(RuntimeError, f"{authority} authority escapes"):
+                    verify_cutover_authority_fingerprint(root, expected)
+
+    def test_cutover_authority_fingerprint_rejects_database_and_manifest_byte_drift(self):
+        for artifact in ("database", "manifest"):
+            with self.subTest(artifact=artifact), tempfile.TemporaryDirectory() as directory:
+                root, expected = self._cutover_temp_tree(directory)
+                if artifact == "database":
+                    path = root / "db" / "current" / "chip_strategy.db"
+                    path.write_bytes(b"sqlite-authority-v2")
+                else:
+                    path = root / "site" / "current" / "static-api" / "_manifest.json"
+                    path.write_bytes(b'{"deployment":"shadow-v2"}\n')
+                with self.assertRaisesRegex(RuntimeError, "current DB/site authority changed"):
+                    verify_cutover_authority_fingerprint(root, expected)
+
+    def test_cutover_authority_fingerprint_rejects_acceptance_report_replacement(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root, expected = self._cutover_temp_tree(directory)
+            report = root / "state" / "shadow-acceptance.json"
+            payload = json.loads(report.read_text(encoding="utf-8"))
+            replacement = report.with_suffix(".replacement")
+            replacement.write_text(
+                json.dumps(payload, indent=2, sort_keys=True) + "\n",
+                encoding="utf-8",
+            )
+            os.replace(replacement, report)
+
+            with self.assertRaisesRegex(RuntimeError, "current DB/site authority changed"):
+                verify_cutover_authority_fingerprint(root, expected)
+
+    def test_cutover_runtime_fingerprint_rejects_symlink_retarget(self):
+        for runtime_path in ("repo", "python"):
+            with self.subTest(runtime_path=runtime_path), tempfile.TemporaryDirectory() as directory:
+                root = Path(directory)
+                repo_a = root / "targets" / "repo-a"
+                repo_b = root / "targets" / "repo-b"
+                repo_a.mkdir(parents=True)
+                repo_b.mkdir()
+                python_a = root / "targets" / "python-a"
+                python_b = root / "targets" / "python-b"
+                python_a.write_bytes(b"python-a")
+                python_b.write_bytes(b"python-b")
+                repo_link = root / "repo-current"
+                python_link = root / "python-current"
+                self._relative_symlink_or_skip(
+                    repo_link,
+                    repo_a,
+                    target_is_directory=True,
+                )
+                self._relative_symlink_or_skip(
+                    python_link,
+                    python_a,
+                    target_is_directory=False,
+                )
+                args = SimpleNamespace(repo=repo_link, python=python_link)
+                expected = {
+                    "repo_path": str(repo_a.resolve()),
+                    "python_path": str(python_a.resolve()),
+                }
+                verify_cutover_runtime_fingerprint(args, expected)
+
+                changed_link = repo_link if runtime_path == "repo" else python_link
+                changed_target = repo_b if runtime_path == "repo" else python_b
+                changed_link.unlink()
+                self._relative_symlink_or_skip(
+                    changed_link,
+                    changed_target,
+                    target_is_directory=runtime_path == "repo",
+                )
+                with self.assertRaisesRegex(RuntimeError, "code or runtime changed"):
+                    verify_cutover_runtime_fingerprint(args, expected)
+
+    def test_cutover_report_fingerprint_requires_exact_fresh_ready_authority(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            state = root / "state"
+            state.mkdir()
+            report = state / "shadow-acceptance.json"
+            report.write_text(
+                json.dumps(
+                    {
+                        "status": "ready",
+                        "errors": [],
+                        "expected_latest_session": "2026-07-21",
+                        "current_authority": {
+                            "status": "success",
+                            "remote_verified": True,
+                            "database_release": "db-run",
+                            "database_sha256": "a" * 64,
+                            "site_release": "site-run",
+                            "site_manifest_sha256": "b" * 64,
+                        },
+                    }
+                ),
+                encoding="utf-8",
+            )
+            fingerprint = _cutover_report_fingerprint(root, not_older_than_ns=time.time_ns())
+            self.assertEqual(fingerprint["database_release"], "db-run")
+            report.write_text('{"status":"collecting"}', encoding="utf-8")
+            with self.assertRaisesRegex(RuntimeError, "no exact ready"):
+                _cutover_report_fingerprint(root, not_older_than_ns=time.time_ns())
 
 
 if __name__ == "__main__":

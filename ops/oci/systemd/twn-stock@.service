@@ -14,8 +14,7 @@ EnvironmentFile=/etc/twn-stock/secrets.env
 Environment=HOME=/srv/twn-stock/state/service-home
 Environment=XDG_CONFIG_HOME=/srv/twn-stock/state/service-home/.config
 Environment=XDG_CACHE_HOME=/srv/twn-stock/state/service-home/.cache
-ExecStartPre=/usr/bin/mountpoint -q /srv/twn-stock
-ExecStartPre=/usr/bin/test -f /srv/twn-stock/.twn-stock-data-volume
+ExecStartPre=/opt/twn-stock/runtime/venv/bin/python /opt/twn-stock/current/scripts/ops/oci_pipeline.py validate-root
 ExecStart=/usr/local/sbin/twn-stock-run-stage %i
 WorkingDirectory=/opt/twn-stock/current
 UMask=0027

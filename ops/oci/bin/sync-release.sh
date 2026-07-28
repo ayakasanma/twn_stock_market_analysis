@@ -11,6 +11,7 @@ PYTHON_VERSION="3.11.15"
 NODE_VERSION="22.23.1"
 WRANGLER_VERSION="4.112.0"
 PLAYWRIGHT_BROWSERS_PATH="${RUNTIME}/playwright"
+SOURCE_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../../.." && pwd)"
 export PLAYWRIGHT_BROWSERS_PATH
 
 if [ "$(id -u)" -ne 0 ]; then
@@ -18,11 +19,11 @@ if [ "$(id -u)" -ne 0 ]; then
   exit 2
 fi
 
+python3 "${SOURCE_ROOT}/scripts/ops/oci_pipeline.py" \
+  --root /srv/twn-stock validate-root >/dev/null
 mkdir -p "${RELEASES}" "${RUNTIME}/releases" /srv/twn-stock/state
-exec 9>/srv/twn-stock/state/pipeline.lock
+exec 9>/srv/twn-stock/locks/pipeline.lock
 flock 9
-chown twnstock:twnstock /srv/twn-stock/state/pipeline.lock
-chmod 0660 /srv/twn-stock/state/pipeline.lock
 
 # Keep publish controls readable by the read-only runner, but move every
 # credential to a root-only EnvironmentFile that systemd reads before dropping

@@ -20,6 +20,9 @@ cleanup_partial() {
 }
 trap cleanup_partial EXIT
 umask 0027
+/opt/twn-stock/runtime/venv/bin/python \
+  /opt/twn-stock/current/scripts/ops/oci_pipeline.py \
+  --root "${DATA_ROOT}" validate-root >/dev/null
 mkdir -p "${RELEASE}/dist"
 
 PUBLISH_MODE="$(sed -n 's/^TWN_STOCK_PUBLISH=//p' "${PIPELINE_ENV}" | tail -n 1)"
@@ -38,10 +41,8 @@ case "${PUBLISH_MODE}" in
     ;;
 esac
 
-exec 9>"${DATA_ROOT}/state/pipeline.lock"
+exec 9>"${DATA_ROOT}/locks/pipeline.lock"
 flock 9
-mountpoint -q "${DATA_ROOT}"
-test -f "${DATA_ROOT}/.twn-stock-data-volume"
 sqlite3 "${DATA_ROOT}/db/current/chip_strategy.db" ".backup '${RELEASE}/chip_strategy.db'"
 if find "${DATA_ROOT}/site/current/." -type l -print -quit | grep -q .; then
   echo "site authority may not contain symbolic links" >&2

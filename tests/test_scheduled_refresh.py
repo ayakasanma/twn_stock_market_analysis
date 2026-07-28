@@ -599,7 +599,25 @@ class ProductionExportPreflightTests(unittest.TestCase):
         self.assertIn("sudo -u twnstock /usr/local/sbin/twn-stock-mirror-authorities", mirror)
         self.assertNotIn('/srv/twn-stock/db/current/chip_strategy.db', mirror)
         self.assertIn('PUBLISH_MODE=', helper)
-        self.assertIn('exec 9>"${DATA_ROOT}/state/pipeline.lock"', helper)
+        self.assertIn('exec 9>"${DATA_ROOT}/locks/pipeline.lock"', helper)
+
+    def test_oracle_cutover_wrapper_is_a_single_full_production_dispatch(self):
+        root = Path(__file__).resolve().parents[1]
+        wrapper = (root / "ops" / "oci" / "bin" / "run-stage.sh").read_text(
+            encoding="utf-8"
+        )
+        cutover_start = wrapper.index("  cutover)\n")
+        cutover_end = wrapper.index("  verify)\n", cutover_start)
+        cutover = wrapper[cutover_start:cutover_end]
+
+        self.assertIn('if [ "${TWN_STOCK_PUBLISH}" != shadow ]; then', cutover)
+        self.assertIn("oci_pipeline.py run full", cutover)
+        self.assertEqual(cutover.count("--publish production"), 1)
+        self.assertNotIn('--publish "${TWN_STOCK_PUBLISH}"', cutover)
+        self.assertIn('if [ "$#" -lt 1 ] || [ "$#" -gt 2 ]', wrapper)
+        self.assertIn('if [ "$#" -eq 2 ] && [ "${STAGE}" != acceptance ]', wrapper)
+        self.assertIn("only acceptance accepts a second mode argument", wrapper)
+        self.assertIn("acceptance mode must be collect or require-ready", wrapper)
 
     def test_oracle_runner_secrets_and_backup_restore_are_isolated(self):
         root = Path(__file__).resolve().parents[1]
@@ -621,6 +639,23 @@ class ProductionExportPreflightTests(unittest.TestCase):
         restore_drill = (root / "ops" / "oci" / "bin" / "verify-backup.sh").read_text(
             encoding="utf-8"
         )
+        cloud_init = (root / "ops" / "oci" / "terraform" / "cloud-init.yaml.tftpl").read_text(
+            encoding="utf-8"
+        )
+        mirror = (root / "ops" / "oci" / "bin" / "mirror-authorities.sh").read_text(
+            encoding="utf-8"
+        )
+        bootstrap_workflow = (
+            root / ".github" / "workflows" / "bootstrap-oci-authorities.yml"
+        ).read_text(encoding="utf-8")
+        systemd_units = [
+            (root / "ops" / "oci" / "systemd" / name).read_text(encoding="utf-8")
+            for name in (
+                "twn-stock@.service",
+                "twn-stock-backup.service",
+                "twn-stock-release-sync.service",
+            )
+        ]
 
         for key in ("CLOUDFLARE_API_TOKEN", "FINMIND_TOKEN", "ALERT_SMTP_PASSWORD"):
             self.assertNotIn(f"{key}=", public_env)
@@ -630,8 +665,69 @@ class ProductionExportPreflightTests(unittest.TestCase):
         self.assertIn("twnrunner ALL=(twnstock) NOPASSWD: /usr/local/sbin/twn-stock-mirror-authorities", release_sync)
         self.assertNotIn("twnrunner ALL=(root) NOPASSWD: ALL", release_sync)
         self.assertIn("twn-stock-verify-backup", backup)
-        self.assertIn("validate_site_directory", restore_drill)
+        self.assertIn("authority.json", backup)
+        self.assertIn("database_release", backup)
+        self.assertLess(backup.index("twn-stock-verify-backup"), backup.index("rclone copy"))
+        self.assertLess(backup.index("rclone copy"), backup.index("oci_shadow_acceptance.py collect"))
+        self.assertIn("validate_bootstrap_authority", restore_drill)
+        self.assertIn("authority_database_sha256", restore_drill)
+        self.assertIn("target_kline_stocks", restore_drill)
+        self.assertIn('"required_stock_id": required_stock_id', restore_drill)
+        self.assertIn('"required_stock_kline_count": required_stock_kline_count', restore_drill)
+        self.assertNotIn(
+            'payload["database_sha256"] != payload["authority_database_sha256"]',
+            restore_drill,
+        )
         self.assertIn("backup archive path escapes restore root", restore_drill)
+        self.assertLess(
+            backup.index("atomic_write_payload(latest)"),
+            backup.index("atomic_write_payload(historical)"),
+        )
+        self.assertLess(
+            backup.rindex("atomic_write_payload(historical)"),
+            backup.index('-mtime +7 -exec rm -rf'),
+        )
+        self.assertIn("/usr/bin/timeout --signal=TERM --kill-after=30s 20m", backup)
+        self.assertGreaterEqual(
+            backup.count("/usr/bin/timeout --signal=TERM --kill-after=30s 5m"),
+            2,
+        )
+        self.assertIn("previous_latest", backup)
+        self.assertIn("optional R2 copy failed", backup)
+        self.assertIn('"purge_exit_code": r2_purge_exit_code', backup)
+        self.assertIn("Evidence must never become more durable", backup)
+        release_fsync = backup.index("for member in release.iterdir()")
+        first_sample = backup.index("pending_epoch, pending_at, pending_resource")
+        committed_sample = backup.index("committed_epoch, committed_at, committed_resource")
+        final_guard = backup.index("final_epoch, final_at, final_resource")
+        self.assertLess(release_fsync, first_sample)
+        self.assertLess(backup.index("atomic_write_payload(historical)"), committed_sample)
+        self.assertLess(backup.rindex("atomic_write_payload(historical)"), final_guard)
+        self.assertIn('payload["evidence_commit_state"] = "pending"', backup)
+        self.assertIn('payload["evidence_commit_state"] = "awaiting_guard"', backup)
+        durable_marker = backup.index("exclusive_write_bytes(commit_marker, encode_payload(marker_payload))")
+        self.assertLess(final_guard, durable_marker)
+        self.assertLess(durable_marker, backup.index('-mtime +7 -exec rm -rf'))
+        self.assertIn('"evidence_sha256": hashlib.sha256(committed_bytes).hexdigest()', backup)
+        self.assertIn('rclone purge "r2:${R2_BUCKET}/daily/${STAMP}"', backup)
+        self.assertIn("removed_stale_backup_state", backup)
+        finalizer_marker = '    "${r2_configured}" "${r2_rc}" "${r2_purge_rc}" <<\'PY\'\n'
+        finalizer_start = backup.index(finalizer_marker) + len(finalizer_marker)
+        finalizer_end = backup.index("\nPY\n", finalizer_start)
+        compile(backup[finalizer_start:finalizer_end], "backup-finalizer", "exec")
+        self.assertIn('("restore-drills", 0o750)', cloud_init)
+        self.assertIn('("state/backup-verifications", 0o750)', cloud_init)
+        self.assertIn("prepare-bootstrap-layout", bootstrap)
+        for consumer in (
+            backup,
+            restore_drill,
+            mirror,
+            bootstrap,
+            release_sync,
+            bootstrap_workflow,
+            *systemd_units,
+        ):
+            self.assertIn("validate-root", consumer)
 
     def test_temporary_cache_stager_runner_is_x64_ephemeral_and_fail_closed(self):
         root = Path(__file__).resolve().parents[1]
@@ -859,7 +955,8 @@ class ProductionExportPreflightTests(unittest.TestCase):
         self.assertNotIn('DB_SOURCE="${IMPORT}', bootstrap)
         self.assertNotIn('SITE_SOURCE="${IMPORT}', bootstrap)
         self.assertIn('SEALED_BASE="${ROOT}/bootstrap-sealed"', bootstrap)
-        self.assertIn('install -d -o root -g root -m 0700 "${SEALED_BASE}"', bootstrap)
+        self.assertIn("prepare-bootstrap-layout", bootstrap)
+        self.assertNotIn('install -d -o root -g root -m 0700 "${SEALED_BASE}"', bootstrap)
         self.assertIn('test "$(stat -c \'%U:%G:%a\' -- "${SEALED_BASE}")" = "root:root:700"', bootstrap)
         self.assertIn('expected_root = {"chip_strategy.db", "dist", "pipeline.env", "secrets.env"}', bootstrap)
         self.assertIn("os.O_NOFOLLOW", bootstrap)
@@ -868,9 +965,15 @@ class ProductionExportPreflightTests(unittest.TestCase):
         self.assertIn("is not a regular file or directory", bootstrap)
         self.assertIn("changed while it was being sealed", bootstrap)
         self.assertIn("trap cleanup_bootstrap EXIT", bootstrap)
-        self.assertIn('BOOTSTRAP_LOCK="/run/lock/twn-stock-bootstrap.lock"', bootstrap)
+        self.assertIn('BOOTSTRAP_LOCK_DIR="/run/twn-stock-bootstrap"', bootstrap)
+        self.assertIn('BOOTSTRAP_LOCK="${BOOTSTRAP_LOCK_DIR}/bootstrap.lock"', bootstrap)
         self.assertIn("if ! flock -n 8", bootstrap)
-        self.assertIn("test ! -e \"${MARKER}\"", bootstrap)
+        marker_check = bootstrap.index("bootstrap-marker-status")
+        timer_disable = bootstrap.index('systemctl disable --now "${TIMERS[@]}"')
+        self.assertLess(marker_check, timer_disable)
+        self.assertIn('if [ "${MARKER_RC}" -ne 3 ]', bootstrap)
+        self.assertIn("mark-bootstrap-complete", bootstrap)
+        self.assertIn('timers were left unchanged', bootstrap)
         self.assertIn('STAMP="bootstrap-$(date -u +%Y%m%dT%H%M%SZ)-$$"', bootstrap)
         self.assertIn("max_entries = 30_000", bootstrap)
         self.assertIn("max_site_files = 20_000", bootstrap)
