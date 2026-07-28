@@ -11,10 +11,12 @@ import argparse
 import contextlib
 import hashlib
 import json
+import math
 import os
 import re
 import shutil
 import sqlite3
+import stat
 import subprocess
 import sys
 import time
@@ -32,10 +34,183 @@ KLINE_URL_PATTERN = re.compile(
     r"^/api/stocks/(?P<symbol>[^/?]+)/kline\?limit=(?P<limit>360|200|120)&tf=(?P<tf>D|W|M)$"
 )
 ANALYSIS_URL_PATTERN = re.compile(r"^/api/stocks/(?P<symbol>[^/?]+)/analysis$")
+CUTOVER_QUIESCENT_TIMERS = (
+    "twn-stock-market-close.timer",
+    "twn-stock-mainforce.timer",
+    "twn-stock-full.timer",
+    "twn-stock-etf.timer",
+    "twn-stock-kline-backfill.timer",
+    "twn-stock-mainforce-backfill.timer",
+    "twn-stock-verify.timer",
+    "twn-stock-backup.timer",
+    "twn-stock-release-sync.timer",
+)
+CUTOVER_QUIESCENT_SERVICES = (
+    "twn-stock@market-close.service",
+    "twn-stock@mainforce.service",
+    "twn-stock@full.service",
+    "twn-stock@etf.service",
+    "twn-stock@kline-backfill.service",
+    "twn-stock@mainforce-backfill.service",
+    "twn-stock@verify.service",
+    "twn-stock-backup.service",
+    "twn-stock-release-sync.service",
+)
 
 
 def utc_now() -> str:
     return datetime.now(timezone.utc).isoformat(timespec="seconds").replace("+00:00", "Z")
+
+
+def _sha256_file(path: Path) -> str:
+    digest = hashlib.sha256()
+    with path.open("rb") as handle:
+        for chunk in iter(lambda: handle.read(1024 * 1024), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def _read_integer(path: Path) -> int | None:
+    try:
+        value = path.read_text(encoding="utf-8").strip()
+    except OSError:
+        return None
+    if not value or value == "max":
+        return None
+    try:
+        return int(value)
+    except ValueError:
+        return None
+
+
+def _read_counter_file(path: Path) -> dict[str, int]:
+    counters: dict[str, int] = {}
+    try:
+        lines = path.read_text(encoding="utf-8").splitlines()
+    except OSError:
+        return counters
+    for line in lines:
+        key, separator, raw = line.strip().partition(" ")
+        if not separator:
+            continue
+        try:
+            counters[key] = int(raw)
+        except ValueError:
+            continue
+    return counters
+
+
+def capture_resource_usage(
+    *,
+    proc_root: Path = Path("/proc"),
+    cgroup_root: Path = Path("/sys/fs/cgroup"),
+) -> dict[str, Any]:
+    """Capture unit-wide cgroup-v2 peaks plus process CPU/RSS fallback evidence.
+
+    systemd gives every pipeline invocation a fresh cgroup, so ``memory.peak``
+    and ``memory.events`` cover the exporter, Wrangler and Chromium children as
+    well as this coordinator.  A process-only fallback is recorded for local
+    diagnostics, but the shadow acceptance gate deliberately requires cgroup
+    evidence before approving the 6 GB acquisition fallback for production.
+    """
+    report: dict[str, Any] = {
+        "checked_at": utc_now(),
+        "available": False,
+        "scope": "unavailable",
+        "host_cpu_count": os.cpu_count(),
+    }
+
+    meminfo: dict[str, int] = {}
+    try:
+        for line in (proc_root / "meminfo").read_text(encoding="utf-8").splitlines():
+            key, separator, raw = line.partition(":")
+            if not separator:
+                continue
+            token = raw.strip().split()[0]
+            meminfo[key] = int(token) * 1024
+    except (OSError, IndexError, ValueError):
+        meminfo = {}
+    host_memory_bytes = meminfo.get("MemTotal")
+    if host_memory_bytes:
+        report["host_memory_bytes"] = host_memory_bytes
+    if meminfo.get("SwapTotal") is not None:
+        report["host_swap_bytes"] = meminfo.get("SwapTotal", 0)
+
+    try:
+        import resource
+
+        self_usage = resource.getrusage(resource.RUSAGE_SELF)
+        child_usage = resource.getrusage(resource.RUSAGE_CHILDREN)
+        rss_multiplier = 1 if sys.platform == "darwin" else 1024
+        report["process"] = {
+            "cpu_user_seconds": round(self_usage.ru_utime + child_usage.ru_utime, 3),
+            "cpu_system_seconds": round(self_usage.ru_stime + child_usage.ru_stime, 3),
+            "self_peak_rss_bytes": int(self_usage.ru_maxrss * rss_multiplier),
+            "child_peak_rss_bytes": int(child_usage.ru_maxrss * rss_multiplier),
+        }
+    except (ImportError, OSError, ValueError):  # pragma: no cover - platform fallback
+        report["process"] = {"available": False}
+
+    try:
+        cgroup_lines = (proc_root / "self" / "cgroup").read_text(encoding="utf-8").splitlines()
+    except OSError as exc:
+        report["error"] = f"cannot read process cgroup: {exc}"[:500]
+        return report
+
+    relative: str | None = None
+    for line in cgroup_lines:
+        parts = line.split(":", 2)
+        if len(parts) != 3:
+            continue
+        hierarchy, controllers, path = parts
+        if hierarchy == "0" and controllers == "":
+            relative = path
+            break
+    if relative is None:
+        report["error"] = "unified cgroup-v2 membership is unavailable"
+        return report
+
+    base = cgroup_root.resolve()
+    group = (base / relative.lstrip("/")).resolve()
+    if group != base and base not in group.parents:
+        report["error"] = "resolved cgroup path escapes the cgroup-v2 root"
+        return report
+
+    memory_peak = _read_integer(group / "memory.peak")
+    memory_current = _read_integer(group / "memory.current")
+    memory_limit = _read_integer(group / "memory.max")
+    swap_peak = _read_integer(group / "memory.swap.peak")
+    memory_events = _read_counter_file(group / "memory.events")
+    cpu_stats = _read_counter_file(group / "cpu.stat")
+    effective_candidates = [
+        value for value in (host_memory_bytes, memory_limit) if value is not None and value > 0
+    ]
+    effective_memory = min(effective_candidates) if effective_candidates else None
+    report.update(
+        {
+            "scope": "cgroup-v2",
+            "cgroup_path": relative,
+            "memory_current_bytes": memory_current,
+            "memory_peak_bytes": memory_peak,
+            "memory_limit_bytes": memory_limit,
+            "effective_memory_bytes": effective_memory,
+            "swap_peak_bytes": swap_peak,
+            "oom_count": int(memory_events.get("oom", 0)),
+            "oom_kill_count": int(memory_events.get("oom_kill", 0)),
+            "memory_events": memory_events,
+            "cpu_usage_seconds": (
+                round(cpu_stats["usage_usec"] / 1_000_000, 3)
+                if "usage_usec" in cpu_stats
+                else None
+            ),
+        }
+    )
+    if memory_peak is not None and effective_memory:
+        report["memory_peak_ratio"] = round(memory_peak / effective_memory, 6)
+        report["available"] = True
+    else:
+        report["error"] = "cgroup memory peak or effective memory capacity is unavailable"
+    return report
 
 
 def read_json(path: Path) -> dict[str, Any]:
@@ -56,8 +231,19 @@ def atomic_symlink(target: Path, link: Path) -> None:
 
 @contextlib.contextmanager
 def exclusive_lock(path: Path) -> Iterator[None]:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    handle = path.open("a+b")
+    if os.name == "nt":
+        path.parent.mkdir(parents=True, exist_ok=True)
+        handle = path.open("a+b")
+    else:
+        descriptor = os.open(
+            path,
+            os.O_RDWR | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0),
+        )
+        metadata = os.fstat(descriptor)
+        if not stat.S_ISREG(metadata.st_mode) or metadata.st_nlink != 1:
+            os.close(descriptor)
+            raise RuntimeError(f"pipeline lock is not a single-link regular file: {path}")
+        handle = os.fdopen(descriptor, "r+b", buffering=0)
     try:
         if os.name == "nt":
             import msvcrt
@@ -320,28 +506,142 @@ def build_runtime_environments(
     return work_env, deploy_env
 
 
+def _validated_minimum_free_gb(value: object | None) -> float:
+    raw_value = os.getenv("TWN_STOCK_MIN_FREE_GB", "8") if value is None else value
+    try:
+        required_gb = float(raw_value)
+    except (TypeError, ValueError) as exc:
+        raise RuntimeError("TWN_STOCK_MIN_FREE_GB must be a finite number of at least 8") from exc
+    if not math.isfinite(required_gb) or required_gb < 8.0:
+        raise RuntimeError("TWN_STOCK_MIN_FREE_GB must be finite and may not be below 8")
+    return required_gb
+
+
+def _validate_data_volume_identity(root: Path) -> dict[str, str]:
+    """Bind the persistent mount sentinel to the mounted ext4 UUID and label."""
+
+    import grp
+    import pwd
+
+    sentinel = root / ".twn-stock-data-volume"
+    try:
+        metadata = sentinel.lstat()
+    except OSError as exc:
+        raise RuntimeError(f"persistent data-volume sentinel is missing: {root}") from exc
+    if not stat.S_ISREG(metadata.st_mode) or sentinel.is_symlink():
+        raise RuntimeError("persistent data-volume sentinel is not a regular non-symlink file")
+    expected_uid = pwd.getpwnam("twnstock").pw_uid
+    expected_gid = grp.getgrnam("twnstock").gr_gid
+    if (
+        metadata.st_uid != expected_uid
+        or metadata.st_gid != expected_gid
+        or stat.S_IMODE(metadata.st_mode) != 0o640
+    ):
+        raise RuntimeError("persistent data-volume sentinel ownership/mode is not twnstock:twnstock 0640")
+    if metadata.st_size <= 0 or metadata.st_size > 1024:
+        raise RuntimeError("persistent data-volume sentinel has an invalid size")
+
+    try:
+        probe = subprocess.run(
+            ["findmnt", "-rn", "-o", "FSTYPE,UUID,LABEL", "--target", str(root)],
+            check=False,
+            capture_output=True,
+            text=True,
+            timeout=15,
+            env={**os.environ, "LC_ALL": "C"},
+        )
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        raise RuntimeError("unable to probe the mounted data-volume filesystem identity") from exc
+    lines = [line for line in probe.stdout.splitlines() if line.strip()]
+    if probe.returncode != 0 or len(lines) != 1:
+        raise RuntimeError("unable to prove the mounted data-volume filesystem identity")
+    fields = lines[0].split(None, 2)
+    if len(fields) != 3:
+        raise RuntimeError("mounted data-volume filesystem identity is incomplete")
+    filesystem_type, filesystem_uuid, filesystem_label = fields
+    if filesystem_type != "ext4" or not filesystem_uuid or filesystem_label != "twn-stock-data":
+        raise RuntimeError("mounted data volume is not the expected labeled ext4 filesystem")
+    try:
+        sentinel_lines = sentinel.read_text(encoding="utf-8").splitlines()
+    except (OSError, UnicodeError) as exc:
+        raise RuntimeError("persistent data-volume sentinel is unreadable") from exc
+    expected_lines = [
+        f"filesystem_uuid={filesystem_uuid}",
+        f"filesystem_label={filesystem_label}",
+    ]
+    if sentinel_lines != expected_lines:
+        raise RuntimeError("persistent data-volume sentinel does not match the mounted UUID/label")
+    return {
+        "filesystem_type": filesystem_type,
+        "filesystem_uuid": filesystem_uuid,
+        "filesystem_label": filesystem_label,
+    }
+
+
+def _validate_lock_layout(root: Path) -> dict[str, Any]:
+    """Require immutable-parent, non-followed authority lock files."""
+
+    import grp
+    import pwd
+
+    locks = root / "locks"
+    metadata = locks.lstat()
+    expected_gid = grp.getgrnam("twnstock").gr_gid
+    expected_uid = pwd.getpwnam("twnstock").pw_uid
+    if (
+        locks.is_symlink()
+        or not stat.S_ISDIR(metadata.st_mode)
+        or metadata.st_uid != 0
+        or metadata.st_gid != expected_gid
+        or stat.S_IMODE(metadata.st_mode) != 0o750
+    ):
+        raise RuntimeError("persistent lock directory must be root:twnstock 0750 and non-symlink")
+    checked: list[str] = []
+    for name in ("pipeline.lock", "backup.lock"):
+        path = locks / name
+        file_metadata = path.lstat()
+        if (
+            path.is_symlink()
+            or not stat.S_ISREG(file_metadata.st_mode)
+            or file_metadata.st_nlink != 1
+            or file_metadata.st_uid != expected_uid
+            or file_metadata.st_gid != expected_gid
+            or stat.S_IMODE(file_metadata.st_mode) != 0o660
+        ):
+            raise RuntimeError(f"persistent lock identity is invalid: {path}")
+        checked.append(name)
+    return {"directory": str(locks), "files": checked}
+
+
 def validate_data_root(root: Path, *, minimum_free_gb: float | None = None) -> dict[str, Any]:
     root = root.resolve()
+    volume_identity: dict[str, str] | None = None
     if os.name != "nt":
         if not os.path.ismount(root):
             raise RuntimeError(f"persistent data root is not a mount point: {root}")
-        if not (root / ".twn-stock-data-volume").is_file():
+        if sys.platform.startswith("linux"):
+            volume_identity = _validate_data_volume_identity(root)
+            lock_layout = _validate_lock_layout(root)
+        elif not (root / ".twn-stock-data-volume").is_file():
             raise RuntimeError(f"persistent data-volume sentinel is missing: {root}")
     usage = shutil.disk_usage(root)
-    required_gb = minimum_free_gb
-    if required_gb is None:
-        required_gb = float(os.getenv("TWN_STOCK_MIN_FREE_GB", "8"))
+    required_gb = _validated_minimum_free_gb(minimum_free_gb)
     free_gb = usage.free / (1024**3)
-    if free_gb < max(1.0, required_gb):
+    if free_gb < required_gb:
         raise RuntimeError(
             f"persistent data root has only {free_gb:.2f} GiB free; "
-            f"requires {max(1.0, required_gb):.2f} GiB"
+            f"requires {required_gb:.2f} GiB"
         )
-    return {
+    report: dict[str, Any] = {
         "path": str(root),
         "free_gb": round(free_gb, 2),
         "total_gb": round(usage.total / (1024**3), 2),
+        "required_free_gb": required_gb,
     }
+    if volume_identity is not None:
+        report["volume_identity"] = volume_identity
+        report["lock_layout"] = lock_layout
+    return report
 
 
 def _manifest_entry_file(entry: Any, *, index: int) -> tuple[str, str]:
@@ -680,7 +980,8 @@ def smoke_pages(
                     raise RuntimeError(f"deployed hashed asset is empty: {asset_path}")
 
             manifest_body, _ = _fetch_bytes(f"{base}/static-api/_manifest.json?oci_smoke={cache_buster}")
-            if expected_manifest_sha256 and hashlib.sha256(manifest_body).hexdigest() != expected_manifest_sha256:
+            manifest_sha256 = hashlib.sha256(manifest_body).hexdigest()
+            if expected_manifest_sha256 and manifest_sha256 != expected_manifest_sha256:
                 raise RuntimeError("deployed manifest bytes do not match the candidate snapshot")
             manifest = json.loads(manifest_body.decode("utf-8"))
             contract = _validate_site_contract(
@@ -690,7 +991,13 @@ def smoke_pages(
                 deployment_kind=deployment_kind,
                 required_stock_id=required_stock_id,
             )
-            return {"ok": True, "base_url": base, "attempt": attempt, **contract}
+            return {
+                "ok": True,
+                "base_url": base,
+                "attempt": attempt,
+                "manifest_sha256": manifest_sha256,
+                **contract,
+            }
         except (OSError, KeyError, ValueError, RuntimeError, urllib.error.URLError) as exc:
             last_error = exc
             if attempt < attempts:
@@ -878,6 +1185,7 @@ def stage_command(stage: str, python: str, run_dir: Path) -> tuple[list[str], Pa
 
 
 def run_pipeline(args: argparse.Namespace) -> int:
+    pipeline_started = time.monotonic()
     root = args.root.resolve()
     repo = args.repo.resolve()
     storage_before = validate_data_root(root)
@@ -893,7 +1201,14 @@ def run_pipeline(args: argparse.Namespace) -> int:
         "database_promoted": False,
         "site_promoted": False,
         "storage_before": storage_before,
+        "lock_wait_seconds": round(float(getattr(args, "_lock_wait_seconds", 0.0)), 3),
     }
+    cutover_fingerprint = getattr(args, "_shadow_cutover_fingerprint", None)
+    if args.publish == "production" and isinstance(cutover_fingerprint, dict):
+        # The aggregate acceptance report is intentionally mutable. Preserve
+        # the exact evidence consumed by this one-shot cutover in the per-run
+        # report so later collection cannot erase the audit trail.
+        record["cutover_acceptance_fingerprint"] = dict(cutover_fingerprint)
     record_state(root, record)
     candidate: Path | None = None
     site_candidate: Path | None = None
@@ -932,6 +1247,63 @@ def run_pipeline(args: argparse.Namespace) -> int:
             )
             site_candidate = frontend / "dist"
             full_manifest = read_json(site_candidate / "static-api" / "_manifest.json")
+            full_freshness = full_manifest.get("production_freshness") or {}
+            record["manifest_evidence"] = {
+                "generated_at": full_manifest.get("generated_at"),
+                "as_of": full_manifest.get("as_of"),
+                "production_freshness": {
+                    "ok": full_freshness.get("ok"),
+                    "target_date": full_freshness.get("target_date"),
+                    "market_session": full_freshness.get("market_session"),
+                    "market": {
+                        key: (full_freshness.get("market") or {}).get(key)
+                        for key in ("ok", "errors")
+                    },
+                    "mainforce": {
+                        key: (full_freshness.get("mainforce") or {}).get(key)
+                        for key in ("ok", "errors")
+                    },
+                    "snapshot": {
+                        key: (full_freshness.get("snapshot") or {}).get(key)
+                        for key in (
+                            "latest_valid_kline_date",
+                            "target_kline_stocks",
+                            "latest_institutional_date",
+                            "target_institutional_stocks",
+                            "latest_mainforce_date",
+                            "target_mainforce_stocks",
+                            "target_mainforce_full_density_stocks",
+                            "target_mainforce_sparse_valid_stocks",
+                            "target_mainforce_below_required_stocks",
+                        )
+                    },
+                    "errors": full_freshness.get("errors"),
+                },
+                "quality": {
+                    key: full_manifest.get(key)
+                    for key in (
+                        "analysis_fallback_count",
+                        "analysis_fallback_allowed",
+                        "kline_affected_stock_count",
+                        "kline_affected_stock_allowed",
+                        "global_cache_missing_stock_count",
+                        "global_cache_missing_stock_allowed",
+                        "global_kline_affected_stock_count",
+                        "global_kline_affected_stock_allowed",
+                        "strategy_lab_family_count",
+                        "strategy_lab_ready_variants",
+                        "strategy_lab_actionable_long_family_count",
+                    )
+                },
+                "export": {
+                    key: full_manifest.get(key)
+                    for key in (
+                        "static_export_stock_workers",
+                        "static_export_stock_phase_seconds",
+                        "static_export_total_seconds",
+                    )
+                },
+            }
             expected_session = str(
                 ((full_manifest.get("production_freshness") or {}).get("target_date"))
                 or full_manifest.get("as_of")
@@ -958,7 +1330,10 @@ def run_pipeline(args: argparse.Namespace) -> int:
                 if etf_report.get("persistence_class") == "cacheable_partial":
                     validate_database(candidate)
                     atomic_symlink(candidate.parent, root / "db" / "current")
-                    record.update(status="cacheable_partial", database_promoted=True)
+                    record.update(
+                        status="cacheable_partial",
+                        database_promoted=True,
+                    )
                     return 0
 
             if args.stage in {"market-close", "etf"}:
@@ -1024,7 +1399,6 @@ def run_pipeline(args: argparse.Namespace) -> int:
             atomic_symlink(final_site, root / "site" / "current")
             record["site_promoted"] = True
 
-        record["status"] = "success"
         prune_releases(
             root / "db" / "releases",
             keep=14,
@@ -1035,6 +1409,7 @@ def run_pipeline(args: argparse.Namespace) -> int:
             keep=5,
             protected=root / "site" / "current",
         )
+        record["status"] = "success"
         return 0
     except Exception as exc:
         record["status"] = "failed"
@@ -1056,6 +1431,20 @@ def run_pipeline(args: argparse.Namespace) -> int:
             frontend_workspace = run_dir / "frontend"
             if frontend_workspace.exists():
                 shutil.rmtree(frontend_workspace)
+        try:
+            record["storage_after"] = validate_data_root(root)
+        except Exception as exc:
+            record["storage_after_error"] = str(exc)[:1000]
+        record["elapsed_seconds"] = round(time.monotonic() - pipeline_started, 3)
+        try:
+            record["resource_usage"] = capture_resource_usage()
+        except Exception as exc:  # resource evidence must never hide the pipeline result
+            record["resource_usage"] = {
+                "checked_at": utc_now(),
+                "available": False,
+                "scope": "unavailable",
+                "error": str(exc)[:1000],
+            }
         record["finished_at"] = utc_now()
         record_state(root, record)
         (run_dir / "result.json").write_text(
@@ -1180,7 +1569,250 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         choices=["auto", "none", "market-close", "mainforce", "full", "etf"],
         default="none",
     )
+    subparsers.add_parser(
+        "validate-root",
+        help="validate the persistent mount, UUID-bound sentinel, and free-space floor only",
+    )
     return parser.parse_args(argv)
+
+
+def require_shadow_cutover_quiescence() -> None:
+    """Require every normal shadow writer timer and service to be stopped."""
+
+    failures: list[str] = []
+    for unit in (*CUTOVER_QUIESCENT_TIMERS, *CUTOVER_QUIESCENT_SERVICES):
+        completed = subprocess.run(
+            [
+                "systemctl",
+                "show",
+                unit,
+                "--property=LoadState",
+                "--property=ActiveState",
+                "--property=UnitFileState",
+                "--property=Job",
+            ],
+            check=False,
+            capture_output=True,
+            text=True,
+        )
+        fields: dict[str, str] = {}
+        if completed.returncode == 0:
+            for line in completed.stdout.splitlines():
+                key, separator, value = line.partition("=")
+                if separator:
+                    fields[key] = value
+        if (
+            completed.returncode != 0
+            or fields.get("LoadState") != "loaded"
+            or "Job" not in fields
+            or fields.get("Job")
+        ):
+            failures.append(f"{unit}=unavailable")
+            continue
+        active_state = fields.get("ActiveState")
+        if unit.endswith(".timer"):
+            if active_state != "inactive" or fields.get("UnitFileState") != "disabled":
+                failures.append(
+                    f"{unit}={active_state or 'unknown'}/{fields.get('UnitFileState') or 'unknown'}"
+                )
+        elif active_state not in {"inactive", "failed"}:
+            failures.append(f"{unit}={active_state or 'unknown'}")
+    if failures:
+        raise RuntimeError(
+            "Oracle production cutover refused: disable and stop every normal writer before cutover ("
+            + ", ".join(failures)
+            + ")"
+        )
+
+
+def require_shadow_cutover_systemd_identity() -> None:
+    resource = capture_resource_usage()
+    cgroup_path = str(resource.get("cgroup_path") or "").rstrip("/")
+    if (
+        not resource.get("available")
+        or resource.get("scope") != "cgroup-v2"
+        or cgroup_path.rsplit("/", 1)[-1] != "twn-stock@cutover.service"
+    ):
+        raise RuntimeError(
+            "Oracle production cutover refused: invoke the dedicated twn-stock@cutover.service unit"
+        )
+
+
+def _cutover_report_fingerprint(root: Path, *, not_older_than_ns: int) -> dict[str, str]:
+    report_path = root / "state" / "shadow-acceptance.json"
+    if report_path.is_symlink():
+        raise RuntimeError("fresh shadow acceptance report is missing or unsafe")
+    flags = os.O_RDONLY | getattr(os, "O_CLOEXEC", 0) | getattr(os, "O_NOFOLLOW", 0)
+    try:
+        descriptor = os.open(report_path, flags)
+    except OSError as exc:
+        raise RuntimeError("fresh shadow acceptance report is missing or unsafe") from exc
+    try:
+        metadata = os.fstat(descriptor)
+        if not stat.S_ISREG(metadata.st_mode) or metadata.st_size <= 0 or metadata.st_size > 4 * 1024 * 1024:
+            raise RuntimeError("fresh shadow acceptance report is not a bounded regular file")
+        with os.fdopen(descriptor, "rb", closefd=False) as handle:
+            report_bytes = handle.read()
+    finally:
+        os.close(descriptor)
+    if metadata.st_mtime_ns + 2_000_000_000 < not_older_than_ns:
+        raise RuntimeError("shadow acceptance report was not freshly rebuilt for cutover")
+    try:
+        report = json.loads(report_bytes)
+    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise RuntimeError("fresh shadow acceptance report is malformed") from exc
+    if not isinstance(report, dict):
+        raise RuntimeError("fresh shadow acceptance report is not an object")
+    current = report.get("current_authority") or {}
+    if (
+        report.get("status") != "ready"
+        or report.get("errors")
+        or current.get("status") != "success"
+        or not current.get("remote_verified")
+    ):
+        raise RuntimeError("fresh shadow acceptance report has no exact ready current authority")
+    fingerprint = {
+        "acceptance_report_sha256": hashlib.sha256(report_bytes).hexdigest(),
+        "expected_latest_session": str(report.get("expected_latest_session") or ""),
+        "database_release": str(current.get("database_release") or ""),
+        "database_sha256": str(current.get("database_sha256") or ""),
+        "site_release": str(current.get("site_release") or ""),
+        "site_manifest_sha256": str(current.get("site_manifest_sha256") or ""),
+    }
+    if not re.fullmatch(r"[0-9]{4}-[0-9]{2}-[0-9]{2}", fingerprint["expected_latest_session"]):
+        raise RuntimeError("shadow acceptance latest official session is invalid")
+    try:
+        datetime.strptime(fingerprint["expected_latest_session"], "%Y-%m-%d")
+    except ValueError as exc:
+        raise RuntimeError("shadow acceptance latest official session is invalid") from exc
+    if not re.fullmatch(r"[A-Za-z0-9._-]+", fingerprint["database_release"]):
+        raise RuntimeError("shadow acceptance database release is invalid")
+    if not re.fullmatch(r"[A-Za-z0-9._-]+", fingerprint["site_release"]):
+        raise RuntimeError("shadow acceptance site release is invalid")
+    for key in ("database_sha256", "site_manifest_sha256"):
+        if not re.fullmatch(r"[0-9a-f]{64}", fingerprint[key]):
+            raise RuntimeError(f"shadow acceptance {key} is invalid")
+    return fingerprint
+
+
+def verify_cutover_authority_fingerprint(root: Path, expected: dict[str, str]) -> None:
+    """Prove the authority did not change between the gate and writer lock."""
+
+    db_link = root / "db" / "current"
+    site_link = root / "site" / "current"
+    for label, link in (("database", db_link), ("site", site_link)):
+        if not link.is_symlink() or os.path.isabs(os.readlink(link)):
+            raise RuntimeError(f"cutover {label} authority is not a relative symlink")
+    db_release = db_link.resolve(strict=True)
+    site_dist = site_link.resolve(strict=True)
+    if db_release.parent != (root / "db" / "releases").resolve(strict=True):
+        raise RuntimeError("cutover database authority escapes db/releases")
+    if site_dist.name != "dist" or site_dist.parent.parent != (
+        root / "site" / "releases"
+    ).resolve(strict=True):
+        raise RuntimeError("cutover site authority escapes site/releases")
+    database = db_release / "chip_strategy.db"
+    manifest = site_dist / "static-api" / "_manifest.json"
+    if database.is_symlink() or not database.is_file() or database.resolve().parent != db_release:
+        raise RuntimeError("cutover database file is missing or unsafe")
+    if manifest.is_symlink() or not manifest.is_file() or manifest.resolve().parent != manifest.parent:
+        raise RuntimeError("cutover site manifest is missing or unsafe")
+    report_fingerprint = _cutover_report_fingerprint(root, not_older_than_ns=0)
+    observed = {
+        "acceptance_report_sha256": report_fingerprint["acceptance_report_sha256"],
+        "expected_latest_session": report_fingerprint["expected_latest_session"],
+        "database_release": db_release.name,
+        "database_sha256": _sha256_file(database),
+        "site_release": site_dist.parent.name,
+        "site_manifest_sha256": _sha256_file(manifest),
+    }
+    expected_subset = {key: expected.get(key) for key in observed}
+    if observed != expected_subset:
+        raise RuntimeError(
+            "Oracle production cutover refused: current DB/site authority changed after shadow acceptance"
+        )
+
+
+def verify_cutover_runtime_fingerprint(args: argparse.Namespace, expected: dict[str, str]) -> None:
+    observed = {
+        "repo_path": str(Path(args.repo).resolve()),
+        "python_path": str(Path(args.python).resolve()),
+    }
+    if observed != {key: expected.get(key) for key in observed}:
+        raise RuntimeError(
+            "Oracle production cutover refused: code or runtime changed after shadow acceptance"
+        )
+
+
+def _persistent_publish_mode(
+    controls: Path = Path("/etc/twn-stock/pipeline.env"),
+) -> str:
+    persistent_mode = os.getenv("TWN_STOCK_PUBLISH", "shadow")
+    if controls.exists() or controls.is_symlink():
+        if controls.is_symlink() or not controls.is_file():
+            raise RuntimeError("root-controlled pipeline.env is missing or unsafe")
+        declared: list[str] = []
+        for raw_line in controls.read_text(encoding="utf-8").splitlines():
+            line = raw_line.strip()
+            if not line or line.startswith("#") or "=" not in line:
+                continue
+            key, value = line.split("=", 1)
+            if key.strip() == "TWN_STOCK_PUBLISH":
+                declared.append(value.strip().strip("\"'"))
+        if len(declared) != 1 or declared[0] not in {"none", "shadow", "production"}:
+            raise RuntimeError("root-controlled pipeline.env has no unique valid TWN_STOCK_PUBLISH")
+        persistent_mode = declared[0]
+    return persistent_mode
+
+
+def require_shadow_cutover_acceptance(args: argparse.Namespace) -> None:
+    """Fail closed before the one-shot shadow -> production cutover.
+
+    Once the persistent environment itself is changed to ``production`` the
+    normal daily writers no longer need this guard.  While it remains
+    ``shadow``, an explicit production publish is the irreversible cutover
+    attempt and must consume a freshly rebuilt five-session report before the
+    coordinator acquires its own writer lock.
+    """
+
+    if getattr(args, "command", None) != "run" or getattr(args, "publish", None) != "production":
+        return
+    persistent_mode = _persistent_publish_mode()
+    if persistent_mode == "production":
+        return
+    if persistent_mode != "shadow":
+        raise RuntimeError(
+            "Oracle production cutover refused: persistent publish mode must be shadow"
+        )
+    if getattr(args, "stage", None) != "full":
+        raise RuntimeError(
+            "Oracle production cutover refused: shadow-to-production publication must use the full stage"
+        )
+    require_shadow_cutover_systemd_identity()
+    require_shadow_cutover_quiescence()
+    repo = Path(args.repo).resolve()
+    command = [
+        str(Path(args.python).resolve()),
+        str(repo / "scripts" / "ops" / "oci_shadow_acceptance.py"),
+        "require-ready",
+        "--root",
+        str(Path(args.root).resolve()),
+    ]
+    gate_started_ns = time.time_ns()
+    completed = subprocess.run(command, cwd=repo, check=False)
+    if completed.returncode != 0:
+        raise RuntimeError(
+            "Oracle production cutover refused: the fresh five-session shadow acceptance gate is not ready"
+        )
+    fingerprint = _cutover_report_fingerprint(
+        Path(args.root).resolve(),
+        not_older_than_ns=gate_started_ns,
+    )
+    fingerprint["repo_path"] = str(repo)
+    fingerprint["python_path"] = str(Path(args.python).resolve())
+    verify_cutover_authority_fingerprint(Path(args.root).resolve(), fingerprint)
+    verify_cutover_runtime_fingerprint(args, fingerprint)
+    args._shadow_cutover_fingerprint = fingerprint
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -1188,8 +1820,19 @@ def main(argv: list[str] | None = None) -> int:
     root = args.root.resolve()
     # Validate the mount before exclusive_lock creates/opens anything below it;
     # otherwise an unmounted /srv path could receive state on the boot disk.
-    validate_data_root(root)
-    with exclusive_lock(root / "state" / "pipeline.lock"):
+    storage = validate_data_root(root)
+    if args.command == "validate-root":
+        print(json.dumps(storage, ensure_ascii=False, indent=2))
+        return 0
+    require_shadow_cutover_acceptance(args)
+    lock_started = time.monotonic()
+    with exclusive_lock(root / "locks" / "pipeline.lock"):
+        args._lock_wait_seconds = time.monotonic() - lock_started
+        fingerprint = getattr(args, "_shadow_cutover_fingerprint", None)
+        if fingerprint is not None:
+            require_shadow_cutover_quiescence()
+            verify_cutover_authority_fingerprint(root, fingerprint)
+            verify_cutover_runtime_fingerprint(args, fingerprint)
         if args.command == "run":
             return run_pipeline(args)
         return verify_authority(args)

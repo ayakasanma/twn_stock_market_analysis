@@ -14,10 +14,10 @@ DB_RELEASE=""
 SITE_RELEASE_ROOT=""
 PROMOTION_STARTED=false
 PROMOTION_COMMITTED=false
-MARKER="${ROOT}/state/bootstrap-complete"
-BOOTSTRAP_LOCK="/run/lock/twn-stock-bootstrap.lock"
+BOOTSTRAP_LOCK_DIR="/run/twn-stock-bootstrap"
+BOOTSTRAP_LOCK="${BOOTSTRAP_LOCK_DIR}/bootstrap.lock"
 STAMP="bootstrap-$(date -u +%Y%m%dT%H%M%SZ)-$$"
-LOCK="${ROOT}/state/pipeline.lock"
+LOCK="${ROOT}/locks/pipeline.lock"
 TIMERS=(
   twn-stock-release-sync.timer
   twn-stock-market-close.timer
@@ -30,8 +30,15 @@ TIMERS=(
   twn-stock-verify.timer
 )
 
-mountpoint -q "${ROOT}"
-test -f "${ROOT}/.twn-stock-data-volume"
+/opt/twn-stock/runtime/venv/bin/python \
+  /opt/twn-stock/current/scripts/ops/oci_pipeline.py \
+  --root "${ROOT}" validate-root >/dev/null
+if [ -L "${BOOTSTRAP_LOCK_DIR}" ]; then
+  echo "bootstrap runtime lock directory may not be a symbolic link" >&2
+  exit 1
+fi
+install -d -o root -g root -m 0700 "${BOOTSTRAP_LOCK_DIR}"
+test "$(stat -c '%U:%G:%a' -- "${BOOTSTRAP_LOCK_DIR}")" = "root:root:700"
 if [ -L "${BOOTSTRAP_LOCK}" ]; then
   echo "bootstrap lock may not be a symbolic link" >&2
   exit 1
@@ -42,8 +49,35 @@ if ! flock -n 8; then
   echo "another authority bootstrap is already running" >&2
   exit 1
 fi
-# Recheck only after acquiring the independent bootstrap single-flight lock.
-test ! -e "${MARKER}"
+# The secure helper walks from the mount dirfd with O_NOFOLLOW and prepares all
+# privileged bootstrap directories without check-then-install traversal.
+/opt/twn-stock/runtime/venv/bin/python \
+  /opt/twn-stock/current/scripts/ops/oci_secure_data_dirs.py \
+  --root "${ROOT}" prepare-bootstrap-layout >/dev/null
+
+# A retry after marker creation must not disable healthy production timers.
+# Check the marker from the mount/state dirfds so twnstock cannot race a root
+# path lookup.  Exit code 3 is the sole accepted "not complete" result.
+MARKER_RC=0
+/opt/twn-stock/runtime/venv/bin/python \
+  /opt/twn-stock/current/scripts/ops/oci_secure_data_dirs.py \
+  --root "${ROOT}" bootstrap-marker-status >/dev/null || MARKER_RC=$?
+if [ "${MARKER_RC}" -eq 0 ]; then
+  rm -f /etc/sudoers.d/twn-stock-bootstrap
+  echo "Authorities were already bootstrapped; timers were left unchanged"
+  exit 0
+fi
+if [ "${MARKER_RC}" -ne 3 ]; then
+  echo "bootstrap completion marker is unsafe" >&2
+  exit "${MARKER_RC}"
+fi
+unset MARKER_RC
+
+# Only a genuinely incomplete bootstrap may stop persistent writers.
+systemctl disable --now "${TIMERS[@]}"
+/opt/twn-stock/runtime/venv/bin/python \
+  /opt/twn-stock/current/scripts/ops/oci_secure_data_dirs.py \
+  --root "${ROOT}" scavenge-bootstrap-releases >/dev/null
 
 cleanup_bootstrap() {
   local status=$?
@@ -69,11 +103,6 @@ trap 'exit 129' HUP
 # The import directory belongs to the unprivileged repository runner.  Seal a
 # closed, root-only snapshot before parsing or validating anything so later
 # checks and installs cannot observe different bytes after a runner-side race.
-if [ -L "${SEALED_BASE}" ]; then
-  echo "bootstrap sealed base may not be a symbolic link" >&2
-  exit 1
-fi
-install -d -o root -g root -m 0700 "${SEALED_BASE}"
 test "$(stat -c '%U:%G:%a' -- "${SEALED_BASE}")" = "root:root:700"
 while IFS= read -r -d '' stale_snapshot; do
   if [ -L "${stale_snapshot}" ] || [ ! -d "${stale_snapshot}" ] || \
@@ -385,6 +414,9 @@ expected_public = {
     "TWN_STOCK_PUBLISH": "shadow",
     "TWN_STOCK_BROWSER_SMOKE": "true",
     "TWN_STOCK_MIN_FREE_GB": "8",
+    "TWN_STOCK_EXPECTED_OCPUS": "1",
+    "TWN_STOCK_EXPECTED_MEMORY_GB": "6",
+    "TWN_STOCK_SHADOW_REQUIRED_SESSIONS": "5",
     "PLAYWRIGHT_BROWSERS_PATH": "/opt/twn-stock/runtime/playwright",
     "SCHEDULER_ENABLED": "false",
     "AUTO_BOOTSTRAP_ETF_ON_START": "false",
@@ -426,9 +458,6 @@ if not secrets["CLOUDFLARE_API_TOKEN"] or not secrets["CLOUDFLARE_ACCOUNT_ID"]:
     raise SystemExit("Cloudflare bootstrap credentials are empty")
 PY
 
-# A retry after an interrupted bootstrap must not race a Persistent timer.
-systemctl disable --now "${TIMERS[@]}"
-
 # Install non-secret controls separately from credentials.  The GitHub runner
 # may read publish mode for cache namespace selection, but it must never be
 # able to read Cloudflare, FinMind, R2, or SMTP credentials.
@@ -444,25 +473,16 @@ if find "${SITE_SOURCE}" -type l -print -quit | grep -q .; then
 fi
 
 # Validate the candidate files themselves, including every production-wide
-# static contract, before either authority symlink can move.  Hold the shared
-# authority lock so a cache mirror cannot observe an interrupted bootstrap.
+# static contract and the exact SQLite/site target linkage, before either
+# authority symlink can move.  Hold the shared authority lock so a cache mirror
+# cannot observe an interrupted bootstrap.
 exec 9>"${LOCK}"
 flock 9
 (
   cd /opt/twn-stock/current
-  /opt/twn-stock/runtime/venv/bin/python - "${DB_SOURCE}" "${SITE_SOURCE}" <<'PY'
-import json
-import sys
-from pathlib import Path
-
-from scripts.ops.oci_pipeline import validate_database, validate_site_directory
-
-database = Path(sys.argv[1])
-site = Path(sys.argv[2])
-validate_database(database)
-contract = validate_site_directory(site, expected_session=None, deployment_kind="rollback")
-print(json.dumps(contract, ensure_ascii=False, indent=2))
-PY
+  /opt/twn-stock/runtime/venv/bin/python \
+    scripts/ops/oci_bootstrap_contract.py \
+    --database "${DB_SOURCE}" --site "${SITE_SOURCE}"
 )
 
 DB_RELEASE="${ROOT}/db/releases/${STAMP}"
@@ -472,7 +492,9 @@ test ! -e "${DB_RELEASE}"
 test ! -L "${DB_RELEASE}"
 test ! -e "${SITE_RELEASE_ROOT}"
 test ! -L "${SITE_RELEASE_ROOT}"
-install -d -o twnstock -g twnstock -m 0750 "${DB_RELEASE}" "${SITE_RELEASE}"
+/opt/twn-stock/runtime/venv/bin/python \
+  /opt/twn-stock/current/scripts/ops/oci_secure_data_dirs.py \
+  --root "${ROOT}" create-bootstrap-release --stamp "${STAMP}" >/dev/null
 cp "${DB_SOURCE}" "${DB_RELEASE}/chip_strategy.db"
 cp -a "${SITE_SOURCE}/." "${SITE_RELEASE}/"
 chown -R twnstock:twnstock "${ROOT}/db/releases/${STAMP}" "${ROOT}/site/releases/${STAMP}"
@@ -495,18 +517,37 @@ mv -Tf "${ROOT}/db/.current-new" "${ROOT}/db/current"
 ln -sfn "releases/${STAMP}/dist" "${ROOT}/site/.current-new"
 mv -Tf "${ROOT}/site/.current-new" "${ROOT}/site/current"
 PROMOTION_COMMITTED=true
+
 flock -u 9
 exec 9>&-
 
-# Verify the activated symlinks before Persistent timers are enabled.  This
-# command owns the only pipeline flock while it runs, avoiding nested locks.
+# Run the ordinary storage/site authority verification before Persistent timers
+# are enabled.  It owns the only pipeline flock while it runs and may checkpoint
+# SQLite, so the final linked-contract/fsync gate must run after it.
 runuser -u twnstock -- env \
   TWN_STOCK_MIN_FREE_GB=8 \
   /opt/twn-stock/runtime/venv/bin/python \
   /opt/twn-stock/current/scripts/ops/oci_pipeline.py verify --required-stage none
 
+# Reacquire the shared authority lock, revalidate the activated DB/site target,
+# and durably flush any SQLite checkpoint plus every promoted file/directory.
+# No timer or manual writer can alter current between this final gate and its
+# fsync while the lock is held.
+exec 9>"${LOCK}"
+flock 9
+runuser -u twnstock -- \
+  /opt/twn-stock/runtime/venv/bin/python \
+  /opt/twn-stock/current/scripts/ops/oci_bootstrap_contract.py \
+  --database "${ROOT}/db/current/chip_strategy.db" \
+  --site "${ROOT}/site/current" \
+  --fsync-promoted
+flock -u 9
+exec 9>&-
+
 systemctl enable --now "${TIMERS[@]}"
-install -o root -g root -m 0644 /dev/null "${MARKER}"
+/opt/twn-stock/runtime/venv/bin/python \
+  /opt/twn-stock/current/scripts/ops/oci_secure_data_dirs.py \
+  --root "${ROOT}" mark-bootstrap-complete >/dev/null
 
 # Bootstrap is deliberately one-shot.  A future disaster restore requires an
 # operator to remove the marker and reinstall this narrow sudo rule as root.

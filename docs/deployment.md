@@ -1,10 +1,14 @@
 # 完全免費靜態部署方案
 
+> 在 `capacity_waiter_enabled=true` 時修改 A1 cloud-init template 會使 Terraform plan 對現存 E2 waiter 提議 replacement；不可 apply 或重建 E2。要讓後續 waiter launch 使用新 template，必須停 timer、等 oneshot 自然結束，依 OCI API 與本機 state 證明無 success/pending/A1/data volume/attachment，再用 temp+mode+rename 原子更新 `/etc/twn-stock-capacity/target-metadata.json`、讀回 JSON 與 SHA-256，重查 absence gates 後才重啟 timer。不可同時改 shape target、不可刪 E2／transfer bundle。
+
+> 備份順序不可調換：隔離還原後，R2 copy/purge 分別有 20/5 分鐘 hard timeout；接著 fsync artifacts，以 pending→committed 兩階段原子提交 byte-identical latest/historical evidence並做 post-fsync deadline/cgroup guard，才執行七日 artifact／30 日 evidence retention，最後才跑 shadow acceptance。這能保證主機長時間關機後的 finalizer 失敗不會清到零份本機備份，也不會用 commit 前的時間／資源數字誤過關。
+
 ## Oracle Always Free 遷移執行手冊（2026-07）
 
 GitHub-hosted Actions 月額度用完時，正式替代架構是 Oracle Cloud A1 常駐排程主機 + 原有 Cloudflare Pages CDN。這不是把網站搬離 Pages：使用者仍讀靜態 CDN，Oracle 只負責盤後 SQLite 計算、匯出與 Direct Upload；未來低延遲 AI POST 請求應另放 Cloudflare Worker（並用 Durable Object／D1／KV 保存精簡狀態），不要開放 A1 的 FastAPI 到公網，也不要讓 AI 請求直接掃 400MB 級 SQLite。
 
-遷移目前採雙軌：Oracle 的 `TWN_STOCK_PUBLISH=shadow` 只寫 `oracle-shadow` preview；GitHub-hosted writers 在五個交易日驗證完成前仍維持正式排程。不可為了省分鐘先停掉舊 schedule，因為未完成 bootstrap 的 Oracle 沒有 production authority。
+遷移目前採雙軌：Oracle 的 `TWN_STOCK_PUBLISH=shadow` 只寫 `oracle-shadow` preview；GitHub-hosted writer schedules 在交易式切換前保留作 rescue。2026-07-21 起 hosted jobs 因 Actions billing gate 在零步驟即失敗，正式站停在 2026-07-20，因此五日驗收以官方 TWSE 交易日與 Oracle 自身 freshness/coverage 為 authority，舊 production 只作非阻擋 UI／歷史 baseline；不可假裝 stale production 是同日 comparator，也不可在 Oracle bootstrap/驗收前把 rescue schedule 先刪掉。
 
 ### 1. 免費資源與網路配置
 
@@ -30,7 +34,7 @@ terraform apply oracle-a1.tfplan
 
 Terraform 需 1.12 以上，state authority 是 OCI native backend，不再是單一本機 ignored `terraform.tfstate`。Bucket 必須 private 並啟用 object versioning；OCI backend會鎖定 state。API credential 只從 `~/.oci/config`／環境取得，不能寫入 `backend.hcl`、plan 或 repo。初次 `-migrate-state` 後，以 `terraform state pull` 保存一份加密離線演練副本並確認 Object Storage有 state與歷史版本，再做 A1 import。
 
-若 A1 顯示 out of capacity，不要改付費 shape 或提高資源；先換同 home region 的 availability domain（若該 region 有多個 AD）重試。像 Tokyo 只有單一 AD 時，可用 `instance_fault_domain=FAULT-DOMAIN-1..3` 做有界重試，再暫以 `instance_ocpus=1`、`instance_memory_gb=12` 建立 shadow；AUTO 與三個 fault domain 仍持續只回覆 host capacity 時，最小可改為 `instance_memory_gb=6` 繼續 acquisition。所有 placement 仍無容量時屬 Oracle 外部容量阻塞，不得改用付費 shape。1 OCPU／6 GB 的完整 exporter 時間、記憶體峰值、備份還原與 Chromium smoke 必須實測，未達盤後時限不得切 production，必要時先擴回 12 GB、容量恢復後再改回 2 OCPU。`cloud-init` 會格式化新 50 GB data volume、掛載 `/srv/twn-stock`、建立 4 GB swap、安裝 Python 3.11.15、Node 22.23.1 與 Wrangler 4.112.0，並在主機產生 read-only GitHub deploy key。repository 是 private，故 cloud-init 不含 GitHub credential、也不直接 clone；systemd 與 Chromium 會在 deploy key 授權後的 release install 完成，排程仍保持 disabled，直到可信 cache bootstrap 成功。
+若 A1 顯示 out of capacity，不要改付費 shape 或提高資源；先換同 home region 的 availability domain（若該 region 有多個 AD）重試。像 Tokyo 只有單一 AD 時，可用 `instance_fault_domain=FAULT-DOMAIN-1..3` 做有界重試，再暫以 `instance_ocpus=1`、`instance_memory_gb=12` 建立 shadow；AUTO 與三個 fault domain 仍持續只回覆 host capacity 時，最小可改為 `instance_memory_gb=6` 繼續 acquisition。所有 placement 仍無容量時屬 Oracle 外部容量阻塞，不得改用付費 shape。1 OCPU／6 GB 的完整 exporter 時間、記憶體峰值、備份還原與 Chromium smoke 必須實測，未達盤後時限不得切 production，必要時先擴回 12 GB、容量恢復後再改回 2 OCPU。`cloud-init` 會格式化新 50 GB data volume、掛載 `/srv/twn-stock`、建立 4 GB swap、安裝 Python 3.11.15、Node 22.23.1 與 Wrangler 4.112.0，並在主機產生 read-only GitHub deploy key。這裡的「新」必須由 `blkid` 與 `wipefs` 同時無 signature，且全 device 逐 byte 讀取皆為零才成立；否則絕不可執行 `mkfs`。重用卷必須已為 label `twn-stock-data` 的 ext4，掛載後 UUID 與 probe 一致，並存在內容綁定該 UUID/label、owner/mode 精確為 `twnstock:twnstock 0640` 的 `.twn-stock-data-volume`；`blkid`/`wipefs` 任一曖昧、非零無 signature 卷、錯檔案系統／fstab 或 sentinel 不符都 fail closed。重用卷上所有 privileged directory 與 4 GiB single-link root swapfile 都從 mount dirfd 以 `O_NOFOLLOW` 逐 component 建立／開啟；不可用 root `install -d`、`chmod` 或 path-based `fallocate` 穿越既有 twnstock symlink。repository 是 private，故 cloud-init 不含 GitHub credential、也不直接 clone；systemd 與 Chromium 會在 deploy key 授權後的 release install 完成，排程仍保持 disabled，直到可信 cache bootstrap 成功。
 
 診斷時要分開「租戶 service limit / quota」與「實體 host capacity」。先查 A1 實際 usage、Limits/Resource Availability、quota policies 與 block-volume usage，再用 Oracle 官方 [Compute Capacity Report](https://docs.oracle.com/en-us/iaas/tools/oci-cli/latest/oci_cli_docs/cmdref/compute/compute-capacity-report/create.html) 比對 AUTO／三個 FD。Limits/Resource Availability 回報的 available headroom 不是 Always Free 額度或實體 host capacity，不同 scope 的數值也不可相加。2026-07-22 10:51 的基準是 A1 OCPU／memory usage=0、無 quota policy、儲存尚餘 150 GB，但 1 OCPU／6 GB 的四個 placement 仍全部 `OUT_OF_HOST_CAPACITY`，所以是 Tokyo 主機池不足。Capacity Report 不會建立 instance 或 reservation，但僅作診斷；實際 launch 仍是最終權威。不要因此開付費 reservation、轉非 home region，也不要把尚可建的第二台 1 GB E2 當成 SQLite／exporter 替代品。
 
@@ -105,8 +109,8 @@ runner 固定版本 2.336.0，使用獨立 `twnrunner`（不是 `twnstock` autho
 1. 清空 persistent workspace，用 SHA-pinned `actions/cache/restore` 還原最新 default-branch `static-market-db-`。
 2. 還原最新 `static-pages-dist-`。
 3. 以 SQLite `.backup` 消除 WAL 依賴並跑 `quick_check`。
-4. Root helper 先把 runner staging 的 DB、site、public env 與 secret env 封閉集合複製進新建的 root:root 0700 sealed snapshot，拒絕 symlink、hardlink、special file 與 path escape；DB 上限 8 GiB、site 上限 20,000 files／4 GiB、每份 env 上限 1 MiB，封存完成後還必須按 filesystem block rounding 與 metadata allowance 保有「第二份 promotion copy + 8 GiB」空間。之後只對 sealed bytes 套用 closed env whitelist、mount/sentinel 與完整 manifest/file contract，驗證全部台股 analysis+D/W/M、海外 D/W/M。實際複製 immutable release 後、切換 current symlink 前，會在 pipeline lock 內再查一次真實 free space；不足 8 GiB 就刪除本輪 partial DB/site release 並 fail closed。Bootstrap snapshot 的 8358 analysis 必須 computed，K 線可為 computed 或已驗證的 incremental snapshot；不可驗完 runner 可改寫來源後再延遲複製。
-5. 建立 immutable DB/site release與原子 current symlink，重新驗 activated authority，最後才 enable Persistent timers、寫 one-shot marker並移除 bootstrap sudo rule。
+4. Root helper 先停用全部 persistent timers，以 mount dirfd `O_NOFOLLOW` 安全準備 root-only sealed 與 backup/release 目錄，再把 runner staging 的 DB、site、public env 與 secret env 封閉集合複製進新建的 root:root 0700 sealed snapshot，拒絕 symlink、hardlink、special file 與 path escape；DB 上限 8 GiB、site 上限 20,000 files／4 GiB、每份 env 上限 1 MiB，封存完成後還必須按 filesystem block rounding 與 metadata allowance 保有「第二份 promotion copy + 8 GiB」空間。之後只對 sealed bytes 套用 closed env whitelist、mount/sentinel 與完整 manifest/file contract，驗證全部台股 analysis+D/W/M、海外 D/W/M。DB 另必須有至少 1,800 檔四碼股、manifest 最新 authority target 當日的正值 8358 K 線，且同日至少 1,800 檔有正值 OHLCV；site 必須用同 target 通過實際對應的 full／kline／ETF contract，同 target 有兩個 incremental kind 就兩個都驗。實際複製 immutable release 後、切換 current symlink 前，會在 pipeline lock 內再查一次真實 free space；不足 8 GiB 就刪除本輪 partial DB/site release 並 fail closed。Bootstrap snapshot 的 8358 analysis 必須 computed，K 線可為 computed 或已驗證的 incremental snapshot；不可驗完 runner 可改寫來源後再延遲複製。
+5. 建立 immutable DB/site release與原子 current symlink；普通 authority verify 可能 checkpoint SQLite，因此先讓它獨占 pipeline lock 完成，再重新取得 lock 驗 activated linked authority並 fsync promoted DB、site 全部 regular files/directories、release path 以及 `db`/`site` current symlink parent directories。這些 durability gate 完成後才能 enable Persistent timers、寫 one-shot `bootstrap-complete` marker並移除 bootstrap sudo rule，避免斷電後 marker 比 authority bytes 更先落盤。
 
 可用 CLI 觸發及觀察：
 
@@ -178,7 +182,7 @@ terraform apply oracle-a1-cleanup.tfplan
 
 所有 timer 都呼叫 `scripts/ops/oci_pipeline.py`。全域 `flock` 等價鎖確保任何時刻只有一個 writer；每輪從 `/srv/twn-stock/db/current` online-backup 到 `/srv/twn-stock/db/releases/<run-id>`，只對 candidate 執行原有腳本。DB 與 site 有兩個 promotion point：資料 gate + `quick_check` 通過即可提升 DB；site 必須再通過 exporter、Wrangler 與線上 8358 四資產 smoke。這讓 Cloudflare 暫時失敗時不會丟失當天行情，也不會拿半套網站蓋掉上一版。
 
-主機必須先通過 data volume mount sentinel 與至少 8 GiB free-space gate。Pages upload 後以 candidate manifest SHA-256 確認讀到本次版本，再檢查 exact expected session、market-wide assets、策略、ETF 與 8358；最後用共用 Chromium 實際載入首頁、chart canvas、ETF 工作台。若已上傳的 candidate 失敗，coordinator 會立即 Direct Upload `site/current` 回同一 branch 並 hash 驗證。Shadow mirror 只用 `oci-shadow-*` cache prefix；它永遠不能被舊 hosted production restore。切成 production 後才允許 mirror 產生 `static-*-oci-*` rescue cache。
+主機必須先由中央 `oci_pipeline.py validate-root` 通過 mounted ext4 UUID/label-bound sentinel 與至少 8 GiB free-space gate；所有 systemd/shell/workflow mutation 都不可用較弱的 `test -f` 取代。Pages upload 後以 candidate manifest SHA-256 確認讀到本次版本，再檢查 exact expected session、market-wide assets、策略、ETF 與 8358；最後用共用 Chromium 實際載入首頁、chart canvas、ETF 工作台。若已上傳的 candidate 失敗，coordinator 會立即 Direct Upload `site/current` 回同一 branch 並 hash 驗證。Shadow mirror 只用 `oci-shadow-*` cache prefix；它永遠不能被舊 hosted production restore。切成 production 後才允許 mirror 產生 `static-*-oci-*` rescue cache。
 
 排程（Asia/Taipei）：
 
@@ -196,28 +200,40 @@ terraform apply oracle-a1-cleanup.tfplan
 手動測試指令：
 
 ```bash
-sudo -u twnstock /usr/local/sbin/twn-stock-run-stage verify
-sudo -u twnstock /usr/local/sbin/twn-stock-run-stage market-close
-sudo -u twnstock /usr/local/sbin/twn-stock-run-stage full
+sudo systemctl start twn-stock@verify.service
+sudo systemctl start twn-stock@market-close.service
+sudo systemctl start twn-stock@full.service
+sudo systemctl start twn-stock-backup.service
 journalctl -u 'twn-stock@full.service' -n 200 --no-pager
 ```
+
+Mutating stage 與 backup 必須走 systemd，才能套用 secret EnvironmentFile、`User=twnstock`、data-mount preflight、unit-wide cgroup evidence與 timeout；不要直接 `sudo -u` 跑 wrapper。唯讀 acceptance／verify 的排錯才可直接用 wrapper。
 
 ETF report 的 `persistence_class=publishable` 才能 export；`cacheable_partial` 僅表示持股、配息都正常且已有可驗證 target price rows，可提升 DB 讓下一輪接續，但絕不部署；`reject` 丟棄 candidate。不要把安全 partial 解讀為放寬 90% freshness。
 
 ### 5. Shadow、正式切換與回復
 
-保持 `TWN_STOCK_PUBLISH=shadow` 至少五個交易日。每日比對 preview 與 production 的 `_manifest.json`、target date、8358 D/W/M/analysis、ETF toolkit freshness、主力 coverage、完整 exporter 時間與磁碟成長。任何 target 漂移、fallback 超標、排程重疊、Cloudflare smoke 失敗或 A1 記憶體壓力都重置觀察期。
+保持 `TWN_STOCK_PUBLISH=shadow` 至少五個官方交易日，且 `TWN_STOCK_SHADOW_REQUIRED_SESSIONS` 不可設為 5 以下。`scripts/ops/oci_shadow_acceptance.py` 由 23:05 verify 與次日 01:30 restore-tested backup 自動 collect；它用 TWSE official calendar 防止整日未跑被略過，並把上一官方年度合併留在 cache，避免一月跨年窗口把未知休市日當 weekday。它驗四個 stage 時限／target／promotion、local+remote manifest hash、HTTP+Chromium、full freshness/fallback/strategy/timing、cgroup memory/swap/OOM、lock wait、磁碟與逐日備份。1 OCPU／6 GB 的硬門檻是 peak <=90%、swap <=1 GiB、zero OOM、full <=7,500 秒且仍於 19:15 前完成。每個 writer attempt 都會納入觀察；malformed/future/inverted timestamps、失敗、殘留 running、OOM、資源／磁碟／鎖異常會重置對應交易日或令整體 invalid，不能因 SQL時間篩選而消失。`kline-backfill` 與 `mainforce-backfill` 也各須在候選連續窗口內至少成功一次。尚未啟動第一個 market-close shadow 交易日前維持 `collecting`，不會讓首次可還原 backup 被誤報成五日失敗。
 
-通過後：
+```bash
+sudo -u twnstock /usr/local/sbin/twn-stock-run-stage acceptance collect
+jq . /srv/twn-stock/state/shadow-acceptance.json
+sudo -u twnstock /usr/local/sbin/twn-stock-run-stage acceptance require-ready
+```
 
-1. 把 `/etc/twn-stock/pipeline.env` 改成 `TWN_STOCK_PUBLISH=production`。
-2. 手動跑一次 `full`，確認 <https://twn-stock-market-analysis.pages.dev/> 的 smoke 與 8358 頁。
-3. 再以獨立 PR 移除六個 hosted writer 與 `daily-refresh-watchdog` 的 `schedule`，保留 `workflow_dispatch`；`validate-strategy-research` 仍可留 hosted，OCI mirror 是 self-hosted。
-4. `.github/workflows/mirror-oci-caches.yml` 每日 03:30 透過固定路徑、無參數、sudo-as-`twnstock` helper 取得 validated immutable snapshot；shadow 使用不可能匹配 production restore 的 `oci-shadow-*`，production 才寫 `static-market-db-oci-*`／`static-pages-dist-oci-*` rescue cache，不執行市場抓取或部署。
+`TWN_STOCK_EXPECTED_OCPUS`／`TWN_STOCK_EXPECTED_MEMORY_GB` 必須等於 `success.json` 的實值（目前 acquisition 是 1／6），resize 時以 root 原子更新；memory 必須 finite 且至少 6，`TWN_STOCK_MIN_FREE_GB` 必須 finite 且至少 8，`TWN_STOCK_SHADOW_REQUIRED_SESSIONS` 預設 5。`collect` 在 collecting/ready 回 0，current invalid 回非 0；`require-ready` 只有 ready 回 0。每份 session/current backup 都要有 byte-identical latest/historical `awaiting_guard` JSON 與獨立 historical `.commit` marker；marker 精確綁定 evidence SHA-256、release、guarded time、elapsed 與最後 cgroup sample。`restore_verified_at` 與 marker `guarded_at` 必須依序落在次日上午 00:00–12:00，且 restored DB 在 exact authority target 上必須有正值 8358 K 線。較晚但 authority 未變的 scheduled backup 可當 current latest，不能取代各交易日 first-next-morning historical proof。
+
+通過後採交易式切換，不能先永久改 production：
+
+1. 預先備妥但尚未合併 schedule-removal／rollback patch；對 `twn-stock-market-close.timer`、`twn-stock-mainforce.timer`、`twn-stock-full.timer`、`twn-stock-etf.timer`、`twn-stock-kline-backfill.timer`、`twn-stock-mainforce-backfill.timer`、`twn-stock-verify.timer`、`twn-stock-backup.timer`、`twn-stock-release-sync.timer` 執行 `sudo systemctl disable --now ...`，確認九個 timer 都 disabled/inactive、對應 service 都 inactive/failed、沒有 pending systemd job，並保持 `/etc/twn-stock/pipeline.env` 為 `shadow`。不可有 active `pipeline.lock` holder。
+2. 透過 GitHub API列出六個 hosted writer、watchdog、mirror/bootstrap 的 `queued`／`waiting`／`in_progress`；逐筆排空或只取消確認為 zero-step/stale 的舊工作，再在無 cron 交界的維護窗執行 `sudo systemctl start twn-stock@cutover.service`。Wrapper只允許 full production override，持久模式必須仍是 shadow，且除 acceptance 的 `collect|require-ready` 以外任何第二參數都會拒絕；coordinator在取得 writer lock 前自行驗證九個 timer/service quiescence、重建並要求 fresh `require-ready`，保存 acceptance report exact hash、其官方 session、current DB/site release+SHA 與已解析 code/runtime 路徑，取 lock 後再比一次 quiescence及所有指紋。中間任何 shadow promotion、report 改變、release-sync、較小 session參數、舊 JSON、其他 stage或直接 wrapper都不能繞過。該次 production run 會把完整已驗指紋寫入 `state/ops.db` 的 `pipeline_runs.report_json.cutover_acceptance_fingerprint`，即使聚合 acceptance JSON 日後改寫仍可追溯。這只覆寫該 unit 命令，不改持久 env；exact manifest hash、完整 contract與 Chromium任一失敗，持久模式仍是 shadow。
+3. Production smoke 成功後，合併移除六個 hosted writer與 `daily-refresh-watchdog` `schedule` 的 PR（保留 `workflow_dispatch`），再次查佇列為空且 production manifest仍是剛才的 SHA；若被晚到的 hosted job覆蓋，回 shadow並重做，不可繼續。
+4. 只有上述全過才用 temp+chmod+rename 原子把持久 `TWN_STOCK_PUBLISH` 改為 `production`、重啟 OCI timers；接著再跑 production verify/smoke。`validate-strategy-research` 可留 hosted，OCI mirror是self-hosted。
+5. `.github/workflows/mirror-oci-caches.yml` 每日 03:30 透過固定路徑、無參數、sudo-as-`twnstock` helper 取得 validated immutable snapshot；shadow 使用不可能匹配 production restore 的 `oci-shadow-*`，production 才寫 `static-market-db-oci-*`／`static-pages-dist-oci-*` rescue cache，不執行市場抓取或部署。
 
 回復時先把 `TWN_STOCK_PUBLISH` 改回 `shadow`，再手動 dispatch 舊 hosted workflow。Production mirror 的 `static-market-db-oci-*`／`static-pages-dist-oci-*` 仍以既有 `static-market-db-`／`static-pages-dist-` 開頭，所以 hosted rescue 可接續最後可信資料；shadow 的 `oci-shadow-*` 絕不會被 production restore。不要同時讓 OCI production 與 hosted writer 發布；Cloudflare 失敗會 Direct Upload 舊 `site/current` 並 hash 驗證，資料錯誤才把 DB symlink 指回上一個已驗證 release，再重跑 `verify`。
 
-本機備份保留 7 日，內容是 checkpoint 後 SQLite zstd、site tar 與相對路徑 SHA256。每輪建立後立即由 `twn-stock-verify-backup` 在 `/srv/twn-stock/restore-drills` 隔離解壓，拒絕 archive link/path escape，並重跑 DB quick-check 與完整 site contract；結果原子寫入 `/srv/twn-stock/state/last-backup-verify.json`，失敗備份會刪除且整個 backup service 失敗。設定 R2 後只在演練通過後 immutable copy；R2 是第三份備援，不是 live database。切換前仍要實做一次從該 bundle 建立候選 release 的人工還原演練，沒有通過完整 gates 的備份不算可用。
+本機備份保留 7 日，內容是 checkpoint 後 SQLite zstd、site tar、鎖內擷取的 `authority.json` 與相對路徑 SHA256；metadata 封存 DB/site source release ID 與 source hash。每輪建立後立即由 `twn-stock-verify-backup` 在 `/srv/twn-stock/restore-drills` 隔離解壓，拒絕 archive link/path escape，要求 restored site hash 等於 snapshot source，並重跑 DB quick-check、exact target 8358、至少 1,800 檔有效 K 線與完整 target-specific site contract。SQLite online backup 是邏輯快照，可能改變 header bytes；source/restored DB SHA均以 1 MiB串流保存但不可要求相等，正確性由 SQLite與完整資料契約判定。Artifacts fsync 後，latest/historical evidence 先以 pending 寫入，重採 wall-clock/cgroup後以 byte-identical `awaiting_guard` JSON 重寫；最後 post-fsync guard 再驗 7,200 秒、12:00、memory/swap/OOM，通過後才以 `O_EXCL` 建立 historical `.commit` marker。Marker 是唯一 acceptance linearization point；缺少、孤兒、格式錯誤、digest/release 不符都不接受。任一步失敗會刪 marker/historical、還原舊 latest。歷史 JSON+marker 保留30日，可在七日 artifact 清理後繼續支撐交易日窗口；目前最新 evidence 仍須有可還原 release，精確對上 current authority，而每個 session 的首次 next-morning historical proof不可被較晚 unchanged backup覆蓋。Cloud-init/bootstrap以 mount-dirfd `O_NOFOLLOW` 預建 root-controlled `locks`、restore/evidence dirs；`locks/backup.lock`確保單飛，下次啟動只清理12小時前、strict direct-child命名且沒有 valid commit marker的 scratch/partial/draft/OUT。實際 restore失敗會刪除該 backup；resource capture失敗只將 evidence標 unavailable、保留有效 local backup並由 acceptance阻擋。R2失敗會purge本輪 partial、保留local evidence且service非零告警；finalizer失敗會purge本輪R2與uncommitted local release。Shadow acceptance告警在restore、retention與R2完成後才讓unit非零，不得反過來阻止事故備份。R2是第三份備援，不是live database。切換前仍要實做一次從該bundle建立候選release的人工還原演練，沒有通過完整gates的備份不算可用。
 
 ### 6. 免費額度與未來 AI 邊界
 

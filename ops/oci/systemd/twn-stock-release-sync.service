@@ -8,7 +8,6 @@ OnFailure=twn-stock-alert@release-sync.service
 [Service]
 Type=oneshot
 EnvironmentFile=/etc/twn-stock/pipeline.env
-ExecStartPre=/usr/bin/mountpoint -q /srv/twn-stock
-ExecStartPre=/usr/bin/test -f /srv/twn-stock/.twn-stock-data-volume
+ExecStartPre=/opt/twn-stock/runtime/venv/bin/python /opt/twn-stock/current/scripts/ops/oci_pipeline.py validate-root
 ExecStart=/bin/bash /opt/twn-stock/current/ops/oci/bin/sync-release.sh
 TimeoutStartSec=2h

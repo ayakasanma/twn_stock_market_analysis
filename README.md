@@ -35,7 +35,7 @@ npm run dev
 
 完全免費且最快的部署路徑是 Cloudflare Pages 靜態前端，加上盤後背景工作產生靜態 JSON cache。使用者開頁時只讀 CDN 靜態檔，不等待後端抓資料。正式站是 <https://twn-stock-market-analysis.pages.dev/>；部署與首次建立 Pages 專案的步驟見 `docs/deployment.md`。
 
-背景工作正在從 GitHub-hosted Actions 遷移到 Oracle Cloud Always Free A1。Oracle 以隔離 SQLite candidate 執行每日 K 線、分點、ETF、全站 export 與歷史回補，保留既有 freshness、1,800 檔、8358 與 fallback 閘門，成功後才原子提升資料與網站快照。部署程式、Terraform、systemd 與 cache bootstrap 位於 `ops/oci/`；shadow 與五個交易日觀察完成前，舊 GitHub 排程仍是正式 authority，不能先停用。
+背景工作正在從 GitHub-hosted Actions 遷移到 Oracle Cloud Always Free A1。Oracle 以隔離 SQLite candidate 執行每日 K 線、分點、ETF、全站 export 與歷史回補，保留既有 freshness、1,800 檔、8358 與 fallback 閘門，成功後才原子提升資料與網站快照。部署程式、Terraform、systemd 與 cache bootstrap 位於 `ops/oci/`；切換前另以官方 TWSE 日曆機械驗收連續五個 shadow 交易日、四段盤後時限、Cloudflare/Chromium、1 OCPU／6 GB資源峰值及逐日隔離還原備份，未取得 `require-ready` 不會切正式 authority。
 
 雲端平日會在台北 13:45、14:05、14:20 多次嘗試更新上市／上櫃主檔與最新 K 線，通過 1,800 檔及 8358 完整性門檻後只替換日／週／月 K 線並快速發布，正常排程目標是 14:30 前在網站可見。16:20 再確認法人日期後抓全市場最新分點，17:10 執行完整資料維護、static API 匯出與 Pages 上線；20:40、22:40 另更新全部國內主動式與規模前 30 的國內被動式 ETF 持股並發布 ETF 頁。14:25／14:35 及 15:05–23:05 有守門流程補派預設主分支上最早缺失或失敗的階段。GitHub cron 是 best-effort，仍可能延後，所以多次觸發與 watchdog 是降低風險而不是準點 SLA；程式會依台北 cutoff／官方休市日找最近應有交易日，不把尚未收盤的今天當缺資料。若 16:20 的快取已通過初檢、複檢與終檢，17:10 會沿用它並省略重複的全市場最新分點抓取；逐日歷史補抓則移到平日 22:20／週日獨立任務。網頁不會在使用者開頁時等待外部抓資料。正式站已預匯出台股與產業地圖所列海外領先股的日／週／月 K 線，可用代號或公司名稱搜尋，例如 `2330`、`NVDA`、`ASML`。海外頁只提供價格與成交量，不套用台股法人、分點、集保或本地估值；自選股則保存在使用者目前的瀏覽器並使用每日預算好的建倉訊號。
 
