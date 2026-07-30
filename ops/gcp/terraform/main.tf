@@ -57,6 +57,11 @@ locals {
     CLOUDFLARE_API_TOKEN  = google_secret_manager_secret.cloudflare_api_token.secret_id
     CLOUDFLARE_ACCOUNT_ID = google_secret_manager_secret.cloudflare_account_id.secret_id
   }
+  production_cloudflare_secrets = {
+    CLOUDFLARE_API_TOKEN  = google_secret_manager_secret.cloudflare_production_api_token.secret_id
+    CLOUDFLARE_ACCOUNT_ID = google_secret_manager_secret.cloudflare_production_account_id.secret_id
+  }
+  active_cloudflare_secrets = var.publish_target == "production" ? local.production_cloudflare_secrets : local.required_job_secrets
   optional_job_secrets = var.finmind_secret_enabled ? {
     FINMIND_TOKEN = google_secret_manager_secret.finmind_token.secret_id
   } : {}
@@ -64,7 +69,7 @@ locals {
     TWN_STOCK_R2_ACCESS_KEY_ID     = google_secret_manager_secret.r2_access_key.secret_id
     TWN_STOCK_R2_SECRET_ACCESS_KEY = google_secret_manager_secret.r2_secret_key.secret_id
   } : {}
-  job_secrets = merge(local.required_job_secrets, local.optional_job_secrets, local.optional_r2_secrets)
+  job_secrets = merge(local.active_cloudflare_secrets, local.optional_job_secrets, local.optional_r2_secrets)
 }
 
 resource "google_project_service" "apis" {
@@ -221,6 +226,26 @@ resource "google_secret_manager_secret" "cloudflare_account_id" {
   depends_on = [google_project_service.apis["secretmanager.googleapis.com"]]
 }
 
+# Keep the established shadow account credentials independently recoverable.
+# The production versions are populated only through the audited one-shot
+# GitHub secret handoff and are not exposed to the pipeline service account
+# until the explicit cutover gate is enabled.
+resource "google_secret_manager_secret" "cloudflare_production_api_token" {
+  secret_id = "twn-stock-cloudflare-production-api-token"
+  replication {
+    auto {}
+  }
+  depends_on = [google_project_service.apis["secretmanager.googleapis.com"]]
+}
+
+resource "google_secret_manager_secret" "cloudflare_production_account_id" {
+  secret_id = "twn-stock-cloudflare-production-account-id"
+  replication {
+    auto {}
+  }
+  depends_on = [google_project_service.apis["secretmanager.googleapis.com"]]
+}
+
 resource "google_secret_manager_secret" "finmind_token" {
   secret_id = "twn-stock-finmind-token"
   replication {
@@ -254,6 +279,15 @@ resource "google_secret_manager_secret_iam_member" "pipeline_secret_access" {
       TWN_STOCK_R2_SECRET_ACCESS_KEY = google_secret_manager_secret.r2_secret_key.secret_id
     },
   )
+  project   = var.project_id
+  secret_id = each.value
+  role      = "roles/secretmanager.secretAccessor"
+  member    = "serviceAccount:${google_service_account.pipeline.email}"
+}
+
+resource "google_secret_manager_secret_iam_member" "pipeline_production_secret_access" {
+  for_each = var.cutover_enabled || var.publish_target == "production" ? local.production_cloudflare_secrets : {}
+
   project   = var.project_id
   secret_id = each.value
   role      = "roles/secretmanager.secretAccessor"
@@ -465,7 +499,7 @@ resource "google_cloud_run_v2_job" "cutover" {
           value = "1"
         }
         dynamic "env" {
-          for_each = local.required_job_secrets
+          for_each = local.production_cloudflare_secrets
           content {
             name = env.key
             value_source {
@@ -508,7 +542,7 @@ resource "google_cloud_run_v2_job" "cutover" {
   depends_on = [
     google_project_service.apis["run.googleapis.com"],
     google_project_iam_member.cutover_scheduler_viewer,
-    google_secret_manager_secret_iam_member.pipeline_secret_access,
+    google_secret_manager_secret_iam_member.pipeline_production_secret_access,
     google_storage_bucket_iam_member.pipeline_objects,
   ]
 }

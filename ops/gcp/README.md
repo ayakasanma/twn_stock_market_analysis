@@ -39,6 +39,20 @@ project, so shadow evidence uses `twn-stock-market-analysis-gcp` and
 transfer or replace the original public project; recover its account access
 before production cutover unless an explicit URL migration is approved.
 
+Shadow and production Cloudflare credentials use separate Secret Manager
+containers. The established shadow versions remain in
+`twn-stock-cloudflare-api-token` / `twn-stock-cloudflare-account-id`;
+production uses `twn-stock-cloudflare-production-api-token` /
+`twn-stock-cloudflare-production-account-id`. The pipeline service account is
+not granted access to the production pair until `cutover_enabled=true` (or the
+already-cut-over `publish_target="production"`). Repository secrets may be
+copied only by the reviewed, owner-labelled, one-shot trusted-runner handoff;
+the workflow first proves the token owns the exact original Pages project,
+subdomain and `main` production branch, streams the values to Secret Manager
+without printing or persisting them, and verifies only the new version states.
+Remove the approval label and deregister the ephemeral runner immediately
+afterward.
+
 Writer resources are intentionally stage-specific. The full refresh/export
 job uses 2 vCPU and 8 GiB; the other writer jobs use 1 vCPU and 4 GiB. The
 five-session acceptance reader checks those exact memory limits, a maximum
