@@ -141,6 +141,26 @@ the exact production account/project (or explicitly approve a new URL). Set
 the production project and HTTPS origin, enable only the manual cutover job,
 and apply while persistent writers still publish to shadow.
 
+The live ignored `terraform.tfvars` intentionally does not persist the
+root-controlled production project or URL. Pass both values on every fresh
+cutover plan; omitting either must fail closed. For the existing production
+site, prepare the one-shot cutover resources with:
+
+```sh
+terraform -chdir=ops/gcp/terraform plan -out=prep-cutover.tfplan \
+  -var='cutover_enabled=true' \
+  -var='publish_target=shadow' \
+  -var='cloudflare_production_project=twn-stock-market-analysis' \
+  -var='cloudflare_production_url=https://twn-stock-market-analysis.pages.dev'
+terraform -chdir=ops/gcp/terraform show prep-cutover.tfplan
+```
+
+Review the saved plan before applying it. From the current shadow state it must
+contain exactly five creates and no updates, deletes, or replacements: the
+manual cutover job, its Scheduler read role and binding, and the two production
+secret accessors. Do not reuse this plan after any state change; generate a
+fresh plan with the same four explicit variables.
+
 Pause `twn-stock-dispatcher`, wait for every Cloud Run job and the global
 writer lease to quiesce, then execute `twn-stock-cutover` once. The job proves
 the scheduler is `PAUSED`, holds the global lease, reruns the five-session
@@ -173,6 +193,25 @@ contract again. This ordering prevents a GCP/hosted dual-writer window. A
 second cutover is deliberately rejected; rollback/re-cutover requires an
 explicit incident procedure, not deletion of the marker during ordinary
 operation.
+
+After the production marker, smoke, PR #45 merge, trigger removal and queue
+drain are all proven, create another fresh plan:
+
+```sh
+terraform -chdir=ops/gcp/terraform plan -out=production-cutover.tfplan \
+  -var='cutover_enabled=false' \
+  -var='publish_target=production' \
+  -var='cloudflare_production_project=twn-stock-market-analysis' \
+  -var='cloudflare_production_url=https://twn-stock-market-analysis.pages.dev'
+terraform -chdir=ops/gcp/terraform show production-cutover.tfplan
+```
+
+It may update only the six writer templates to the production project, exact
+URL, production secret pair and `--publish production`; remove the two shadow
+secret accessors; and retire the one-shot cutover job plus its dedicated
+Scheduler-read resources while retaining both production accessors. Any
+replacement or unrelated change is a stop condition. Apply only that freshly
+reviewed plan, then explicitly resume Scheduler and verify the automatic tick.
 
 The dispatcher service needs an explicit `GOOGLE_CLOUD_PROJECT` environment
 value in addition to the bucket, region and job prefix. Cloud Run does not
