@@ -46,12 +46,14 @@ production uses `twn-stock-cloudflare-production-api-token` /
 `twn-stock-cloudflare-production-account-id`. The pipeline service account is
 not granted access to the production pair until `cutover_enabled=true` (or the
 already-cut-over `publish_target="production"`). Repository secrets may be
-copied only by the reviewed, owner-labelled, one-shot trusted-runner handoff;
-the workflow first proves the token owns the exact original Pages project,
-subdomain and `main` production branch, streams the values to Secret Manager
-without printing or persisting them, and verifies only the new version states.
-Remove the approval label and deregister the ephemeral runner immediately
-afterward.
+copied only by the reviewed one-shot trusted-runner handoff. Initial transfer
+run `30562587105` first proved the token owns the exact original Pages project,
+subdomain and `main` production branch, streamed the values to Secret Manager
+without printing or persisting them, and created enabled version 1 in each
+production container. Its PR-only approval trigger was then removed. The
+retained workflow is owner-only `workflow_dispatch` on `main` for future
+rotation and runs only on a freshly registered ephemeral
+`cf-secret-handoff` runner; deregister and delete that runtime afterward.
 
 Writer resources are intentionally stage-specific. The full refresh/export
 job uses 2 vCPU and 8 GiB; the other writer jobs use 1 vCPU and 4 GiB. The
