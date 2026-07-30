@@ -16,6 +16,13 @@ class DispatcherScheduleTests(unittest.TestCase):
             r'name\s*=\s*"GOOGLE_CLOUD_PROJECT"\s+value\s*=\s*var\.project_id',
         )
 
+    def test_dispatcher_can_reconcile_cloud_run_operations(self) -> None:
+        terraform = Path("ops/gcp/terraform/main.tf").read_text(encoding="utf-8")
+        self.assertIn('permissions = ["run.operations.get"]', terraform)
+        self.assertIn(
+            "google_project_iam_member.dispatcher_operation_viewer", terraform
+        )
+
     def test_acceptance_runs_after_next_morning_backup(self) -> None:
         now = datetime(2026, 7, 30, 2, 20, tzinfo=TAIPEI)
         self.assertIn(

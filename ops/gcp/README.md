@@ -117,6 +117,13 @@ scheduler request returns 500, pause the scheduler, restore the Terraform env
 contract, apply, and manually trigger one no-event request before resuming;
 never make the endpoint public to work around dispatcher errors.
 
+Job-level `roles/run.invoker` starts a Cloud Run Job but does not grant
+`run.operations.get` on the regional long-running operation returned by
+`RunJob`. Terraform therefore binds the dispatcher to the project custom role
+`twnStockDispatcherOperationViewer`, containing only `run.operations.get`.
+Without it, the first dispatch can start the writer while later reconciliation
+calls return HTTP 500; do not treat a successful start as terminal success.
+
 Backup retention runs only after the independent marker is durable. It keeps
 the newest backup for each of the latest eight authority target dates, so a
 manual rerun of one unchanged target cannot evict a different session. The

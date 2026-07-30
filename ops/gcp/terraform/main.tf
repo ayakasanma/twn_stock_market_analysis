@@ -161,6 +161,22 @@ resource "google_service_account" "scheduler" {
   display_name = "TWN stock Cloud Scheduler invoker"
 }
 
+# Job-level run.invoker allows the dispatcher to start a job, but the returned
+# long-running operation is a regional project resource. Grant only the one
+# read permission needed to reconcile that operation to terminal success.
+resource "google_project_iam_custom_role" "dispatcher_operation_viewer" {
+  role_id     = "twnStockDispatcherOperationViewer"
+  title       = "TWN stock dispatcher operation viewer"
+  description = "Read Cloud Run long-running operation status for the scheduler dispatcher."
+  permissions = ["run.operations.get"]
+}
+
+resource "google_project_iam_member" "dispatcher_operation_viewer" {
+  project = var.project_id
+  role    = google_project_iam_custom_role.dispatcher_operation_viewer.name
+  member  = "serviceAccount:${google_service_account.dispatcher.email}"
+}
+
 resource "google_storage_bucket_iam_member" "pipeline_objects" {
   bucket = google_storage_bucket.authority.name
   role   = "roles/storage.objectUser"
@@ -643,6 +659,7 @@ resource "google_cloud_run_v2_service" "dispatcher" {
     google_cloud_run_v2_job_iam_member.dispatcher_invoker,
     google_cloud_run_v2_job_iam_member.dispatcher_backup_invoker,
     google_cloud_run_v2_job_iam_member.dispatcher_acceptance_invoker,
+    google_project_iam_member.dispatcher_operation_viewer,
     google_storage_bucket_iam_member.dispatcher_objects,
   ]
 }
