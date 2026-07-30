@@ -863,6 +863,12 @@ resource "google_cloud_scheduler_job" "dispatcher" {
     }
   }
 
+  lifecycle {
+    # Pause/resume is an explicit cutover operation. Terraform applies that
+    # prepare or switch writer revisions must never resume the dispatcher.
+    ignore_changes = [paused]
+  }
+
   depends_on = [
     google_cloud_run_v2_service_iam_member.scheduler_invoker,
     google_project_service.apis["cloudscheduler.googleapis.com"],

@@ -115,6 +115,11 @@ class GcpCutoverTests(unittest.TestCase):
             writer,
         )
 
+        scheduler = terraform.split(
+            'resource "google_cloud_scheduler_job" "dispatcher"', 1
+        )[1].split('resource "google_billing_budget" "pipeline"', 1)[0]
+        self.assertIn("ignore_changes = [paused]", scheduler)
+
     def test_cloudflare_project_must_own_exact_main_production_origin(self):
         with patch(
             "scripts.ops.gcp_cutover._cloudflare_api",
