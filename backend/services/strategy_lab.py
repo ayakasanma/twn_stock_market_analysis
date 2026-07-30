@@ -616,6 +616,7 @@ def build_kline_features(
     df["research_segment_position"] = (
         df.groupby(["stock_id", "research_segment_id"], sort=False).cumcount().astype("int32")
     )
+    del previous_date, raw_previous_close
 
     reference_date = pd.Timestamp(as_of) if as_of is not None else pd.Timestamp(df["date"].max())
     if reference_date.tzinfo is not None:
@@ -628,6 +629,7 @@ def build_kline_features(
     df["research_current_stale"] = (
         df["research_latest_bar_lag_days"] > RESEARCH_MAX_LATEST_BAR_LAG_DAYS
     )
+    del latest_dates, raw_grouped
 
     grouped = df.groupby(["stock_id", "research_segment_id"], group_keys=False)
 
@@ -640,6 +642,7 @@ def build_kline_features(
     previous_ma20 = grouped["ma20"].shift(1)
     df["ma20_slope_pct"] = (df["ma20"] / previous_ma20 - 1.0) * 100.0
     df["ma20_gap_pct"] = (df["close"] / df["ma20"] - 1.0) * 100.0
+    del previous_ma20
     df["ret5_pct"] = (df["close"] / grouped["close"].shift(5) - 1.0) * 100.0
     df["ret20_pct"] = (df["close"] / grouped["close"].shift(20) - 1.0) * 100.0
     df["ret60_pct"] = (df["close"] / grouped["close"].shift(60) - 1.0) * 100.0
@@ -653,6 +656,7 @@ def build_kline_features(
         monthly_returns.append((recent_close / older_close - 1.0).rename(f"month_return_{month}"))
     monthly_frame = pd.concat(monthly_returns, axis=1)
     df["positive_months_6"] = (monthly_frame > 0).sum(axis=1).where(monthly_frame.notna().all(axis=1))
+    del monthly_returns, monthly_frame
     df["ret126_market_pct"] = df.groupby("date")["ret126_pct"].rank(pct=True, method="average")
     df["prior20_high"] = grouped["high"].transform(lambda s: s.shift(1).rolling(20, min_periods=20).max())
     df["prior60_high"] = grouped["high"].transform(lambda s: s.shift(1).rolling(60, min_periods=60).max())
@@ -664,6 +668,7 @@ def build_kline_features(
     df["median20_traded_value_million"] = traded_value_million.groupby(research_groups).transform(
         lambda s: s.shift(1).rolling(20, min_periods=15).median()
     )
+    del traded_value_million
     signed_volume = np.sign(df["day_return_pct"]) * df["volume"]
     signed_sum20 = signed_volume.groupby(research_groups).transform(
         lambda s: s.rolling(20, min_periods=15).sum()
@@ -672,9 +677,11 @@ def build_kline_features(
         lambda s: s.rolling(20, min_periods=15).sum()
     )
     df["signed_volume20"] = signed_sum20 / volume_sum20.replace(0, np.nan)
+    del signed_volume, signed_sum20, volume_sum20
     std20 = _rolling(grouped, "close", 20, op="std")
     df["boll_upper"] = df["ma20"] + std20 * 2.0
     df["boll_lower"] = df["ma20"] - std20 * 2.0
+    del std20
     df["boll_width_pct"] = (df["boll_upper"] - df["boll_lower"]) / df["ma20"] * 100.0
     df["prev_boll_width_pct"] = grouped["boll_width_pct"].shift(1)
     previous_close = grouped["close"].shift(1)
@@ -687,12 +694,52 @@ def build_kline_features(
         axis=1,
     ).max(axis=1)
     df["atr14"] = true_range.groupby(research_groups).transform(lambda s: s.rolling(14, min_periods=10).mean())
+    del previous_close, true_range
     df["volatility20"] = df["day_return_pct"].groupby(research_groups).transform(
         lambda s: s.rolling(20, min_periods=15).std()
     )
     df["ma_gap_q10"] = df["ma20_gap_pct"].groupby(research_groups).transform(
         lambda s: s.shift(1).rolling(252, min_periods=120).quantile(0.10)
     )
+
+    # The full-market frame has more than four million rows.  Keeping every
+    # trailing-only research feature as float64 adds hundreds of MiB to the
+    # strategy evaluator's peak even though these derived percentages and
+    # rolling values do not need more than float32 precision.  Compact one
+    # column at a time so conversion itself never duplicates the whole frame.
+    # Raw chart OHLCV deliberately remains unchanged at its input precision.
+    compact_float_columns = (
+        "prev_close",
+        "day_return_pct",
+        "ma5",
+        "ma20",
+        "ma60",
+        "ma120",
+        "ma20_slope_pct",
+        "ma20_gap_pct",
+        "ret5_pct",
+        "ret20_pct",
+        "ret60_pct",
+        "ret126_pct",
+        "positive_months_6",
+        "ret126_market_pct",
+        "prior20_high",
+        "prior60_high",
+        "prior20_low",
+        "avg20_volume",
+        "volume_ratio",
+        "median20_traded_value_million",
+        "signed_volume20",
+        "boll_upper",
+        "boll_lower",
+        "boll_width_pct",
+        "prev_boll_width_pct",
+        "atr14",
+        "volatility20",
+        "ma_gap_q10",
+    )
+    for column in compact_float_columns:
+        df[column] = df[column].astype("float32")
 
     market = (
         df[~df["research_discontinuity"]]

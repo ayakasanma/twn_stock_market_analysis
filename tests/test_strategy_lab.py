@@ -323,6 +323,9 @@ class StrategyPointInTimeTests(unittest.TestCase):
 
         self.assertEqual(len(features), len(raw) - 1)
         self.assertTrue((features["volume"] > 0).all())
+        self.assertEqual(features["close"].dtype, raw["close"].dtype)
+        self.assertEqual(str(features["ma20"].dtype), "float32")
+        self.assertEqual(str(features["ret20_pct"].dtype), "float32")
 
     def test_price_session_discontinuity_is_segmented_out_of_returns_and_market_breadth(self):
         normal_dates = pd.bdate_range(end="2026-07-13", periods=90)
