@@ -96,6 +96,24 @@ def fixture(root: Path):
 
 
 class GcpCutoverTests(unittest.TestCase):
+    def test_terraform_allows_atomic_cutover_job_removal_and_production_writer_switch(self):
+        terraform = Path("ops/gcp/terraform/main.tf").read_text(encoding="utf-8")
+        cutover = terraform.split(
+            'resource "google_cloud_run_v2_job" "cutover"', 1
+        )[1].split('resource "google_cloud_run_v2_job" "writer"', 1)[0]
+        writer = terraform.split(
+            'resource "google_cloud_run_v2_job" "writer"', 1
+        )[1].split('resource "google_cloud_run_v2_job" "bootstrap"', 1)[0]
+
+        self.assertIn('var.publish_target == "shadow"', cutover)
+        self.assertNotIn("var.cutover_enabled", writer)
+        self.assertIn("var.cloudflare_production_project != \"\"", writer)
+        self.assertIn("var.cloudflare_production_url != \"\"", writer)
+        self.assertIn(
+            "google_secret_manager_secret_iam_member.pipeline_production_secret_access",
+            writer,
+        )
+
     def test_cloudflare_project_must_own_exact_main_production_origin(self):
         with patch(
             "scripts.ops.gcp_cutover._cloudflare_api",

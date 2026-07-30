@@ -5,6 +5,9 @@ pipeline_image          = "us-west1-docker.pkg.dev/your-gcp-project-id/twn-stock
 bootstrap_enabled       = false
 runtime_enabled         = false
 scheduler_enabled       = false
+# Cutover preparation requires true + publish_target="shadow". After the
+# committed marker and hosted-cron shutdown, atomically set this back to false
+# while changing publish_target to "production"; true + production is rejected.
 cutover_enabled         = false
 publish_target          = "shadow"
 finmind_secret_enabled  = false

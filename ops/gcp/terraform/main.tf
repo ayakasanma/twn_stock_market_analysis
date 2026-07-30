@@ -642,12 +642,13 @@ resource "google_cloud_run_v2_job" "writer" {
       condition = (
         var.pipeline_image != "" &&
         (var.publish_target == "shadow" || (
-          var.cutover_enabled &&
           var.cloudflare_production_project != "" &&
           var.cloudflare_production_url != ""
         ))
       )
-      error_message = "The image is required; production writers also require cutover enabled and the exact production Pages project/URL."
+      # The one-shot cutover job must be removed when writers become production.
+      # Runtime execution remains fail-closed on the committed GCS cutover marker.
+      error_message = "The image is required; production writers also require the exact production Pages project/URL."
     }
     ignore_changes = [launch_stage]
   }
@@ -655,6 +656,7 @@ resource "google_cloud_run_v2_job" "writer" {
   depends_on = [
     google_project_service.apis["run.googleapis.com"],
     google_secret_manager_secret_iam_member.pipeline_secret_access,
+    google_secret_manager_secret_iam_member.pipeline_production_secret_access,
     google_storage_bucket_iam_member.pipeline_objects,
   ]
 }
