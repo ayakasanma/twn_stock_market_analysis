@@ -456,9 +456,11 @@ resource "google_cloud_run_v2_job" "cutover" {
   provider = google-beta
   count    = var.runtime_enabled && var.cutover_enabled ? 1 : 0
 
-  name                = "${local.job_prefix}-cutover"
-  location            = var.region
-  deletion_protection = var.deletion_protection
+  name     = "${local.job_prefix}-cutover"
+  location = var.region
+  # This is a one-shot transition tool. It must be removable in the same
+  # atomic apply that switches persistent writers to production.
+  deletion_protection = false
   launch_stage        = "BETA"
 
   template {

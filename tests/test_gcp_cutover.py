@@ -106,6 +106,7 @@ class GcpCutoverTests(unittest.TestCase):
         )[1].split('resource "google_cloud_run_v2_job" "bootstrap"', 1)[0]
 
         self.assertIn('var.publish_target == "shadow"', cutover)
+        self.assertIn("deletion_protection = false", cutover)
         self.assertNotIn("var.cutover_enabled", writer)
         self.assertIn("var.cloudflare_production_project != \"\"", writer)
         self.assertIn("var.cloudflare_production_url != \"\"", writer)
