@@ -4,9 +4,9 @@
 
 > 備份順序不可調換：隔離還原後，R2 copy/purge 分別有 20/5 分鐘 hard timeout；接著 fsync artifacts，以 pending→committed 兩階段原子提交 byte-identical latest/historical evidence並做 post-fsync deadline/cgroup guard，才執行七日 artifact／30 日 evidence retention，最後才跑 shadow acceptance。這能保證主機長時間關機後的 finalizer 失敗不會清到零份本機備份，也不會用 commit 前的時間／資源數字誤過關。
 
-## Google Cloud Run 容量獨立備案（2026-07）
+## Google Cloud Run 正式遷移路徑（2026-07）
 
-Oracle Tokyo A1 長期回覆 `OUT_OF_HOST_CAPACITY` 時，不再讓網站更新永久等待單一主機池。`ops/gcp/terraform/` 建立 `us-west1` 的 Cloud Run Jobs、同區 Standard Cloud Storage authority bucket、Artifact Registry、Secret Manager、單一 dispatcher service 與單一五分鐘 Cloud Scheduler。Cloudflare Pages 仍是公開 CDN；Vercel Hobby 的每日 cron／300 秒函式與 Cloudflare Workers Free 的 10 ms CPU 都不足以跑約 45 分鐘的完整 SQLite exporter，所以不能取代背景 writer。
+Oracle Tokyo A1 長期回覆 `OUT_OF_HOST_CAPACITY` 後，GCP Cloud Run 已取代 A1 成為正式遷移主路徑；Oracle waiter 只保留為回退資產，不再反覆嘗試遷移。`ops/gcp/terraform/` 建立 `us-west1` 的 Cloud Run Jobs、同區 Standard Cloud Storage authority bucket、Artifact Registry、Secret Manager、單一 dispatcher service 與單一五分鐘 Cloud Scheduler。Cloudflare Pages 仍是公開 CDN；Vercel Hobby 的每日 cron／300 秒函式與 Cloudflare Workers Free 的 10 ms CPU 都不足以跑約 45 分鐘的完整 SQLite exporter，所以不能取代背景 writer。
 
 GCP 路徑不把 SQLite 放在 Cloud Storage FUSE。每個 writer 先用 GCS generation precondition 建立全域 lease，再把 `authority/current.json` 指向的 DB/site/state 壓縮檔下載到 10 GiB 專用 ephemeral ext4、逐檔驗 SHA-256／zstd／SQLite quick-check／1,800 檔／8358／完整 site contract，才呼叫既有 candidate pipeline。新 release 全部以 `ifGenerationMatch=0` 上傳，最後 current pointer 用原 generation CAS；若 Pages 已上傳但 pointer 競爭失敗，必須重新部署先前 site 並重跑 exact manifest 與 Chromium smoke。GCS 只保留最新八個 release 加 current／previous／共享 site 引用，避免超過 5 GB Always Free；不可用 last-writer-wins 覆寫 current 或讓兩個 writer 同時執行。
 
@@ -18,7 +18,7 @@ GCP 路徑不把 SQLite 放在 Cloud Storage FUSE。每個 writer 先用 GCS gen
 2. 設定 immutable image、只開 `bootstrap_enabled=true`，上傳 portable bundle、執行一次 bootstrap、讀回 pointer／generation 並逐端驗 hash；這一步不需 Cloudflare 或 FinMind secret，也不會建立 writers／scheduler。
 3. 以 `gcloud secrets versions add` 從 stdin 分別加入 Cloudflare token/account（FinMind 可選），才把 `runtime_enabled=true` apply。所有 writers 預設且驗收期間必須維持 `publish_target=shadow`，先手動跑 market-close/mainforce/full/ETF 與兩個 backfill；完整五個官方交易日及 next-morning restore gate 未 ready 前，`scheduler_enabled` 可以啟用 shadow 收證據，但不得切 production、合併 schedule-removal PR 或刪除 E2／本機 bundle。
 
-目前 Chrome 登入的學生帳戶不是原正式 Pages project 的 owner；API 在建立新資源前回報 Pages project count 為 0。為不中斷 shadow 收證，`cloudflare_pages_project` 暫設為 `twn-stock-market-analysis-gcp`，`cloudflare_shadow_url` 為 `https://gcp-shadow.twn-stock-market-analysis-gcp.pages.dev`。這個隔離專案不會覆蓋 `twn-stock-market-analysis.pages.dev`。五日 gate 可在新專案完成，但正式切換仍需取得原 account 的 Pages Write token，或由使用者明確核准改網址；不可直接把 Terraform 的 production URL 指到新站後宣稱遷移完成。
+目前 Chrome 登入的學生帳戶不是原正式 Pages project 的 owner；API 在建立新資源前回報 Pages project count 為 0。為不中斷 shadow 收證，`cloudflare_pages_project` 暫設為 `twn-stock-market-analysis-gcp`，`cloudflare_shadow_url` 為 `https://gcp-shadow.twn-stock-market-analysis-gcp.pages.dev`，這個隔離專案不會覆蓋 `twn-stock-market-analysis.pages.dev`。原正式 account 的 Pages Write token 與 account ID 已由 run `30562587105` 安全移交到分離的 GCP production secret；因此正式網址存取不再是阻塞，但在五日 gate、cutover marker、hosted-cron 關閉與 production smoke 全部通過前仍不可切換或宣稱遷移完成。
 
 Shadow 與正式站憑證不得覆蓋彼此：shadow 使用 `twn-stock-cloudflare-api-token`／`twn-stock-cloudflare-account-id`，正式站使用 `twn-stock-cloudflare-production-api-token`／`twn-stock-cloudflare-production-account-id`。正式兩個 secret container 可先建立，但 pipeline service account 在 `cutover_enabled=false` 且 `publish_target=shadow` 時沒有讀取權限。原 GitHub repository secrets 已由同 repo PR #45 的 owner-labelled ephemeral Windows runner 在 run `30562587105` 一次性移交；workflow 先透過 Cloudflare API 驗 exact project/subdomain/production branch，再由 stdin 寫入 GCP，兩個 version 1 皆為 enabled，label、runner 與 runtime 均隨即移除。PR-only trigger 也已刪除；保留的 `.github/workflows/handoff-cloudflare-production-secrets.yml` 只允許 repository owner 在 `main` 以 `workflow_dispatch` 搭配新的 ephemeral `cf-secret-handoff` runner 做日後輪替。禁止把 secret 值放入 argv、檔案、artifact 或 log。
 
