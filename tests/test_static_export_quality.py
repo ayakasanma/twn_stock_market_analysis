@@ -2,10 +2,14 @@ import unittest
 import time
 from unittest.mock import patch
 
+from sqlalchemy import create_engine, text
+from sqlalchemy.orm import Session
+
 from scripts.export_static_api import (
     EXPECTED_STRATEGY_FAMILIES,
     StaticApiExporter,
     all_global_stock_symbols,
+    available_static_chart_anchor_ids,
     validate_market_stock_universe,
     validate_global_stock_cache_coverage,
     validate_required_stock_assets,
@@ -18,6 +22,35 @@ from scripts.export_static_api import (
 
 
 class StaticExportQualityTests(unittest.TestCase):
+    def test_stable_chart_anchors_do_not_depend_on_mutable_rankings(self):
+        engine = create_engine("sqlite://")
+        with engine.begin() as conn:
+            conn.execute(
+                text(
+                    """
+                    CREATE TABLE kline_technical (
+                        date TEXT NOT NULL,
+                        stock_id TEXT NOT NULL,
+                        close REAL,
+                        PRIMARY KEY (date, stock_id)
+                    )
+                    """
+                )
+            )
+            conn.execute(
+                text(
+                    """
+                    INSERT INTO kline_technical(date, stock_id, close) VALUES
+                    ('2026-07-30', '0050', 52.5),
+                    ('2026-07-30', '0056', 38.2),
+                    ('2026-07-30', '2330', 1200),
+                    ('2026-07-30', '00919', 0)
+                    """
+                )
+            )
+        with Session(engine) as db:
+            self.assertEqual(available_static_chart_anchor_ids(db), ["0050", "0056"])
+
     def test_parallel_stock_bundles_preserve_manifest_order(self):
         def producer(stock_id):
             if stock_id == "1001":

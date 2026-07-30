@@ -1,0 +1,376 @@
+#!/usr/bin/env python3
+"""Prove that a migrated authority preserves the complete prior history.
+
+The five-session acceptance gate proves scheduler reliability.  This separate
+gate compares the portable source authority with a candidate authority and
+fails if any historical primary key or previously published stock-chart asset
+disappears.  Rebuilt current-state caches are reported but intentionally do not
+pretend to be append-only historical facts.
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import re
+import sqlite3
+import sys
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any
+
+REBUILT_CURRENT_STATE_TABLES = {
+    "stock_segment_map",
+    "strategy_lab_snapshot",
+}
+STOCK_DATA_URL_RE = re.compile(
+    r"^/api/stocks/[^/]+/(?:analysis|kline\?limit=(?:360|200|120)&tf=(?:D|W|M))$"
+)
+
+
+def utc_now() -> str:
+    return datetime.now(timezone.utc).isoformat(timespec="seconds").replace("+00:00", "Z")
+
+
+def quote_identifier(value: str) -> str:
+    return '"' + value.replace('"', '""') + '"'
+
+
+def open_read_only(path: Path) -> sqlite3.Connection:
+    resolved = path.resolve(strict=True)
+    connection = sqlite3.connect(
+        f"file:{resolved.as_posix()}?mode=ro&immutable=1",
+        uri=True,
+    )
+    connection.row_factory = sqlite3.Row
+    connection.execute("PRAGMA query_only=ON")
+    return connection
+
+
+def user_tables(connection: sqlite3.Connection, schema: str) -> list[str]:
+    schema_name = quote_identifier(schema)
+    rows = connection.execute(
+        f"""
+        SELECT name
+        FROM {schema_name}.sqlite_master
+        WHERE type='table' AND name NOT LIKE 'sqlite_%'
+        ORDER BY name
+        """
+    ).fetchall()
+    return [str(row[0]) for row in rows]
+
+
+def table_columns(connection: sqlite3.Connection, schema: str, table: str) -> list[sqlite3.Row]:
+    return connection.execute(
+        f"PRAGMA {quote_identifier(schema)}.table_info({quote_identifier(table)})"
+    ).fetchall()
+
+
+def primary_key_columns(columns: list[sqlite3.Row]) -> list[str]:
+    return [
+        str(row["name"])
+        for row in sorted(columns, key=lambda item: int(item["pk"] or 0))
+        if int(row["pk"] or 0) > 0
+    ]
+
+
+def date_column(columns: list[sqlite3.Row], primary_key: list[str]) -> str | None:
+    # A mutable ``updated_at`` or snapshot payload timestamp is not retained
+    # history.  Only compare a temporal axis when it is part of the table key.
+    names = [str(row["name"]) for row in columns if str(row["name"]) in primary_key]
+    preferred = [
+        "date",
+        "as_of",
+        "target_date",
+        "snapshot_date",
+        "period_end",
+        "year_month",
+    ]
+    for name in preferred:
+        if name in names:
+            return name
+    return next(
+        (
+            name
+            for name in names
+            if name.endswith("_date") or name.endswith("_month")
+        ),
+        None,
+    )
+
+
+def scalar(connection: sqlite3.Connection, sql: str) -> Any:
+    row = connection.execute(sql).fetchone()
+    return row[0] if row else None
+
+
+def compare_databases(source_db: Path, candidate_db: Path) -> dict[str, Any]:
+    connection = open_read_only(candidate_db)
+    source_uri = f"file:{source_db.resolve(strict=True).as_posix()}?mode=ro&immutable=1"
+    connection.execute("ATTACH DATABASE ? AS source", (source_uri,))
+    errors: list[str] = []
+    table_reports: list[dict[str, Any]] = []
+    try:
+        candidate_quick_check = str(scalar(connection, "PRAGMA main.quick_check") or "")
+        source_quick_check = str(scalar(connection, "PRAGMA source.quick_check") or "")
+        if candidate_quick_check != "ok":
+            errors.append(f"candidate SQLite quick_check failed: {candidate_quick_check}")
+        if source_quick_check != "ok":
+            errors.append(f"source SQLite quick_check failed: {source_quick_check}")
+
+        source_tables = user_tables(connection, "source")
+        candidate_tables = set(user_tables(connection, "main"))
+        for table in source_tables:
+            classification = (
+                "rebuilt_current_state"
+                if table in REBUILT_CURRENT_STATE_TABLES
+                else "historical_preservation"
+            )
+            report: dict[str, Any] = {
+                "table": table,
+                "classification": classification,
+            }
+            if table not in candidate_tables:
+                report["status"] = "missing_table"
+                errors.append(f"candidate is missing source table {table}")
+                table_reports.append(report)
+                continue
+
+            source_columns = table_columns(connection, "source", table)
+            candidate_columns = table_columns(connection, "main", table)
+            source_by_name = {str(row["name"]): row for row in source_columns}
+            candidate_by_name = {str(row["name"]): row for row in candidate_columns}
+            missing_columns = sorted(set(source_by_name) - set(candidate_by_name))
+            source_pk = primary_key_columns(source_columns)
+            candidate_pk = primary_key_columns(candidate_columns)
+            report["primary_key"] = source_pk
+            report["missing_columns"] = missing_columns
+            if missing_columns:
+                errors.append(f"{table}: candidate is missing columns {missing_columns}")
+            if source_pk != candidate_pk:
+                errors.append(
+                    f"{table}: primary key changed source={source_pk} candidate={candidate_pk}"
+                )
+
+            source_count = int(
+                scalar(
+                    connection,
+                    f"SELECT COUNT(*) FROM source.{quote_identifier(table)}",
+                )
+                or 0
+            )
+            candidate_count = int(
+                scalar(
+                    connection,
+                    f"SELECT COUNT(*) FROM main.{quote_identifier(table)}",
+                )
+                or 0
+            )
+            report["source_rows"] = source_count
+            report["candidate_rows"] = candidate_count
+
+            missing_keys = 0
+            missing_samples: list[list[Any]] = []
+            if source_pk and source_pk == candidate_pk:
+                select_pk = ", ".join(quote_identifier(column) for column in source_pk)
+                missing_sql = (
+                    f"SELECT {select_pk} FROM source.{quote_identifier(table)} "
+                    f"EXCEPT SELECT {select_pk} FROM main.{quote_identifier(table)}"
+                )
+                missing_keys = int(
+                    scalar(connection, f"SELECT COUNT(*) FROM ({missing_sql})") or 0
+                )
+                missing_samples = [
+                    list(row)
+                    for row in connection.execute(f"{missing_sql} LIMIT 5").fetchall()
+                ]
+            report["missing_source_primary_keys"] = missing_keys
+            report["missing_source_primary_key_samples"] = missing_samples
+            if missing_keys and classification == "historical_preservation":
+                errors.append(f"{table}: {missing_keys} source primary keys disappeared")
+
+            temporal_column = date_column(source_columns, source_pk)
+            if temporal_column and temporal_column in candidate_by_name:
+                column = quote_identifier(temporal_column)
+                source_min, source_max = connection.execute(
+                    f"SELECT MIN({column}), MAX({column}) "
+                    f"FROM source.{quote_identifier(table)} WHERE {column} IS NOT NULL"
+                ).fetchone()
+                candidate_min, candidate_max = connection.execute(
+                    f"SELECT MIN({column}), MAX({column}) "
+                    f"FROM main.{quote_identifier(table)} WHERE {column} IS NOT NULL"
+                ).fetchone()
+                report["temporal_column"] = temporal_column
+                report["source_min"] = source_min
+                report["source_max"] = source_max
+                report["candidate_min"] = candidate_min
+                report["candidate_max"] = candidate_max
+                if classification == "historical_preservation" and source_count:
+                    if source_min is not None and (
+                        candidate_min is None or str(candidate_min) > str(source_min)
+                    ):
+                        errors.append(
+                            f"{table}: earliest {temporal_column} regressed "
+                            f"{source_min} -> {candidate_min}"
+                        )
+                    if source_max is not None and (
+                        candidate_max is None or str(candidate_max) < str(source_max)
+                    ):
+                        errors.append(
+                            f"{table}: latest {temporal_column} regressed "
+                            f"{source_max} -> {candidate_max}"
+                        )
+
+            report["status"] = (
+                "preserved"
+                if not missing_columns
+                and source_pk == candidate_pk
+                and (
+                    missing_keys == 0
+                    or classification == "rebuilt_current_state"
+                )
+                else "attention"
+            )
+            table_reports.append(report)
+
+        return {
+            "ok": not errors,
+            "source_quick_check": source_quick_check,
+            "candidate_quick_check": candidate_quick_check,
+            "source_table_count": len(source_tables),
+            "candidate_table_count": len(candidate_tables),
+            "historical_preservation_table_count": sum(
+                row["classification"] == "historical_preservation"
+                for row in table_reports
+            ),
+            "rebuilt_current_state_tables": sorted(REBUILT_CURRENT_STATE_TABLES),
+            "tables": table_reports,
+            "errors": errors,
+        }
+    finally:
+        connection.execute("DETACH DATABASE source")
+        connection.close()
+
+
+def static_api_directory(site: Path) -> Path:
+    resolved = site.resolve(strict=True)
+    candidate = resolved / "static-api"
+    return candidate if candidate.is_dir() else resolved
+
+
+def read_manifest(site: Path) -> tuple[Path, dict[str, Any]]:
+    directory = static_api_directory(site)
+    manifest_path = directory / "_manifest.json"
+    payload = json.loads(manifest_path.read_text(encoding="utf-8"))
+    if not isinstance(payload, dict) or not isinstance(payload.get("urls"), list):
+        raise RuntimeError(f"invalid static manifest: {manifest_path}")
+    return directory, payload
+
+
+def manifest_entries(payload: dict[str, Any]) -> dict[str, dict[str, Any]]:
+    entries: dict[str, dict[str, Any]] = {}
+    for raw in payload.get("urls") or []:
+        if not isinstance(raw, dict) or not raw.get("url") or not raw.get("file"):
+            continue
+        entries[str(raw["url"])] = raw
+    return entries
+
+
+def compare_sites(source_site: Path, candidate_site: Path) -> dict[str, Any]:
+    source_dir, source_manifest = read_manifest(source_site)
+    candidate_dir, candidate_manifest = read_manifest(candidate_site)
+    source_entries = manifest_entries(source_manifest)
+    candidate_entries = manifest_entries(candidate_manifest)
+    source_stock_urls = sorted(url for url in source_entries if STOCK_DATA_URL_RE.fullmatch(url))
+    missing_urls = sorted(set(source_stock_urls) - set(candidate_entries))
+    missing_files: list[str] = []
+    empty_files: list[str] = []
+    for url in source_stock_urls:
+        entry = candidate_entries.get(url)
+        if not entry:
+            continue
+        path = candidate_dir / str(entry["file"])
+        if not path.is_file():
+            missing_files.append(url)
+        elif path.stat().st_size <= 0:
+            empty_files.append(url)
+    errors = [
+        *([f"{len(missing_urls)} previously published stock assets disappeared"] if missing_urls else []),
+        *([f"{len(missing_files)} candidate manifest files are missing"] if missing_files else []),
+        *([f"{len(empty_files)} candidate manifest files are empty"] if empty_files else []),
+    ]
+    return {
+        "ok": not errors,
+        "source_manifest_url_count": len(source_entries),
+        "candidate_manifest_url_count": len(candidate_entries),
+        "source_stock_data_url_count": len(source_stock_urls),
+        "candidate_stock_data_url_count": sum(
+            bool(STOCK_DATA_URL_RE.fullmatch(url)) for url in candidate_entries
+        ),
+        "missing_source_stock_data_urls": missing_urls,
+        "missing_candidate_files": missing_files,
+        "empty_candidate_files": empty_files,
+        "source_manifest": str(source_dir / "_manifest.json"),
+        "candidate_manifest": str(candidate_dir / "_manifest.json"),
+        "errors": errors,
+    }
+
+
+def audit(
+    source_db: Path,
+    candidate_db: Path,
+    source_site: Path,
+    candidate_site: Path,
+) -> dict[str, Any]:
+    database = compare_databases(source_db, candidate_db)
+    site = compare_sites(source_site, candidate_site)
+    errors = [*database["errors"], *site["errors"]]
+    return {
+        "schema_version": 1,
+        "generated_at": utc_now(),
+        "status": "success" if not errors else "failed",
+        "source": {
+            "database": str(source_db.resolve()),
+            "site": str(source_site.resolve()),
+        },
+        "candidate": {
+            "database": str(candidate_db.resolve()),
+            "site": str(candidate_site.resolve()),
+        },
+        "database": database,
+        "site": site,
+        "errors": errors,
+    }
+
+
+def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--source-db", type=Path, required=True)
+    parser.add_argument("--candidate-db", type=Path, required=True)
+    parser.add_argument("--source-site", type=Path, required=True)
+    parser.add_argument("--candidate-site", type=Path, required=True)
+    parser.add_argument("--out", type=Path)
+    return parser.parse_args(argv)
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = parse_args(argv)
+    try:
+        report = audit(
+            args.source_db,
+            args.candidate_db,
+            args.source_site,
+            args.candidate_site,
+        )
+    except (OSError, RuntimeError, sqlite3.Error, json.JSONDecodeError) as exc:
+        print(f"ERROR: {exc}", file=sys.stderr)
+        return 2
+    payload = json.dumps(report, ensure_ascii=False, indent=2, sort_keys=True) + "\n"
+    if args.out:
+        args.out.parent.mkdir(parents=True, exist_ok=True)
+        args.out.write_text(payload, encoding="utf-8")
+    print(payload, end="")
+    return 0 if report["status"] == "success" else 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

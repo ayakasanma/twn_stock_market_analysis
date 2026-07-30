@@ -18,6 +18,8 @@
 
 Cloud Run writer 採分階段資源：`full` 為 2 vCPU／8 GiB，其餘 writer 為 1 vCPU／4 GiB；GCP 五日 gate 逐階段比對實際 memory limit，並一律要求 peak <=90%、zero OOM。Cloud Run 容器根 cgroup 目前不提供 `memory.peak`，因此只有環境可證明是 Cloud Run、任務 terminal-success 且 `/proc/meminfo` 的 host swap 精確為 0 時，才可改用清楚標記的 `process-tree-rusage-upper-bound`：父程序 maxRSS 加上已等待子程序的最大 maxRSS。Reader 會重算此上界、要求 <=90%，並要求 cgroup memory-events／OOM 欄位明示 unavailable 而非偽造為 0；失敗工作、非 Cloud Run 或有 swap 一律拒絕。OCI 的 systemd 驗收仍只接受 unit-wide cgroup-v2，不受此例外影響。2026-07-30 首次 `full` 以 2 vCPU／6 GiB 執行，市場刷新完成後剛進靜態匯出即被 `-9` 終止；Cloud Monitoring 顯示分鐘取樣由約 0.7 GiB 快速升至至少 3.6 GiB，瞬間峰值未被低頻取樣完整捕捉，GCS current pointer 依設計未前進。改為 8 GiB 後 full 以 4,436.872 秒完成、匯出 1,979 檔股票／8,184 URLs 並通過遠端 Chromium；第一筆 v7 ETF 真實 execution 也以 peak 596,832,256／effective 4,106,555,392 bytes、swap 0、OOM null 驗證 maxRSS fallback 契約。不得降回 6 GiB。
 
+五個官方交易日只驗證新排程可持續運作，不代表只搬五日資料。切換前另以 `scripts/ops/audit_full_history_migration.py` 對 portable production authority 與最新 GCP authority 做一次完整遷移稽核：兩邊 SQLite 都須 `quick_check=ok`，來源 schema／主鍵不可消失，除 `stock_segment_map` 與只保留最近五日的 `strategy_lab_snapshot` 這兩個明示可重建 current-state cache 外，來源每一個 primary key 都必須存在於候選；屬於複合主鍵的交易日／期別最早與最晚界線也不可倒退。網站部分則要求來源 manifest 曾發布的所有 per-stock D/W/M／analysis URL 在候選仍有非空檔案。報告失敗不得切 production；報告與 portable source bundle 都要保留至正式切換與回復驗證完成。
+
 每個 terminal writer 結果另以 generation 0 寫入 `evidence/writer-attempts/<run-id>.json`；這個 append-only journal 不依賴可移動的 current pointer，因此 OOM／failed candidate 即使不提交 authority，仍會被五日 gate 看見。Collector 以 run ID 合併 current `ops.db` 與 journal；命名空間有未知物件、payload malformed 或同 run 欄位衝突都 fail closed。Dispatcher 的「已送出」marker 不能取代 terminal writer evidence，五日觀察窗口內也不可清除此 journal。
 
 2026-07-29 Chrome 登入的學生 Cloudflare account `f7a5c6d0ce243cf876db3bf9d35c88d7` 經 Pages API 確認原先 `total_count=0`，因此它不是現有 `twn-stock-market-analysis.pages.dev` 的擁有帳戶。已在此帳戶建立免費隔離專案 `twn-stock-market-analysis-gcp`，GCP shadow 固定部署 `gcp-shadow` 分支並驗 `https://gcp-shadow.twn-stock-market-analysis-gcp.pages.dev`；這只用來立即開始五日觀察，原正式站不變。正式 cutover 前必須恢復原 Pages account 的最小權限 Token，或另有明確 URL 遷移決策；不得把新 shadow 專案存在誤當成舊網址已接管。
@@ -205,7 +207,7 @@ Coverage 不是固定低比例放行，而是以 target 前五個有效市場日
 /api/valuation/review-queue
 ```
 
-前端在靜態模式用這些市場包做搜尋、估值帶排序、本益比排序與標籤篩選；打開個股時讀 `/api/stocks/{stock_id}/analysis`，一次取得估值、籌碼 summary/series、集保、型態、分點、ETF、公司介紹、題材、策略決策與衍生商品。每檔台股只匯出 D/W/M K 線及整合 analysis 四個 JSON；ETF 頁也從 analysis 取 `.etf`，不可再建立 `/api/etf/stock/{id}` 與兩個 `/api/chip-strength/{id}` 冗餘靜態檔。Exporter 對每個 symbol 只讀一次最多 2,880 根日 K，再用與 API 相同的 aggregation 衍生 D360/W200/M120。策略回測只新增單一 `/api/market/strategy-lab` 全市場資產，不可改成每股 × 每策略檔案。這項 7→4 檔／股變更把約 1,974 檔市場的逐股資產從約 13,818 降至約 7,896，並保留 Pages 20,000 asset 餘裕。
+前端在靜態模式用這些市場包做搜尋、估值帶排序、本益比排序與標籤篩選；打開個股時讀 `/api/stocks/{stock_id}/analysis`，一次取得估值、籌碼 summary/series、集保、型態、分點、ETF、公司介紹、題材、策略決策與衍生商品。每檔台股只匯出 D/W/M K 線及整合 analysis 四個 JSON；ETF 頁也從 analysis 取 `.etf`，不可再建立 `/api/etf/stock/{id}` 與兩個 `/api/chip-strength/{id}` 冗餘靜態檔。0050／0056 是穩定 chart anchors：只要 SQLite 有正值 K 線，即使它們不在 `stock_basic`、也未出現在當日排行榜，四個資產仍必須匯出並通過 required/completeness gate；manifest 的 `static_taiwan_chart_anchor_ids` 保存實際納入清單。這修正了 2026-07-30 full export 因排行榜變動而刪除 0056 四資產的退化。Exporter 對每個 symbol 只讀一次最多 2,880 根日 K，再用與 API 相同的 aggregation 衍生 D360/W200/M120。策略回測只新增單一 `/api/market/strategy-lab` 全市場資產，不可改成每股 × 每策略檔案。這項 7→4 檔／股變更把約 1,974 檔市場的逐股資產從約 13,818 降至約 7,896，並保留 Pages 20,000 asset 餘裕。
 
 ETF 頁的靜態契約包含 `/api/etf/recommendations`、單一市場級 `/api/etf/toolkit`、overview 全部／主動／被動、`flow-ranking` 的 1/5/20/60 個快照日 × 主動／被動、top holdings、daily changes，以及每個已追蹤 ETF 的一個 diff。`toolkit` 固定只增加一個 Pages asset，不得拆成每檔 ETF 或每個比較組合：`performance.items[]` 含最多五年的週末有效交易日 close／現金收益分配總報酬指數、YTD/1m/3m/6m/1y/3y/5y 報酬、年化報酬，以及 price/total-return 各自的波動與 MDD；逐檔 `freshness` 不符合 expected date 時頂層與該列都標 `stale`／`資料待補`。YTD 必須以當年首根之前一根有效 close 為基準，沒有前根就維持 unavailable。`similarity.pairs[]` 由各 ETF 最新持股權重正規化後計算 weighted overlap，另附 cosine、持股集合 Jaccard 與前五大共同持股；共同持股 `left/right_weight_pct` 也是正規化權重，原始揭露值只能放 `raw_left/right_weight_pct`。`dividend_calendar.items[]` 使用官方除息／基準／發放日與現金收益分配，`coverage_by_etf[]` 才是逐檔完整性 authority；`retirement_calculator.items[]` 提供可編輯的歷史年化報酬、近 365 日現金收益分配率與頻率，但 CAGR 至少三年且價格 current 才能自動填入，短樣本只作 reference 並保留 6% 預設。原始 K 線未調整分割，遇單日原始價格跳動超過 35% 或日曆中斷超過 14 日必須從最新界線重啟比較，不可把錯誤長期報酬刊出。只有該 ETF 在 `etf_dividend_coverage` 有 authority、同時存在於 sync state 精確 universe，且 coverage 完整包住該連續價格區間時，才能稱為 `cash_distribution_total_return`；否則是 `unadjusted_price_return`。`estimated_units_market_value_twd` 只是發行單位數乘最新收盤，不是官方 NAV/AUM。`etf_recommendations()` 以最新持股權重聚合成分股：多空觀點 35%、20 交易日動能 25%、偏多廣度 15%、分散度 15%、持股新鮮度 10%，市場顯著偏空時另減 4 分；`優先布局`／`分批觀察`／`中性配置`／`暫緩` 是相對盤面匹配層級，不是保證報酬。策略覆蓋低於 45% 或持股揭露 stale 必須顯示 `資料待補`。回傳必須保留 `theme`、`score`、`action`、`confidence`、`freshness`、coverage、加權動能、偏多權重、前十大集中度、理由、風險與前五大持股，並明示 ETF 持股增減是經理人調整，不等同投資人申購資金流。
 
@@ -351,6 +353,12 @@ SCHEDULER_ENABLED=false ./venv/bin/python -m unittest discover -s tests -v
 
 # 靜態匯出，不抓外部資料
 SCHEDULER_ENABLED=false ./venv/bin/python scripts/export_static_api.py --refresh-mode none --out frontend/public/static-api --min-stock-count 1800 --required-stock-id 8358 --stock-workers 1
+
+# 完整歷史遷移稽核；來源／候選 site 可指向 dist 或 static-api 目錄
+./venv/bin/python scripts/ops/audit_full_history_migration.py \
+  --source-db /path/to/source.db --candidate-db /path/to/candidate.db \
+  --source-site /path/to/source-site --candidate-site /path/to/candidate-site \
+  --out full-history-migration.json
 
 # 前端正式靜態 build
 cd frontend

@@ -13,7 +13,7 @@ from datetime import date, datetime, timezone
 from pathlib import Path
 from typing import Any, Callable
 
-from sqlalchemy import inspect, text
+from sqlalchemy import bindparam, inspect, text
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
 if str(PROJECT_ROOT) not in sys.path:
@@ -498,6 +498,34 @@ def collect_stock_ids(*payloads: Any, limit: int = 80) -> list[str]:
     for payload in payloads:
         visit(payload)
     return list(dict.fromkeys(ids))[:limit]
+
+
+STATIC_TAIWAN_CHART_ANCHORS = ("0050", "0056")
+
+
+def available_static_chart_anchor_ids(db) -> list[str]:
+    """Return stable Taiwan chart anchors that have usable cached K-lines.
+
+    These ETF routes used to be exported only when a mutable ranking happened
+    to mention them.  That made a later full export silently delete an existing
+    chart even though its complete K-line history was still in SQLite.
+    """
+
+    rows = db.execute(
+        text(
+            """
+            SELECT stock_id
+            FROM kline_technical
+            WHERE stock_id IN :stock_ids
+              AND close > 0
+            GROUP BY stock_id
+            HAVING COUNT(*) > 0
+            """
+        ).bindparams(bindparam("stock_ids", expanding=True)),
+        {"stock_ids": list(STATIC_TAIWAN_CHART_ANCHORS)},
+    ).fetchall()
+    available = {str(row[0]).strip() for row in rows if row and row[0]}
+    return [stock_id for stock_id in STATIC_TAIWAN_CHART_ANCHORS if stock_id in available]
 
 
 def all_market_stock_ids(db) -> list[str]:
@@ -1370,12 +1398,14 @@ def export_static_api(
             *valuation_payloads,
         )
         market_stock_ids = all_market_stock_ids(db)
+        chart_anchor_ids = available_static_chart_anchor_ids(db)
         universe_quality = validate_market_stock_universe(
             market_stock_ids,
             minimum=max(0, int(min_stock_count)),
             required_stock_ids=required_stock_ids,
         )
-        stock_ids = list(dict.fromkeys([*market_stock_ids, *priority_stock_ids]))
+        stable_chart_stock_ids = list(dict.fromkeys([*market_stock_ids, *chart_anchor_ids]))
+        stock_ids = list(dict.fromkeys([*stable_chart_stock_ids, *priority_stock_ids]))
         exported_stocks = 0
         normalized_stock_workers = max(1, min(int(stock_workers), 8))
         supply_chain_export_cache = prepare_supply_chain_export_cache(db)
@@ -1507,7 +1537,10 @@ def export_static_api(
             sorted(cached_global_symbols),
             enforce=enforce_global_coverage,
         )
-        required_asset_quality = validate_required_stock_assets(exporter, required_stock_ids)
+        required_asset_quality = validate_required_stock_assets(
+            exporter,
+            list(dict.fromkeys([*(required_stock_ids or []), *chart_anchor_ids])),
+        )
         analysis_quality = validate_static_analysis_coverage(exporter, exported_stocks)
         kline_quality = validate_static_kline_coverage(
             exporter,
@@ -1517,7 +1550,7 @@ def export_static_api(
         )
         completeness_quality = validate_static_asset_completeness(
             exporter,
-            market_stock_ids,
+            stable_chart_stock_ids,
             global_symbols,
         )
         strategy_quality = validate_strategy_lab_payload(
@@ -1545,6 +1578,7 @@ def export_static_api(
                 "exported_global_stock_count": len(global_symbols),
                 "static_chart_files_per_stock": 4,
                 "static_chart_files_per_global_stock": 3,
+                "static_taiwan_chart_anchor_ids": chart_anchor_ids,
                 "static_export_stock_workers": normalized_stock_workers,
                 "static_export_stock_phase_seconds": {
                     key: round(value, 3) for key, value in phase_seconds.items()
