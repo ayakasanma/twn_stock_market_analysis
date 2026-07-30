@@ -51,6 +51,7 @@ from scripts.ops.restore_authority_bundle import (
 
 POINTER_KEY = "authority/current.json"
 LEASE_KEY = "authority/writer-lease.json"
+PRODUCTION_CUTOVER_KEY = "evidence/cutover/production.json"
 WRITER_ATTEMPT_PREFIX = "evidence/writer-attempts"
 PRELOADED_PREFIX = "bootstrap/preloaded"
 SCHEMA_VERSION = 1
@@ -698,7 +699,35 @@ def rollback_remote_site(args: argparse.Namespace, previous_site: Path, previous
         raise AuthorityError("Cloudflare rollback did not restore the previous manifest")
 
 
+def require_production_cutover(args: argparse.Namespace, store: ObjectStore) -> dict[str, Any]:
+    """Require the immutable cutover marker before any recurring production writer."""
+    if args.publish != "production":
+        return {}
+    try:
+        evidence, generation = store.read_json(PRODUCTION_CUTOVER_KEY)
+    except FileNotFoundError as exc:
+        raise AuthorityError("production writer requires committed cutover evidence") from exc
+    accepted_suffix = evidence.get("accepted_suffix")
+    if (
+        generation <= 0
+        or evidence.get("schema_version") != 1
+        or evidence.get("status") != "success"
+        or evidence.get("platform") != "gcp-cloud-run"
+        or evidence.get("cloudflare_project") != args.cloudflare_project
+        or str(evidence.get("production_url") or "").rstrip("/")
+        != str(args.production_url).rstrip("/")
+        or not SHA256_RE.fullmatch(str(evidence.get("manifest_sha256") or ""))
+        or not isinstance(accepted_suffix, list)
+        or len(accepted_suffix) < 5
+        or not evidence.get("production_deployment_id")
+        or not evidence.get("committed_at")
+    ):
+        raise AuthorityError("production cutover evidence is malformed or targets another site")
+    return evidence
+
+
 def run_cloud_job(args: argparse.Namespace, store: ObjectStore) -> int:
+    require_production_cutover(args, store)
     owner = os.getenv("CLOUD_RUN_EXECUTION", "local") + ":" + uuid.uuid4().hex
     lease_started = time.monotonic()
     with writer_lease(store, owner=owner, ttl_seconds=args.lease_ttl_seconds):

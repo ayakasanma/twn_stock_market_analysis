@@ -18,6 +18,10 @@ output "acceptance_job" {
   value = var.runtime_enabled ? google_cloud_run_v2_job.acceptance[0].name : null
 }
 
+output "cutover_job" {
+  value = var.runtime_enabled && var.cutover_enabled ? google_cloud_run_v2_job.cutover[0].name : null
+}
+
 output "backup_job" {
   value = var.runtime_enabled ? google_cloud_run_v2_job.backup[0].name : null
 }

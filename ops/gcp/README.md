@@ -117,6 +117,36 @@ scheduler is not cutover approval: five consecutive official sessions and
 their next-morning restore evidence must pass before production switch or
 hosted schedule removal.
 
+## Transactional production cutover
+
+`cutover_enabled=false` and `publish_target="shadow"` are the safe defaults.
+After five official sessions are ready, first recover a Pages Write token for
+the exact production account/project (or explicitly approve a new URL). Set
+the production project and HTTPS origin, enable only the manual cutover job,
+and apply while persistent writers still publish to shadow.
+
+Pause `twn-stock-dispatcher`, wait for every Cloud Run job and the global
+writer lease to quiesce, then execute `twn-stock-cutover` once. The job proves
+the scheduler is `PAUSED`, holds the global lease, reruns the five-session
+collector without nesting a second lease, fingerprints the exact authority
+pointer and acceptance generations, and deploys those exact site bytes. It
+records the newest successful production deployment and manifest before the
+upload. An indeterminate upload or any HTTP/data/Chromium/post-deploy
+fingerprint failure calls the Cloudflare Pages rollback API for that exact
+prior deployment and waits for its manifest to return. Only a verified new
+production deployment may create generation-zero
+`evidence/cutover/production.json`.
+
+Do not set `publish_target="production"` until that marker exists. Recurring
+writers independently validate its schema, five-session suffix, production
+project and exact URL before taking the writer lease, so a Terraform variable
+change alone cannot bypass cutover. After applying the production writer
+target, resume the dispatcher, verify one automatic tick and the production
+manifest/8358/ETF/Chromium contracts, then remove hosted schedules while
+retaining manual rescue dispatch. A second cutover is deliberately rejected;
+rollback/re-cutover requires an explicit incident procedure, not deletion of
+the marker during ordinary operation.
+
 The dispatcher service needs an explicit `GOOGLE_CLOUD_PROJECT` environment
 value in addition to the bucket, region and job prefix. Cloud Run does not
 guarantee that project ID variable automatically. If the first authenticated

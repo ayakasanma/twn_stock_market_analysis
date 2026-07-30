@@ -50,6 +50,23 @@ variable "scheduler_enabled" {
   default     = false
 }
 
+variable "cutover_enabled" {
+  description = "Create the manual one-shot production cutover job; leave false until production account access is ready."
+  type        = bool
+  default     = false
+}
+
+variable "publish_target" {
+  description = "Persistent writer destination; switch from shadow to production only after cutover evidence commits."
+  type        = string
+  default     = "shadow"
+
+  validation {
+    condition     = contains(["shadow", "production"], var.publish_target)
+    error_message = "publish_target must be shadow or production."
+  }
+}
+
 variable "finmind_secret_enabled" {
   description = "Expose the optional FinMind secret to writer jobs after a version has been added."
   type        = bool
@@ -75,6 +92,28 @@ variable "cloudflare_shadow_url" {
   validation {
     condition     = can(regex("^https://[a-z0-9.-]+\\.pages\\.dev$", var.cloudflare_shadow_url))
     error_message = "cloudflare_shadow_url must be an HTTPS pages.dev URL."
+  }
+}
+
+variable "cloudflare_production_project" {
+  description = "Cloudflare Pages project that owns the final production URL; required only for cutover/production."
+  type        = string
+  default     = ""
+
+  validation {
+    condition     = var.cloudflare_production_project == "" || can(regex("^[a-z0-9][a-z0-9-]{0,57}[a-z0-9]$", var.cloudflare_production_project))
+    error_message = "cloudflare_production_project must be empty or a valid Pages project slug."
+  }
+}
+
+variable "cloudflare_production_url" {
+  description = "Exact HTTPS Pages origin verified and rollback-protected during production cutover."
+  type        = string
+  default     = ""
+
+  validation {
+    condition     = var.cloudflare_production_url == "" || can(regex("^https://[a-z0-9.-]+\\.pages\\.dev$", var.cloudflare_production_url))
+    error_message = "cloudflare_production_url must be empty or an HTTPS pages.dev URL."
   }
 }
 

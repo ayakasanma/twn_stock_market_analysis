@@ -3,9 +3,10 @@ data "google_project" "current" {
 }
 
 locals {
-  bucket_name = var.authority_bucket_name != "" ? var.authority_bucket_name : "${var.project_id}-twn-stock-authority"
-  job_prefix  = "twn-stock"
-  runtime     = var.runtime_enabled ? { enabled = true } : {}
+  bucket_name               = var.authority_bucket_name != "" ? var.authority_bucket_name : "${var.project_id}-twn-stock-authority"
+  job_prefix                = "twn-stock"
+  runtime                   = var.runtime_enabled ? { enabled = true } : {}
+  active_cloudflare_project = var.publish_target == "production" ? var.cloudflare_production_project : var.cloudflare_pages_project
 
   apis = toset([
     "artifactregistry.googleapis.com",
@@ -175,6 +176,21 @@ resource "google_project_iam_member" "dispatcher_operation_viewer" {
   project = var.project_id
   role    = google_project_iam_custom_role.dispatcher_operation_viewer.name
   member  = "serviceAccount:${google_service_account.dispatcher.email}"
+}
+
+resource "google_project_iam_custom_role" "cutover_scheduler_viewer" {
+  count       = var.cutover_enabled ? 1 : 0
+  role_id     = "twnStockCutoverSchedulerViewer"
+  title       = "TWN stock cutover scheduler viewer"
+  description = "Prove that the five-minute dispatcher is paused before production cutover."
+  permissions = ["cloudscheduler.jobs.get"]
+}
+
+resource "google_project_iam_member" "cutover_scheduler_viewer" {
+  count   = var.cutover_enabled ? 1 : 0
+  project = var.project_id
+  role    = google_project_iam_custom_role.cutover_scheduler_viewer[0].name
+  member  = "serviceAccount:${google_service_account.pipeline.email}"
 }
 
 resource "google_storage_bucket_iam_member" "pipeline_objects" {
@@ -402,6 +418,101 @@ resource "google_cloud_run_v2_job" "acceptance" {
   ]
 }
 
+resource "google_cloud_run_v2_job" "cutover" {
+  provider = google-beta
+  count    = var.runtime_enabled && var.cutover_enabled ? 1 : 0
+
+  name                = "${local.job_prefix}-cutover"
+  location            = var.region
+  deletion_protection = var.deletion_protection
+  launch_stage        = "BETA"
+
+  template {
+    task_count  = 1
+    parallelism = 1
+
+    template {
+      service_account = google_service_account.pipeline.email
+      max_retries     = 0
+      timeout         = "3600s"
+
+      containers {
+        image   = var.pipeline_image
+        command = ["python", "-m", "scripts.ops.gcp_cutover"]
+        args = [
+          "--bucket", google_storage_bucket.authority.name,
+          "--project-id", var.project_id,
+          "--region", var.region,
+          "--scheduler-job", "twn-stock-dispatcher",
+          "--cloudflare-project", var.cloudflare_production_project,
+          "--shadow-url", var.cloudflare_shadow_url,
+          "--production-url", var.cloudflare_production_url,
+          "--required-sessions", "5",
+        ]
+
+        resources {
+          limits = {
+            cpu    = "1"
+            memory = "4Gi"
+          }
+        }
+        env {
+          name  = "TWN_STOCK_GCS_BUCKET"
+          value = google_storage_bucket.authority.name
+        }
+        env {
+          name  = "TWN_STOCK_GCP_MIN_FREE_GB"
+          value = "1"
+        }
+        dynamic "env" {
+          for_each = local.required_job_secrets
+          content {
+            name = env.key
+            value_source {
+              secret_key_ref {
+                secret  = env.value
+                version = "latest"
+              }
+            }
+          }
+        }
+        volume_mounts {
+          name       = "workspace"
+          mount_path = "/workspace"
+        }
+      }
+
+      volumes {
+        name = "workspace"
+        empty_dir {
+          medium     = "DISK"
+          size_limit = "10Gi"
+        }
+      }
+    }
+  }
+
+  lifecycle {
+    precondition {
+      condition = (
+        var.pipeline_image != "" &&
+        var.publish_target == "shadow" &&
+        var.cloudflare_production_project != "" &&
+        var.cloudflare_production_url != ""
+      )
+      error_message = "Cutover requires the immutable image, persistent shadow mode, and exact production Pages project/URL."
+    }
+    ignore_changes = [launch_stage]
+  }
+
+  depends_on = [
+    google_project_service.apis["run.googleapis.com"],
+    google_project_iam_member.cutover_scheduler_viewer,
+    google_secret_manager_secret_iam_member.pipeline_secret_access,
+    google_storage_bucket_iam_member.pipeline_objects,
+  ]
+}
+
 resource "google_cloud_run_v2_job" "writer" {
   provider = google-beta
   for_each = var.runtime_enabled ? local.jobs : {}
@@ -425,7 +536,7 @@ resource "google_cloud_run_v2_job" "writer" {
         args = [
           "--bucket", google_storage_bucket.authority.name,
           "run", each.key,
-          "--publish", "shadow",
+          "--publish", var.publish_target,
         ]
 
         resources {
@@ -449,11 +560,18 @@ resource "google_cloud_run_v2_job" "writer" {
         }
         env {
           name  = "CLOUDFLARE_PAGES_PROJECT"
-          value = var.cloudflare_pages_project
+          value = local.active_cloudflare_project
         }
         env {
           name  = "CLOUDFLARE_SHADOW_URL"
           value = var.cloudflare_shadow_url
+        }
+        dynamic "env" {
+          for_each = var.cloudflare_production_url != "" ? { production = var.cloudflare_production_url } : {}
+          content {
+            name  = "CLOUDFLARE_PRODUCTION_URL"
+            value = env.value
+          }
         }
 
         dynamic "env" {
@@ -487,8 +605,15 @@ resource "google_cloud_run_v2_job" "writer" {
 
   lifecycle {
     precondition {
-      condition     = var.pipeline_image != ""
-      error_message = "pipeline_image must be set before runtime_enabled=true."
+      condition = (
+        var.pipeline_image != "" &&
+        (var.publish_target == "shadow" || (
+          var.cutover_enabled &&
+          var.cloudflare_production_project != "" &&
+          var.cloudflare_production_url != ""
+        ))
+      )
+      error_message = "The image is required; production writers also require cutover enabled and the exact production Pages project/URL."
     }
     ignore_changes = [launch_stage]
   }

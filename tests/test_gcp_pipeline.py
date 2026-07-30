@@ -4,6 +4,7 @@ import tempfile
 import unittest
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import patch
 
 from scripts.ops.gcp_pipeline import (
@@ -11,8 +12,10 @@ from scripts.ops.gcp_pipeline import (
     GenerationConflict,
     POINTER_KEY,
     PRELOADED_PREFIX,
+    PRODUCTION_CUTOVER_KEY,
     StoredObject,
     prune_release_objects,
+    require_production_cutover,
     seed_preloaded_authority,
     validate_ephemeral_root,
     validate_pointer,
@@ -186,6 +189,55 @@ class WriterAttemptTests(unittest.TestCase):
         store = FakeStore()
         with self.assertRaises(AuthorityError):
             write_writer_attempt(store, {"run_id": "../bad", "stage": "full", "status": "running"})
+
+
+class ProductionCutoverGateTests(unittest.TestCase):
+    def args(self, publish="production"):
+        return SimpleNamespace(
+            publish=publish,
+            cloudflare_project="production-project",
+            production_url="https://production.pages.dev",
+        )
+
+    def evidence(self):
+        return {
+            "schema_version": 1,
+            "status": "success",
+            "platform": "gcp-cloud-run",
+            "committed_at": "2026-08-07T03:00:00Z",
+            "manifest_sha256": "a" * 64,
+            "accepted_suffix": [
+                "2026-07-31",
+                "2026-08-03",
+                "2026-08-04",
+                "2026-08-05",
+                "2026-08-06",
+            ],
+            "cloudflare_project": "production-project",
+            "production_url": "https://production.pages.dev",
+            "production_deployment_id": "deployment-id",
+        }
+
+    def test_shadow_writer_does_not_require_cutover_marker(self):
+        self.assertEqual(require_production_cutover(self.args("shadow"), FakeStore()), {})
+
+    def test_production_writer_rejects_missing_marker(self):
+        with self.assertRaisesRegex(AuthorityError, "committed cutover"):
+            require_production_cutover(self.args(), FakeStore())
+
+    def test_production_writer_accepts_matching_committed_marker(self):
+        store = FakeStore()
+        store.write_json(PRODUCTION_CUTOVER_KEY, self.evidence(), if_generation_match=0)
+        result = require_production_cutover(self.args(), store)
+        self.assertEqual(result["production_deployment_id"], "deployment-id")
+
+    def test_production_writer_rejects_marker_for_another_site(self):
+        store = FakeStore()
+        evidence = self.evidence()
+        evidence["cloudflare_project"] = "wrong-project"
+        store.write_json(PRODUCTION_CUTOVER_KEY, evidence, if_generation_match=0)
+        with self.assertRaisesRegex(AuthorityError, "another site"):
+            require_production_cutover(self.args(), store)
 
 
 class EphemeralRootTests(unittest.TestCase):

@@ -608,13 +608,21 @@ def _commit_report(store: ObjectStore, report: dict[str, Any]) -> None:
         raise
 
 
-def collect(args: argparse.Namespace, store: ObjectStore) -> dict[str, Any]:
+def collect(
+    args: argparse.Namespace,
+    store: ObjectStore,
+    *,
+    assume_lease: bool = False,
+) -> dict[str, Any]:
     now = parse_datetime(args.now) if args.now else datetime.now(timezone.utc)
     if now is None:
         raise AuthorityError("--now is not a valid timezone-aware datetime")
     started = monotonic_time.monotonic()
     owner = os.getenv("CLOUD_RUN_EXECUTION", "local-acceptance") + ":acceptance"
-    with writer_lease(store, owner=owner, ttl_seconds=3600):
+    lease = contextlib.nullcontext() if assume_lease else writer_lease(
+        store, owner=owner, ttl_seconds=3600
+    )
+    with lease:
         pointer, pointer_generation = store.read_json(POINTER_KEY)
         validate_pointer(pointer)
         root = args.root.resolve()
