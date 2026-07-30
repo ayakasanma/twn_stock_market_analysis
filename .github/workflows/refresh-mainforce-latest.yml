@@ -1,9 +1,6 @@
 name: Refresh latest all-market broker flow
 
 on:
-  schedule:
-    # Weekdays 16:20 Asia/Taipei, after broker branch data is normally available.
-    - cron: "20 8 * * 1-5"
   workflow_dispatch:
 
 permissions:

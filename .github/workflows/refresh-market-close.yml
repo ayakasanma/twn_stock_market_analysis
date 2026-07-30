@@ -1,14 +1,6 @@
 name: Refresh post-close K-lines and institutions
 
 on:
-  schedule:
-    # Redundant weekday attempts at 13:45, 14:05 and 14:20 Asia/Taipei.
-    # GitHub cron is best-effort; the early attempts plus the existing retry
-    # window give the official feed time to publish while targeting a 14:30
-    # CDN K-line patch on normal scheduler days.
-    - cron: "45 5 * * 1-5"
-    - cron: "5 6 * * 1-5"
-    - cron: "20 6 * * 1-5"
   workflow_dispatch:
 
 permissions:

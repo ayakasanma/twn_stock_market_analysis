@@ -26,6 +26,8 @@ Shadow 與正式站憑證不得覆蓋彼此：shadow 使用 `twn-stock-cloudflar
 
 準備階段的 `cutover_enabled=true` apply 只可新增手動 cutover job、Scheduler read 最小權限與 production-secret accessor，不可因為先填 production URL 而改版六個 shadow writer。只有 marker 已提交後的 `publish_target=production` apply，才能在同一批 writer revision 一起切換 project、URL、production secret pair 與 `--publish production`。
 
+PR #45 本身已預備最後的 hosted-cron 關閉：上述七個 writer/watchdog workflow 只刪 `schedule`、保留 `workflow_dispatch`；`mirror-oci-caches.yml` 的 03:30 schedule 與所有手動救援不動。因 PR 仍為 Draft，default `main` 現行 cron 不受影響。必須先完成 GCP cutover marker、`publish_target=production` apply、至少一個自動 dispatcher tick 與 production 完整 smoke，才可合併 PR #45 讓刪除生效；不得合併 Oracle PR #44。
+
 Cloud Run Jobs 的 CPU／RAM 有月免費額度，但 10 GiB dedicated ephemeral disk 以 GiB-hour 計價，正常排程預估為每月數角美元而非嚴格零元；Terraform 建立 TWD 35 budget 告警，但 Google budget 不是硬停機開關。Artifact Registry 只留兩版映像。運算權威與 bucket 均放 `us-west1`，避免每輪跨雲下載 DB 的流量與延遲。每日 backup 會先建 SQLite logical snapshot、本機隔離還原，再上傳 GCS `backups/releases/` 並下載四檔重驗；byte-identical latest/historical evidence 與獨立 final-guard marker 都成功後才可被五日 gate 接受。`r2_backup_enabled=false` 是預設且足以驗收；R2 若日後啟用只作可選第三份副本，從不作 live SQLite 或必要依賴。
 
 Cloud Run 容器根 cgroup 不一定暴露 `memory.peak`。Writer／backup 若確定在 Cloud Run、工作 terminal-success 且 host swap 精確為 0，資源證據會改以明確標記的 `process-tree-rusage-upper-bound` 保存父程序 maxRSS 加最大已等待子程序 maxRSS；五日 gate 會重算上界並要求不超過配置 RAM 的 90%，且 cgroup OOM 欄位必須保持 unavailable，不能補成假 0。任何失敗、非 Cloud Run、有 swap 或算式不一致都 fail closed；Oracle 仍只接受 systemd unit-wide cgroup-v2。

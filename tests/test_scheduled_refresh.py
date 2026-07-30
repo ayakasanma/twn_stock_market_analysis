@@ -370,14 +370,16 @@ class ScheduledRefreshWorkflowContractTests(unittest.TestCase):
 
     def test_lightweight_workflows_preserve_shared_cache_contract(self):
         root = Path(__file__).resolve().parents[1]
-        contracts = {
-            "refresh-market-close.yml": 'cron: "20 6 * * 1-5"',
-            "refresh-mainforce-latest.yml": 'cron: "20 8 * * 1-5"',
-        }
-        for filename, cron in contracts.items():
+        contracts = (
+            "refresh-market-close.yml",
+            "refresh-mainforce-latest.yml",
+        )
+        for filename in contracts:
             body = (root / ".github" / "workflows" / filename).read_text(encoding="utf-8")
             with self.subTest(workflow=filename):
-                self.assertIn(cron, body)
+                self.assertIn("workflow_dispatch:", body)
+                self.assertNotIn("schedule:", body)
+                self.assertNotIn("cron:", body)
                 self.assertIn("group: market-database-writer", body)
                 self.assertIn("fail-on-cache-miss: true", body)
                 self.assertIn("github.run_id", body)
@@ -394,8 +396,6 @@ class ScheduledRefreshWorkflowContractTests(unittest.TestCase):
         market_close = (root / ".github" / "workflows" / "refresh-market-close.yml").read_text(
             encoding="utf-8"
         )
-        self.assertIn('cron: "45 5 * * 1-5"', market_close)
-        self.assertIn('cron: "5 6 * * 1-5"', market_close)
         self.assertIn("export_incremental_static.py", market_close)
         self.assertIn("--kind kline", market_close)
         self.assertIn("static-pages-dist-", market_close)
@@ -410,8 +410,6 @@ class ScheduledRefreshWorkflowContractTests(unittest.TestCase):
             root / ".github" / "workflows" / "refresh-etf-holdings.yml"
         ).read_text(encoding="utf-8")
         for expected in (
-            'cron: "40 12 * * 1-5"',
-            'cron: "40 14 * * 1-5"',
             "group: market-database-writer",
             "fail-on-cache-miss: true",
             "refresh_etf_stage.py",
@@ -420,11 +418,16 @@ class ScheduledRefreshWorkflowContractTests(unittest.TestCase):
             "wrangler@latest pages deploy",
         ):
             self.assertIn(expected, etf_refresh)
+        self.assertIn("workflow_dispatch:", etf_refresh)
+        self.assertNotIn("schedule:", etf_refresh)
+        self.assertNotIn("cron:", etf_refresh)
 
         deploy = (root / ".github" / "workflows" / "deploy-cloudflare-pages.yml").read_text(
             encoding="utf-8"
         )
-        self.assertIn('cron: "10 9 * * 1-5"', deploy)
+        self.assertIn("workflow_dispatch:", deploy)
+        self.assertNotIn("schedule:", deploy)
+        self.assertNotIn("cron:", deploy)
         self.assertIn("--require-production-freshness", deploy)
         self.assertIn("run-name:", deploy)
         self.assertIn("pages:${{ inputs.project_name || 'twn-stock-market-analysis' }}", deploy)
@@ -435,8 +438,9 @@ class ScheduledRefreshWorkflowContractTests(unittest.TestCase):
         mainforce_backfill = (
             root / ".github" / "workflows" / "backfill-mainforce.yml"
         ).read_text(encoding="utf-8")
-        self.assertIn('cron: "20 14 * * 1-5"', mainforce_backfill)
-        self.assertIn('cron: "20 18 * * 6"', mainforce_backfill)
+        self.assertIn("workflow_dispatch:", mainforce_backfill)
+        self.assertNotIn("schedule:", mainforce_backfill)
+        self.assertNotIn("cron:", mainforce_backfill)
         self.assertIn('LIMIT="60"', mainforce_backfill)
         self.assertIn('LIMIT="240"', mainforce_backfill)
         self.assertNotIn('LIMIT="24"', mainforce_backfill)
@@ -445,6 +449,31 @@ class ScheduledRefreshWorkflowContractTests(unittest.TestCase):
         self.assertIn("github.run_id", mainforce_backfill)
         self.assertIn("github.run_attempt", mainforce_backfill)
         self.assertIn("continue-on-error: true", mainforce_backfill)
+
+    def test_gcp_production_cutover_disables_only_hosted_schedules(self):
+        root = Path(__file__).resolve().parents[1]
+        manual_rescue = (
+            "deploy-cloudflare-pages.yml",
+            "refresh-market-close.yml",
+            "refresh-mainforce-latest.yml",
+            "refresh-etf-holdings.yml",
+            "backfill-kline-history.yml",
+            "backfill-mainforce.yml",
+            "daily-refresh-watchdog.yml",
+        )
+        for filename in manual_rescue:
+            body = (root / ".github" / "workflows" / filename).read_text(encoding="utf-8")
+            with self.subTest(workflow=filename):
+                self.assertIn("workflow_dispatch:", body)
+                self.assertNotIn("schedule:", body)
+                self.assertNotIn("cron:", body)
+
+        mirror = (root / ".github" / "workflows" / "mirror-oci-caches.yml").read_text(
+            encoding="utf-8"
+        )
+        self.assertIn("schedule:", mirror)
+        self.assertIn('cron: "30 19 * * *"', mirror)
+        self.assertIn("workflow_dispatch:", mirror)
 
 
 class ProductionExportPreflightTests(unittest.TestCase):
@@ -548,7 +577,9 @@ class ProductionExportPreflightTests(unittest.TestCase):
         body = (root / ".github" / "workflows" / "daily-refresh-watchdog.yml").read_text(
             encoding="utf-8"
         )
-        self.assertIn('cron: "5 7-15 * * 1-5"', body)
+        self.assertIn("workflow_dispatch:", body)
+        self.assertNotIn("schedule:", body)
+        self.assertNotIn("cron:", body)
         self.assertIn("actions: write", body)
         self.assertIn("workflow_state", body)
         self.assertIn('group: daily-refresh-watchdog', body)
@@ -572,13 +603,14 @@ class ProductionExportPreflightTests(unittest.TestCase):
         self.assertNotIn("export_static_api.py", body)
         self.assertNotIn("wrangler", body)
 
-    def test_kline_history_backfill_runs_weekdays_until_backlog_is_cleared(self):
+    def test_kline_history_backfill_remains_available_as_manual_rescue(self):
         root = Path(__file__).resolve().parents[1]
         history_backfill = (
             root / ".github" / "workflows" / "backfill-kline-history.yml"
         ).read_text(encoding="utf-8")
-        self.assertIn('cron: "30 11 * * 1-5"', history_backfill)
-        self.assertIn('cron: "0 3 * * 6"', history_backfill)
+        self.assertIn("workflow_dispatch:", history_backfill)
+        self.assertNotIn("schedule:", history_backfill)
+        self.assertNotIn("cron:", history_backfill)
         self.assertIn("group: market-database-writer", history_backfill)
         self.assertIn('default: "240"', history_backfill)
 

@@ -1,11 +1,6 @@
 name: Refresh and publish ETF holdings
 
 on:
-  schedule:
-    # MoneyDJ holdings publish later than the closing-price feed.  Two weekday
-    # passes at 20:40 and 22:40 Asia/Taipei improve same-day disclosure coverage.
-    - cron: "40 12 * * 1-5"
-    - cron: "40 14 * * 1-5"
   workflow_dispatch:
 
 permissions:
