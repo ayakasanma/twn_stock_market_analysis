@@ -56,6 +56,13 @@ Each terminal writer also creates one immutable
 the movable authority pointer, ensuring that a failed candidate remains in
 the five-session audit even though it correctly cannot publish DB/site bytes.
 
+The market-close event is a single 13:45 Taipei persistent writer with a
+ten-minute dispatch catch-up window. That writer performs up to three source
+attempts five minutes apart before it becomes terminal. Do not split the early
+source probes into separate Cloud Run Jobs: a normal pre-publication miss would
+then become immutable failed-writer evidence and reset the five-session gate
+even if a later job publishes before the 14:30 deadline.
+
 ## Bootstrap and shadow rollout
 
 Use a dedicated project with billing enabled.  The authority bucket must be in

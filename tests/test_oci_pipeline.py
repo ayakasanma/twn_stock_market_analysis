@@ -32,6 +32,7 @@ from scripts.ops.oci_pipeline import (
     run_pipeline,
     smoke_pages,
     sqlite_backup,
+    stage_command,
     utc_now,
     validate_database,
     validate_site_directory,
@@ -125,6 +126,14 @@ def site_fixture(*, source: str = "computed", date: str = "2026-07-21"):
 
 
 class OciPipelineTests(unittest.TestCase):
+    def test_market_close_uses_one_bounded_persistent_writer_with_source_retries(self):
+        command, report = stage_command("market-close", "python", Path("run"))
+        self.assertEqual(report, Path("run/market-close.json"))
+        self.assertIn("--attempts", command)
+        self.assertEqual(command[command.index("--attempts") + 1], "3")
+        self.assertIn("--retry-seconds", command)
+        self.assertEqual(command[command.index("--retry-seconds") + 1], "300")
+
     def test_minimum_free_space_control_is_finite_and_cannot_drop_below_eight(self):
         self.assertEqual(_validated_minimum_free_gb(8), 8.0)
         self.assertEqual(_validated_minimum_free_gb(12.5), 12.5)

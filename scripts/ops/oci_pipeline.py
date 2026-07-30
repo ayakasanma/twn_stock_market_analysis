@@ -1220,7 +1220,14 @@ def deploy_candidate_with_rollback(
 def stage_command(stage: str, python: str, run_dir: Path) -> tuple[list[str], Path | None]:
     report = run_dir / f"{stage}.json"
     if stage == "market-close":
-        return [python, "scripts/refresh_daily_stage.py", "--stage", "market-close", "--output", str(report)], report
+        return [
+            python,
+            "scripts/refresh_daily_stage.py",
+            "--stage", "market-close",
+            "--attempts", "3",
+            "--retry-seconds", "300",
+            "--output", str(report),
+        ], report
     if stage == "mainforce":
         return [
             python,

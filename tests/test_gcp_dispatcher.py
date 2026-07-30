@@ -30,11 +30,11 @@ class DispatcherScheduleTests(unittest.TestCase):
         )
 
     def test_market_close_attempt_is_due_in_its_bounded_window(self):
-        rows = due_events(datetime(2026, 7, 28, 13, 37, tzinfo=TAIPEI))
-        self.assertEqual([event.event_id for _, event in rows], ["market-close-1335"])
+        rows = due_events(datetime(2026, 7, 28, 13, 47, tzinfo=TAIPEI))
+        self.assertEqual([event.event_id for _, event in rows], ["market-close-1345"])
 
     def test_market_close_attempt_expires_before_next_slot(self):
-        rows = due_events(datetime(2026, 7, 28, 13, 49, 1, tzinfo=TAIPEI))
+        rows = due_events(datetime(2026, 7, 28, 13, 55, 1, tzinfo=TAIPEI))
         self.assertEqual(rows, [])
 
     def test_full_lro_is_reconciled_after_original_catchup_window(self):

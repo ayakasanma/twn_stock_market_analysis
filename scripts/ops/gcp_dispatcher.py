@@ -51,10 +51,10 @@ class ScheduleEvent:
 EVENTS = (
     ScheduleEvent("backup-0130", "backup", frozenset({1, 2, 3, 4, 5}), time(1, 30), 180),
     ScheduleEvent("acceptance-0215", "acceptance", frozenset({1, 2, 3, 4, 5}), time(2, 15), 15),
-    ScheduleEvent("market-close-1335", "market-close", frozenset(range(5)), time(13, 35), 14),
-    ScheduleEvent("market-close-1350", "market-close", frozenset(range(5)), time(13, 50), 14),
-    ScheduleEvent("market-close-1405", "market-close", frozenset(range(5)), time(14, 5), 9),
-    ScheduleEvent("market-close-1415", "market-close", frozenset(range(5)), time(14, 15), 15),
+    # One persistent writer owns the bounded source retries. Separate early
+    # jobs would journal a predictable pre-publication failure and make the
+    # strict five-session gate impossible to satisfy even after later success.
+    ScheduleEvent("market-close-1345", "market-close", frozenset(range(5)), time(13, 45), 10),
     ScheduleEvent("mainforce-1620", "mainforce", frozenset(range(5)), time(16, 20), 45),
     ScheduleEvent("full-1710", "full", frozenset(range(5)), time(17, 10), 120),
     ScheduleEvent("etf-2040", "etf", frozenset(range(5)), time(20, 40), 115),

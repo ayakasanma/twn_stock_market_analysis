@@ -28,6 +28,8 @@ Cloud Run writer 採分階段資源：`full` 為 2 vCPU／8 GiB，其餘 writer 
 
 `scripts/ops/gcp_dispatcher.py` 由一個驗 OIDC 的 Cloud Scheduler 每五分鐘呼叫，依 Asia/Taipei 固定時段啟動六個 writer、01:30 backup 與 02:15／23:10 acceptance job。dispatch marker 與 LRO 狀態用 GCS generation 更新，每事件最多三次；完整 exporter 超出原 catch-up window時仍在六小時內追蹤，不得把「已送出」誤當成功。所有 writer 在 Terraform 中固定 `--publish shadow`。
 
+GCP market-close 只建立一個 13:45 persistent writer（dispatcher 最晚 13:55 可補送），同一候選內由 `refresh_daily_stage.py --attempts 3 --retry-seconds 300` 等待來源發布。這是為了同時守住 14:30 網站時限與 append-only writer audit：13:35 等尚未發布的來源探測若各自建立 Cloud Run Job，第一次正常空資料也會成為永久 failed attempt，讓後續成功不能累積五日 gate。不得把 bounded source retry 再拆成多個 persistent job；真正三次皆失敗仍照常寫入失敗 evidence 並重置該 session。
+
 `scripts/ops/gcp_backup.py` 對 generation-pinned current 建立獨立 SQLite online snapshot 與封閉 site archive，先本機隔離還原，再把四檔寫到 `backups/releases/<UTC>/` 並從 GCS 下載重驗完整契約。Historical／latest evidence 先寫 pending，再以 byte-identical `awaiting_guard` 重寫；只有最終時限、資源與儲存 guard 通過後，才以 generation 0 建立綁定 evidence SHA／generation／elapsed／resource sample 的 `evidence/backup-commits/<UTC>.json`，其 marker 是唯一接受點。Marker 成功後才做 fail-soft retention：每個最新八個 authority target 只保留最新一份四檔 backup，避免同 target 手動重跑擠掉不同交易日證據。Cloudflare R2 僅是 `r2_backup_enabled=true` 時的可選第三份副本，不建立 R2 token／bucket 也可完成五日 gate；若設定不完整則 fail closed。`scripts/ops/gcp_shadow_acceptance.py` 只接受有 marker、四檔 GCS round-trip 且原 generation 物件仍存在、次日上午 00:00–12:00 restore、精確 current authority 與連續五個官方交易日全階段／遠端 manifest／Chromium／資源證據。未 ready 前不可把 job 改 production、啟用 cutover、合併 hosted schedule-removal PR 或刪除 E2／本機 bundle。
 
 ### Oracle A1 目標資料流與切換狀態
