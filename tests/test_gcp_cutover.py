@@ -115,6 +115,20 @@ class GcpCutoverTests(unittest.TestCase):
             writer,
         )
 
+        secret_access = terraform.split(
+            'resource "google_secret_manager_secret_iam_member" "pipeline_secret_access"',
+            1,
+        )[1].split(
+            'resource "google_secret_manager_secret_iam_member" "pipeline_production_secret_access"',
+            1,
+        )[0]
+        self.assertIn(
+            'var.publish_target == "shadow" ? local.required_job_secrets : {}',
+            secret_access,
+        )
+        self.assertIn("local.optional_job_secrets", secret_access)
+        self.assertIn("local.optional_r2_secrets", secret_access)
+
         scheduler = terraform.split(
             'resource "google_cloud_scheduler_job" "dispatcher"', 1
         )[1].split('resource "google_billing_budget" "pipeline"', 1)[0]

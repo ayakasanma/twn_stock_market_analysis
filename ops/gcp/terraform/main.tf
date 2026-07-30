@@ -272,12 +272,9 @@ resource "google_secret_manager_secret" "r2_secret_key" {
 
 resource "google_secret_manager_secret_iam_member" "pipeline_secret_access" {
   for_each = merge(
-    local.required_job_secrets,
-    { FINMIND_TOKEN = google_secret_manager_secret.finmind_token.secret_id },
-    {
-      TWN_STOCK_R2_ACCESS_KEY_ID     = google_secret_manager_secret.r2_access_key.secret_id
-      TWN_STOCK_R2_SECRET_ACCESS_KEY = google_secret_manager_secret.r2_secret_key.secret_id
-    },
+    var.publish_target == "shadow" ? local.required_job_secrets : {},
+    local.optional_job_secrets,
+    local.optional_r2_secrets,
   )
   project   = var.project_id
   secret_id = each.value
