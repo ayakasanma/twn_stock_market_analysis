@@ -1,0 +1,54 @@
+import unittest
+from datetime import datetime
+from pathlib import Path
+
+from scripts.ops.gcp_dispatcher import TAIPEI, due_events, marker_key, recent_events
+
+
+class DispatcherScheduleTests(unittest.TestCase):
+    def test_terraform_injects_project_id_into_dispatcher(self) -> None:
+        terraform = Path("ops/gcp/terraform/main.tf").read_text(encoding="utf-8")
+        service = terraform.split(
+            'resource "google_cloud_run_v2_service" "dispatcher"', 1
+        )[1].split('resource "google_cloud_run_v2_service_iam_member"', 1)[0]
+        self.assertRegex(
+            service,
+            r'name\s*=\s*"GOOGLE_CLOUD_PROJECT"\s+value\s*=\s*var\.project_id',
+        )
+
+    def test_acceptance_runs_after_next_morning_backup(self) -> None:
+        now = datetime(2026, 7, 30, 2, 20, tzinfo=TAIPEI)
+        self.assertIn(
+            "acceptance-0215", {event.event_id for _, event in due_events(now)}
+        )
+
+    def test_market_close_attempt_is_due_in_its_bounded_window(self):
+        rows = due_events(datetime(2026, 7, 28, 13, 37, tzinfo=TAIPEI))
+        self.assertEqual([event.event_id for _, event in rows], ["market-close-1335"])
+
+    def test_market_close_attempt_expires_before_next_slot(self):
+        rows = due_events(datetime(2026, 7, 28, 13, 49, 1, tzinfo=TAIPEI))
+        self.assertEqual(rows, [])
+
+    def test_full_lro_is_reconciled_after_original_catchup_window(self):
+        now = datetime(2026, 7, 28, 20, 30, tzinfo=TAIPEI)
+        self.assertNotIn("full-1710", {event.event_id for _, event in due_events(now)})
+        self.assertIn("full-1710", {event.event_id for _, event in recent_events(now)})
+
+    def test_weekend_jobs_do_not_dispatch_on_weekday(self):
+        rows = due_events(datetime(2026, 7, 28, 11, 5, tzinfo=TAIPEI))
+        self.assertEqual(rows, [])
+
+    def test_saturday_full_and_kline_windows_are_distinct(self):
+        morning = due_events(datetime(2026, 8, 1, 9, 35, tzinfo=TAIPEI))
+        noon = due_events(datetime(2026, 8, 1, 11, 5, tzinfo=TAIPEI))
+        self.assertEqual([event.event_id for _, event in morning], ["full-sat-0930"])
+        self.assertIn("kline-backfill-sat-1100", [event.event_id for _, event in noon])
+
+    def test_marker_key_is_date_and_event_scoped(self):
+        scheduled, event = due_events(datetime(2026, 7, 28, 16, 21, tzinfo=TAIPEI))[0]
+        self.assertEqual(marker_key(scheduled.date(), event), "dispatch/2026-07-28/mainforce-1620.json")
+
+
+if __name__ == "__main__":
+    unittest.main()

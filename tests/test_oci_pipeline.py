@@ -6,6 +6,7 @@ import sys
 import tempfile
 import time
 import unittest
+import urllib.error
 from contextlib import closing, contextmanager
 from pathlib import Path
 from types import SimpleNamespace
@@ -22,12 +23,14 @@ from scripts.ops.oci_pipeline import (
     build_runtime_environments,
     capture_resource_usage,
     deploy_candidate_with_rollback,
+    deploy_pages,
     main,
     record_state,
     require_shadow_cutover_acceptance,
     require_shadow_cutover_quiescence,
     require_shadow_cutover_systemd_identity,
     run_pipeline,
+    smoke_pages,
     sqlite_backup,
     utc_now,
     validate_database,
@@ -274,6 +277,53 @@ class OciPipelineTests(unittest.TestCase):
             self.assertFalse(report["available"])
             self.assertIn("unified cgroup", report["error"])
 
+    def test_resource_usage_cloud_run_uses_terminal_success_maxrss_upper_bound(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            proc = root / "proc"
+            cgroup = root / "cgroup"
+            (proc / "self").mkdir(parents=True)
+            cgroup.mkdir()
+            (proc / "meminfo").write_text(
+                "MemTotal:       8388608 kB\nSwapTotal:            0 kB\n",
+                encoding="utf-8",
+            )
+            (proc / "self" / "cgroup").write_text("0::/\n", encoding="utf-8")
+            fake_resource = SimpleNamespace(
+                RUSAGE_SELF=0,
+                RUSAGE_CHILDREN=-1,
+                getrusage=lambda target: SimpleNamespace(
+                    ru_utime=1.0,
+                    ru_stime=0.5,
+                    ru_maxrss=512 * 1024 if target == 0 else 6 * 1024 * 1024,
+                ),
+            )
+            with patch.dict(os.environ, {"CLOUD_RUN_JOB": "twn-stock-full"}), patch.dict(
+                sys.modules, {"resource": fake_resource}
+            ):
+                report = capture_resource_usage(
+                    proc_root=proc,
+                    cgroup_root=cgroup,
+                    terminal_success=True,
+                )
+
+            self.assertTrue(report["available"])
+            self.assertEqual(report["scope"], "process-tree-rusage-upper-bound")
+            self.assertEqual(report["memory_peak_bytes"], int(6.5 * 1024**3))
+            self.assertEqual(report["memory_peak_ratio"], 0.8125)
+            self.assertEqual(report["swap_peak_bytes"], 0)
+            self.assertIsNone(report["oom_count"])
+
+            with patch.dict(os.environ, {"CLOUD_RUN_JOB": "twn-stock-full"}), patch.dict(
+                sys.modules, {"resource": fake_resource}
+            ):
+                failed_report = capture_resource_usage(
+                    proc_root=proc,
+                    cgroup_root=cgroup,
+                    terminal_success=False,
+                )
+            self.assertFalse(failed_report["available"])
+
     def test_sqlite_online_backup_is_independent(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
@@ -450,6 +500,62 @@ class OciPipelineTests(unittest.TestCase):
         self.assertEqual(work_env["FINMIND_TOKEN"], "finmind")
         self.assertEqual(deploy_env["CLOUDFLARE_API_TOKEN"], "secret-token")
         self.assertIn("chip_strategy.db", work_env["DATABASE_URL"])
+
+    def test_pages_deploy_uses_writable_run_directory(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            read_only_repo = root / "app"
+            site = root / "site"
+            log_path = root / "runs" / "run-1" / "cloudflare-deploy.log"
+            read_only_repo.mkdir()
+            site.mkdir()
+            env = {
+                "CLOUDFLARE_API_TOKEN": "token",
+                "CLOUDFLARE_ACCOUNT_ID": "account",
+            }
+            with patch("scripts.ops.oci_pipeline.run_command") as run_mock:
+                deploy_pages(
+                    site,
+                    project="project",
+                    branch="shadow",
+                    repo=read_only_repo,
+                    env=env,
+                    log_path=log_path,
+                )
+            self.assertEqual(run_mock.call_args.kwargs["cwd"], log_path.parent)
+            self.assertNotEqual(run_mock.call_args.kwargs["cwd"], read_only_repo)
+            self.assertTrue(log_path.parent.is_dir())
+
+    def test_pages_smoke_retries_transient_edge_failure(self):
+        html = b'<html><div id="app"></div><script src="/assets/app-hash.js"></script></html>'
+        manifest = b'{"urls":[]}'
+        responses = [
+            urllib.error.URLError("transient 522"),
+            (html, "text/html"),
+            (html, "text/html"),
+            (html, "text/html"),
+            (b"asset", "application/javascript"),
+            (manifest, "application/json"),
+        ]
+
+        def fetch(_url):
+            response = responses.pop(0)
+            if isinstance(response, Exception):
+                raise response
+            return response
+
+        with patch("scripts.ops.oci_pipeline._fetch_bytes", side_effect=fetch), patch(
+            "scripts.ops.oci_pipeline._validate_site_contract",
+            return_value={"exported_stock_count": 1975},
+        ), patch("scripts.ops.oci_pipeline.time.sleep") as sleep_mock:
+            result = smoke_pages(
+                "https://example.invalid",
+                attempts=2,
+                retry_delay_seconds=0,
+            )
+
+        self.assertEqual(result["attempt"], 2)
+        sleep_mock.assert_called_once_with(0)
 
     def test_browser_smoke_removes_cloudflare_credentials_from_driver_and_chromium(self):
         playwright_context = MagicMock()

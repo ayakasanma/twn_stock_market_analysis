@@ -1,0 +1,914 @@
+#!/usr/bin/env python3
+"""Run the stock authority pipeline as a transactional Cloud Run Job.
+
+Cloud Storage is the durable authority.  A job reconstructs the exact current
+DB/site/state release on its dedicated ephemeral ext4 disk, acquires a
+generation-matched global lease, runs the already-hardened local candidate
+pipeline, uploads immutable artifacts, and advances ``authority/current.json``
+with compare-and-swap.  Failed candidates never advance the pointer.
+
+This wrapper is intentionally separate from the OCI CLI.  The persistent-host
+entry point therefore continues to require the UUID-bound ext4 mount sentinel.
+"""
+from __future__ import annotations
+
+import argparse
+import contextlib
+import hashlib
+import json
+import os
+import re
+import shutil
+import sqlite3
+import subprocess
+import sys
+import tarfile
+import tempfile
+import time
+import uuid
+from dataclasses import dataclass
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+from typing import Any, Iterator, Protocol
+
+from scripts.ops import oci_pipeline
+from scripts.ops.restore_authority_bundle import (
+    BundleError,
+    MAX_DATABASE_BYTES,
+    MAX_SITE_BYTES,
+    MAX_SITE_FILES,
+    MAX_SITE_TAR_BYTES,
+    decompress_zstd,
+    restore_bundle,
+    run_zstd_test,
+    safe_extract_site,
+    sha256_file,
+    validate_bundle,
+    validate_database as validate_bootstrap_database,
+    validate_site_skeleton,
+)
+
+
+POINTER_KEY = "authority/current.json"
+LEASE_KEY = "authority/writer-lease.json"
+WRITER_ATTEMPT_PREFIX = "evidence/writer-attempts"
+PRELOADED_PREFIX = "bootstrap/preloaded"
+SCHEMA_VERSION = 1
+SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
+RELEASE_RE = re.compile(r"^[0-9]{8}T[0-9]{6}Z-[a-z0-9-]+-[0-9a-f]{8}$")
+STAGES = (
+    "market-close",
+    "mainforce",
+    "full",
+    "etf",
+    "kline-backfill",
+    "mainforce-backfill",
+)
+
+
+class AuthorityError(RuntimeError):
+    """An authority/lease/object contract was violated."""
+
+
+class GenerationConflict(AuthorityError):
+    """A conditional object operation observed a different generation."""
+
+
+@dataclass(frozen=True)
+class StoredObject:
+    key: str
+    sha256: str
+    size: int
+
+    def as_dict(self) -> dict[str, object]:
+        return {"key": self.key, "sha256": self.sha256, "size": self.size}
+
+
+class ObjectStore(Protocol):
+    def download_file(self, key: str, destination: Path) -> int: ...
+
+    def upload_file(
+        self,
+        key: str,
+        source: Path,
+        *,
+        if_generation_match: int | None = None,
+        content_type: str | None = None,
+    ) -> int: ...
+
+    def read_json(self, key: str) -> tuple[dict[str, Any], int]: ...
+
+    def read_bytes(self, key: str) -> tuple[bytes, int]: ...
+
+    def write_json(
+        self,
+        key: str,
+        payload: dict[str, Any],
+        *,
+        if_generation_match: int | None = None,
+    ) -> int: ...
+
+    def write_bytes(
+        self,
+        key: str,
+        payload: bytes,
+        *,
+        if_generation_match: int | None = None,
+        content_type: str | None = None,
+    ) -> int: ...
+
+    def delete(self, key: str, *, if_generation_match: int | None = None) -> None: ...
+
+    def list_objects(self, prefix: str) -> list[tuple[str, int]]: ...
+
+
+class GCSObjectStore:
+    """Small generation-aware adapter around google-cloud-storage."""
+
+    def __init__(self, bucket_name: str) -> None:
+        try:
+            from google.api_core.exceptions import NotFound, PreconditionFailed
+            from google.cloud import storage
+        except ImportError as exc:  # pragma: no cover - production image gate
+            raise AuthorityError("google-cloud-storage is required") from exc
+        self._not_found = NotFound
+        self._precondition_failed = PreconditionFailed
+        self._client = storage.Client()
+        self._bucket = self._client.bucket(bucket_name)
+
+    def _translate(self, exc: Exception) -> None:
+        if isinstance(exc, self._precondition_failed):
+            raise GenerationConflict(str(exc)) from exc
+        raise exc
+
+    def download_file(self, key: str, destination: Path) -> int:
+        destination.parent.mkdir(parents=True, exist_ok=True)
+        blob = self._bucket.blob(key)
+        try:
+            blob.download_to_filename(str(destination))
+        except Exception as exc:  # pragma: no cover - network adapter
+            self._translate(exc)
+        return int(destination.stat().st_size)
+
+    def upload_file(
+        self,
+        key: str,
+        source: Path,
+        *,
+        if_generation_match: int | None = None,
+        content_type: str | None = None,
+    ) -> int:
+        blob = self._bucket.blob(key)
+        try:
+            blob.upload_from_filename(
+                str(source),
+                if_generation_match=if_generation_match,
+                content_type=content_type,
+                timeout=1800,
+            )
+        except Exception as exc:  # pragma: no cover - network adapter
+            self._translate(exc)
+        if blob.generation is None:
+            blob.reload()
+        return int(blob.generation)
+
+    def read_json(self, key: str) -> tuple[dict[str, Any], int]:
+        raw, generation = self.read_bytes(key)
+        try:
+            payload = json.loads(raw.decode("utf-8"))
+        except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+            raise AuthorityError(f"object is not valid JSON: {key}") from exc
+        if not isinstance(payload, dict):
+            raise AuthorityError(f"JSON object must be a mapping: {key}")
+        return payload, generation
+
+    def read_bytes(self, key: str) -> tuple[bytes, int]:
+        blob = self._bucket.blob(key)
+        try:
+            blob.reload()
+            generation = int(blob.generation)
+            raw = blob.download_as_bytes(if_generation_match=generation)
+        except Exception as exc:  # pragma: no cover - network adapter
+            if isinstance(exc, self._not_found):
+                raise FileNotFoundError(key) from exc
+            self._translate(exc)
+        return raw, generation
+
+    def write_json(
+        self,
+        key: str,
+        payload: dict[str, Any],
+        *,
+        if_generation_match: int | None = None,
+    ) -> int:
+        return self.write_bytes(
+            key,
+            canonical_json(payload),
+            if_generation_match=if_generation_match,
+            content_type="application/json; charset=utf-8",
+        )
+
+    def write_bytes(
+        self,
+        key: str,
+        payload: bytes,
+        *,
+        if_generation_match: int | None = None,
+        content_type: str | None = None,
+    ) -> int:
+        blob = self._bucket.blob(key)
+        try:
+            blob.upload_from_string(
+                payload,
+                content_type=content_type,
+                if_generation_match=if_generation_match,
+            )
+        except Exception as exc:  # pragma: no cover - network adapter
+            self._translate(exc)
+        if blob.generation is None:
+            blob.reload()
+        return int(blob.generation)
+
+    def delete(self, key: str, *, if_generation_match: int | None = None) -> None:
+        try:
+            self._bucket.blob(key).delete(if_generation_match=if_generation_match)
+        except Exception as exc:  # pragma: no cover - network adapter
+            if isinstance(exc, self._not_found):
+                return
+            self._translate(exc)
+
+    def list_objects(self, prefix: str) -> list[tuple[str, int]]:
+        rows: list[tuple[str, int]] = []
+        for blob in self._client.list_blobs(self._bucket, prefix=prefix):
+            if blob.generation is None:
+                blob.reload()
+            rows.append((str(blob.name), int(blob.generation)))
+        return rows
+
+
+def canonical_json(payload: dict[str, Any]) -> bytes:
+    return (json.dumps(payload, ensure_ascii=False, sort_keys=True, separators=(",", ":")) + "\n").encode(
+        "utf-8"
+    )
+
+
+def utc_now() -> str:
+    return datetime.now(timezone.utc).isoformat(timespec="seconds").replace("+00:00", "Z")
+
+
+def parse_utc(value: object, *, label: str) -> datetime:
+    try:
+        parsed = datetime.fromisoformat(str(value).replace("Z", "+00:00"))
+    except (TypeError, ValueError) as exc:
+        raise AuthorityError(f"{label} is not a valid timestamp") from exc
+    if parsed.tzinfo is None:
+        raise AuthorityError(f"{label} must include a timezone")
+    return parsed.astimezone(timezone.utc)
+
+
+def _artifact(payload: object, *, label: str) -> StoredObject:
+    if not isinstance(payload, dict):
+        raise AuthorityError(f"{label} artifact is missing")
+    key = str(payload.get("key") or "")
+    digest = str(payload.get("sha256") or "")
+    try:
+        size = int(payload.get("size") or 0)
+    except (TypeError, ValueError) as exc:
+        raise AuthorityError(f"{label} artifact size is invalid") from exc
+    if not key.startswith("authority/releases/") or ".." in key or not SHA256_RE.fullmatch(digest) or size <= 0:
+        raise AuthorityError(f"{label} artifact contract is invalid")
+    return StoredObject(key=key, sha256=digest, size=size)
+
+
+def validate_pointer(payload: dict[str, Any]) -> dict[str, Any]:
+    if set(payload) - {
+        "schema_version",
+        "updated_at",
+        "release_id",
+        "source_release_id",
+        "stage",
+        "publish_target",
+        "expected_session",
+        "site_deployment_kind",
+        "artifacts",
+        "manifest_sha256",
+        "pipeline_status",
+        "bootstrap_provenance",
+    }:
+        raise AuthorityError("authority pointer contains unknown top-level fields")
+    if payload.get("schema_version") != SCHEMA_VERSION:
+        raise AuthorityError("authority pointer schema version is unsupported")
+    release_id = str(payload.get("release_id") or "")
+    if not RELEASE_RE.fullmatch(release_id):
+        raise AuthorityError("authority pointer release ID is invalid")
+    parse_utc(payload.get("updated_at"), label="authority updated_at")
+    stage = str(payload.get("stage") or "")
+    if stage not in {*STAGES, "bootstrap"}:
+        raise AuthorityError("authority pointer stage is invalid")
+    if payload.get("publish_target") not in {"none", "shadow", "production"}:
+        raise AuthorityError("authority pointer publish target is invalid")
+    kind = str(payload.get("site_deployment_kind") or "")
+    if kind not in {"bootstrap", "full", "kline", "etf"}:
+        raise AuthorityError("authority pointer site deployment kind is invalid")
+    artifacts = payload.get("artifacts")
+    if not isinstance(artifacts, dict) or set(artifacts) - {"database", "site", "state"}:
+        raise AuthorityError("authority pointer artifact set is invalid")
+    _artifact(artifacts.get("database"), label="database")
+    _artifact(artifacts.get("site"), label="site")
+    if artifacts.get("state") is not None:
+        _artifact(artifacts.get("state"), label="state")
+    expected = payload.get("expected_session")
+    if expected is not None and not re.fullmatch(r"[0-9]{4}-[0-9]{2}-[0-9]{2}", str(expected)):
+        raise AuthorityError("authority pointer expected session is invalid")
+    digest = str(payload.get("manifest_sha256") or "")
+    if not SHA256_RE.fullmatch(digest):
+        raise AuthorityError("authority pointer manifest hash is invalid")
+    return payload
+
+
+def _download_checked(store: ObjectStore, artifact: StoredObject, destination: Path) -> None:
+    size = store.download_file(artifact.key, destination)
+    if size != artifact.size:
+        destination.unlink(missing_ok=True)
+        raise AuthorityError(f"downloaded size mismatch for {artifact.key}")
+    if sha256_file(destination) != artifact.sha256:
+        destination.unlink(missing_ok=True)
+        raise AuthorityError(f"downloaded SHA-256 mismatch for {artifact.key}")
+
+
+def validate_ephemeral_root(root: Path) -> dict[str, Any]:
+    """Validate the dedicated Cloud Run work volume without weakening OCI."""
+    expected = Path(os.getenv("TWN_STOCK_GCP_WORK_ROOT", "/workspace")).resolve()
+    resolved = root.resolve(strict=True)
+    if root.is_symlink() or not root.is_dir() or resolved != expected:
+        raise AuthorityError(f"ephemeral work root must be the real configured directory: {expected}")
+    usage = shutil.disk_usage(resolved)
+    free_gb = usage.free / (1024**3)
+    minimum = float(os.getenv("TWN_STOCK_GCP_MIN_FREE_GB", "1"))
+    if not (minimum >= 1 and minimum < 1000) or free_gb < minimum:
+        raise AuthorityError(f"ephemeral work volume has only {free_gb:.2f} GiB free")
+    return {
+        "mode": "cloud-run-ephemeral-ext4",
+        "root": str(resolved),
+        "free_gb": round(free_gb, 3),
+        "total_gb": round(usage.total / (1024**3), 3),
+    }
+
+
+def materialize_authority(store: ObjectStore, pointer: dict[str, Any], root: Path) -> None:
+    validate_pointer(pointer)
+    if root.exists() and any(entry.name != "lost+found" for entry in root.iterdir()):
+        raise AuthorityError("ephemeral work root is not empty before authority restore")
+    root.mkdir(parents=True, exist_ok=True)
+    base = str(pointer["release_id"])
+    download = root / ".restore"
+    download.mkdir(mode=0o700)
+    artifacts = pointer["artifacts"]
+    database_ref = _artifact(artifacts["database"], label="database")
+    site_ref = _artifact(artifacts["site"], label="site")
+    database_zst = download / "chip_strategy.db.zst"
+    site_zst = download / "site.tar.zst"
+    _download_checked(store, database_ref, database_zst)
+    _download_checked(store, site_ref, site_zst)
+    run_zstd_test(database_zst)
+    run_zstd_test(site_zst)
+
+    database = root / "db" / "releases" / base / "chip_strategy.db"
+    site = root / "site" / "releases" / base / "dist"
+    database.parent.mkdir(parents=True)
+    site.parent.mkdir(parents=True)
+    temporary_tar = download / "site.tar"
+    decompress_zstd(database_zst, database, max_bytes=MAX_DATABASE_BYTES)
+    decompress_zstd(site_zst, temporary_tar, max_bytes=MAX_SITE_TAR_BYTES)
+    validate_bootstrap_database(database)
+    safe_extract_site(temporary_tar, site)
+    validate_site_skeleton(site)
+    contract = oci_pipeline.validate_site_directory(
+        site,
+        expected_session=pointer.get("expected_session"),
+        deployment_kind=str(pointer["site_deployment_kind"]),
+    )
+    manifest = site / "static-api" / "_manifest.json"
+    if sha256_file(manifest) != pointer["manifest_sha256"]:
+        raise AuthorityError("restored site manifest does not match the authority pointer")
+    if int(contract.get("local_asset_file_count") or 0) <= 0:
+        raise AuthorityError("restored site full contract returned no local assets")
+
+    state_ref_payload = artifacts.get("state")
+    if state_ref_payload is not None:
+        state_ref = _artifact(state_ref_payload, label="state")
+        state_zst = download / "ops.db.zst"
+        _download_checked(store, state_ref, state_zst)
+        run_zstd_test(state_zst)
+        state_db = root / "state" / "ops.db"
+        state_db.parent.mkdir(parents=True)
+        decompress_zstd(state_zst, state_db, max_bytes=256 * 1024 * 1024)
+        with contextlib.closing(sqlite3.connect(state_db)) as connection:
+            result = connection.execute("PRAGMA quick_check").fetchone()
+        if not result or result[0] != "ok":
+            raise AuthorityError("restored pipeline state quick_check failed")
+
+    oci_pipeline.atomic_symlink(database.parent, root / "db" / "current")
+    oci_pipeline.atomic_symlink(site, root / "site" / "current")
+    locks = root / "locks"
+    locks.mkdir(mode=0o750)
+    lock = locks / "pipeline.lock"
+    lock.touch(mode=0o660, exist_ok=False)
+    shutil.rmtree(download)
+
+
+def _zstd(source: Path, destination: Path) -> StoredObject:
+    subprocess.run(
+        ["zstd", "-q", "-T1", "-6", "-f", str(source), "-o", str(destination)],
+        check=True,
+        stdin=subprocess.DEVNULL,
+    )
+    return StoredObject(key="", sha256=sha256_file(destination), size=destination.stat().st_size)
+
+
+def _site_tar(site: Path, destination: Path) -> tuple[int, int]:
+    count = 0
+    total = 0
+    with tarfile.open(destination, "x:") as archive:
+        for path in sorted(site.rglob("*"), key=lambda item: item.relative_to(site).as_posix()):
+            if path.is_symlink():
+                raise AuthorityError(f"site snapshot contains a symlink: {path}")
+            relative = path.relative_to(site).as_posix()
+            if path.is_dir():
+                info = archive.gettarinfo(str(path), arcname=relative)
+                info.uid = info.gid = 0
+                info.uname = info.gname = ""
+                info.mtime = 0
+                archive.addfile(info)
+                continue
+            if not path.is_file():
+                raise AuthorityError(f"site snapshot contains a special file: {path}")
+            count += 1
+            total += path.stat().st_size
+            if count > MAX_SITE_FILES or total > MAX_SITE_BYTES:
+                raise AuthorityError("site snapshot exceeds the closed Pages artifact budget")
+            info = archive.gettarinfo(str(path), arcname=relative)
+            info.uid = info.gid = 0
+            info.uname = info.gname = ""
+            info.mtime = 0
+            with path.open("rb") as source:
+                archive.addfile(info, source)
+    if count <= 0:
+        raise AuthorityError("site snapshot contains no regular files")
+    return count, total
+
+
+def _upload_immutable(
+    store: ObjectStore,
+    key: str,
+    path: Path,
+    *,
+    content_type: str,
+) -> StoredObject:
+    artifact = StoredObject(key=key, sha256=sha256_file(path), size=path.stat().st_size)
+    store.upload_file(key, path, if_generation_match=0, content_type=content_type)
+    return artifact
+
+
+def _latest_pipeline_record(root: Path) -> dict[str, Any]:
+    with contextlib.closing(sqlite3.connect(root / "state" / "ops.db")) as connection:
+        row = connection.execute(
+            "SELECT report_json FROM pipeline_runs ORDER BY started_at DESC, rowid DESC LIMIT 1"
+        ).fetchone()
+    if not row:
+        raise AuthorityError("pipeline produced no durable run record")
+    payload = json.loads(row[0])
+    if not isinstance(payload, dict):
+        raise AuthorityError("pipeline run record is malformed")
+    return payload
+
+
+def write_writer_attempt(store: ObjectStore, record: dict[str, Any]) -> str:
+    """Persist one immutable Cloud Run writer outcome outside the movable pointer.
+
+    Failed candidates never advance ``authority/current.json`` and therefore
+    cannot rely on that pointer's ops.db to preserve their audit record.  The
+    five-session gate reads this append-only namespace in addition to the
+    current state database so a failed/OOM writer cannot disappear on the next
+    successful restore.
+    """
+    run_id = str(record.get("run_id") or "")
+    if not re.fullmatch(r"[A-Za-z0-9._-]{1,200}", run_id):
+        raise AuthorityError("pipeline attempt has an invalid run ID")
+    if record.get("stage") not in STAGES or record.get("status") not in {
+        "success",
+        "failed",
+        "cacheable_partial",
+    }:
+        raise AuthorityError("pipeline attempt has an invalid stage or terminal status")
+    key = f"{WRITER_ATTEMPT_PREFIX}/{run_id}.json"
+    payload = {
+        "schema_version": 1,
+        "recorded_at": utc_now(),
+        "cloud_run_execution": os.getenv("CLOUD_RUN_EXECUTION", "local")[:200],
+        "record": record,
+    }
+    store.write_json(key, payload, if_generation_match=0)
+    return key
+
+
+def package_release(
+    store: ObjectStore,
+    root: Path,
+    previous: dict[str, Any],
+    record: dict[str, Any],
+    *,
+    release_id: str,
+) -> dict[str, Any]:
+    output = root / ".package"
+    output.mkdir(mode=0o700)
+    database = root / "db" / "current" / "chip_strategy.db"
+    state_db = root / "state" / "ops.db"
+    site = root / "site" / "current"
+    oci_pipeline.validate_database(database)
+    manifest = site / "static-api" / "_manifest.json"
+    deployment_kind = str(record.get("site_contract", {}).get("deployment_kind") or "")
+    site_changed = bool(record.get("site_promoted"))
+    expected_session = str(record.get("expected_session") or "")[:10] or previous.get("expected_session")
+    if site_changed:
+        if deployment_kind not in {"full", "kline", "etf"}:
+            raise AuthorityError("promoted site has no valid deployment kind")
+        oci_pipeline.validate_site_directory(
+            site,
+            expected_session=expected_session,
+            deployment_kind=deployment_kind,
+        )
+    else:
+        deployment_kind = str(previous["site_deployment_kind"])
+        if sha256_file(manifest) != previous["manifest_sha256"]:
+            raise AuthorityError("non-site stage changed the site authority")
+
+    db_zst = output / "chip_strategy.db.zst"
+    state_zst = output / "ops.db.zst"
+    _zstd(database, db_zst)
+    _zstd(state_db, state_zst)
+    prefix = f"authority/releases/{release_id}"
+    database_object = _upload_immutable(
+        store, f"{prefix}/chip_strategy.db.zst", db_zst, content_type="application/zstd"
+    )
+    state_object = _upload_immutable(store, f"{prefix}/ops.db.zst", state_zst, content_type="application/zstd")
+
+    if site_changed:
+        site_tar = output / "site.tar"
+        site_zst = output / "site.tar.zst"
+        _site_tar(site, site_tar)
+        _zstd(site_tar, site_zst)
+        site_object = _upload_immutable(store, f"{prefix}/site.tar.zst", site_zst, content_type="application/zstd")
+    else:
+        site_object = _artifact(previous["artifacts"]["site"], label="site")
+
+    manifest_sha = sha256_file(manifest)
+    pointer = {
+        "schema_version": SCHEMA_VERSION,
+        "updated_at": utc_now(),
+        "release_id": release_id,
+        "source_release_id": previous["release_id"],
+        "stage": record["stage"],
+        "publish_target": record.get("publish_target", "none"),
+        "expected_session": expected_session,
+        "site_deployment_kind": deployment_kind,
+        "manifest_sha256": manifest_sha,
+        "pipeline_status": record["status"],
+        "artifacts": {
+            "database": database_object.as_dict(),
+            "site": site_object.as_dict(),
+            "state": state_object.as_dict(),
+        },
+    }
+    validate_pointer(pointer)
+    store.write_json(f"{prefix}/authority.json", pointer, if_generation_match=0)
+    return pointer
+
+
+def prune_release_objects(
+    store: ObjectStore,
+    current: dict[str, Any],
+    previous: dict[str, Any],
+    *,
+    keep_releases: int = 8,
+) -> dict[str, Any]:
+    """Bound GCS below its 5 GB free tier without deleting referenced bytes."""
+    if keep_releases < 2:
+        raise AuthorityError("at least two operational releases must be retained")
+    rows = store.list_objects("authority/releases/")
+    by_release: dict[str, list[tuple[str, int]]] = {}
+    for key, generation in rows:
+        parts = key.split("/")
+        if len(parts) != 4 or parts[:2] != ["authority", "releases"] or not RELEASE_RE.fullmatch(parts[2]):
+            raise AuthorityError(f"unexpected object in authority release namespace: {key}")
+        by_release.setdefault(parts[2], []).append((key, generation))
+    protected = {str(current["release_id"]), str(previous["release_id"])}
+    for pointer in (current, previous):
+        for artifact in (pointer.get("artifacts") or {}).values():
+            if artifact is None:
+                continue
+            reference = _artifact(artifact, label="protected")
+            protected.add(reference.key.split("/")[2])
+    retained = set(sorted(by_release, reverse=True)[:keep_releases]) | protected
+    removed: list[str] = []
+    for release_id, objects in by_release.items():
+        if release_id in retained:
+            continue
+        for key, generation in objects:
+            store.delete(key, if_generation_match=generation)
+            removed.append(key)
+    return {
+        "retained_releases": sorted(retained),
+        "removed_object_count": len(removed),
+    }
+
+
+@contextlib.contextmanager
+def writer_lease(store: ObjectStore, *, owner: str, ttl_seconds: int) -> Iterator[int]:
+    if ttl_seconds < 3600 or ttl_seconds > 21600:
+        raise AuthorityError("writer lease TTL must be between one and six hours")
+    deadline = datetime.now(timezone.utc) + timedelta(seconds=ttl_seconds)
+    payload = {
+        "schema_version": 1,
+        "owner": owner,
+        "acquired_at": utc_now(),
+        "expires_at": deadline.isoformat(timespec="seconds").replace("+00:00", "Z"),
+    }
+    try:
+        generation = store.write_json(LEASE_KEY, payload, if_generation_match=0)
+    except GenerationConflict:
+        existing, existing_generation = store.read_json(LEASE_KEY)
+        expires = parse_utc(existing.get("expires_at"), label="writer lease expires_at")
+        if expires >= datetime.now(timezone.utc):
+            raise AuthorityError(f"another writer holds the authority lease: {existing.get('owner')}")
+        store.delete(LEASE_KEY, if_generation_match=existing_generation)
+        generation = store.write_json(LEASE_KEY, payload, if_generation_match=0)
+    try:
+        yield generation
+    finally:
+        try:
+            store.delete(LEASE_KEY, if_generation_match=generation)
+        except GenerationConflict:
+            print("warning: writer lease generation changed before release", file=sys.stderr)
+
+
+def _release_id(stage: str) -> str:
+    stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+    return f"{stamp}-{stage}-{uuid.uuid4().hex[:8]}"
+
+
+def _pipeline_args(args: argparse.Namespace, root: Path) -> argparse.Namespace:
+    return argparse.Namespace(
+        command="run",
+        root=root,
+        repo=args.repo.resolve(),
+        python=args.python.resolve(),
+        stage=args.stage,
+        publish=args.publish,
+        refresh_mode=args.refresh_mode,
+        cloudflare_project=args.cloudflare_project,
+        shadow_branch=args.shadow_branch,
+        shadow_url=args.shadow_url,
+        production_url=args.production_url,
+        _lock_wait_seconds=float(getattr(args, "_lease_wait_seconds", 0.0)),
+    )
+
+
+def rollback_remote_site(args: argparse.Namespace, previous_site: Path, previous: dict[str, Any], root: Path) -> None:
+    branch = "main" if args.publish == "production" else args.shadow_branch
+    base_url = args.production_url if args.publish == "production" else args.shadow_url
+    env, deploy_env = oci_pipeline.build_runtime_environments(root / "db" / "current" / "chip_strategy.db")
+    rollback_log = root / "runs" / "gcp-pointer-rollback.log"
+    oci_pipeline.deploy_pages(
+        previous_site,
+        project=args.cloudflare_project,
+        branch=branch,
+        repo=args.repo,
+        env=deploy_env,
+        log_path=rollback_log,
+    )
+    smoke = oci_pipeline.smoke_pages(
+        base_url,
+        expected_session=previous.get("expected_session"),
+        expected_manifest_sha256=previous["manifest_sha256"],
+        deployment_kind=previous["site_deployment_kind"],
+    )
+    oci_pipeline.browser_smoke_pages(base_url, process_env=env)
+    if smoke.get("manifest_sha256") != previous["manifest_sha256"]:
+        raise AuthorityError("Cloudflare rollback did not restore the previous manifest")
+
+
+def run_cloud_job(args: argparse.Namespace, store: ObjectStore) -> int:
+    owner = os.getenv("CLOUD_RUN_EXECUTION", "local") + ":" + uuid.uuid4().hex
+    lease_started = time.monotonic()
+    with writer_lease(store, owner=owner, ttl_seconds=args.lease_ttl_seconds):
+        args._lease_wait_seconds = time.monotonic() - lease_started
+        previous, pointer_generation = store.read_json(POINTER_KEY)
+        validate_pointer(previous)
+        root = args.root.resolve()
+        if root.exists():
+            if root.is_symlink():
+                raise AuthorityError("Cloud Run work root may not be a symlink")
+            for child in root.iterdir():
+                if child.name == "lost+found":
+                    continue
+                if child.is_dir() and not child.is_symlink():
+                    shutil.rmtree(child)
+                else:
+                    child.unlink()
+        else:
+            root.mkdir(parents=True)
+        previous_site_path: Path | None = None
+        record: dict[str, Any] | None = None
+        attempt_written = False
+        try:
+            materialize_authority(store, previous, root)
+            previous_site_path = (root / "site" / "current").resolve(strict=True)
+            validate_ephemeral_root(root)
+            local_args = _pipeline_args(args, root)
+            with oci_pipeline.exclusive_lock(root / "locks" / "pipeline.lock"):
+                code = oci_pipeline.run_pipeline(local_args, storage_validator=validate_ephemeral_root)
+            record = _latest_pipeline_record(root)
+            if code or record.get("status") not in {"success", "cacheable_partial"}:
+                record["authority_commit_status"] = "rejected"
+                write_writer_attempt(store, record)
+                attempt_written = True
+                raise AuthorityError(f"local candidate pipeline failed: {record.get('error') or code}")
+            release_id = _release_id(args.stage)
+            new_pointer = package_release(store, root, previous, record, release_id=release_id)
+            try:
+                store.write_json(POINTER_KEY, new_pointer, if_generation_match=pointer_generation)
+            except Exception:
+                if record.get("site_promoted") and previous_site_path is not None:
+                    rollback_remote_site(args, previous_site_path, previous, root)
+                raise
+            record["authority_commit_status"] = "committed"
+            record["authority_release_id"] = release_id
+            record["authority_pointer_generation_before"] = pointer_generation
+            record["authority_manifest_sha256"] = new_pointer["manifest_sha256"]
+            write_writer_attempt(store, record)
+            attempt_written = True
+            try:
+                cleanup = prune_release_objects(store, new_pointer, previous)
+            except Exception as exc:
+                # Cleanup can never undo a committed authority.  Alert in logs
+                # and let the next run retry before the eight-release bound is
+                # materially exceeded.
+                cleanup = {"status": "warning", "error": str(exc)[:1000]}
+                print(f"warning: authority release cleanup failed: {exc}", file=sys.stderr)
+            print(
+                json.dumps(
+                    {"status": "committed", "release_id": release_id, "pointer": new_pointer, "cleanup": cleanup},
+                    indent=2,
+                )
+            )
+            return 0
+        except Exception as exc:
+            if record is not None and not attempt_written:
+                failed_record = dict(record)
+                failed_record["status"] = "failed"
+                failed_record["authority_commit_status"] = "rejected"
+                failed_record["authority_commit_error"] = str(exc)[:2000]
+                write_writer_attempt(store, failed_record)
+            raise
+        finally:
+            # Cloud Run destroys the volume, but explicit cleanup avoids keeping
+            # sensitive market data alive during a reused local test container.
+            for child in list(root.iterdir()) if root.exists() else []:
+                if child.name == "lost+found":
+                    continue
+                if child.is_dir() and not child.is_symlink():
+                    shutil.rmtree(child, ignore_errors=True)
+                else:
+                    child.unlink(missing_ok=True)
+
+
+def seed_authority(args: argparse.Namespace, store: ObjectStore) -> int:
+    bundle = args.bundle.resolve(strict=True)
+    provenance = validate_bundle(bundle)
+    with tempfile.TemporaryDirectory(prefix="gcp-authority-seed-") as temporary:
+        temporary_path = Path(temporary)
+        database = temporary_path / "chip_strategy.db"
+        site = temporary_path / "dist"
+        restored = restore_bundle(bundle, database, site)
+        manifest = site / "static-api" / "_manifest.json"
+        manifest_payload = json.loads(manifest.read_text(encoding="utf-8"))
+        expected = str(
+            ((manifest_payload.get("incremental_updates") or {}).get("etf") or {}).get("as_of")
+            or ((manifest_payload.get("incremental_updates") or {}).get("kline") or {}).get("as_of")
+            or (manifest_payload.get("production_freshness") or {}).get("target_date")
+            or manifest_payload.get("as_of")
+            or ""
+        )[:10] or None
+        kind = "etf" if ((manifest_payload.get("incremental_updates") or {}).get("etf")) else (
+            "kline" if ((manifest_payload.get("incremental_updates") or {}).get("kline")) else "full"
+        )
+        oci_pipeline.validate_site_directory(site, expected_session=expected, deployment_kind=kind)
+        release_id = _release_id("bootstrap")
+        prefix = f"authority/releases/{release_id}"
+        database_object = _upload_immutable(
+            store,
+            f"{prefix}/chip_strategy.db.zst",
+            bundle / "chip_strategy.db.zst",
+            content_type="application/zstd",
+        )
+        site_object = _upload_immutable(
+            store, f"{prefix}/site.tar.zst", bundle / "site.tar.zst", content_type="application/zstd"
+        )
+        pointer = {
+            "schema_version": SCHEMA_VERSION,
+            "updated_at": utc_now(),
+            "release_id": release_id,
+            "source_release_id": release_id,
+            "stage": "bootstrap",
+            "publish_target": "shadow",
+            "expected_session": expected,
+            "site_deployment_kind": kind,
+            "manifest_sha256": sha256_file(manifest),
+            "pipeline_status": "bootstrap",
+            "bootstrap_provenance": provenance,
+            "artifacts": {
+                "database": database_object.as_dict(),
+                "site": site_object.as_dict(),
+                "state": None,
+            },
+        }
+        validate_pointer(pointer)
+        store.write_json(f"{prefix}/authority.json", pointer, if_generation_match=0)
+        store.write_json(POINTER_KEY, pointer, if_generation_match=0)
+        print(json.dumps({"status": "seeded", "restore": restored, "pointer": pointer}, indent=2))
+    return 0
+
+
+def seed_preloaded_authority(args: argparse.Namespace, store: ObjectStore) -> int:
+    """Restore the closed four-file portable bundle already uploaded to GCS.
+
+    The bootstrap upload is intentionally separate from the container image so
+    a 1+ GiB SQLite source never bloats Artifact Registry or Cloud Build.  The
+    same validator used by the OCI preloaded-bundle path still proves the
+    production cache provenance before any authority pointer can be created.
+    """
+
+    expected = {
+        "SHA256SUMS",
+        "authority.json",
+        "chip_strategy.db.zst",
+        "site.tar.zst",
+    }
+    observed = {
+        key.removeprefix(f"{PRELOADED_PREFIX}/")
+        for key, _ in store.list_objects(f"{PRELOADED_PREFIX}/")
+    }
+    if observed != expected:
+        raise AuthorityError(
+            "preloaded bootstrap object set is not the exact portable four-file bundle: "
+            f"expected={sorted(expected)} observed={sorted(observed)}"
+        )
+    with tempfile.TemporaryDirectory(prefix="gcp-preloaded-seed-") as temporary:
+        bundle = Path(temporary)
+        for name in sorted(expected):
+            size = store.download_file(f"{PRELOADED_PREFIX}/{name}", bundle / name)
+            if size <= 0:
+                raise AuthorityError(f"preloaded bootstrap object is empty: {name}")
+        local_args = argparse.Namespace(bundle=bundle)
+        return seed_authority(local_args, store)
+
+
+def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
+    parser = argparse.ArgumentParser(description="Transactional Google Cloud Run authority pipeline")
+    parser.add_argument("--bucket", default=os.getenv("TWN_STOCK_GCS_BUCKET"), required=not os.getenv("TWN_STOCK_GCS_BUCKET"))
+    parser.add_argument("--root", type=Path, default=Path(os.getenv("TWN_STOCK_GCP_WORK_ROOT", "/workspace")))
+    parser.add_argument("--repo", type=Path, default=Path(os.getenv("TWN_STOCK_REPO", "/app")))
+    parser.add_argument("--python", type=Path, default=Path(os.getenv("TWN_STOCK_PYTHON", sys.executable)))
+    subparsers = parser.add_subparsers(dest="command", required=True)
+    seed = subparsers.add_parser("seed")
+    seed.add_argument("--bundle", type=Path, required=True)
+    subparsers.add_parser("seed-preloaded")
+    run = subparsers.add_parser("run")
+    run.add_argument("stage", choices=STAGES)
+    run.add_argument("--publish", choices=["none", "shadow", "production"], default=os.getenv("TWN_STOCK_PUBLISH", "shadow"))
+    run.add_argument("--refresh-mode", choices=["daily", "full", "bootstrap", "warm"], default="daily")
+    run.add_argument("--cloudflare-project", default=os.getenv("CLOUDFLARE_PAGES_PROJECT", "twn-stock-market-analysis"))
+    run.add_argument("--shadow-branch", default=os.getenv("CLOUDFLARE_SHADOW_BRANCH", "gcp-shadow"))
+    run.add_argument("--shadow-url", default=os.getenv("CLOUDFLARE_SHADOW_URL", "https://gcp-shadow.twn-stock-market-analysis.pages.dev"))
+    run.add_argument("--production-url", default=os.getenv("CLOUDFLARE_PRODUCTION_URL", "https://twn-stock-market-analysis.pages.dev"))
+    run.add_argument("--lease-ttl-seconds", type=int, default=10800)
+    return parser.parse_args(argv)
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = parse_args(argv)
+    store = GCSObjectStore(args.bucket)
+    try:
+        if args.command == "seed":
+            return seed_authority(args, store)
+        if args.command == "seed-preloaded":
+            return seed_preloaded_authority(args, store)
+        return run_cloud_job(args, store)
+    except (AuthorityError, BundleError, GenerationConflict, OSError, subprocess.CalledProcessError) as exc:
+        print(f"ERROR: {exc}", file=sys.stderr)
+        return 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

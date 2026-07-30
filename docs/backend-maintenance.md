@@ -6,11 +6,29 @@
 
 > **維護者請注意**：修改資料管線、靜態匯出、估值／分點／型態邏輯、排程、環境變數或排錯流程時，請**同步更新本文件**（以及 `AGENTS.md`／`README.md`／`docs/deployment.md` 中相關章節），讓後續 agent 能接手而不靠口頭傳承。細節請見 `AGENTS.md` 的「Handover documentation」一節。
 
-本專案正式站 <https://twn-stock-market-analysis.pages.dev/> 採「背景主機更新 SQLite，再匯出 Cloudflare Pages 靜態 JSON」架構。線上使用者開頁只讀 CDN 靜態檔，不會即時觸發抓資料。2026-07 起正在由 GitHub-hosted Actions 遷移到 Oracle Cloud Always Free A1；在 Oracle shadow 完成五個交易日觀察且 `TWN_STOCK_PUBLISH` 尚未改為 `production` 前，GitHub writers 仍是 production authority，不能提早移除其 schedule。
+本專案正式站 <https://twn-stock-market-analysis.pages.dev/> 採「背景運算更新 SQLite，再匯出 Cloudflare Pages 靜態 JSON」架構。線上使用者開頁只讀 CDN 靜態檔，不會即時觸發抓資料。2026-07 起正在由 GitHub-hosted Actions 遷移；Oracle A1 因 home-region 容量不足保留為平行候選，`ops/gcp/` 另提供不依賴 A1 容量的 Cloud Run shadow。任何新路徑完成五個官方交易日觀察且仍未做 production cutover 前，既有 hosted schedules 都不可提早移除。
 
 這是免費額度下的刻意選擇，不是忘了接資料庫。全市場約 2,000 檔、每檔多年 K 線與逐分點資料，不適合在每次頁面請求時用 Cloudflare D1 Free 掃描。D1 Free 的每日 row read/write 與 5 GB 帳戶儲存額度應留給精簡事件或使用者狀態；原始歷史與全市場運算由 GitHub Actions 的 SQLite 完成，結果再由 Pages CDN 提供。若未來改為付費動態 Worker，可把每日摘要表搬到 D1，但不要把逐筆歷史無條件全鏡像。
 
 ## 正式資料流
+
+### GCP Cloud Run 容量獨立候選
+
+`scripts/ops/gcp_pipeline.py` 是 Cloud Run Jobs 唯一 writer 包裝器。Cloud Storage 只保存封閉壓縮 artifacts 與 `authority/current.json`，SQLite 實際讀寫必須位於每次 execution 的 10 GiB dedicated ephemeral ext4；禁止把 GCS FUSE 當 SQLite authority。每輪先以 `ifGenerationMatch=0` 建立 `authority/writer-lease.json`，下載 pointer 指定的 DB/site/state 並驗 size、SHA-256、zstd、DB quick-check／1,800 四碼股票／8358、manifest hash 與相符的 full/kline/ETF site contract。候選仍由 `oci_pipeline.run_pipeline` 執行，但只透過注入的 exact `/workspace` ephemeral validator；OCI CLI 預設仍強制 UUID-bound data volume，不能讓 Cloud Run 例外削弱 OCI fail-closed mount gate。
+
+Cloud Run writer 採分階段資源：`full` 為 2 vCPU／8 GiB，其餘 writer 為 1 vCPU／4 GiB；GCP 五日 gate 逐階段比對實際 memory limit，並一律要求 peak <=90%、zero OOM。Cloud Run 容器根 cgroup 目前不提供 `memory.peak`，因此只有環境可證明是 Cloud Run、任務 terminal-success 且 `/proc/meminfo` 的 host swap 精確為 0 時，才可改用清楚標記的 `process-tree-rusage-upper-bound`：父程序 maxRSS 加上已等待子程序的最大 maxRSS。Reader 會重算此上界、要求 <=90%，並要求 cgroup memory-events／OOM 欄位明示 unavailable 而非偽造為 0；失敗工作、非 Cloud Run 或有 swap 一律拒絕。OCI 的 systemd 驗收仍只接受 unit-wide cgroup-v2，不受此例外影響。2026-07-30 首次 `full` 以 2 vCPU／6 GiB 執行，市場刷新完成後剛進靜態匯出即被 `-9` 終止；Cloud Monitoring 顯示分鐘取樣由約 0.7 GiB 快速升至至少 3.6 GiB，瞬間峰值未被低頻取樣完整捕捉，GCS current pointer 依設計未前進。改為 8 GiB 後 full 以 4,436.872 秒完成、匯出 1,979 檔股票／8,184 URLs 並通過遠端 Chromium；第一筆 v7 ETF 真實 execution 也以 peak 596,832,256／effective 4,106,555,392 bytes、swap 0、OOM null 驗證 maxRSS fallback 契約。不得降回 6 GiB。
+
+每個 terminal writer 結果另以 generation 0 寫入 `evidence/writer-attempts/<run-id>.json`；這個 append-only journal 不依賴可移動的 current pointer，因此 OOM／failed candidate 即使不提交 authority，仍會被五日 gate 看見。Collector 以 run ID 合併 current `ops.db` 與 journal；命名空間有未知物件、payload malformed 或同 run 欄位衝突都 fail closed。Dispatcher 的「已送出」marker 不能取代 terminal writer evidence，五日觀察窗口內也不可清除此 journal。
+
+2026-07-29 Chrome 登入的學生 Cloudflare account `f7a5c6d0ce243cf876db3bf9d35c88d7` 經 Pages API 確認原先 `total_count=0`，因此它不是現有 `twn-stock-market-analysis.pages.dev` 的擁有帳戶。已在此帳戶建立免費隔離專案 `twn-stock-market-analysis-gcp`，GCP shadow 固定部署 `gcp-shadow` 分支並驗 `https://gcp-shadow.twn-stock-market-analysis-gcp.pages.dev`；這只用來立即開始五日觀察，原正式站不變。正式 cutover 前必須恢復原 Pages account 的最小權限 Token，或另有明確 URL 遷移決策；不得把新 shadow 專案存在誤當成舊網址已接管。
+
+成功 writer 上傳 `authority/releases/<UTC>-<stage>-<nonce>/` 的 immutable DB/state（site 未變時重用舊 site object），再以讀取時的 current generation 做 CAS。DB 或 site candidate、Wrangler、遠端 exact manifest、瀏覽器 smoke 或 pointer CAS 任一失敗都不得提升 current；若 Pages 已部署才遇 CAS 失敗，必須部署原 pointer 的 site 並重驗 hash／Chromium。release retention 至少保留 newest 8、current、previous 及其共享 artifact release；清理只能使用逐物件 generation match，未知 namespace 物件要 fail closed。
+
+第一次 authority 由 `seed-preloaded` 建立。輸入 namespace 固定為 `bootstrap/preloaded/`，檔名集合只能是 `SHA256SUMS`、`authority.json`、`chip_strategy.db.zst`、`site.tar.zst`；它沿用 `restore_authority_bundle.py` 的 production cache-key、closed tar、1,800／8358 與完整 site 驗證，並只以 current generation 0 建立 pointer。不可把 `.artifacts` 放進 container/Cloud Build context，不可接受 shadow cache prefix，也不可在 GCP bootstrap、第一份隔離還原與五日 gate 前刪除 E2 或本機同 hash bundle。
+
+`scripts/ops/gcp_dispatcher.py` 由一個驗 OIDC 的 Cloud Scheduler 每五分鐘呼叫，依 Asia/Taipei 固定時段啟動六個 writer、01:30 backup 與 02:15／23:10 acceptance job。dispatch marker 與 LRO 狀態用 GCS generation 更新，每事件最多三次；完整 exporter 超出原 catch-up window時仍在六小時內追蹤，不得把「已送出」誤當成功。所有 writer 在 Terraform 中固定 `--publish shadow`。
+
+`scripts/ops/gcp_backup.py` 對 generation-pinned current 建立獨立 SQLite online snapshot 與封閉 site archive，先本機隔離還原，再把四檔寫到 `backups/releases/<UTC>/` 並從 GCS 下載重驗完整契約。Historical／latest evidence 先寫 pending，再以 byte-identical `awaiting_guard` 重寫；只有最終時限、資源與儲存 guard 通過後，才以 generation 0 建立綁定 evidence SHA／generation／elapsed／resource sample 的 `evidence/backup-commits/<UTC>.json`，其 marker 是唯一接受點。Marker 成功後才做 fail-soft retention：每個最新八個 authority target 只保留最新一份四檔 backup，避免同 target 手動重跑擠掉不同交易日證據。Cloudflare R2 僅是 `r2_backup_enabled=true` 時的可選第三份副本，不建立 R2 token／bucket 也可完成五日 gate；若設定不完整則 fail closed。`scripts/ops/gcp_shadow_acceptance.py` 只接受有 marker、四檔 GCS round-trip 且原 generation 物件仍存在、次日上午 00:00–12:00 restore、精確 current authority 與連續五個官方交易日全階段／遠端 manifest／Chromium／資源證據。未 ready 前不可把 job 改 production、啟用 cutover、合併 hosted schedule-removal PR 或刪除 E2／本機 bundle。
 
 ### Oracle A1 目標資料流與切換狀態
 
@@ -359,6 +377,10 @@ SCHEDULER_ENABLED=false ./venv/bin/uvicorn backend.main:app --host 0.0.0.0 --por
 | Oracle timer 有執行但 authority 未前進 | 查 `journalctl -u 'twn-stock@<stage>.service'`、`/srv/twn-stock/runs/<run-id>/result.json` 與 `state/ops.db`；`status=failed` 的 candidate 不可手動改 symlink。若 DB promoted 但 site 未 promoted，優先查 Wrangler 與線上 8358 smoke，資料不需回退 |
 | Oracle service 在執行 refresh 前就失敗 | 先跑 `mountpoint /srv/twn-stock`、確認 `.twn-stock-data-volume` 與 `df -h`；不可移除 mount/sentinel/8 GiB gate 讓程序退回 boot disk |
 | Oracle upload 成功後立即 rollback | 查 candidate/remote manifest SHA-256、stage target、`cloudflare-deploy.log`、`cloudflare-rollback.log` 與 `browser_smoke`；mutable preview alias 仍舊或 incremental source 類型錯誤都不應被當成本輪成功 |
+| Cloud Run Wrangler 回報 `/app/.wrangler/tmp` 權限錯誤 | `/app` 是唯讀映像；Pages 部署必須從該次執行的可寫 `runs/<run-id>` 目錄啟動，且不得把 `.wrangler` 放進候選 `dist`。失敗的 candidate 不可提交 GCS current pointer，修正映像後重跑該 stage。 |
+| Pages 第一次建立 preview alias 後短暫 HTTP 522 | Cloudflare 邊緣可能在部署完成後約 1–2 分鐘才可從 Cloud Run 區域讀取；HTTP／manifest smoke 最多等 3 分鐘（18 次、每次 10 秒），仍失敗就 rollback 並禁止 GCS current pointer 前進。不可因本機瀏覽器已可開啟就略過遠端 smoke。 |
+| Cloud Run `full` 在 `export_static_api.py` 以 `-9` 結束 | 先確認 execution 未逾時、GCS pointer 未前進，再查 `run.googleapis.com/container/memory/utilizations` 與結尾 logs。正式 GCP full limit 是 2 vCPU／8 GiB，acceptance 也必須按 8 GiB 核對；不可把失敗候選手動寫入 current，或只重跑 Pages deploy。 |
+| Cloud Scheduler 的 OIDC `POST /dispatch` 回 500、服務說 environment incomplete | Cloud Run 不保證自動注入 project id；dispatcher service 的 Terraform 必須顯式設定 `GOOGLE_CLOUD_PROJECT=var.project_id`，另保留 bucket／region／job prefix。先 pause scheduler，修正並 apply 後手動 `gcloud scheduler jobs run`，只有 HTTP 2xx、dispatcher 回 idle/dispatched 且 scheduler status 清空才 resume；不可把 endpoint 改成匿名。 |
 | Oracle ETF 顯示 `cacheable_partial` | 確認 `safe_partial_persist=true`、`target_rows_committed>0`、持股與配息 gate 均正常；這輪 DB 可前進但 site 必須不變，等待 22:40 重試。其他 failure 一律應為 `reject` |
 | Oracle backup 建立後仍失敗 | 查 `journalctl -u twn-stock-backup.service` 與 `/srv/twn-stock/state/last-backup-verify.json`；SHA、zstd/tar 隔離解壓、DB quick-check 或完整 site asset contract 任一失敗都必須刪除本輪備份且不傳 R2，不可跳過 restore drill |
 | OCI cache mirror 權限或 SQLite WAL 失敗 | Runner 必須是 `twnrunner`，只可 sudo-as-`twnstock` 執行無參數 `/usr/local/sbin/twn-stock-mirror-authorities`；不要讓 runner 直接開 writable WAL authority，也不要把 `twnstock` 或任意 shell sudo 權限加回去 |

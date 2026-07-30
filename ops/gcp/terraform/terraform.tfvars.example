@@ -1,0 +1,18 @@
+project_id              = "your-gcp-project-id"
+region                  = "us-west1"
+authority_bucket_name   = "your-globally-unique-twn-stock-authority"
+pipeline_image          = "us-west1-docker.pkg.dev/your-gcp-project-id/twn-stock/pipeline:git-sha"
+bootstrap_enabled       = false
+runtime_enabled         = false
+scheduler_enabled       = false
+finmind_secret_enabled  = false
+cloudflare_pages_project = "twn-stock-market-analysis"
+cloudflare_shadow_url    = "https://gcp-shadow.twn-stock-market-analysis.pages.dev"
+r2_backup_enabled       = false
+# r2_endpoint           = "https://your-account-id.r2.cloudflarestorage.com"
+# r2_bucket             = "twn-stock-backup"
+deletion_protection     = true
+# billing_account_id     = "000000-000000-000000"
+# Match the billing account currency (for example TWD 35 is approximately USD 1).
+billing_currency_code  = "TWD"
+monthly_budget_amount  = 35

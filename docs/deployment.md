@@ -4,6 +4,26 @@
 
 > 備份順序不可調換：隔離還原後，R2 copy/purge 分別有 20/5 分鐘 hard timeout；接著 fsync artifacts，以 pending→committed 兩階段原子提交 byte-identical latest/historical evidence並做 post-fsync deadline/cgroup guard，才執行七日 artifact／30 日 evidence retention，最後才跑 shadow acceptance。這能保證主機長時間關機後的 finalizer 失敗不會清到零份本機備份，也不會用 commit 前的時間／資源數字誤過關。
 
+## Google Cloud Run 容量獨立備案（2026-07）
+
+Oracle Tokyo A1 長期回覆 `OUT_OF_HOST_CAPACITY` 時，不再讓網站更新永久等待單一主機池。`ops/gcp/terraform/` 建立 `us-west1` 的 Cloud Run Jobs、同區 Standard Cloud Storage authority bucket、Artifact Registry、Secret Manager、單一 dispatcher service 與單一五分鐘 Cloud Scheduler。Cloudflare Pages 仍是公開 CDN；Vercel Hobby 的每日 cron／300 秒函式與 Cloudflare Workers Free 的 10 ms CPU 都不足以跑約 45 分鐘的完整 SQLite exporter，所以不能取代背景 writer。
+
+GCP 路徑不把 SQLite 放在 Cloud Storage FUSE。每個 writer 先用 GCS generation precondition 建立全域 lease，再把 `authority/current.json` 指向的 DB/site/state 壓縮檔下載到 10 GiB 專用 ephemeral ext4、逐檔驗 SHA-256／zstd／SQLite quick-check／1,800 檔／8358／完整 site contract，才呼叫既有 candidate pipeline。新 release 全部以 `ifGenerationMatch=0` 上傳，最後 current pointer 用原 generation CAS；若 Pages 已上傳但 pointer 競爭失敗，必須重新部署先前 site 並重跑 exact manifest 與 Chromium smoke。GCS 只保留最新八個 release 加 current／previous／共享 site 引用，避免超過 5 GB Always Free；不可用 last-writer-wins 覆寫 current 或讓兩個 writer 同時執行。
+
+第一次 bootstrap 不把 1.3 GiB SQLite 包進映像。只把 `.artifacts/authority-transfer-29864530639` 的封閉四檔上傳到 `gs://<bucket>/bootstrap/preloaded/`，再手動執行 `twn-stock-bootstrap`。`seed-preloaded` 要求檔名集合精確等於 `SHA256SUMS`、`authority.json`、`chip_strategy.db.zst`、`site.tar.zst`，並重跑原 portable production-cache provenance 與真實 restore 合約後才可用 generation 0 建立第一個 pointer。任何額外／缺失／空檔、錯 hash、錯 cache prefix 或既有 current 都 fail closed。
+
+部署分三階段，Terraform 預設 `bootstrap_enabled=false`、`runtime_enabled=false`、`scheduler_enabled=false`：
+
+1. 先 apply API、bucket、repository、service accounts 與 secret containers；用 `gcloud builds submit --service-account=twn-stock-builder@<project>.iam.gserviceaccount.com --config ops/gcp/cloudbuild.pipeline.yaml` 建映像。Terraform state／Git 不得含 secret version。
+2. 設定 immutable image、只開 `bootstrap_enabled=true`，上傳 portable bundle、執行一次 bootstrap、讀回 pointer／generation 並逐端驗 hash；這一步不需 Cloudflare 或 FinMind secret，也不會建立 writers／scheduler。
+3. 以 `gcloud secrets versions add` 從 stdin 分別加入 Cloudflare token/account（FinMind 可選），才把 `runtime_enabled=true` apply。所有 writers 固定 `--publish shadow`，先手動跑 market-close/mainforce/full/ETF 與兩個 backfill；完整五個官方交易日及 next-morning restore gate 未 ready 前，`scheduler_enabled` 可以啟用 shadow 收證據，但不得切 production、合併 schedule-removal PR 或刪除 E2／本機 bundle。
+
+目前 Chrome 登入的學生帳戶不是原正式 Pages project 的 owner；API 在建立新資源前回報 Pages project count 為 0。為不中斷 shadow 收證，`cloudflare_pages_project` 暫設為 `twn-stock-market-analysis-gcp`，`cloudflare_shadow_url` 為 `https://gcp-shadow.twn-stock-market-analysis-gcp.pages.dev`。這個隔離專案不會覆蓋 `twn-stock-market-analysis.pages.dev`。五日 gate 可在新專案完成，但正式切換仍需取得原 account 的 Pages Write token，或由使用者明確核准改網址；不可直接把 Terraform 的 production URL 指到新站後宣稱遷移完成。
+
+Cloud Run Jobs 的 CPU／RAM 有月免費額度，但 10 GiB dedicated ephemeral disk 以 GiB-hour 計價，正常排程預估為每月數角美元而非嚴格零元；Terraform 建立 TWD 35 budget 告警，但 Google budget 不是硬停機開關。Artifact Registry 只留兩版映像。運算權威與 bucket 均放 `us-west1`，避免每輪跨雲下載 DB 的流量與延遲。每日 backup 會先建 SQLite logical snapshot、本機隔離還原，再上傳 GCS `backups/releases/` 並下載四檔重驗；byte-identical latest/historical evidence 與獨立 final-guard marker 都成功後才可被五日 gate 接受。`r2_backup_enabled=false` 是預設且足以驗收；R2 若日後啟用只作可選第三份副本，從不作 live SQLite 或必要依賴。
+
+Cloud Run 容器根 cgroup 不一定暴露 `memory.peak`。Writer／backup 若確定在 Cloud Run、工作 terminal-success 且 host swap 精確為 0，資源證據會改以明確標記的 `process-tree-rusage-upper-bound` 保存父程序 maxRSS 加最大已等待子程序 maxRSS；五日 gate 會重算上界並要求不超過配置 RAM 的 90%，且 cgroup OOM 欄位必須保持 unavailable，不能補成假 0。任何失敗、非 Cloud Run、有 swap 或算式不一致都 fail closed；Oracle 仍只接受 systemd unit-wide cgroup-v2。
+
 ## Oracle Always Free 遷移執行手冊（2026-07）
 
 GitHub-hosted Actions 月額度用完時，正式替代架構是 Oracle Cloud A1 常駐排程主機 + 原有 Cloudflare Pages CDN。這不是把網站搬離 Pages：使用者仍讀靜態 CDN，Oracle 只負責盤後 SQLite 計算、匯出與 Direct Upload；未來低延遲 AI POST 請求應另放 Cloudflare Worker（並用 Durable Object／D1／KV 保存精簡狀態），不要開放 A1 的 FastAPI 到公網，也不要讓 AI 請求直接掃 400MB 級 SQLite。

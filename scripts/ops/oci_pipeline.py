@@ -104,6 +104,7 @@ def capture_resource_usage(
     *,
     proc_root: Path = Path("/proc"),
     cgroup_root: Path = Path("/sys/fs/cgroup"),
+    terminal_success: bool | None = None,
 ) -> dict[str, Any]:
     """Capture unit-wide cgroup-v2 peaks plus process CPU/RSS fallback evidence.
 
@@ -112,6 +113,11 @@ def capture_resource_usage(
     well as this coordinator.  A process-only fallback is recorded for local
     diagnostics, but the shadow acceptance gate deliberately requires cgroup
     evidence before approving the 6 GB acquisition fallback for production.
+    Cloud Run does not expose ``memory.peak`` at the container cgroup root, so
+    terminal-success jobs may instead record a deliberately conservative
+    parent-plus-waited-child maxRSS upper bound.  That fallback is unavailable
+    outside an authenticated Cloud Run runtime environment and when host swap
+    is nonzero.
     """
     report: dict[str, Any] = {
         "checked_at": utc_now(),
@@ -151,11 +157,58 @@ def capture_resource_usage(
     except (ImportError, OSError, ValueError):  # pragma: no cover - platform fallback
         report["process"] = {"available": False}
 
+    def unavailable_or_cloud_run_fallback(error: str) -> dict[str, Any]:
+        report["error"] = error[:500]
+        is_cloud_run = bool(
+            os.getenv("CLOUD_RUN_JOB")
+            or os.getenv("CLOUD_RUN_EXECUTION")
+            or os.getenv("K_SERVICE")
+        )
+        process = report.get("process") or {}
+        self_peak = process.get("self_peak_rss_bytes")
+        child_peak = process.get("child_peak_rss_bytes")
+        host_swap = report.get("host_swap_bytes")
+        if (
+            not is_cloud_run
+            or terminal_success is not True
+            or not isinstance(host_memory_bytes, int)
+            or host_memory_bytes <= 0
+            or host_swap != 0
+            or not isinstance(self_peak, int)
+            or self_peak <= 0
+            or not isinstance(child_peak, int)
+            or child_peak < 0
+        ):
+            return report
+        memory_peak = self_peak + child_peak
+        report.update(
+            {
+                "available": True,
+                "scope": "process-tree-rusage-upper-bound",
+                "memory_peak_semantics": (
+                    "parent_maxrss_plus_max_waited_child_maxrss_upper_bound"
+                ),
+                "memory_peak_bytes": memory_peak,
+                "memory_limit_bytes": host_memory_bytes,
+                "effective_memory_bytes": host_memory_bytes,
+                "memory_peak_ratio": round(memory_peak / host_memory_bytes, 6),
+                "swap_peak_bytes": 0,
+                "memory_events_available": False,
+                "memory_events": {},
+                "oom_count": None,
+                "oom_kill_count": None,
+                "terminal_success_observed": True,
+                "cgroup_memory_peak_available": False,
+                "cgroup_error": error[:500],
+            }
+        )
+        report.pop("error", None)
+        return report
+
     try:
         cgroup_lines = (proc_root / "self" / "cgroup").read_text(encoding="utf-8").splitlines()
     except OSError as exc:
-        report["error"] = f"cannot read process cgroup: {exc}"[:500]
-        return report
+        return unavailable_or_cloud_run_fallback(f"cannot read process cgroup: {exc}")
 
     relative: str | None = None
     for line in cgroup_lines:
@@ -167,14 +220,14 @@ def capture_resource_usage(
             relative = path
             break
     if relative is None:
-        report["error"] = "unified cgroup-v2 membership is unavailable"
-        return report
+        return unavailable_or_cloud_run_fallback("unified cgroup-v2 membership is unavailable")
 
     base = cgroup_root.resolve()
     group = (base / relative.lstrip("/")).resolve()
     if group != base and base not in group.parents:
-        report["error"] = "resolved cgroup path escapes the cgroup-v2 root"
-        return report
+        return unavailable_or_cloud_run_fallback(
+            "resolved cgroup path escapes the cgroup-v2 root"
+        )
 
     memory_peak = _read_integer(group / "memory.peak")
     memory_current = _read_integer(group / "memory.current")
@@ -209,7 +262,9 @@ def capture_resource_usage(
         report["memory_peak_ratio"] = round(memory_peak / effective_memory, 6)
         report["available"] = True
     else:
-        report["error"] = "cgroup memory peak or effective memory capacity is unavailable"
+        return unavailable_or_cloud_run_fallback(
+            "cgroup memory peak or effective memory capacity is unavailable"
+        )
     return report
 
 
@@ -434,6 +489,13 @@ def deploy_pages(
 ) -> None:
     if not env.get("CLOUDFLARE_API_TOKEN") or not env.get("CLOUDFLARE_ACCOUNT_ID"):
         raise RuntimeError("Cloudflare credentials are missing from the protected environment file")
+    # Wrangler 4 creates a project-local `.wrangler/tmp` directory even when
+    # the deployed asset path is absolute.  The container image deliberately
+    # keeps `repo` read-only, so run Wrangler from the per-run writable log
+    # directory instead of `/app`.  Keeping this directory separate from the
+    # site candidate also prevents Wrangler's own files from entering Pages.
+    wrangler_cwd = log_path.parent
+    wrangler_cwd.mkdir(parents=True, exist_ok=True)
     run_command(
         [
             "wrangler",
@@ -444,7 +506,7 @@ def deploy_pages(
             f"--branch={branch}",
             "--commit-dirty=true",
         ],
-        cwd=repo,
+        cwd=wrangler_cwd,
         env=env,
         log_path=log_path,
     )
@@ -956,7 +1018,8 @@ def smoke_pages(
     expected_manifest_sha256: str | None = None,
     deployment_kind: str = "full",
     required_stock_id: str = "8358",
-    attempts: int = 6,
+    attempts: int = 18,
+    retry_delay_seconds: float = 10,
 ) -> dict[str, Any]:
     base = base_url.rstrip("/")
     last_error: Exception | None = None
@@ -1001,7 +1064,7 @@ def smoke_pages(
         except (OSError, KeyError, ValueError, RuntimeError, urllib.error.URLError) as exc:
             last_error = exc
             if attempt < attempts:
-                time.sleep(10)
+                time.sleep(retry_delay_seconds)
     raise RuntimeError(f"Cloudflare smoke test failed after {attempts} attempts: {last_error}")
 
 
@@ -1184,11 +1247,25 @@ def stage_command(stage: str, python: str, run_dir: Path) -> tuple[list[str], Pa
     raise ValueError(f"unsupported stage: {stage}")
 
 
-def run_pipeline(args: argparse.Namespace) -> int:
+def run_pipeline(
+    args: argparse.Namespace,
+    *,
+    storage_validator: Callable[[Path], dict[str, Any]] | None = None,
+) -> int:
+    """Run one local-authority pipeline transaction.
+
+    OCI callers always use the default persistent-volume validator.  The
+    explicit injection point exists only for the GCP Cloud Run wrapper, which
+    first reconstructs the authority on a dedicated ephemeral ext4 volume and
+    protects it with a generation-matched Cloud Storage lease.  Keeping the
+    alternate validator out of this CLI preserves the fail-closed systemd
+    contract for every persistent-host writer.
+    """
     pipeline_started = time.monotonic()
     root = args.root.resolve()
     repo = args.repo.resolve()
-    storage_before = validate_data_root(root)
+    validate_storage = storage_validator or validate_data_root
+    storage_before = validate_storage(root)
     run_id = f"{datetime.now().strftime('%Y%m%dT%H%M%S')}-{args.stage}-{os.getpid()}"
     run_dir = root / "runs" / run_id
     run_dir.mkdir(parents=True, exist_ok=False)
@@ -1432,12 +1509,14 @@ def run_pipeline(args: argparse.Namespace) -> int:
             if frontend_workspace.exists():
                 shutil.rmtree(frontend_workspace)
         try:
-            record["storage_after"] = validate_data_root(root)
+            record["storage_after"] = validate_storage(root)
         except Exception as exc:
             record["storage_after_error"] = str(exc)[:1000]
         record["elapsed_seconds"] = round(time.monotonic() - pipeline_started, 3)
         try:
-            record["resource_usage"] = capture_resource_usage()
+            record["resource_usage"] = capture_resource_usage(
+                terminal_success=record.get("status") == "success"
+            )
         except Exception as exc:  # resource evidence must never hide the pipeline result
             record["resource_usage"] = {
                 "checked_at": utc_now(),

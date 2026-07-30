@@ -1,0 +1,124 @@
+# Google Cloud Run fallback
+
+This directory is the capacity-independent fallback for the Oracle A1
+migration.  It keeps Cloudflare Pages as the public site and moves only the
+scheduled SQLite writer/exporter to Cloud Run Jobs.
+
+The production authority remains transactional:
+
+1. Cloud Scheduler calls one authenticated dispatcher service every five
+   minutes.
+2. The dispatcher starts only due Cloud Run Jobs and uses immutable dispatch
+   markers for idempotency.
+3. A writer acquires `authority/writer-lease.json` with a Cloud Storage
+   generation precondition.
+4. It restores the exact DB/site/state pointer to the job's dedicated 10 GiB
+   ephemeral ext4 volume, validates hashes and the full 1,800-stock/8358 site
+   contract, and runs the existing candidate pipeline.
+5. Valid artifacts are uploaded under a new immutable release prefix.  The
+   `authority/current.json` pointer advances only with compare-and-swap.  If
+   that final commit loses its generation race after a Pages upload, the prior
+   Pages release is redeployed and hash/browser checked.
+
+Do not use the Cloud Storage FUSE mount as a live SQLite filesystem.  It is not
+fully POSIX compliant and has last-writer-wins semantics.  SQLite always runs
+on the dedicated ext4 volume and Cloud Storage stores only closed compressed
+artifacts plus JSON evidence.
+
+Terraform intentionally creates secret containers but no secret versions.
+`bootstrap_enabled=true` creates only the authority seed job and does not need
+Cloudflare credentials. Add Cloudflare and optional FinMind values with
+`gcloud secrets versions add` only before `runtime_enabled=true`, so credentials
+never enter Terraform state or Git. R2 is disabled by default and is not a
+cutover prerequisite.
+
+The Pages project and exact preview URL are variables. During the 2026-07-29
+rollout the signed-in student account did not own the existing production
+project, so shadow evidence uses `twn-stock-market-analysis-gcp` and
+`https://gcp-shadow.twn-stock-market-analysis-gcp.pages.dev`. This does not
+transfer or replace the original public project; recover its account access
+before production cutover unless an explicit URL migration is approved.
+
+Writer resources are intentionally stage-specific. The full refresh/export
+job uses 2 vCPU and 8 GiB; the other writer jobs use 1 vCPU and 4 GiB. The
+five-session acceptance reader checks those exact memory limits, a maximum
+90% memory peak, and zero OOM events. Cloud Run does not currently expose
+cgroup `memory.peak` at the container root. Only terminal-success Cloud Run
+jobs with exactly zero host swap may therefore use the labelled conservative
+parent-maxRSS plus maximum-waited-child-maxRSS upper bound. The reader verifies
+its arithmetic and requires unavailable cgroup/OOM counters to remain
+unclaimed; OCI continues to require unit-wide cgroup-v2 evidence. A 6 GiB full run was killed with `-9`
+as static export began, so do not reduce the full limit without a complete
+successful shadow benchmark.
+
+Each terminal writer also creates one immutable
+`evidence/writer-attempts/<run-id>.json` object. This journal is separate from
+the movable authority pointer, ensuring that a failed candidate remains in
+the five-session audit even though it correctly cannot publish DB/site bytes.
+
+## Bootstrap and shadow rollout
+
+Use a dedicated project with billing enabled.  The authority bucket must be in
+`us-west1` (or another documented GCS Always Free US region); keep the Cloud
+Run jobs in the same region.
+
+```powershell
+cd ops/gcp/terraform
+Copy-Item terraform.tfvars.example terraform.tfvars
+# Set project_id, billing_account_id, runtime_enabled=false and
+# scheduler_enabled=false.  Never put credential values in this file.
+terraform init
+terraform apply
+```
+
+Build with the Terraform-created service account, then set the immutable image
+digest in `terraform.tfvars` and enable only `bootstrap_enabled`:
+
+```powershell
+$project = '<project-id>'
+$region = 'us-west1'
+$tag = (git rev-parse --short=12 HEAD)
+gcloud builds submit ../../.. --project $project `
+  --service-account "projects/$project/serviceAccounts/twn-stock-builder@$project.iam.gserviceaccount.com" `
+  --config ../../../ops/gcp/cloudbuild.pipeline.yaml `
+  --substitutions "_REGION=$region,_REPOSITORY=twn-stock,_TAG=$tag"
+```
+
+Upload only the verified portable bundle's four regular files, preserving the
+names exactly:
+
+```powershell
+$bucket = terraform output -raw authority_bucket
+gcloud storage cp ../../../.artifacts/authority-transfer-29864530639/SHA256SUMS `
+  ../../../.artifacts/authority-transfer-29864530639/authority.json `
+  ../../../.artifacts/authority-transfer-29864530639/chip_strategy.db.zst `
+  ../../../.artifacts/authority-transfer-29864530639/site.tar.zst `
+  "gs://$bucket/bootstrap/preloaded/"
+gcloud run jobs execute twn-stock-bootstrap --region $region --project $project --wait
+```
+
+Read back `authority/current.json`, its immutable DB/site artifacts and their
+object generations before the first writer. Then create Cloudflare secret
+versions from a hidden/temporary input mechanism, enable `runtime_enabled`, and
+keep the scheduler disabled. Run all six jobs manually in shadow and inspect
+their Cloud Run logs, GCS pointer, exact `gcp-shadow` Pages manifest and
+Chromium smoke. The backup job always uploads/downloads a four-file GCS backup
+release and commits byte-identical evidence plus an independent final-guard
+marker; an R2 third copy is optional via `r2_backup_enabled=true`. Only after
+manual smoke may `scheduler_enabled=true` collect shadow evidence. The
+scheduler is not cutover approval: five consecutive official sessions and
+their next-morning restore evidence must pass before production switch or
+hosted schedule removal.
+
+The dispatcher service needs an explicit `GOOGLE_CLOUD_PROJECT` environment
+value in addition to the bucket, region and job prefix. Cloud Run does not
+guarantee that project ID variable automatically. If the first authenticated
+scheduler request returns 500, pause the scheduler, restore the Terraform env
+contract, apply, and manually trigger one no-event request before resuming;
+never make the endpoint public to work around dispatcher errors.
+
+Backup retention runs only after the independent marker is durable. It keeps
+the newest backup for each of the latest eight authority target dates, so a
+manual rerun of one unchanged target cannot evict a different session. The
+acceptance reader also requires all four recorded object generations to still
+exist; evidence JSON without its restorable GCS release is invalid.

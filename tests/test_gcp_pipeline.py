@@ -1,0 +1,207 @@
+import copy
+import os
+import tempfile
+import unittest
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+from unittest.mock import patch
+
+from scripts.ops.gcp_pipeline import (
+    AuthorityError,
+    GenerationConflict,
+    POINTER_KEY,
+    PRELOADED_PREFIX,
+    StoredObject,
+    prune_release_objects,
+    seed_preloaded_authority,
+    validate_ephemeral_root,
+    validate_pointer,
+    write_writer_attempt,
+    writer_lease,
+)
+
+
+class FakeStore:
+    def __init__(self):
+        self.objects = {}
+        self.next_generation = 1
+
+    def write_json(self, key, payload, *, if_generation_match=None):
+        current = self.objects.get(key)
+        current_generation = current[1] if current else 0
+        if if_generation_match is not None and current_generation != if_generation_match:
+            raise GenerationConflict(key)
+        generation = self.next_generation
+        self.next_generation += 1
+        self.objects[key] = (copy.deepcopy(payload), generation)
+        return generation
+
+    def read_json(self, key):
+        if key not in self.objects:
+            raise FileNotFoundError(key)
+        payload, generation = self.objects[key]
+        return copy.deepcopy(payload), generation
+
+    def delete(self, key, *, if_generation_match=None):
+        current = self.objects.get(key)
+        if current is None:
+            return
+        if if_generation_match is not None and current[1] != if_generation_match:
+            raise GenerationConflict(key)
+        del self.objects[key]
+
+    def list_objects(self, prefix):
+        return [(key, generation) for key, (_, generation) in self.objects.items() if key.startswith(prefix)]
+
+
+def valid_pointer():
+    digest = "a" * 64
+    return {
+        "schema_version": 1,
+        "updated_at": "2026-07-28T12:00:00Z",
+        "release_id": "20260728T120000Z-bootstrap-deadbeef",
+        "source_release_id": "20260728T120000Z-bootstrap-deadbeef",
+        "stage": "bootstrap",
+        "publish_target": "shadow",
+        "expected_session": "2026-07-28",
+        "site_deployment_kind": "full",
+        "manifest_sha256": digest,
+        "pipeline_status": "bootstrap",
+        "artifacts": {
+            "database": StoredObject(
+                "authority/releases/20260728T120000Z-bootstrap-deadbeef/chip_strategy.db.zst",
+                digest,
+                123,
+            ).as_dict(),
+            "site": StoredObject(
+                "authority/releases/20260728T120000Z-bootstrap-deadbeef/site.tar.zst",
+                digest,
+                456,
+            ).as_dict(),
+            "state": None,
+        },
+    }
+
+
+class PointerContractTests(unittest.TestCase):
+    def test_valid_pointer_is_accepted(self):
+        self.assertEqual(validate_pointer(valid_pointer())["stage"], "bootstrap")
+
+    def test_unknown_fields_fail_closed(self):
+        pointer = valid_pointer()
+        pointer["unsafe"] = True
+        with self.assertRaisesRegex(AuthorityError, "unknown"):
+            validate_pointer(pointer)
+
+    def test_non_release_artifact_key_is_rejected(self):
+        pointer = valid_pointer()
+        pointer["artifacts"]["database"]["key"] = "authority/current.json"
+        with self.assertRaisesRegex(AuthorityError, "database artifact"):
+            validate_pointer(pointer)
+
+    def test_pruning_retains_current_previous_and_shared_site_release(self):
+        store = FakeStore()
+        release_ids = [f"202607{i:02d}T120000Z-full-{i:08x}" for i in range(10, 20)]
+        for release_id in release_ids:
+            store.write_json(f"authority/releases/{release_id}/authority.json", {"release": release_id}, if_generation_match=0)
+        previous = valid_pointer()
+        previous["release_id"] = release_ids[-2]
+        previous["artifacts"]["database"]["key"] = (
+            f"authority/releases/{release_ids[-2]}/chip_strategy.db.zst"
+        )
+        previous["artifacts"]["site"]["key"] = f"authority/releases/{release_ids[1]}/site.tar.zst"
+        current = copy.deepcopy(previous)
+        current["release_id"] = release_ids[-1]
+        current["artifacts"]["database"]["key"] = (
+            f"authority/releases/{release_ids[-1]}/chip_strategy.db.zst"
+        )
+        result = prune_release_objects(store, current, previous, keep_releases=2)
+        self.assertIn(release_ids[1], result["retained_releases"])
+        self.assertIn(f"authority/releases/{release_ids[1]}/authority.json", store.objects)
+        self.assertNotIn(f"authority/releases/{release_ids[0]}/authority.json", store.objects)
+
+    def test_preloaded_seed_rejects_any_non_closed_object_set(self):
+        store = FakeStore()
+        store.write_json(f"{PRELOADED_PREFIX}/authority.json", {}, if_generation_match=0)
+        with self.assertRaisesRegex(AuthorityError, "exact portable four-file"):
+            seed_preloaded_authority(object(), store)
+
+
+class LeaseTests(unittest.TestCase):
+    def test_lease_is_created_and_generation_deleted(self):
+        store = FakeStore()
+        with writer_lease(store, owner="one", ttl_seconds=3600):
+            self.assertIn("authority/writer-lease.json", store.objects)
+        self.assertNotIn("authority/writer-lease.json", store.objects)
+
+    def test_live_lease_refuses_second_writer(self):
+        store = FakeStore()
+        live = {
+            "schema_version": 1,
+            "owner": "first",
+            "acquired_at": datetime.now(timezone.utc).isoformat(),
+            "expires_at": (datetime.now(timezone.utc) + timedelta(hours=1)).isoformat(),
+        }
+        store.write_json("authority/writer-lease.json", live, if_generation_match=0)
+        with self.assertRaisesRegex(AuthorityError, "another writer"):
+            with writer_lease(store, owner="second", ttl_seconds=3600):
+                pass
+
+    def test_stale_lease_is_generation_replaced(self):
+        store = FakeStore()
+        stale = {
+            "schema_version": 1,
+            "owner": "dead",
+            "acquired_at": (datetime.now(timezone.utc) - timedelta(hours=3)).isoformat(),
+            "expires_at": (datetime.now(timezone.utc) - timedelta(hours=2)).isoformat(),
+        }
+        store.write_json("authority/writer-lease.json", stale, if_generation_match=0)
+        with writer_lease(store, owner="new", ttl_seconds=3600):
+            payload, _ = store.read_json("authority/writer-lease.json")
+            self.assertEqual(payload["owner"], "new")
+
+
+class WriterAttemptTests(unittest.TestCase):
+    def test_failed_candidate_is_written_once_to_immutable_journal(self):
+        store = FakeStore()
+        record = {
+            "run_id": "20260730T010203-full-42",
+            "stage": "full",
+            "status": "failed",
+            "started_at": "2026-07-29T17:02:03Z",
+            "finished_at": "2026-07-29T17:03:03Z",
+            "publish_target": "shadow",
+            "database_promoted": False,
+            "site_promoted": False,
+        }
+
+        key = write_writer_attempt(store, record)
+
+        self.assertEqual(key, "evidence/writer-attempts/20260730T010203-full-42.json")
+        self.assertEqual(store.objects[key][0]["record"], record)
+        with self.assertRaises(GenerationConflict):
+            write_writer_attempt(store, record)
+
+    def test_nonterminal_or_unsafe_attempt_is_rejected(self):
+        store = FakeStore()
+        with self.assertRaises(AuthorityError):
+            write_writer_attempt(store, {"run_id": "../bad", "stage": "full", "status": "running"})
+
+
+class EphemeralRootTests(unittest.TestCase):
+    def test_requires_exact_real_configured_root(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary).resolve()
+            with patch.dict(os.environ, {"TWN_STOCK_GCP_WORK_ROOT": str(root)}):
+                result = validate_ephemeral_root(root)
+            self.assertEqual(result["mode"], "cloud-run-ephemeral-ext4")
+
+    def test_rejects_different_directory(self):
+        with tempfile.TemporaryDirectory() as expected, tempfile.TemporaryDirectory() as actual:
+            with patch.dict(os.environ, {"TWN_STOCK_GCP_WORK_ROOT": expected}):
+                with self.assertRaisesRegex(AuthorityError, "configured"):
+                    validate_ephemeral_root(Path(actual))
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -1,0 +1,47 @@
+FROM node:22.23.1-bookworm-slim AS frontend-deps
+
+WORKDIR /frontend
+COPY frontend/package.json frontend/package-lock.json ./
+RUN npm ci --ignore-scripts
+
+FROM python:3.11.15-slim-bookworm AS runtime
+
+ENV PYTHONDONTWRITEBYTECODE=1 \
+    PYTHONUNBUFFERED=1 \
+    SCHEDULER_ENABLED=false \
+    PLAYWRIGHT_BROWSERS_PATH=/ms-playwright \
+    TWN_STOCK_REPO=/app \
+    TWN_STOCK_PYTHON=/usr/local/bin/python \
+    TWN_STOCK_GCP_WORK_ROOT=/workspace \
+    HOME=/home/twnstock
+
+WORKDIR /app
+
+# Node and npm come from the exact production Node image.  Both stages share
+# Debian bookworm, so /usr/local is ABI-compatible with the Python base.
+COPY --from=frontend-deps /usr/local/ /usr/local/
+
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends ca-certificates zstd \
+    && rm -rf /var/lib/apt/lists/* \
+    && useradd --create-home --uid 10001 --shell /usr/sbin/nologin twnstock
+
+COPY requirements-production.txt ./
+RUN pip install --no-cache-dir -r requirements-production.txt \
+    && npm install --global wrangler@4.112.0 \
+    && python -m playwright install --with-deps chromium \
+    && rm -rf /var/lib/apt/lists/* /root/.cache
+
+COPY backend ./backend
+COPY scripts ./scripts
+COPY frontend ./frontend
+COPY --from=frontend-deps /frontend/node_modules ./frontend/node_modules
+
+RUN mkdir -p /workspace /home/twnstock/.config \
+    && chown -R twnstock:twnstock /workspace /home/twnstock \
+    && python -m compileall -q backend scripts
+
+USER 10001:10001
+
+ENTRYPOINT ["python", "-m", "scripts.ops.gcp_pipeline"]
+CMD ["--help"]

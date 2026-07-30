@@ -59,3 +59,5 @@ ops/oci/terraform/terraform.tfvars
 ops/oci/terraform/backend.hcl
 ops/oci/pipeline.env
 ops/oci/secrets.env
+ops/gcp/terraform/terraform.tfvars
+ops/gcp/terraform/backend.hcl
