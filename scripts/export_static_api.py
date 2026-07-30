@@ -1578,6 +1578,7 @@ def export_static_api(
                 "exported_global_stock_count": len(global_symbols),
                 "static_chart_files_per_stock": 4,
                 "static_chart_files_per_global_stock": 3,
+                "static_taiwan_chart_stock_count": len(stable_chart_stock_ids),
                 "static_taiwan_chart_anchor_ids": chart_anchor_ids,
                 "static_export_stock_workers": normalized_stock_workers,
                 "static_export_stock_phase_seconds": {

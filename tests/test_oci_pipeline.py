@@ -362,6 +362,64 @@ class OciPipelineTests(unittest.TestCase):
                 required_stock_id="8358",
             )
 
+    def test_full_site_contract_accepts_chart_anchors_outside_market_universe(self):
+        manifest, payloads = site_fixture()
+        anchor_id = "0056"
+        for tf, limit in (("D", 360), ("W", 200), ("M", 120)):
+            url = f"/api/stocks/{anchor_id}/kline?limit={limit}&tf={tf}"
+            manifest["urls"].append(
+                {
+                    "url": url,
+                    "file": f"anchor-{tf}.json",
+                    "source": "computed",
+                }
+            )
+            payloads[url] = {
+                "stock_id": anchor_id,
+                "tf": tf,
+                "count": 1,
+                "bars": [{"date": "2026-07-21", "close": 40.0}],
+            }
+        analysis_url = f"/api/stocks/{anchor_id}/analysis"
+        manifest["urls"].append(
+            {
+                "url": analysis_url,
+                "file": "anchor-analysis.json",
+                "source": "computed",
+            }
+        )
+        payloads[analysis_url] = {"stock_id": anchor_id}
+        manifest["count"] = len(manifest["urls"])
+        manifest["exported_stock_count"] += 1
+        manifest["static_taiwan_chart_stock_count"] = (
+            manifest["market_stock_count"] + 1
+        )
+        manifest["static_taiwan_chart_anchor_ids"] = [anchor_id]
+        manifest["expected_taiwan_stock_asset_count"] += 4
+
+        result = _validate_site_contract(
+            manifest,
+            payloads.__getitem__,
+            expected_session="2026-07-21",
+            deployment_kind="full",
+            required_stock_id="8358",
+        )
+        self.assertEqual(
+            result["taiwan_asset_count"],
+            manifest["expected_taiwan_stock_asset_count"],
+        )
+
+        manifest["static_taiwan_chart_stock_count"] += 1
+        manifest["exported_stock_count"] += 1
+        with self.assertRaisesRegex(RuntimeError, "anchors are inconsistent"):
+            _validate_site_contract(
+                manifest,
+                payloads.__getitem__,
+                expected_session="2026-07-21",
+                deployment_kind="full",
+                required_stock_id="8358",
+            )
+
     def test_full_site_contract_requires_exact_freshness_target(self):
         manifest, payloads = site_fixture()
         result = _validate_site_contract(

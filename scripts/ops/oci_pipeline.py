@@ -735,9 +735,24 @@ def _validate_symbol_asset_completeness(
     exported_global_count = int(manifest.get("exported_global_stock_count") or 0)
     expected_taiwan_assets = int(manifest.get("expected_taiwan_stock_asset_count") or 0)
     expected_global_assets = int(manifest.get("expected_global_stock_asset_count") or 0)
+    contracted_taiwan_count = int(
+        manifest.get("static_taiwan_chart_stock_count") or market_stock_count
+    )
+    raw_anchor_ids = manifest.get("static_taiwan_chart_anchor_ids") or []
+    if not isinstance(raw_anchor_ids, list):
+        raise RuntimeError("manifest Taiwan chart anchor IDs are invalid")
+    anchor_ids = {
+        str(value).strip().upper()
+        for value in raw_anchor_ids
+        if str(value).strip()
+    }
     if market_stock_count < 1800 or exported_stock_count < market_stock_count:
         raise RuntimeError("manifest Taiwan stock counts are incomplete")
-    if expected_taiwan_assets != market_stock_count * 4:
+    if not market_stock_count <= contracted_taiwan_count <= exported_stock_count:
+        raise RuntimeError("manifest contracted Taiwan chart stock count is inconsistent")
+    if contracted_taiwan_count > market_stock_count + len(anchor_ids):
+        raise RuntimeError("manifest contracted Taiwan chart anchors are inconsistent")
+    if expected_taiwan_assets != contracted_taiwan_count * 4:
         raise RuntimeError("manifest expected Taiwan asset count is inconsistent")
     if expected_global_assets != exported_global_count * 3:
         raise RuntimeError("manifest expected global asset count is inconsistent")
