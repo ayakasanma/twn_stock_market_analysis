@@ -475,6 +475,19 @@ class ScheduledRefreshWorkflowContractTests(unittest.TestCase):
         self.assertIn('cron: "30 19 * * *"', mirror)
         self.assertIn("workflow_dispatch:", mirror)
 
+    def test_cloudflare_secret_handoff_runner_label_is_known_to_actionlint(self):
+        root = Path(__file__).resolve().parents[1]
+        workflow = (
+            root / ".github" / "workflows" / "handoff-cloudflare-production-secrets.yml"
+        ).read_text(encoding="utf-8")
+        actionlint = (root / ".github" / "actionlint.yaml").read_text(encoding="utf-8")
+
+        self.assertIn(
+            "runs-on: [self-hosted, windows, x64, cf-secret-handoff]",
+            workflow,
+        )
+        self.assertIn("cf-secret-handoff", actionlint)
+
 
 class ProductionExportPreflightTests(unittest.TestCase):
     def test_daily_production_export_passes_strict_preflight_into_pipeline(self):
