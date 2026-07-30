@@ -162,12 +162,17 @@ into writer revisions together only after the cutover marker commits.
 Do not set `publish_target="production"` until that marker exists. Recurring
 writers independently validate its schema, five-session suffix, production
 project and exact URL before taking the writer lease, so a Terraform variable
-change alone cannot bypass cutover. After applying the production writer
-target, resume the dispatcher, verify one automatic tick and the production
-manifest/8358/ETF/Chromium contracts, then remove hosted schedules while
-retaining manual rescue dispatch. A second cutover is deliberately rejected;
-rollback/re-cutover requires an explicit incident procedure, not deletion of
-the marker during ordinary operation.
+change alone cannot bypass cutover. Keep the dispatcher paused after the
+cutover job and its production manifest/8358/ETF/Chromium smoke pass. Merge PR
+#45 at that point to remove only the seven hosted schedules, prove those
+default-branch triggers are absent, preserve every manual rescue plus the OCI
+mirror schedule, and drain hosted writer queues. Only then apply the production
+writer target, verify its exact project/URL/secret/argument revisions, resume
+the dispatcher, and require one automatic HTTP 200 tick plus the production
+contract again. This ordering prevents a GCP/hosted dual-writer window. A
+second cutover is deliberately rejected; rollback/re-cutover requires an
+explicit incident procedure, not deletion of the marker during ordinary
+operation.
 
 The dispatcher service needs an explicit `GOOGLE_CLOUD_PROJECT` environment
 value in addition to the bucket, region and job prefix. Cloud Run does not
