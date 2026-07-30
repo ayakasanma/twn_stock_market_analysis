@@ -36,6 +36,8 @@ GCP market-close 只建立一個 13:45 persistent writer（dispatcher 最晚 13:
 
 `scripts/ops/gcp_cutover.py` 是唯一 GCP production 切換入口。先把五分鐘 scheduler 暫停並等 jobs／lease 靜止；cutover job 會從 Scheduler API 驗 `PAUSED`、在同一 writer lease 內重跑 fresh acceptance、固定 current pointer／report 的 generation 與 SHA，再將精確 site 發到 production。上傳前保存最近成功 production deployment ID 與 manifest；Wrangler 結果不明、HTTP／8358／ETF／Chromium或事後指紋任一失敗，立即呼叫 Pages rollback API 回該 ID 並等待舊 manifest。全部成功後才以 generation 0 寫 `evidence/cutover/production.json`。Recurring production writer 在拿 lease 前仍會驗此 marker 的五日 suffix、Pages project 與 exact URL；只改 Terraform `publish_target` 無法繞過。Marker 提交後才可 apply `publish_target=production`、恢復 scheduler、驗一個自動 tick，再移除 hosted schedule（保留手動救援）。
 
+`cutover_enabled=true` 的準備 plan 必須是只新增 cutover job、Scheduler read role/binding 與兩個 production-secret accessor，不改六個 shadow writer template。Production URL 的 env 只在 `publish_target=production` 時才和 production project、secret pair、writer arg 同批切換，避免收證期多出無意義 revision。
+
 ### Oracle A1 目標資料流與切換狀態
 
 Oracle 路徑由 `scripts/ops/oci_pipeline.py` 統一協調，IaC 與 systemd 在 `ops/oci/`。主機為 Ubuntu 24.04 ARM64、A1 Flex 正式目標 2 OCPU／12 GB、50 GB boot 加 50 GB data volume；若 home region 無 2 OCPU host capacity，先只能將 shadow bootstrap 降為 1 OCPU／12 GB。當 AUTO 與三個 fault domain 仍持續只回覆 `Out of host capacity`，可再用 1 OCPU／6 GB 取得容量，但 6 GB 僅是 acquisition/shadow 事故降級組態：完整 exporter、備份還原、Chromium 與盤後時限未通過前不得切 production，不通過就原地擴回 12 GB。Python 固定 3.11.15、Node 22.23.1、Wrangler 4.112.0，Python production pins 在 `requirements-production.txt`。FastAPI 內建 APScheduler 在主機仍固定 `SCHEDULER_ENABLED=false`，唯一排程 authority 是 systemd timers，避免重複 writer。

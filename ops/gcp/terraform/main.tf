@@ -601,7 +601,7 @@ resource "google_cloud_run_v2_job" "writer" {
           value = var.cloudflare_shadow_url
         }
         dynamic "env" {
-          for_each = var.cloudflare_production_url != "" ? { production = var.cloudflare_production_url } : {}
+          for_each = var.publish_target == "production" ? { production = var.cloudflare_production_url } : {}
           content {
             name  = "CLOUDFLARE_PRODUCTION_URL"
             value = env.value

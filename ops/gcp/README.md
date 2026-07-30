@@ -153,6 +153,12 @@ prior deployment and waits for its manifest to return. Only a verified new
 production deployment may create generation-zero
 `evidence/cutover/production.json`.
 
+The preparatory `cutover_enabled=true` apply adds only the manual cutover job,
+its scheduler-read permission and production-secret access. It must not revise
+the six shadow writer templates merely to expose the production URL. That URL,
+production project, production secret pair and `--publish production` all move
+into writer revisions together only after the cutover marker commits.
+
 Do not set `publish_target="production"` until that marker exists. Recurring
 writers independently validate its schema, five-session suffix, production
 project and exact URL before taking the writer lease, so a Terraform variable
