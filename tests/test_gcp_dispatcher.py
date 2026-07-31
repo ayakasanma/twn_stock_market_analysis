@@ -55,6 +55,22 @@ class DispatcherScheduleTests(unittest.TestCase):
                 )
                 self.assertEqual({event.event_id for _, event in rows}, expected)
 
+    def test_friday_session_next_morning_evidence_runs_on_saturday(self):
+        cases = (
+            ((1, 30), {"backup-0130"}),
+            ((2, 15), {"backup-0130", "acceptance-0215"}),
+            (
+                (2, 30),
+                {"backup-0130", "acceptance-0215", "kline-backfill-0230"},
+            ),
+        )
+        for (hour, minute), expected in cases:
+            with self.subTest(hour=hour, minute=minute):
+                rows = due_events(
+                    datetime(2026, 8, 1, hour, minute, tzinfo=TAIPEI)
+                )
+                self.assertEqual({event.event_id for _, event in rows}, expected)
+
     def test_full_lro_is_reconciled_after_original_catchup_window(self):
         now = datetime(2026, 7, 28, 20, 30, tzinfo=TAIPEI)
         self.assertNotIn("full-1710", {event.event_id for _, event in due_events(now)})
