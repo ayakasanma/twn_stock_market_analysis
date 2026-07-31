@@ -85,6 +85,9 @@ use. Do not restore that
 broad role; assign a narrowly scoped dedicated service account to any future
 resource instead. The authority bucket additionally requires uniform
 bucket-level access and enforced public-access prevention.
+Terraform keeps this durable with
+`google_project_default_service_accounts.deprivilege`; its action must remain
+`DEPRIVILEGE`, never `DELETE` or `DISABLE`.
 
 Each terminal writer also creates one immutable
 `evidence/writer-attempts/<run-id>.json` object. This journal is separate from

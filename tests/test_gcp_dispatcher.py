@@ -26,6 +26,14 @@ class DispatcherScheduleTests(unittest.TestCase):
         self.assertRegex(repository, r'tag_state\s*=\s*"ANY"')
         self.assertNotIn("older_than", repository)
 
+    def test_default_service_accounts_are_deprivileged_not_deleted(self) -> None:
+        terraform = Path("ops/gcp/terraform/main.tf").read_text(encoding="utf-8")
+        resource = terraform.split(
+            'resource "google_project_default_service_accounts" "deprivilege"', 1
+        )[1].split('resource "google_storage_bucket" "authority"', 1)[0]
+        self.assertRegex(resource, r'action\s*=\s*"DEPRIVILEGE"')
+        self.assertNotRegex(resource, r'action\s*=\s*"(?:DELETE|DISABLE)"')
+
     def test_dispatcher_can_reconcile_cloud_run_operations(self) -> None:
         terraform = Path("ops/gcp/terraform/main.tf").read_text(encoding="utf-8")
         self.assertIn('permissions = ["run.operations.get"]', terraform)

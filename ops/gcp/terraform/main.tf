@@ -80,6 +80,16 @@ resource "google_project_service" "apis" {
   disable_on_destroy = false
 }
 
+# Preserve the Google-created accounts themselves for service compatibility,
+# but make the absence of their automatic basic-role grants durable in IaC.
+# All workloads below use dedicated least-privilege service accounts.
+resource "google_project_default_service_accounts" "deprivilege" {
+  project = var.project_id
+  action  = "DEPRIVILEGE"
+
+  depends_on = [google_project_service.apis["cloudresourcemanager.googleapis.com"]]
+}
+
 resource "google_storage_bucket" "authority" {
   name                        = local.bucket_name
   location                    = upper(var.region)
