@@ -27,9 +27,10 @@ from types import SimpleNamespace
 from typing import Any, Callable
 from urllib.parse import urlsplit
 
-from scripts.ops import gcp_shadow_acceptance, oci_pipeline
+from scripts.ops import audit_full_history_migration, gcp_shadow_acceptance, oci_pipeline
 from scripts.ops.gcp_pipeline import (
     POINTER_KEY,
+    PRELOADED_PREFIX,
     PRODUCTION_CUTOVER_KEY,
     AuthorityError,
     GCSObjectStore,
@@ -44,9 +45,17 @@ from scripts.ops.gcp_pipeline import (
     writer_lease,
 )
 from scripts.ops.gcp_shadow_acceptance import CURRENT_REPORT_KEY
+from scripts.ops.restore_authority_bundle import restore_bundle, validate_bundle
 
 
 PROJECT_RE = re.compile(r"^[a-z0-9][a-z0-9-]{0,57}[a-z0-9]$")
+FULL_HISTORY_EVIDENCE_PREFIX = "evidence/migration/full-history-v2"
+PRELOADED_SOURCE_FILES = {
+    "SHA256SUMS",
+    "authority.json",
+    "chip_strategy.db.zst",
+    "site.tar.zst",
+}
 
 
 def _clean_root(root: Path) -> None:
@@ -230,6 +239,118 @@ def _acceptance_args(args: argparse.Namespace) -> argparse.Namespace:
     )
 
 
+def _prove_full_history_migration(
+    store: ObjectStore,
+    pointer: dict[str, Any],
+    pointer_generation: int,
+    root: Path,
+    candidate_database: Path,
+    candidate_site: Path,
+) -> dict[str, Any]:
+    """Re-audit the latest candidate against the immutable portable authority."""
+    audit_root = root / "full-history-audit"
+    if audit_root.exists():
+        shutil.rmtree(audit_root)
+    bundle = audit_root / "bundle"
+    source_database = audit_root / "source.db"
+    source_site = audit_root / "source-site"
+    bundle.mkdir(parents=True)
+    try:
+        before = dict(store.list_objects(f"{PRELOADED_PREFIX}/"))
+        expected_keys = {
+            f"{PRELOADED_PREFIX}/{name}" for name in PRELOADED_SOURCE_FILES
+        }
+        if set(before) != expected_keys or any(generation <= 0 for generation in before.values()):
+            raise AuthorityError(
+                "portable source authority object set is incomplete or ambiguous"
+            )
+        objects: list[dict[str, Any]] = []
+        for key in sorted(expected_keys):
+            destination = bundle / key.rsplit("/", 1)[-1]
+            size = store.download_file(key, destination)
+            if size <= 0:
+                raise AuthorityError(f"portable source authority object is empty: {key}")
+            objects.append(
+                {
+                    "key": key,
+                    "generation": before[key],
+                    "sha256": sha256_file(destination),
+                    "size": size,
+                }
+            )
+        after = dict(store.list_objects(f"{PRELOADED_PREFIX}/"))
+        if after != before:
+            raise AuthorityError("portable source authority changed during download")
+        provenance = validate_bundle(bundle)
+        restored = restore_bundle(bundle, source_database, source_site)
+        validate_ephemeral_root(root)
+        source_archive = {
+            "status": "verified",
+            "kind": "portable-production-authority",
+            "prefix": PRELOADED_PREFIX,
+            "source_database_sha256": sha256_file(source_database),
+            "source_site_manifest_sha256": sha256_file(
+                source_site / "static-api" / "_manifest.json"
+            ),
+            "objects": objects,
+            "provenance": provenance,
+            "restore": restored,
+        }
+        report = audit_full_history_migration.audit(
+            source_database,
+            candidate_database,
+            source_site,
+            candidate_site,
+            source_archive=source_archive,
+            authority_pointer=pointer,
+            authority_pointer_generation=pointer_generation,
+        )
+        if report.get("status") != "success":
+            raise AuthorityError(
+                "latest authority does not preserve the complete source history: "
+                + "; ".join(str(error) for error in report.get("errors") or [])[:2000]
+            )
+        raw = canonical_json(report)
+        report_sha256 = hashlib.sha256(raw).hexdigest()
+        key = (
+            f"{FULL_HISTORY_EVIDENCE_PREFIX}/{pointer['release_id']}/"
+            f"{report_sha256}.json"
+        )
+        try:
+            generation = store.write_bytes(
+                key,
+                raw,
+                if_generation_match=0,
+                content_type="application/json; charset=utf-8",
+            )
+        except Exception:
+            observed, generation = store.read_bytes(key)
+            if observed != raw:
+                raise AuthorityError("full-history evidence commit is indeterminate")
+        observed, observed_generation = store.read_bytes(key)
+        if observed_generation != generation or observed != raw:
+            raise AuthorityError("full-history evidence readback differs")
+        return {
+            "status": "success",
+            "key": key,
+            "generation": generation,
+            "sha256": report_sha256,
+            "authority_release_id": pointer["release_id"],
+            "source_database_sha256": source_archive["source_database_sha256"],
+            "candidate_database_sha256": report["candidate"]["database_sha256"],
+            "source_table_count": report["database"]["source_table_count"],
+            "candidate_table_count": report["database"]["candidate_table_count"],
+            "source_stock_data_url_count": report["site"][
+                "source_stock_data_url_count"
+            ],
+            "candidate_stock_data_url_count": report["site"][
+                "candidate_stock_data_url_count"
+            ],
+        }
+    finally:
+        shutil.rmtree(audit_root, ignore_errors=True)
+
+
 def run_cutover(
     args: argparse.Namespace,
     store: ObjectStore,
@@ -282,6 +403,14 @@ def run_cutover(
         manifest = site / "static-api" / "_manifest.json"
         if sha256_file(manifest) != pointer["manifest_sha256"]:
             raise AuthorityError("cutover site bytes differ from accepted manifest")
+        full_history_migration = _prove_full_history_migration(
+            store,
+            pointer,
+            pointer_generation,
+            args.root,
+            database,
+            site,
+        )
 
         before = _successful_production_deployments(
             args.cloudflare_project,
@@ -339,7 +468,7 @@ def run_cutover(
             if scheduler_probe(args.project_id, args.region, args.scheduler_job) != "PAUSED":
                 raise AuthorityError("Cloud Scheduler resumed during production cutover")
             evidence = {
-                "schema_version": 1,
+                "schema_version": 2,
                 "status": "success",
                 "committed_at": utc_now(),
                 "platform": "gcp-cloud-run",
@@ -351,6 +480,7 @@ def run_cutover(
                 "acceptance_generation": report_generation,
                 "acceptance_sha256": report_sha256,
                 "accepted_suffix": report.get("accepted_suffix"),
+                "full_history_migration": full_history_migration,
                 "cloudflare_project": args.cloudflare_project,
                 "production_url": args.production_url,
                 "prior_deployment_id": prior_id,

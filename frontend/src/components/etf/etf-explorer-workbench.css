@@ -347,7 +347,9 @@
   .etf-segmented { width: 100%; }
 }
 
-@media (max-width: 960px) {
+/* The application shell keeps a 230px navigation rail on desktop.  Collapse
+   before the two workbench columns can exceed the remaining content width. */
+@media (max-width: 1100px) {
   .etf-workbench__body { grid-template-columns: 1fr; max-height: none; }
   .etf-list-panel { max-height: 560px; border-right: 0; border-bottom: 1px solid var(--border); }
   .etf-detail-panel { overflow: visible; }

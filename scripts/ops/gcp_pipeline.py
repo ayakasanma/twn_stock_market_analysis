@@ -52,6 +52,7 @@ from scripts.ops.restore_authority_bundle import (
 POINTER_KEY = "authority/current.json"
 LEASE_KEY = "authority/writer-lease.json"
 PRODUCTION_CUTOVER_KEY = "evidence/cutover/production.json"
+FULL_HISTORY_EVIDENCE_PREFIX = "evidence/migration/full-history-v2/"
 WRITER_ATTEMPT_PREFIX = "evidence/writer-attempts"
 PRELOADED_PREFIX = "bootstrap/preloaded"
 SCHEMA_VERSION = 1
@@ -708,9 +709,10 @@ def require_production_cutover(args: argparse.Namespace, store: ObjectStore) -> 
     except FileNotFoundError as exc:
         raise AuthorityError("production writer requires committed cutover evidence") from exc
     accepted_suffix = evidence.get("accepted_suffix")
+    migration = evidence.get("full_history_migration")
     if (
         generation <= 0
-        or evidence.get("schema_version") != 1
+        or evidence.get("schema_version") != 2
         or evidence.get("status") != "success"
         or evidence.get("platform") != "gcp-cloud-run"
         or evidence.get("cloudflare_project") != args.cloudflare_project
@@ -721,8 +723,63 @@ def require_production_cutover(args: argparse.Namespace, store: ObjectStore) -> 
         or len(accepted_suffix) < 5
         or not evidence.get("production_deployment_id")
         or not evidence.get("committed_at")
+        or not isinstance(migration, dict)
+        or migration.get("status") != "success"
+        or migration.get("authority_release_id") != evidence.get("authority_release_id")
+        or not str(migration.get("key") or "").startswith(FULL_HISTORY_EVIDENCE_PREFIX)
+        or not isinstance(migration.get("generation"), int)
+        or migration["generation"] <= 0
+        or not SHA256_RE.fullmatch(str(migration.get("sha256") or ""))
     ):
         raise AuthorityError("production cutover evidence is malformed or targets another site")
+    migration_raw, migration_generation = store.read_bytes(str(migration["key"]))
+    if (
+        migration_generation != migration["generation"]
+        or hashlib.sha256(migration_raw).hexdigest() != migration["sha256"]
+    ):
+        raise AuthorityError("production cutover full-history evidence is unavailable or changed")
+    try:
+        migration_report = json.loads(migration_raw.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise AuthorityError("production cutover full-history evidence is malformed") from exc
+    if not isinstance(migration_report, dict):
+        raise AuthorityError("production cutover full-history evidence is malformed")
+    source_archive = migration_report.get("source_archive")
+    archive_objects = source_archive.get("objects") if isinstance(source_archive, dict) else None
+    expected_archive: dict[str, int] = {}
+    if isinstance(archive_objects, list):
+        for row in archive_objects:
+            if not isinstance(row, dict):
+                continue
+            key = str(row.get("key") or "")
+            generation_value = row.get("generation")
+            if (
+                key.startswith(f"{PRELOADED_PREFIX}/")
+                and isinstance(generation_value, int)
+                and generation_value > 0
+            ):
+                expected_archive[key] = generation_value
+    if (
+        migration_report.get("schema_version") != 2
+        or migration_report.get("status") != "success"
+        or (migration_report.get("authority") or {}).get("release_id")
+        != evidence.get("authority_release_id")
+        or not isinstance(source_archive, dict)
+        or source_archive.get("status") != "verified"
+        or source_archive.get("source_database_sha256")
+        != migration.get("source_database_sha256")
+        or set(expected_archive)
+        != {
+            f"{PRELOADED_PREFIX}/SHA256SUMS",
+            f"{PRELOADED_PREFIX}/authority.json",
+            f"{PRELOADED_PREFIX}/chip_strategy.db.zst",
+            f"{PRELOADED_PREFIX}/site.tar.zst",
+        }
+        or dict(store.list_objects(f"{PRELOADED_PREFIX}/")) != expected_archive
+    ):
+        raise AuthorityError(
+            "production cutover source-history authority is unavailable or changed"
+        )
     return evidence
 
 

@@ -142,6 +142,12 @@ gcloud storage cp ../../../.artifacts/authority-transfer-29864530639/SHA256SUMS 
 gcloud run jobs execute twn-stock-bootstrap --region $region --project $project --wait
 ```
 
+The four `bootstrap/preloaded/` objects are not disposable bootstrap scratch.
+They are the permanent generation-pinned archive for every source row that a
+rebuilt current-state cache may later supersede. Do not overwrite, prune or
+delete them after bootstrap. Keep the E2 and local same-hash copies through
+production cutover and rollback verification as additional recovery copies.
+
 Read back `authority/current.json`, its immutable DB/site artifacts and their
 object generations before the first writer. Then create Cloudflare secret
 versions from a hidden/temporary input mechanism, enable `runtime_enabled`, and
@@ -162,6 +168,18 @@ After five official sessions are ready, first recover a Pages Write token for
 the exact production account/project (or explicitly approve a new URL). Set
 the production project and HTTPS origin, enable only the manual cutover job,
 and apply while persistent writers still publish to shadow.
+
+The cutover job also proves migration scope is complete rather than only five
+days. While it holds the global writer lease, it re-downloads the exact four
+source objects, verifies the before/after generation set, safely restores the
+portable DB/site, and runs the schema-v2 full-history audit against the latest
+accepted pointer. All historical source primary keys and published per-stock
+D/W/M/analysis assets must be present in the candidate. Superseded
+`stock_segment_map` and rolling-five `strategy_lab_snapshot` keys may remain
+only in the verified source archive. The immutable v2 report is bound by
+generation and SHA-256 into the schema-v2 production marker; recurring
+production writers refuse the lease if either that report or any source object
+generation changes.
 
 The live ignored `terraform.tfvars` intentionally does not persist the
 root-controlled production project or URL. Pass both values on every fresh

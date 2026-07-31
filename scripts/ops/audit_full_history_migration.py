@@ -10,6 +10,7 @@ pretend to be append-only historical facts.
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import re
 import sqlite3
@@ -22,6 +23,12 @@ REBUILT_CURRENT_STATE_TABLES = {
     "stock_segment_map",
     "strategy_lab_snapshot",
 }
+SOURCE_ARCHIVE_OBJECT_NAMES = {
+    "SHA256SUMS",
+    "authority.json",
+    "chip_strategy.db.zst",
+    "site.tar.zst",
+}
 STOCK_DATA_URL_RE = re.compile(
     r"^/api/stocks/[^/]+/(?:analysis|kline\?limit=(?:360|200|120)&tf=(?:D|W|M))$"
 )
@@ -33,6 +40,60 @@ def utc_now() -> str:
 
 def quote_identifier(value: str) -> str:
     return '"' + value.replace('"', '""') + '"'
+
+
+def sha256_file(path: Path) -> str:
+    digest = hashlib.sha256()
+    with path.open("rb") as handle:
+        for chunk in iter(lambda: handle.read(1024 * 1024), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def validate_source_archive(
+    binding: dict[str, Any] | None,
+    *,
+    source_database_sha256: str,
+) -> dict[str, Any] | None:
+    if binding is None:
+        return None
+    objects = binding.get("objects")
+    observed_names: set[str] = set()
+    valid_objects = isinstance(objects, list) and len(objects) == len(
+        SOURCE_ARCHIVE_OBJECT_NAMES
+    )
+    if valid_objects:
+        for row in objects:
+            if not isinstance(row, dict):
+                valid_objects = False
+                break
+            key = str(row.get("key") or "")
+            name = key.rsplit("/", 1)[-1]
+            observed_names.add(name)
+            try:
+                generation = int(row.get("generation") or 0)
+                size = int(row.get("size") or 0)
+            except (TypeError, ValueError):
+                valid_objects = False
+                break
+            if (
+                not key.startswith("bootstrap/preloaded/")
+                or generation <= 0
+                or size <= 0
+                or not re.fullmatch(r"[0-9a-f]{64}", str(row.get("sha256") or ""))
+            ):
+                valid_objects = False
+                break
+    valid = (
+        binding.get("status") == "verified"
+        and binding.get("kind") == "portable-production-authority"
+        and binding.get("source_database_sha256") == source_database_sha256
+        and valid_objects
+        and observed_names == SOURCE_ARCHIVE_OBJECT_NAMES
+    )
+    if not valid:
+        raise RuntimeError("source authority archive binding is incomplete or malformed")
+    return binding
 
 
 def open_read_only(path: Path) -> sqlite3.Connection:
@@ -103,7 +164,12 @@ def scalar(connection: sqlite3.Connection, sql: str) -> Any:
     return row[0] if row else None
 
 
-def compare_databases(source_db: Path, candidate_db: Path) -> dict[str, Any]:
+def compare_databases(
+    source_db: Path,
+    candidate_db: Path,
+    *,
+    source_archive_verified: bool = False,
+) -> dict[str, Any]:
     connection = open_read_only(candidate_db)
     source_uri = f"file:{source_db.resolve(strict=True).as_posix()}?mode=ro&immutable=1"
     connection.execute("ATTACH DATABASE ? AS source", (source_uri,))
@@ -185,8 +251,22 @@ def compare_databases(source_db: Path, candidate_db: Path) -> dict[str, Any]:
                 ]
             report["missing_source_primary_keys"] = missing_keys
             report["missing_source_primary_key_samples"] = missing_samples
-            if missing_keys and classification == "historical_preservation":
-                errors.append(f"{table}: {missing_keys} source primary keys disappeared")
+            if missing_keys and not (
+                classification == "rebuilt_current_state" and source_archive_verified
+            ):
+                errors.append(
+                    f"{table}: {missing_keys} source primary keys are absent from both "
+                    "the candidate and a verified source authority archive"
+                )
+            report["preservation_location"] = (
+                "candidate_and_source_archive"
+                if missing_keys == 0 and source_archive_verified
+                else "verified_source_authority_archive"
+                if missing_keys and source_archive_verified
+                else "candidate"
+                if missing_keys == 0
+                else "missing"
+            )
 
             temporal_column = date_column(source_columns, source_pk)
             if temporal_column and temporal_column in candidate_by_name:
@@ -226,7 +306,10 @@ def compare_databases(source_db: Path, candidate_db: Path) -> dict[str, Any]:
                 and source_pk == candidate_pk
                 and (
                     missing_keys == 0
-                    or classification == "rebuilt_current_state"
+                    or (
+                        classification == "rebuilt_current_state"
+                        and source_archive_verified
+                    )
                 )
                 else "attention"
             )
@@ -243,6 +326,7 @@ def compare_databases(source_db: Path, candidate_db: Path) -> dict[str, Any]:
                 for row in table_reports
             ),
             "rebuilt_current_state_tables": sorted(REBUILT_CURRENT_STATE_TABLES),
+            "source_archive_verified": source_archive_verified,
             "tables": table_reports,
             "errors": errors,
         }
@@ -311,6 +395,8 @@ def compare_sites(source_site: Path, candidate_site: Path) -> dict[str, Any]:
         "empty_candidate_files": empty_files,
         "source_manifest": str(source_dir / "_manifest.json"),
         "candidate_manifest": str(candidate_dir / "_manifest.json"),
+        "source_manifest_sha256": sha256_file(source_dir / "_manifest.json"),
+        "candidate_manifest_sha256": sha256_file(candidate_dir / "_manifest.json"),
         "errors": errors,
     }
 
@@ -320,22 +406,62 @@ def audit(
     candidate_db: Path,
     source_site: Path,
     candidate_site: Path,
+    *,
+    source_archive: dict[str, Any] | None = None,
+    authority_pointer: dict[str, Any] | None = None,
+    authority_pointer_generation: int | None = None,
 ) -> dict[str, Any]:
-    database = compare_databases(source_db, candidate_db)
+    source_database_sha256 = sha256_file(source_db)
+    candidate_database_sha256 = sha256_file(candidate_db)
+    archive = validate_source_archive(
+        source_archive,
+        source_database_sha256=source_database_sha256,
+    )
+    database = compare_databases(
+        source_db,
+        candidate_db,
+        source_archive_verified=archive is not None,
+    )
     site = compare_sites(source_site, candidate_site)
     errors = [*database["errors"], *site["errors"]]
+    authority: dict[str, Any] | None = None
+    if authority_pointer is not None:
+        artifacts = authority_pointer.get("artifacts") or {}
+        database_artifact = artifacts.get("database") or {}
+        site_artifact = artifacts.get("site") or {}
+        authority = {
+            "release_id": authority_pointer.get("release_id"),
+            "pointer_generation": authority_pointer_generation,
+            "expected_session": authority_pointer.get("expected_session"),
+            "manifest_sha256": authority_pointer.get("manifest_sha256"),
+            "database_object_sha256": database_artifact.get("sha256"),
+            "site_object_sha256": site_artifact.get("sha256"),
+        }
+        if (
+            not authority["release_id"]
+            or not isinstance(authority_pointer_generation, int)
+            or authority_pointer_generation <= 0
+            or not re.fullmatch(r"[0-9a-f]{64}", str(authority["database_object_sha256"] or ""))
+            or not re.fullmatch(r"[0-9a-f]{64}", str(authority["site_object_sha256"] or ""))
+            or authority["manifest_sha256"] != site["candidate_manifest_sha256"]
+        ):
+            errors.append("authority pointer does not bind the audited candidate bytes")
     return {
-        "schema_version": 1,
+        "schema_version": 2,
         "generated_at": utc_now(),
         "status": "success" if not errors else "failed",
         "source": {
             "database": str(source_db.resolve()),
+            "database_sha256": source_database_sha256,
             "site": str(source_site.resolve()),
         },
         "candidate": {
             "database": str(candidate_db.resolve()),
+            "database_sha256": candidate_database_sha256,
             "site": str(candidate_site.resolve()),
         },
+        "source_archive": archive,
+        "authority": authority,
         "database": database,
         "site": site,
         "errors": errors,
@@ -348,6 +474,17 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--candidate-db", type=Path, required=True)
     parser.add_argument("--source-site", type=Path, required=True)
     parser.add_argument("--candidate-site", type=Path, required=True)
+    parser.add_argument(
+        "--source-archive-metadata",
+        type=Path,
+        help="JSON binding for the verified GCS bootstrap/preloaded authority",
+    )
+    parser.add_argument(
+        "--authority-pointer",
+        type=Path,
+        help="current authority pointer JSON whose artifacts produced the candidate",
+    )
+    parser.add_argument("--authority-pointer-generation", type=int)
     parser.add_argument("--out", type=Path)
     return parser.parse_args(argv)
 
@@ -355,11 +492,24 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
 def main(argv: list[str] | None = None) -> int:
     args = parse_args(argv)
     try:
+        source_archive = (
+            json.loads(args.source_archive_metadata.read_text(encoding="utf-8"))
+            if args.source_archive_metadata
+            else None
+        )
+        authority_pointer = (
+            json.loads(args.authority_pointer.read_text(encoding="utf-8"))
+            if args.authority_pointer
+            else None
+        )
         report = audit(
             args.source_db,
             args.candidate_db,
             args.source_site,
             args.candidate_site,
+            source_archive=source_archive,
+            authority_pointer=authority_pointer,
+            authority_pointer_generation=args.authority_pointer_generation,
         )
     except (OSError, RuntimeError, sqlite3.Error, json.JSONDecodeError) as exc:
         print(f"ERROR: {exc}", file=sys.stderr)

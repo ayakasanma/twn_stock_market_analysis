@@ -1,4 +1,5 @@
 import copy
+import hashlib
 import os
 import tempfile
 import unittest
@@ -14,6 +15,7 @@ from scripts.ops.gcp_pipeline import (
     PRELOADED_PREFIX,
     PRODUCTION_CUTOVER_KEY,
     StoredObject,
+    canonical_json,
     prune_release_objects,
     require_production_cutover,
     seed_preloaded_authority,
@@ -44,6 +46,30 @@ class FakeStore:
             raise FileNotFoundError(key)
         payload, generation = self.objects[key]
         return copy.deepcopy(payload), generation
+
+    def write_bytes(
+        self,
+        key,
+        payload,
+        *,
+        if_generation_match=None,
+        content_type=None,
+    ):
+        current = self.objects.get(key)
+        current_generation = current[1] if current else 0
+        if if_generation_match is not None and current_generation != if_generation_match:
+            raise GenerationConflict(key)
+        generation = self.next_generation
+        self.next_generation += 1
+        self.objects[key] = (bytes(payload), generation)
+        return generation
+
+    def read_bytes(self, key):
+        if key not in self.objects:
+            raise FileNotFoundError(key)
+        payload, generation = self.objects[key]
+        raw = canonical_json(payload) if isinstance(payload, dict) else bytes(payload)
+        return raw, generation
 
     def delete(self, key, *, if_generation_match=None):
         current = self.objects.get(key)
@@ -201,10 +227,11 @@ class ProductionCutoverGateTests(unittest.TestCase):
 
     def evidence(self):
         return {
-            "schema_version": 1,
+            "schema_version": 2,
             "status": "success",
             "platform": "gcp-cloud-run",
             "committed_at": "2026-08-07T03:00:00Z",
+            "authority_release_id": "20260807T020000Z-etf-1234abcd",
             "manifest_sha256": "a" * 64,
             "accepted_suffix": [
                 "2026-07-31",
@@ -218,6 +245,52 @@ class ProductionCutoverGateTests(unittest.TestCase):
             "production_deployment_id": "deployment-id",
         }
 
+    def commit_evidence(self, store, evidence=None):
+        payload = evidence or self.evidence()
+        objects = []
+        for index, name in enumerate(
+            ("SHA256SUMS", "authority.json", "chip_strategy.db.zst", "site.tar.zst")
+        ):
+            key = f"{PRELOADED_PREFIX}/{name}"
+            generation = index + 21
+            store.objects[key] = (b"archive", generation)
+            objects.append(
+                {
+                    "key": key,
+                    "generation": generation,
+                    "sha256": f"{index + 1:064x}",
+                    "size": index + 1,
+                }
+            )
+        source_database_sha256 = "f" * 64
+        migration_raw = canonical_json(
+            {
+                "schema_version": 2,
+                "status": "success",
+                "authority": {"release_id": payload["authority_release_id"]},
+                "source_archive": {
+                    "status": "verified",
+                    "source_database_sha256": source_database_sha256,
+                    "objects": objects,
+                },
+            }
+        )
+        key = (
+            "evidence/migration/full-history-v2/"
+            f"{payload['authority_release_id']}/proof.json"
+        )
+        generation = store.write_bytes(key, migration_raw, if_generation_match=0)
+        payload["full_history_migration"] = {
+            "status": "success",
+            "authority_release_id": payload["authority_release_id"],
+            "key": key,
+            "generation": generation,
+            "sha256": hashlib.sha256(migration_raw).hexdigest(),
+            "source_database_sha256": source_database_sha256,
+        }
+        store.write_json(PRODUCTION_CUTOVER_KEY, payload, if_generation_match=0)
+        return payload
+
     def test_shadow_writer_does_not_require_cutover_marker(self):
         self.assertEqual(require_production_cutover(self.args("shadow"), FakeStore()), {})
 
@@ -227,7 +300,7 @@ class ProductionCutoverGateTests(unittest.TestCase):
 
     def test_production_writer_accepts_matching_committed_marker(self):
         store = FakeStore()
-        store.write_json(PRODUCTION_CUTOVER_KEY, self.evidence(), if_generation_match=0)
+        self.commit_evidence(store)
         result = require_production_cutover(self.args(), store)
         self.assertEqual(result["production_deployment_id"], "deployment-id")
 
@@ -235,8 +308,25 @@ class ProductionCutoverGateTests(unittest.TestCase):
         store = FakeStore()
         evidence = self.evidence()
         evidence["cloudflare_project"] = "wrong-project"
-        store.write_json(PRODUCTION_CUTOVER_KEY, evidence, if_generation_match=0)
+        self.commit_evidence(store, evidence)
         with self.assertRaisesRegex(AuthorityError, "another site"):
+            require_production_cutover(self.args(), store)
+
+    def test_production_writer_rejects_changed_full_history_evidence(self):
+        store = FakeStore()
+        evidence = self.commit_evidence(store)
+        migration = evidence["full_history_migration"]
+        store.objects[migration["key"]] = (b"changed\n", migration["generation"])
+        with self.assertRaisesRegex(AuthorityError, "full-history evidence"):
+            require_production_cutover(self.args(), store)
+
+    def test_production_writer_rejects_changed_source_history_archive(self):
+        store = FakeStore()
+        self.commit_evidence(store)
+        key = f"{PRELOADED_PREFIX}/chip_strategy.db.zst"
+        payload, generation = store.objects[key]
+        store.objects[key] = (payload, generation + 1)
+        with self.assertRaisesRegex(AuthorityError, "source-history authority"):
             require_production_cutover(self.args(), store)
 
 

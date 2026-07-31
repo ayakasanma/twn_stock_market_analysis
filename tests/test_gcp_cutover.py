@@ -95,6 +95,19 @@ def fixture(root: Path):
     return args, pointer, report, manifest
 
 
+def migration_proof(pointer):
+    return {
+        "status": "success",
+        "key": (
+            "evidence/migration/full-history-v2/"
+            f"{pointer['release_id']}/proof.json"
+        ),
+        "generation": 13,
+        "sha256": "e" * 64,
+        "authority_release_id": pointer["release_id"],
+    }
+
+
 class GcpCutoverTests(unittest.TestCase):
     def test_terraform_allows_atomic_cutover_job_removal_and_production_writer_switch(self):
         terraform = Path("ops/gcp/terraform/main.tf").read_text(encoding="utf-8")
@@ -207,6 +220,9 @@ class GcpCutoverTests(unittest.TestCase):
             ), patch(
                 "scripts.ops.gcp_cutover.validate_ephemeral_root"
             ), patch(
+                "scripts.ops.gcp_cutover._prove_full_history_migration",
+                return_value=migration_proof(pointer),
+            ), patch(
                 "scripts.ops.gcp_cutover._successful_production_deployments",
                 side_effect=[[before], [after]],
             ), patch(
@@ -229,6 +245,11 @@ class GcpCutoverTests(unittest.TestCase):
             self.assertEqual(evidence["prior_deployment_id"], "old")
             self.assertEqual(evidence["production_deployment_id"], "new")
             self.assertEqual(evidence["authority_pointer_generation"], 7)
+            self.assertEqual(evidence["schema_version"], 2)
+            self.assertEqual(
+                evidence["full_history_migration"]["authority_release_id"],
+                pointer["release_id"],
+            )
             self.assertEqual(store.writes[0][0], PRODUCTION_CUTOVER_KEY)
             self.assertEqual(store.writes[0][2], 0)
 
@@ -258,6 +279,9 @@ class GcpCutoverTests(unittest.TestCase):
                 "scripts.ops.gcp_cutover.materialize_authority", side_effect=materialize
             ), patch(
                 "scripts.ops.gcp_cutover.validate_ephemeral_root"
+            ), patch(
+                "scripts.ops.gcp_cutover._prove_full_history_migration",
+                return_value=migration_proof(pointer),
             ), patch(
                 "scripts.ops.gcp_cutover._successful_production_deployments",
                 return_value=[{"id": "old", "environment": "production"}],
@@ -309,6 +333,9 @@ class GcpCutoverTests(unittest.TestCase):
                 "scripts.ops.gcp_cutover.materialize_authority", side_effect=materialize
             ), patch(
                 "scripts.ops.gcp_cutover.validate_ephemeral_root"
+            ), patch(
+                "scripts.ops.gcp_cutover._prove_full_history_migration",
+                return_value=migration_proof(pointer),
             ), patch(
                 "scripts.ops.gcp_cutover._successful_production_deployments",
                 side_effect=[
