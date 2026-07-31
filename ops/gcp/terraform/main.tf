@@ -119,7 +119,7 @@ resource "google_artifact_registry_repository" "pipeline" {
     id     = "delete-older"
     action = "DELETE"
     condition {
-      older_than = "604800s"
+      tag_state = "ANY"
     }
   }
 

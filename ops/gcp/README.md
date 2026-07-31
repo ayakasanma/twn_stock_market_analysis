@@ -67,6 +67,14 @@ unclaimed; OCI continues to require unit-wide cgroup-v2 evidence. A 6 GiB full r
 as static export began, so do not reduce the full limit without a complete
 successful shadow benchmark.
 
+Artifact Registry cleanup is cost-bounded with an active `DELETE` policy whose
+`tag_state="ANY"` covers tagged and untagged versions plus a higher-priority
+`KEEP` policy for the newest two versions of the pipeline package. This retains
+the live image and one rollback image without holding every image built during
+the five-session observation. Do not reintroduce an age floor on the delete
+policy: it allowed twelve roughly 899 MB images to accumulate before the
+seven-day threshold while the runbook promised two-version retention.
+
 Each terminal writer also creates one immutable
 `evidence/writer-attempts/<run-id>.json` object. This journal is separate from
 the movable authority pointer, ensuring that a failed candidate remains in

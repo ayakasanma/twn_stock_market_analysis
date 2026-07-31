@@ -16,6 +16,16 @@ class DispatcherScheduleTests(unittest.TestCase):
             r'name\s*=\s*"GOOGLE_CLOUD_PROJECT"\s+value\s*=\s*var\.project_id',
         )
 
+    def test_artifact_registry_keeps_only_two_rollback_images(self) -> None:
+        terraform = Path("ops/gcp/terraform/main.tf").read_text(encoding="utf-8")
+        repository = terraform.split(
+            'resource "google_artifact_registry_repository" "pipeline"', 1
+        )[1].split('resource "google_service_account" "builder"', 1)[0]
+        self.assertIn("cleanup_policy_dry_run = false", repository)
+        self.assertRegex(repository, r"keep_count\s*=\s*2")
+        self.assertRegex(repository, r'tag_state\s*=\s*"ANY"')
+        self.assertNotIn("older_than", repository)
+
     def test_dispatcher_can_reconcile_cloud_run_operations(self) -> None:
         terraform = Path("ops/gcp/terraform/main.tf").read_text(encoding="utf-8")
         self.assertIn('permissions = ["run.operations.get"]', terraform)
