@@ -37,6 +37,24 @@ class DispatcherScheduleTests(unittest.TestCase):
         rows = due_events(datetime(2026, 7, 28, 13, 55, 1, tzinfo=TAIPEI))
         self.assertEqual(rows, [])
 
+    def test_official_friday_runs_every_required_daily_slot(self):
+        cases = (
+            ((13, 45), {"market-close-1345"}),
+            ((16, 20), {"mainforce-1620"}),
+            ((17, 10), {"full-1710"}),
+            ((20, 40), {"etf-2040"}),
+            ((22, 40), {"etf-2240"}),
+            # The 22:40 ETF remains in its reconciliation window while the
+            # independent 23:10 acceptance event becomes due.
+            ((23, 10), {"etf-2240", "acceptance-2310"}),
+        )
+        for (hour, minute), expected in cases:
+            with self.subTest(hour=hour, minute=minute):
+                rows = due_events(
+                    datetime(2026, 7, 31, hour, minute, tzinfo=TAIPEI)
+                )
+                self.assertEqual({event.event_id for _, event in rows}, expected)
+
     def test_full_lro_is_reconciled_after_original_catchup_window(self):
         now = datetime(2026, 7, 28, 20, 30, tzinfo=TAIPEI)
         self.assertNotIn("full-1710", {event.event_id for _, event in due_events(now)})
