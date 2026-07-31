@@ -32,6 +32,8 @@ PR #45 本身已預備最後的 hosted-cron 關閉：上述七個 writer/watchdo
 
 Cloud Run Jobs 的 CPU／RAM 有月免費額度，但 10 GiB dedicated ephemeral disk 以 GiB-hour 計價，正常排程預估為每月數角美元而非嚴格零元；Terraform 建立 TWD 35 budget 告警，但 Google budget 不是硬停機開關。Artifact Registry 以 `DELETE tag_state=ANY` 搭配優先的 `KEEP most_recent_versions=2`，同時涵蓋 tagged／untagged 版本，只保留 live 與一版 rollback；不可加回七日 age floor，否則五日觀察期間會暫存所有大型 build（2026-07-31 曾累積 12 版、約 10.3 GB）。Google cleanup 是背景工作，套用後約一日內收斂，不得在未核對 Cloud Run 所有 image digest 前手動刪除。運算權威與 bucket 均放 `us-west1`，避免每輪跨雲下載 DB 的流量與延遲。每日 backup 會先建 SQLite logical snapshot、本機隔離還原，再上傳 GCS `backups/releases/` 並下載四檔重驗；byte-identical latest/historical evidence 與獨立 final-guard marker 都成功後才可被五日 gate 接受。`r2_backup_enabled=false` 是預設且足以驗收；R2 若日後啟用只作可選第三份副本，從不作 live SQLite 或必要依賴。
 
+GCP IAM 不使用預設帳號作捷徑。Cloud Build 固定使用 `twn-stock-builder`，所有 Jobs 使用 `twn-stock-pipeline`，dispatcher／Scheduler 分別使用自己的 service account。2026-07-31 稽核證明 Compute Engine default service account 未被任何 live resource 引用，且以 30 日視窗查詢現有 audit log 無活動，因此已移除其 Google 自動授予的 project `roles/editor`；不要加回。未來新增資源必須配置專用最小權限帳號。Authority bucket 維持 uniform bucket-level access、`public_access_prevention=enforced`，IAM 不得出現 `allUsers`／`allAuthenticatedUsers`。
+
 Cloud Run 容器根 cgroup 不一定暴露 `memory.peak`。Writer／backup 若確定在 Cloud Run、工作 terminal-success 且 host swap 精確為 0，資源證據會改以明確標記的 `process-tree-rusage-upper-bound` 保存父程序 maxRSS 加最大已等待子程序 maxRSS；五日 gate 會重算上界並要求不超過配置 RAM 的 90%，且 cgroup OOM 欄位必須保持 unavailable，不能補成假 0。任何失敗、非 Cloud Run、有 swap 或算式不一致都 fail closed；Oracle 仍只接受 systemd unit-wide cgroup-v2。
 
 ## Oracle Always Free 遷移執行手冊（2026-07）

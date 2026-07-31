@@ -75,6 +75,17 @@ the five-session observation. Do not reintroduce an age floor on the delete
 policy: it allowed twelve roughly 899 MB images to accumulate before the
 seven-day threshold while the runbook promised two-version retention.
 
+The project must not rely on Google-created default service-account grants.
+Cloud Build uses `twn-stock-builder`, Cloud Run Jobs use `twn-stock-pipeline`,
+the dispatcher uses `twn-stock-dispatcher`, and Scheduler uses
+`twn-stock-scheduler`. The default Compute Engine service account had its
+automatic project-level `roles/editor` grant removed on 2026-07-31 after all
+live resources and the available audit logs queried over 30 days showed no
+use. Do not restore that
+broad role; assign a narrowly scoped dedicated service account to any future
+resource instead. The authority bucket additionally requires uniform
+bucket-level access and enforced public-access prevention.
+
 Each terminal writer also creates one immutable
 `evidence/writer-attempts/<run-id>.json` object. This journal is separate from
 the movable authority pointer, ensuring that a failed candidate remains in
