@@ -159,11 +159,14 @@ jobs:
               encoding="utf-8",
           )
           PY
+          rm -f authority-checkpoint/chip_strategy.db-shm authority-checkpoint/chip_strategy.db-wal
           tar -C frontend/dist -cf - . | zstd -T0 -10 -o authority-checkpoint/site.tar.zst
           zstd -T0 -10 --rm authority-checkpoint/chip_strategy.db
           (cd authority-checkpoint && sha256sum authority.json chip_strategy.db.zst site.tar.zst >SHA256SUMS)
           zstd -t authority-checkpoint/chip_strategy.db.zst
           zstd -t authority-checkpoint/site.tar.zst
+          test "$(find authority-checkpoint -mindepth 1 -maxdepth 1 -type f -printf '%f\n' | LC_ALL=C sort | paste -sd: -)" = \
+            "SHA256SUMS:authority.json:chip_strategy.db.zst:site.tar.zst"
           echo "Database cache: ${DB_CACHE_KEY}" >>"${GITHUB_STEP_SUMMARY}"
           echo "Pages cache: ${SITE_CACHE_KEY}" >>"${GITHUB_STEP_SUMMARY}"
 
