@@ -186,6 +186,45 @@ root-controlled production project or URL. Pass both values on every fresh
 cutover plan; omitting either must fail closed. For the existing production
 site, prepare the one-shot cutover resources with:
 
+Before that plan, drain every GitHub-hosted writer and capture one final
+default-branch production authority. The five-session observation does not
+freeze the still-live hosted caches, so this final checkpoint is required even
+when an earlier checkpoint has already been reconciled. Dispatch the owner-only
+workflow on `main`, wait for terminal success, download its private artifact,
+and stage the extracted four-file directory with the local authenticated GCP
+identity:
+
+```sh
+gh workflow run capture-hosted-authority.yml \
+  --repo ayakasanma/twn_stock_market_analysis --ref main
+gh run watch HOSTED_CAPTURE_RUN_ID \
+  --repo ayakasanma/twn_stock_market_analysis --exit-status
+gh run download HOSTED_CAPTURE_RUN_ID \
+  --repo ayakasanma/twn_stock_market_analysis \
+  --name hosted-production-authority-HOSTED_CAPTURE_RUN_ID-1 \
+  --dir .artifacts/hosted-authority-HOSTED_CAPTURE_RUN_ID
+python -m scripts.ops.gcp_pipeline \
+  --bucket twn-stock-market-20260728-twn-stock-authority \
+  stage-hosted-checkpoint \
+  --bundle .artifacts/hosted-authority-HOSTED_CAPTURE_RUN_ID
+```
+
+`stage-hosted-checkpoint` independently seals, SHA-checks and restores the
+bundle, derives `bootstrap/hosted-checkpoints/<run>-<attempt>` from its signed
+provenance, uploads all four objects with generation zero, then downloads and
+hashes each object again. It prints the exact prefix and four
+`NAME=GENERATION` values required by `reconcile-hosted`. A pre-existing prefix
+is immutable. A failed or indeterminate upload removes only byte-verified
+objects created by that attempt at their exact generations; it never deletes a
+previous checkpoint. Run the existing manual Cloud Run bootstrap job once with
+the printed prefix and all four `--checkpoint-generation` values, wait for
+terminal success, and prove the new `hosted-reconcile` pointer/evidence binding
+before planning cutover. Do not let any hosted writer start after this final
+capture; if one does, discard the maintenance window and repeat drain,
+capture, stage and reconciliation with a new workflow run.
+
+Then prepare the one-shot cutover resources:
+
 ```sh
 terraform -chdir=ops/gcp/terraform plan -out=prep-cutover.tfplan \
   -var='cutover_enabled=true' \

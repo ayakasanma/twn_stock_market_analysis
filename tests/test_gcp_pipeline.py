@@ -1,5 +1,6 @@
 import copy
 import hashlib
+import json
 import os
 import tempfile
 import unittest
@@ -22,6 +23,7 @@ from scripts.ops.gcp_pipeline import (
     reconcile_hosted_authority,
     require_production_cutover,
     seed_preloaded_authority,
+    stage_hosted_checkpoint,
     validate_ephemeral_root,
     validate_pointer,
     write_writer_attempt,
@@ -74,6 +76,27 @@ class FakeStore:
         raw = canonical_json(payload) if isinstance(payload, dict) else bytes(payload)
         return raw, generation
 
+    def upload_file(
+        self,
+        key,
+        source,
+        *,
+        if_generation_match=None,
+        content_type=None,
+    ):
+        return self.write_bytes(
+            key,
+            source.read_bytes(),
+            if_generation_match=if_generation_match,
+            content_type=content_type,
+        )
+
+    def download_file(self, key, destination):
+        payload, _ = self.read_bytes(key)
+        destination.parent.mkdir(parents=True, exist_ok=True)
+        destination.write_bytes(payload)
+        return len(payload)
+
     def delete(self, key, *, if_generation_match=None):
         current = self.objects.get(key)
         if current is None:
@@ -84,6 +107,131 @@ class FakeStore:
 
     def list_objects(self, prefix):
         return [(key, generation) for key, (_, generation) in self.objects.items() if key.startswith(prefix)]
+
+
+class HostedCheckpointStagingTests(unittest.TestCase):
+    @staticmethod
+    def create_bundle(root: Path, *, run_id: str = "30706977380", run_attempt: str = "1") -> Path:
+        bundle = root / "bundle"
+        bundle.mkdir()
+        authority = {
+            "schema_version": 1,
+            "kind": "hosted-production-authority-checkpoint",
+            "created_at": "2026-08-01T12:00:00+00:00",
+            "git_sha": "a" * 40,
+            "run_id": run_id,
+            "run_attempt": run_attempt,
+            "database_cache_key": "static-market-db-30686536267-1",
+            "site_cache_key": "static-pages-dist-30684548255-1",
+            "database_latest_8358_kline": "2026-07-31",
+        }
+        payloads = {
+            "authority.json": json.dumps(authority, sort_keys=True).encode(),
+            "chip_strategy.db.zst": b"database-zstd",
+            "site.tar.zst": b"site-zstd",
+        }
+        for name, payload in payloads.items():
+            (bundle / name).write_bytes(payload)
+        (bundle / "SHA256SUMS").write_text(
+            "".join(
+                f"{hashlib.sha256(payload).hexdigest()}  {name}\n"
+                for name, payload in payloads.items()
+            ),
+            encoding="utf-8",
+        )
+        return bundle
+
+    @staticmethod
+    def restore(_bundle, database: Path, site: Path):
+        database.write_bytes(b"restored-database")
+        (site / "static-api").mkdir(parents=True)
+        (site / "static-api" / "_manifest.json").write_bytes(b"{}")
+        return {"status": "restored", "database": {"stock_count": 1900}}
+
+    def test_stages_exact_generation_zero_checkpoint_and_reports_reconcile_args(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            bundle = self.create_bundle(Path(temporary))
+            store = FakeStore()
+            with patch(
+                "scripts.ops.gcp_pipeline.restore_bundle", side_effect=self.restore
+            ):
+                report = stage_hosted_checkpoint(SimpleNamespace(bundle=bundle), store)
+
+        self.assertEqual(report["status"], "success")
+        self.assertEqual(
+            report["prefix"], "bootstrap/hosted-checkpoints/30706977380-1"
+        )
+        self.assertEqual(len(report["objects"]), 4)
+        self.assertEqual(len(report["reconcile_args"]), 4)
+        self.assertEqual(
+            dict(store.list_objects(report["prefix"] + "/")),
+            {row["key"]: row["generation"] for row in report["objects"]},
+        )
+
+    def test_refuses_to_modify_an_existing_checkpoint_prefix(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            bundle = self.create_bundle(Path(temporary))
+            store = FakeStore()
+            prefix = "bootstrap/hosted-checkpoints/30706977380-1"
+            store.write_bytes(f"{prefix}/existing", b"keep", if_generation_match=0)
+            with patch(
+                "scripts.ops.gcp_pipeline.restore_bundle", side_effect=self.restore
+            ), self.assertRaisesRegex(AuthorityError, "already exists"):
+                stage_hosted_checkpoint(SimpleNamespace(bundle=bundle), store)
+
+        self.assertEqual(len(store.list_objects(prefix + "/")), 1)
+
+    def test_recovers_an_indeterminate_upload_only_after_exact_readback(self):
+        class IndeterminateUploadStore(FakeStore):
+            def __init__(self):
+                super().__init__()
+                self.injected = False
+
+            def upload_file(self, *args, **kwargs):
+                generation = super().upload_file(*args, **kwargs)
+                if not self.injected:
+                    self.injected = True
+                    raise OSError("injected timeout after commit")
+                return generation
+
+        with tempfile.TemporaryDirectory() as temporary:
+            bundle = self.create_bundle(Path(temporary))
+            store = IndeterminateUploadStore()
+            with patch(
+                "scripts.ops.gcp_pipeline.restore_bundle", side_effect=self.restore
+            ):
+                report = stage_hosted_checkpoint(SimpleNamespace(bundle=bundle), store)
+
+        self.assertEqual(report["status"], "success")
+        self.assertEqual(len(report["objects"]), 4)
+        self.assertEqual(
+            dict(store.list_objects(report["prefix"] + "/")),
+            {row["key"]: row["generation"] for row in report["objects"]},
+        )
+
+    def test_partial_upload_failure_removes_only_this_attempt_objects(self):
+        class FailingUploadStore(FakeStore):
+            def __init__(self):
+                super().__init__()
+                self.uploads = 0
+
+            def upload_file(self, *args, **kwargs):
+                self.uploads += 1
+                if self.uploads == 3:
+                    raise OSError("injected upload failure")
+                return super().upload_file(*args, **kwargs)
+
+        with tempfile.TemporaryDirectory() as temporary:
+            bundle = self.create_bundle(Path(temporary))
+            store = FailingUploadStore()
+            with patch(
+                "scripts.ops.gcp_pipeline.restore_bundle", side_effect=self.restore
+            ), self.assertRaisesRegex(OSError, "injected upload failure"):
+                stage_hosted_checkpoint(SimpleNamespace(bundle=bundle), store)
+
+        self.assertEqual(
+            store.list_objects("bootstrap/hosted-checkpoints/30706977380-1/"), []
+        )
 
 
 def valid_pointer():

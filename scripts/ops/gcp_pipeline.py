@@ -20,6 +20,7 @@ import os
 import re
 import shutil
 import sqlite3
+import stat
 import subprocess
 import sys
 import tarfile
@@ -1050,6 +1051,184 @@ def parse_checkpoint_generations(values: list[str]) -> dict[str, int]:
     return generations
 
 
+def stage_hosted_checkpoint(
+    args: argparse.Namespace,
+    store: ObjectStore,
+) -> dict[str, Any]:
+    """Validate and immutably stage a hosted Actions checkpoint in GCS.
+
+    The capture workflow deliberately produces a short-lived private artifact
+    without giving GitHub-hosted runners GCP credentials.  This local handoff
+    seals and restores those bytes before it creates the permanent four-object
+    prefix.  Every upload uses generation zero; if this invocation fails before
+    the complete readback succeeds, it deletes only objects that it created at
+    their exact generations.  A pre-existing prefix is never modified.
+    """
+
+    source_argument = Path(args.bundle)
+    if source_argument.is_symlink():
+        raise AuthorityError("hosted checkpoint bundle root must be a real directory")
+    source = source_argument.resolve(strict=True)
+    if not source.is_dir():
+        raise AuthorityError("hosted checkpoint bundle root must be a real directory")
+    if {entry.name for entry in source.iterdir()} != HOSTED_CHECKPOINT_FILES:
+        raise AuthorityError("hosted checkpoint bundle must contain exactly four files")
+
+    budgets = {
+        "SHA256SUMS": 1024 * 1024,
+        "authority.json": 1024 * 1024,
+        "chip_strategy.db.zst": MAX_DATABASE_BYTES,
+        "site.tar.zst": MAX_SITE_TAR_BYTES,
+    }
+    with tempfile.TemporaryDirectory(prefix="gcp-stage-hosted-") as temporary:
+        work = Path(temporary)
+        sealed = work / "bundle"
+        sealed.mkdir(mode=0o700)
+        for name in sorted(HOSTED_CHECKPOINT_FILES):
+            origin = source / name
+            metadata = os.lstat(origin)
+            if (
+                not stat.S_ISREG(metadata.st_mode)
+                or metadata.st_nlink != 1
+                or metadata.st_size <= 0
+                or metadata.st_size > budgets[name]
+            ):
+                raise AuthorityError(
+                    f"hosted checkpoint member is unsafe or exceeds its budget: {name}"
+                )
+            destination = sealed / name
+            with origin.open("rb") as input_handle, destination.open("xb") as output_handle:
+                shutil.copyfileobj(input_handle, output_handle, length=1024 * 1024)
+
+        provenance = validate_bundle(sealed)
+        try:
+            authority = json.loads((sealed / "authority.json").read_text(encoding="utf-8"))
+        except (UnicodeError, json.JSONDecodeError) as exc:
+            raise AuthorityError("hosted checkpoint authority metadata is malformed") from exc
+        run_id = str(authority.get("run_id") or "") if isinstance(authority, dict) else ""
+        run_attempt = (
+            str(authority.get("run_attempt") or "") if isinstance(authority, dict) else ""
+        )
+        if (
+            not isinstance(authority, dict)
+            or authority.get("schema_version") != 1
+            or authority.get("kind") != "hosted-production-authority-checkpoint"
+            or not re.fullmatch(r"[1-9][0-9]*", run_id)
+            or not re.fullmatch(r"[1-9][0-9]*", run_attempt)
+            or not re.fullmatch(
+                r"[0-9]{4}-[0-9]{2}-[0-9]{2}",
+                str(authority.get("database_latest_8358_kline") or ""),
+            )
+        ):
+            raise AuthorityError("hosted checkpoint authority contract is invalid")
+        prefix = f"bootstrap/hosted-checkpoints/{run_id}-{run_attempt}"
+        if not HOSTED_CHECKPOINT_PREFIX_RE.fullmatch(prefix):
+            raise AuthorityError("hosted checkpoint prefix is invalid")
+
+        restored_database = work / "source.db"
+        restored_site = work / "source-site"
+        restore = restore_bundle(sealed, restored_database, restored_site)
+        source_database_sha256 = sha256_file(restored_database)
+        source_site_manifest_sha256 = sha256_file(
+            restored_site / "static-api" / "_manifest.json"
+        )
+
+        if list(store.list_objects(f"{prefix}/")):
+            raise AuthorityError("hosted checkpoint prefix already exists")
+        content_types = {
+            "SHA256SUMS": "text/plain; charset=utf-8",
+            "authority.json": "application/json; charset=utf-8",
+            "chip_strategy.db.zst": "application/zstd",
+            "site.tar.zst": "application/zstd",
+        }
+        created: dict[str, int] = {}
+        try:
+            for name in sorted(HOSTED_CHECKPOINT_FILES):
+                key = f"{prefix}/{name}"
+                try:
+                    created[key] = store.upload_file(
+                        key,
+                        sealed / name,
+                        if_generation_match=0,
+                        content_type=content_types[name],
+                    )
+                except Exception:
+                    # A client timeout can be indeterminate: generation-zero
+                    # may have committed even though upload_file raised.  Only
+                    # adopt that generation when its exact bytes round-trip;
+                    # adding it to ``created`` also makes later cleanup exact.
+                    observed_generation = dict(
+                        store.list_objects(f"{prefix}/")
+                    ).get(key)
+                    if observed_generation is None:
+                        raise
+                    created[key] = observed_generation
+                    indeterminate = work / "indeterminate" / name
+                    observed_size = store.download_file(key, indeterminate)
+                    if (
+                        observed_size != (sealed / name).stat().st_size
+                        or sha256_file(indeterminate) != sha256_file(sealed / name)
+                        or dict(store.list_objects(f"{prefix}/")).get(key)
+                        != observed_generation
+                    ):
+                        raise AuthorityError(
+                            f"hosted checkpoint indeterminate upload differs: {key}"
+                        )
+            if dict(store.list_objects(f"{prefix}/")) != created:
+                raise AuthorityError("hosted checkpoint object set changed during upload")
+
+            readback = work / "readback"
+            readback.mkdir()
+            objects: list[dict[str, Any]] = []
+            for name in sorted(HOSTED_CHECKPOINT_FILES):
+                key = f"{prefix}/{name}"
+                destination = readback / name
+                size = store.download_file(key, destination)
+                if (
+                    size != (sealed / name).stat().st_size
+                    or sha256_file(destination) != sha256_file(sealed / name)
+                ):
+                    raise AuthorityError(f"hosted checkpoint readback differs: {key}")
+                objects.append(
+                    {
+                        "key": key,
+                        "generation": created[key],
+                        "sha256": sha256_file(destination),
+                        "size": size,
+                    }
+                )
+            if dict(store.list_objects(f"{prefix}/")) != created:
+                raise AuthorityError("hosted checkpoint changed during readback")
+        except Exception as exc:
+            cleanup_errors: list[str] = []
+            for key, generation in reversed(list(created.items())):
+                try:
+                    store.delete(key, if_generation_match=generation)
+                except Exception as cleanup_exc:  # pragma: no cover - cloud incident path
+                    cleanup_errors.append(f"{key}: {cleanup_exc}")
+            if cleanup_errors:
+                raise AuthorityError(
+                    "hosted checkpoint staging failed and partial cleanup failed: "
+                    + "; ".join(cleanup_errors)
+                ) from exc
+            raise
+
+        return {
+            "status": "success",
+            "kind": "hosted-production-authority-checkpoint",
+            "prefix": prefix,
+            "objects": objects,
+            "source_database_sha256": source_database_sha256,
+            "source_site_manifest_sha256": source_site_manifest_sha256,
+            "provenance": provenance,
+            "restore": restore,
+            "reconcile_args": [
+                f"{row['key'].rsplit('/', 1)[-1]}={row['generation']}"
+                for row in objects
+            ],
+        }
+
+
 def _clear_work_root(root: Path) -> None:
     if root.exists():
         if root.is_symlink():
@@ -1409,6 +1588,8 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     seed = subparsers.add_parser("seed")
     seed.add_argument("--bundle", type=Path, required=True)
     subparsers.add_parser("seed-preloaded")
+    stage_hosted = subparsers.add_parser("stage-hosted-checkpoint")
+    stage_hosted.add_argument("--bundle", type=Path, required=True)
     reconcile = subparsers.add_parser("reconcile-hosted")
     reconcile.add_argument("--checkpoint-prefix", required=True)
     reconcile.add_argument(
@@ -1438,6 +1619,10 @@ def main(argv: list[str] | None = None) -> int:
             return seed_authority(args, store)
         if args.command == "seed-preloaded":
             return seed_preloaded_authority(args, store)
+        if args.command == "stage-hosted-checkpoint":
+            report = stage_hosted_checkpoint(args, store)
+            print(json.dumps(report, ensure_ascii=False, indent=2, sort_keys=True))
+            return 0
         if args.command == "reconcile-hosted":
             return reconcile_hosted_authority(args, store)
         return run_cloud_job(args, store)
