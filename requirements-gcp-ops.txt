@@ -1,0 +1,5 @@
+# Local operator dependency for generation-aware GCS maintenance commands.
+# Install after requirements.txt; Cloud Run images already receive the same pin
+# through requirements-production.txt.
+google-cloud-storage==3.13.0
+requests==2.31.0

@@ -195,6 +195,8 @@ and stage the extracted four-file directory with the local authenticated GCP
 identity:
 
 ```sh
+python -m pip install -r requirements-gcp-ops.txt
+gcloud auth application-default print-access-token >/dev/null
 gh workflow run capture-hosted-authority.yml \
   --repo ayakasanma/twn_stock_market_analysis --ref main
 gh run watch HOSTED_CAPTURE_RUN_ID \
@@ -208,6 +210,12 @@ python -m scripts.ops.gcp_pipeline \
   stage-hosted-checkpoint \
   --bundle .artifacts/hosted-authority-HOSTED_CAPTURE_RUN_ID
 ```
+
+The ADC probe must succeed without printing or persisting its token. Ordinary
+`gcloud auth login` state is not a substitute for Application Default
+Credentials used by the Python Storage client. If the probe fails, run the
+interactive `gcloud auth application-default login` before the maintenance
+window and repeat the read-only probe; never export a service-account key.
 
 `stage-hosted-checkpoint` independently seals, SHA-checks and restores the
 bundle, derives `bootstrap/hosted-checkpoints/<run>-<attempt>` from its signed
