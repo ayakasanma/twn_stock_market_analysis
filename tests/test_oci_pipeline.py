@@ -8,6 +8,7 @@ import time
 import unittest
 import urllib.error
 from contextlib import closing, contextmanager
+from datetime import datetime, timezone
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
@@ -133,6 +134,28 @@ class OciPipelineTests(unittest.TestCase):
         self.assertEqual(command[command.index("--attempts") + 1], "3")
         self.assertIn("--retry-seconds", command)
         self.assertEqual(command[command.index("--retry-seconds") + 1], "300")
+
+    def test_mainforce_backfill_uses_taipei_weekday_for_batch_size(self):
+        from scripts.ops.oci_pipeline import _mainforce_backfill_limit
+
+        self.assertEqual(
+            _mainforce_backfill_limit(
+                datetime(2026, 8, 1, 18, 20, tzinfo=timezone.utc)
+            ),
+            "240",
+        )
+        self.assertEqual(
+            _mainforce_backfill_limit(
+                datetime(2026, 8, 3, 15, 30, tzinfo=timezone.utc)
+            ),
+            "60",
+        )
+
+    def test_mainforce_backfill_rejects_a_naive_clock(self):
+        from scripts.ops.oci_pipeline import _mainforce_backfill_limit
+
+        with self.assertRaisesRegex(ValueError, "timezone-aware"):
+            _mainforce_backfill_limit(datetime(2026, 8, 2, 2, 20))
 
     def test_minimum_free_space_control_is_finite_and_cannot_drop_below_eight(self):
         self.assertEqual(_validated_minimum_free_gb(8), 8.0)

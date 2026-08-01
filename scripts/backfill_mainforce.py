@@ -19,7 +19,11 @@ from backend.services.sinotrade_chip_loader import load_sinotrade_daily_chip_his
 from backend.services.sql_compat import FOUR_DIGIT_STOCK_SQL
 
 
-def main() -> None:
+def _exit_code(result: dict) -> int:
+    return 1 if int(result.get("tasks_failed") or 0) > 0 or result.get("error") else 0
+
+
+def main() -> int:
     parser = argparse.ArgumentParser(description="Progressively backfill all-market broker branch history.")
     parser.add_argument("--limit", type=int, default=240)
     parser.add_argument("--history-days", type=int, default=60)
@@ -72,24 +76,34 @@ def main() -> None:
                 weekdays_only=True,
             )
             details = result.pop("items", [])
+            tasks_loaded = sum(1 for row in details if int(row.get("loaded") or 0) > 0)
+            tasks_skipped = sum(1 for row in details if row.get("skipped"))
+            tasks_failed = sum(1 for row in details if row.get("error"))
             result.update(
                 {
-                    "status": "completed",
+                    "status": (
+                        "failed"
+                        if tasks_failed
+                        else "completed_with_source_gaps"
+                        if tasks_skipped
+                        else "completed"
+                    ),
                     "as_of": str(as_of),
                     "stocks": len(stock_ids),
                     "stock_ids": stock_ids,
                     "target_min_days": args.min_days,
                     "tasks": len(details),
-                    "tasks_loaded": sum(1 for row in details if int(row.get("loaded") or 0) > 0),
-                    "tasks_skipped": sum(1 for row in details if row.get("skipped")),
-                    "tasks_failed": sum(1 for row in details if row.get("error")),
+                    "tasks_loaded": tasks_loaded,
+                    "tasks_skipped": tasks_skipped,
+                    "tasks_failed": tasks_failed,
                     "errors": [row for row in details if row.get("error")][:20],
                 }
             )
         print(json.dumps(result, ensure_ascii=False, indent=2, default=str))
+        return _exit_code(result)
     finally:
         db.close()
 
 
 if __name__ == "__main__":
-    main()
+    raise SystemExit(main())

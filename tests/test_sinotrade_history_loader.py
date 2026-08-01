@@ -163,6 +163,44 @@ class SinotradeHistoryLoaderTests(unittest.TestCase):
             },
         )
 
+    def test_missing_historical_table_is_an_explicit_source_gap(self):
+        trade_date = date(2026, 7, 6)
+        with self.engine.begin() as conn:
+            conn.execute(
+                text(
+                    "INSERT INTO kline_technical(date, stock_id, open, high, low, close, volume) "
+                    "VALUES(:date, '2330', 100, 101, 99, 100, 1000)"
+                ),
+                {"date": trade_date},
+            )
+
+        with Session(self.engine) as db, patch(
+            "backend.services.sinotrade_chip_loader._fetch_sinotrade_mainforce_by_date",
+            side_effect=ValueError("Sinotrade mainforce table is missing"),
+        ):
+            result = load_sinotrade_daily_chip_history(
+                db,
+                ["2330"],
+                trade_date,
+                trade_date,
+            )
+            stored = db.execute(text("SELECT * FROM daily_chip")).fetchall()
+
+        self.assertEqual(result["loaded_total"], 0)
+        self.assertEqual(stored, [])
+        self.assertEqual(
+            result["items"],
+            [
+                {
+                    "stock_id": "2330",
+                    "date": "2026-07-06",
+                    "loaded": 0,
+                    "skipped": "upstream_history_unavailable",
+                    "items": [],
+                }
+            ],
+        )
+
     def test_full_refresh_history_never_reinserts_current_session(self):
         as_of = date(2026, 7, 13)
         settings = SimpleNamespace(

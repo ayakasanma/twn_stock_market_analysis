@@ -669,6 +669,20 @@ def load_sinotrade_daily_chip_history(
                 "loaded": len(validated_items),
                 "items": validated_items,
             }
+        except ValueError as exc:
+            # The dated public page uses the same HTML shell for an unavailable
+            # historical ranking and for a valid response.  A missing ranking
+            # table is therefore an explicit upstream coverage gap, not a
+            # parser/network success and not a reason to manufacture zero rows.
+            if str(exc) == "Sinotrade mainforce table is missing":
+                return {
+                    "stock_id": sid,
+                    "date": str(d),
+                    "loaded": 0,
+                    "skipped": "upstream_history_unavailable",
+                    "items": [],
+                }
+            return {"stock_id": sid, "date": str(d), "loaded": 0, "error": str(exc), "items": []}
         except Exception as e:
             return {"stock_id": sid, "date": str(d), "loaded": 0, "error": str(e), "items": []}
 

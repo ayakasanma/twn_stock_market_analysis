@@ -1232,6 +1232,13 @@ def deploy_candidate_with_rollback(
         raise
 
 
+def _mainforce_backfill_limit(now: datetime | None = None) -> str:
+    taipei_now = now or datetime.now(ZoneInfo("Asia/Taipei"))
+    if taipei_now.tzinfo is None:
+        raise ValueError("mainforce backfill clock must be timezone-aware")
+    return "240" if taipei_now.astimezone(ZoneInfo("Asia/Taipei")).weekday() == 6 else "60"
+
+
 def stage_command(stage: str, python: str, run_dir: Path) -> tuple[list[str], Path | None]:
     report = run_dir / f"{stage}.json"
     if stage == "market-close":
@@ -1264,7 +1271,7 @@ def stage_command(stage: str, python: str, run_dir: Path) -> tuple[list[str], Pa
     if stage == "kline-backfill":
         return [python, "scripts/backfill_kline_history.py", "--limit", "240", "--target-bars", "2520", "--years", "10"], None
     if stage == "mainforce-backfill":
-        limit = "240" if datetime.now().weekday() == 6 else "60"
+        limit = _mainforce_backfill_limit()
         return [python, "scripts/backfill_mainforce.py", "--limit", limit, "--history-days", "60", "--min-days", "60"], None
     raise ValueError(f"unsupported stage: {stage}")
 

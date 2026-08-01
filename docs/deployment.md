@@ -229,6 +229,8 @@ terraform apply oracle-a1-cleanup.tfplan
 | 平日 23:30；Sun 02:20 | `mainforce-backfill` | 平日 60、週日 240 |
 | 每日 01:30／04:30 | backup／release sync | SQLite+site 備份；reviewed main 原子 release |
 
+`mainforce-backfill` 批次必須以 Asia/Taipei 的星期判斷，不可使用容器 UTC 日期；指定日歷史頁無分點表只能記為 `upstream_history_unavailable` 並保留 unknown，其他未預期錯誤必須使 writer 非零結束，避免不完整回填被 maintenance gate 誤當乾淨成功。
+
 手動測試指令：
 
 ```bash

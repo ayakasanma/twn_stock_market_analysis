@@ -231,6 +231,31 @@ before planning cutover. Do not let any hosted writer start after this final
 capture; if one does, discard the maintenance window and repeat drain,
 capture, stage and reconciliation with a new workflow run.
 
+Use the prefix and generations printed by the staging report in this exact
+execution override (the bootstrap job's stored `seed-preloaded` arguments must
+not be changed persistently):
+
+```sh
+CHECKPOINT_PREFIX='bootstrap/hosted-checkpoints/HOSTED_CAPTURE_RUN_ID-1'
+SHA256SUMS_GENERATION='...'
+AUTHORITY_GENERATION='...'
+DATABASE_GENERATION='...'
+SITE_GENERATION='...'
+gcloud run jobs execute twn-stock-bootstrap \
+  --project=twn-stock-market-20260728 \
+  --region=us-west1 \
+  --wait \
+  --args="--bucket,twn-stock-market-20260728-twn-stock-authority,reconcile-hosted,--checkpoint-prefix,${CHECKPOINT_PREFIX},--checkpoint-generation,SHA256SUMS=${SHA256SUMS_GENERATION},--checkpoint-generation,authority.json=${AUTHORITY_GENERATION},--checkpoint-generation,chip_strategy.db.zst=${DATABASE_GENERATION},--checkpoint-generation,site.tar.zst=${SITE_GENERATION}"
+gcloud storage cat \
+  gs://twn-stock-market-20260728-twn-stock-authority/authority/current.json
+```
+
+The execution must be terminal-success, the new pointer must remain
+`publish_target=shadow` with stage `hosted-reconcile`, its `history_sources`
+must append exactly this prefix/four generations plus immutable reconciliation
+evidence, and the writer lease must be absent afterward. A command submission
+or running LRO is not success.
+
 Then prepare the one-shot cutover resources:
 
 ```sh

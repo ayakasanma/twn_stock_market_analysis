@@ -104,6 +104,23 @@ class DispatcherScheduleTests(unittest.TestCase):
         self.assertEqual([event.event_id for _, event in morning], ["full-sat-0930"])
         self.assertIn("kline-backfill-sat-1100", [event.event_id for _, event in noon])
 
+    def test_sunday_mainforce_backfill_has_a_bounded_four_hour_catchup(self):
+        due = due_events(datetime(2026, 8, 2, 2, 20, tzinfo=TAIPEI))
+        last = due_events(datetime(2026, 8, 2, 6, 20, tzinfo=TAIPEI))
+        expired = due_events(datetime(2026, 8, 2, 6, 20, 1, tzinfo=TAIPEI))
+        self.assertEqual(
+            [event.event_id for _, event in due],
+            ["mainforce-backfill-sun-0220"],
+        )
+        self.assertEqual(
+            [event.event_id for _, event in last],
+            ["mainforce-backfill-sun-0220"],
+        )
+        self.assertNotIn(
+            "mainforce-backfill-sun-0220",
+            [event.event_id for _, event in expired],
+        )
+
     def test_marker_key_is_date_and_event_scoped(self):
         scheduled, event = due_events(datetime(2026, 7, 28, 16, 21, tzinfo=TAIPEI))[0]
         self.assertEqual(marker_key(scheduled.date(), event), "dispatch/2026-07-28/mainforce-1620.json")
