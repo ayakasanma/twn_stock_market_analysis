@@ -14,9 +14,12 @@ from scripts.ops.gcp_pipeline import (
     POINTER_KEY,
     PRELOADED_PREFIX,
     PRODUCTION_CUTOVER_KEY,
+    RECONCILIATION_STAGE,
     StoredObject,
     canonical_json,
+    parse_checkpoint_generations,
     prune_release_objects,
+    reconcile_hosted_authority,
     require_production_cutover,
     seed_preloaded_authority,
     validate_ephemeral_root,
@@ -116,6 +119,12 @@ class PointerContractTests(unittest.TestCase):
     def test_valid_pointer_is_accepted(self):
         self.assertEqual(validate_pointer(valid_pointer())["stage"], "bootstrap")
 
+    def test_reconciliation_pointer_stage_is_accepted(self):
+        pointer = valid_pointer()
+        pointer["release_id"] = "20260801T120000Z-hosted-reconcile-deadbeef"
+        pointer["stage"] = RECONCILIATION_STAGE
+        self.assertEqual(validate_pointer(pointer)["stage"], RECONCILIATION_STAGE)
+
     def test_unknown_fields_fail_closed(self):
         pointer = valid_pointer()
         pointer["unsafe"] = True
@@ -154,6 +163,22 @@ class PointerContractTests(unittest.TestCase):
         store.write_json(f"{PRELOADED_PREFIX}/authority.json", {}, if_generation_match=0)
         with self.assertRaisesRegex(AuthorityError, "exact portable four-file"):
             seed_preloaded_authority(object(), store)
+
+    def test_hosted_checkpoint_requires_all_exact_generation_bindings(self):
+        values = [
+            "SHA256SUMS=11",
+            "authority.json=12",
+            "chip_strategy.db.zst=13",
+            "site.tar.zst=14",
+        ]
+        self.assertEqual(
+            parse_checkpoint_generations(values)["chip_strategy.db.zst"],
+            13,
+        )
+        with self.assertRaises(AuthorityError):
+            parse_checkpoint_generations(values[:-1])
+        with self.assertRaises(AuthorityError):
+            parse_checkpoint_generations(values + ["site.tar.zst=15"])
 
 
 class LeaseTests(unittest.TestCase):
@@ -217,6 +242,106 @@ class WriterAttemptTests(unittest.TestCase):
             write_writer_attempt(store, {"run_id": "../bad", "stage": "full", "status": "running"})
 
 
+class HostedReconciliationJobTests(unittest.TestCase):
+    def test_commits_reconciled_pointer_and_immutable_evidence(self):
+        store = FakeStore()
+        previous = valid_pointer()
+        pointer_generation = store.write_json(
+            POINTER_KEY,
+            previous,
+            if_generation_match=0,
+        )
+        prefix = "bootstrap/hosted-checkpoints/30706977380-1"
+        generations = {
+            "SHA256SUMS": 11,
+            "authority.json": 12,
+            "chip_strategy.db.zst": 13,
+            "site.tar.zst": 14,
+        }
+        for name, generation in generations.items():
+            store.objects[f"{prefix}/{name}"] = (b"checkpoint", generation)
+        checkpoint = {
+            "source_database_sha256": "b" * 64,
+            "objects": [
+                {
+                    "key": f"{prefix}/{name}",
+                    "generation": generation,
+                    "sha256": f"{generation:064x}",
+                    "size": generation,
+                }
+                for name, generation in generations.items()
+            ],
+            "checkpoint_authority": {
+                "database_latest_8358_kline": "2026-07-28"
+            }
+        }
+        reconciliation = {
+            "status": "success",
+            "historical_missing_before": 3,
+            "historical_rows_inserted": 3,
+            "historical_missing_after": 0,
+        }
+        migration_audit = {"status": "success", "errors": []}
+        new_pointer = copy.deepcopy(previous)
+        new_pointer["release_id"] = "20260801T120000Z-hosted-reconcile-deadbeef"
+        new_pointer["source_release_id"] = previous["release_id"]
+        new_pointer["stage"] = RECONCILIATION_STAGE
+        args = SimpleNamespace(
+            checkpoint_prefix=prefix,
+            checkpoint_generation=[
+                f"{name}={generation}" for name, generation in generations.items()
+            ],
+            lease_ttl_seconds=3600,
+            root=Path(tempfile.gettempdir()) / "gcp-reconcile-unit-test",
+        )
+
+        def materialize(_store, _pointer, root):
+            (root / "db" / "current").mkdir(parents=True)
+            (root / "db" / "current" / "chip_strategy.db").write_bytes(b"db")
+            (root / "site" / "current").mkdir(parents=True)
+
+        def package(_store, _root, _previous, record, *, release_id):
+            self.assertEqual(release_id, new_pointer["release_id"])
+            pointer = copy.deepcopy(new_pointer)
+            pointer["history_sources"] = record["history_sources"]
+            return pointer
+
+        with (
+            patch("scripts.ops.gcp_pipeline.materialize_authority", side_effect=materialize),
+            patch(
+                "scripts.ops.gcp_pipeline._download_hosted_checkpoint",
+                return_value=(checkpoint, Path("source.db"), Path("source-site")),
+            ),
+            patch(
+                "scripts.ops.gcp_pipeline.reconcile_history.reconcile",
+                return_value=reconciliation,
+            ),
+            patch(
+                "scripts.ops.gcp_pipeline.audit_full_history_migration.audit",
+                return_value=migration_audit,
+            ),
+            patch("scripts.ops.gcp_pipeline.oci_pipeline.validate_database"),
+            patch("scripts.ops.gcp_pipeline.validate_ephemeral_root", return_value={}),
+            patch("scripts.ops.gcp_pipeline._release_id", return_value=new_pointer["release_id"]),
+            patch("scripts.ops.gcp_pipeline.package_release", side_effect=package),
+            patch("scripts.ops.gcp_pipeline.prune_release_objects", return_value={}),
+        ):
+            result = reconcile_hosted_authority(args, store)
+
+        committed, committed_generation = store.read_json(POINTER_KEY)
+        self.assertEqual(result, 0)
+        self.assertEqual(committed["stage"], RECONCILIATION_STAGE)
+        self.assertEqual(
+            committed["history_sources"]["hosted_checkpoints"][0]["prefix"],
+            prefix,
+        )
+        self.assertGreater(committed_generation, pointer_generation)
+        evidence_keys = [
+            key for key in store.objects if key.startswith("evidence/reconciliation/")
+        ]
+        self.assertEqual(len(evidence_keys), 1)
+
+
 class ProductionCutoverGateTests(unittest.TestCase):
     def args(self, publish="production"):
         return SimpleNamespace(
@@ -263,6 +388,53 @@ class ProductionCutoverGateTests(unittest.TestCase):
                 }
             )
         source_database_sha256 = "f" * 64
+        hosted_prefix = "bootstrap/hosted-checkpoints/30706977380-1"
+        hosted_objects = []
+        for index, name in enumerate(
+            ("SHA256SUMS", "authority.json", "chip_strategy.db.zst", "site.tar.zst")
+        ):
+            key = f"{hosted_prefix}/{name}"
+            generation = index + 31
+            store.objects[key] = (b"hosted", generation)
+            hosted_objects.append(
+                {
+                    "key": key,
+                    "generation": generation,
+                    "sha256": f"{index + 11:064x}",
+                    "size": index + 11,
+                }
+            )
+        hosted_database_sha256 = "d" * 64
+        reconciliation_raw = canonical_json(
+            {
+                "schema_version": 1,
+                "status": "success",
+                "checkpoint": {
+                    "prefix": hosted_prefix,
+                    "source_database_sha256": hosted_database_sha256,
+                },
+                "reconciliation": {
+                    "historical_missing_before": 3,
+                    "historical_rows_inserted": 3,
+                    "historical_missing_after": 0,
+                },
+            }
+        )
+        reconciliation_key = (
+            "evidence/reconciliation/20260801T120000Z-hosted-reconcile-deadbeef/"
+            + "9" * 64
+            + ".json"
+        )
+        reconciliation_generation = store.write_bytes(
+            reconciliation_key,
+            reconciliation_raw,
+            if_generation_match=0,
+        )
+        reconciliation_binding = {
+            "key": reconciliation_key,
+            "generation": reconciliation_generation,
+            "sha256": hashlib.sha256(reconciliation_raw).hexdigest(),
+        }
         migration_raw = canonical_json(
             {
                 "schema_version": 2,
@@ -273,6 +445,19 @@ class ProductionCutoverGateTests(unittest.TestCase):
                     "source_database_sha256": source_database_sha256,
                     "objects": objects,
                 },
+                "hosted_checkpoint_audits": [
+                    {
+                        "prefix": hosted_prefix,
+                        "source_database_sha256": hosted_database_sha256,
+                        "objects": hosted_objects,
+                        "reconciliation_evidence": reconciliation_binding,
+                        "report": {
+                            "status": "success",
+                            "database": {"errors": []},
+                            "site": {"missing_source_stock_data_urls": []},
+                        },
+                    }
+                ],
             }
         )
         key = (
@@ -287,6 +472,13 @@ class ProductionCutoverGateTests(unittest.TestCase):
             "generation": generation,
             "sha256": hashlib.sha256(migration_raw).hexdigest(),
             "source_database_sha256": source_database_sha256,
+            "hosted_checkpoints": [
+                {
+                    "prefix": hosted_prefix,
+                    "source_database_sha256": hosted_database_sha256,
+                    "reconciliation_evidence": reconciliation_binding,
+                }
+            ],
         }
         store.write_json(PRODUCTION_CUTOVER_KEY, payload, if_generation_match=0)
         return payload

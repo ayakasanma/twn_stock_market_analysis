@@ -29,6 +29,7 @@ from urllib.parse import urlsplit
 
 from scripts.ops import audit_full_history_migration, gcp_shadow_acceptance, oci_pipeline
 from scripts.ops.gcp_pipeline import (
+    HOSTED_CHECKPOINT_FILES,
     POINTER_KEY,
     PRELOADED_PREFIX,
     PRODUCTION_CUTOVER_KEY,
@@ -41,6 +42,7 @@ from scripts.ops.gcp_pipeline import (
     sha256_file,
     utc_now,
     validate_ephemeral_root,
+    _validate_history_sources,
     validate_pointer,
     writer_lease,
 )
@@ -56,6 +58,152 @@ PRELOADED_SOURCE_FILES = {
     "chip_strategy.db.zst",
     "site.tar.zst",
 }
+
+
+def _audit_hosted_checkpoints(
+    store: ObjectStore,
+    pointer: dict[str, Any],
+    pointer_generation: int,
+    audit_root: Path,
+    candidate_database: Path,
+    candidate_site: Path,
+) -> list[dict[str, Any]]:
+    history_sources = _validate_history_sources(pointer.get("history_sources"))
+    if not history_sources:
+        raise AuthorityError(
+            "latest authority is not bound to a hosted production checkpoint"
+        )
+    results: list[dict[str, Any]] = []
+    for index, checkpoint in enumerate(history_sources["hosted_checkpoints"], 1):
+        prefix = str(checkpoint["prefix"])
+        expected = {
+            str(row["key"]): int(row["generation"])
+            for row in checkpoint["objects"]
+        }
+        before = dict(store.list_objects(f"{prefix}/"))
+        if before != expected:
+            raise AuthorityError(f"hosted checkpoint changed or is incomplete: {prefix}")
+
+        checkpoint_root = audit_root / f"hosted-{index}"
+        bundle = checkpoint_root / "bundle"
+        source_database = checkpoint_root / "source.db"
+        source_site = checkpoint_root / "source-site"
+        bundle.mkdir(parents=True)
+        observed_objects: list[dict[str, Any]] = []
+        expected_by_key = {
+            str(row["key"]): row for row in checkpoint["objects"]
+        }
+        for key in sorted(expected):
+            destination = bundle / key.rsplit("/", 1)[-1]
+            size = store.download_file(key, destination)
+            expected_row = expected_by_key[key]
+            if (
+                size != int(expected_row["size"])
+                or sha256_file(destination) != expected_row["sha256"]
+            ):
+                raise AuthorityError(f"hosted checkpoint bytes differ: {key}")
+            observed_objects.append(dict(expected_row))
+        if (
+            {path.name for path in bundle.iterdir()} != HOSTED_CHECKPOINT_FILES
+            or dict(store.list_objects(f"{prefix}/")) != before
+        ):
+            raise AuthorityError(f"hosted checkpoint changed during restore: {prefix}")
+
+        provenance = validate_bundle(bundle)
+        try:
+            authority = json.loads(
+                (bundle / "authority.json").read_text(encoding="utf-8")
+            )
+        except (UnicodeError, json.JSONDecodeError) as exc:
+            raise AuthorityError("hosted checkpoint authority metadata is malformed") from exc
+        if (
+            not isinstance(authority, dict)
+            or authority.get("kind") != "hosted-production-authority-checkpoint"
+        ):
+            raise AuthorityError("hosted checkpoint authority kind is invalid")
+        restored = restore_bundle(bundle, source_database, source_site)
+        if sha256_file(source_database) != checkpoint["source_database_sha256"]:
+            raise AuthorityError("hosted checkpoint restored database hash differs")
+
+        evidence_binding = checkpoint["reconciliation_evidence"]
+        evidence_raw, evidence_generation = store.read_bytes(
+            str(evidence_binding["key"])
+        )
+        if (
+            evidence_generation != evidence_binding["generation"]
+            or hashlib.sha256(evidence_raw).hexdigest()
+            != evidence_binding["sha256"]
+        ):
+            raise AuthorityError("hosted reconciliation evidence changed or is unavailable")
+        try:
+            reconciliation_evidence = json.loads(evidence_raw.decode("utf-8"))
+        except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+            raise AuthorityError("hosted reconciliation evidence is malformed") from exc
+        reconciliation = (
+            reconciliation_evidence.get("reconciliation")
+            if isinstance(reconciliation_evidence, dict)
+            else None
+        )
+        checkpoint_evidence = (
+            reconciliation_evidence.get("checkpoint")
+            if isinstance(reconciliation_evidence, dict)
+            else None
+        )
+        if (
+            not isinstance(reconciliation_evidence, dict)
+            or reconciliation_evidence.get("schema_version") != 1
+            or reconciliation_evidence.get("status") != "success"
+            or not isinstance(reconciliation, dict)
+            or reconciliation.get("historical_missing_after") != 0
+            or reconciliation.get("historical_rows_inserted")
+            != reconciliation.get("historical_missing_before")
+            or not isinstance(checkpoint_evidence, dict)
+            or checkpoint_evidence.get("prefix") != prefix
+            or checkpoint_evidence.get("source_database_sha256")
+            != checkpoint["source_database_sha256"]
+        ):
+            raise AuthorityError("hosted reconciliation evidence contract is invalid")
+
+        source_archive = {
+            "status": "verified",
+            "kind": "hosted-production-authority-checkpoint",
+            "prefix": prefix,
+            "source_database_sha256": checkpoint["source_database_sha256"],
+            "source_site_manifest_sha256": sha256_file(
+                source_site / "static-api" / "_manifest.json"
+            ),
+            "objects": observed_objects,
+            "provenance": provenance,
+            "checkpoint_authority": authority,
+            "restore": restored,
+        }
+        report = audit_full_history_migration.audit(
+            source_database,
+            candidate_database,
+            source_site,
+            candidate_site,
+            source_archive=source_archive,
+            authority_pointer=pointer,
+            authority_pointer_generation=pointer_generation,
+        )
+        if report.get("status") != "success":
+            raise AuthorityError(
+                f"latest authority does not preserve hosted checkpoint {prefix}: "
+                + "; ".join(str(error) for error in report.get("errors") or [])[:2000]
+            )
+        results.append(
+            {
+                "prefix": prefix,
+                "source_database_sha256": checkpoint["source_database_sha256"],
+                "objects": observed_objects,
+                "reconciliation_evidence": dict(evidence_binding),
+                "historical_rows_inserted": reconciliation[
+                    "historical_rows_inserted"
+                ],
+                "report": report,
+            }
+        )
+    return results
 
 
 def _clean_root(root: Path) -> None:
@@ -310,6 +458,15 @@ def _prove_full_history_migration(
                 "latest authority does not preserve the complete source history: "
                 + "; ".join(str(error) for error in report.get("errors") or [])[:2000]
             )
+        hosted_checkpoint_audits = _audit_hosted_checkpoints(
+            store,
+            pointer,
+            pointer_generation,
+            audit_root,
+            candidate_database,
+            candidate_site,
+        )
+        report["hosted_checkpoint_audits"] = hosted_checkpoint_audits
         raw = canonical_json(report)
         report_sha256 = hashlib.sha256(raw).hexdigest()
         key = (
@@ -345,6 +502,14 @@ def _prove_full_history_migration(
             ],
             "candidate_stock_data_url_count": report["site"][
                 "candidate_stock_data_url_count"
+            ],
+            "hosted_checkpoints": [
+                {
+                    "prefix": row["prefix"],
+                    "source_database_sha256": row["source_database_sha256"],
+                    "reconciliation_evidence": row["reconciliation_evidence"],
+                }
+                for row in hosted_checkpoint_audits
             ],
         }
     finally:

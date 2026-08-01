@@ -29,6 +29,9 @@ SOURCE_ARCHIVE_OBJECT_NAMES = {
     "chip_strategy.db.zst",
     "site.tar.zst",
 }
+HOSTED_CHECKPOINT_PREFIX_RE = re.compile(
+    r"^bootstrap/hosted-checkpoints/[0-9]+-[1-9][0-9]*$"
+)
 STOCK_DATA_URL_RE = re.compile(
     r"^/api/stocks/[^/]+/(?:analysis|kline\?limit=(?:360|200|120)&tf=(?:D|W|M))$"
 )
@@ -57,6 +60,15 @@ def validate_source_archive(
 ) -> dict[str, Any] | None:
     if binding is None:
         return None
+    kind = str(binding.get("kind") or "")
+    if kind == "portable-production-authority":
+        prefix = "bootstrap/preloaded"
+    elif kind == "hosted-production-authority-checkpoint":
+        prefix = str(binding.get("prefix") or "")
+        if not HOSTED_CHECKPOINT_PREFIX_RE.fullmatch(prefix):
+            raise RuntimeError("hosted source authority prefix is invalid")
+    else:
+        raise RuntimeError("source authority archive kind is unsupported")
     objects = binding.get("objects")
     observed_names: set[str] = set()
     valid_objects = isinstance(objects, list) and len(objects) == len(
@@ -77,7 +89,8 @@ def validate_source_archive(
                 valid_objects = False
                 break
             if (
-                not key.startswith("bootstrap/preloaded/")
+                not key.startswith(f"{prefix}/")
+                or key != f"{prefix}/{name}"
                 or generation <= 0
                 or size <= 0
                 or not re.fullmatch(r"[0-9a-f]{64}", str(row.get("sha256") or ""))
@@ -86,7 +99,11 @@ def validate_source_archive(
                 break
     valid = (
         binding.get("status") == "verified"
-        and binding.get("kind") == "portable-production-authority"
+        and kind
+        in {
+            "portable-production-authority",
+            "hosted-production-authority-checkpoint",
+        }
         and binding.get("source_database_sha256") == source_database_sha256
         and valid_objects
         and observed_names == SOURCE_ARCHIVE_OBJECT_NAMES

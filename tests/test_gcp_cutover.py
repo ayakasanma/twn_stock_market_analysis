@@ -7,7 +7,11 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
-from scripts.ops.gcp_cutover import _successful_production_deployments, run_cutover
+from scripts.ops.gcp_cutover import (
+    _audit_hosted_checkpoints,
+    _successful_production_deployments,
+    run_cutover,
+)
 from scripts.ops.gcp_pipeline import (
     POINTER_KEY,
     PRODUCTION_CUTOVER_KEY,
@@ -42,6 +46,26 @@ class CutoverStore:
         self.writes.append((key, payload, if_generation_match))
         self.cutover = payload
         return 11
+
+
+class HostedCheckpointStore:
+    def __init__(self, objects):
+        self.objects = objects
+
+    def list_objects(self, prefix):
+        return [
+            (key, generation)
+            for key, (payload, generation) in self.objects.items()
+            if key.startswith(prefix)
+        ]
+
+    def download_file(self, key, destination):
+        payload, _ = self.objects[key]
+        destination.write_bytes(payload)
+        return len(payload)
+
+    def read_bytes(self, key):
+        return self.objects[key]
 
 
 def fixture(root: Path):
@@ -109,6 +133,96 @@ def migration_proof(pointer):
 
 
 class GcpCutoverTests(unittest.TestCase):
+    def test_hosted_checkpoint_audit_verifies_bound_objects_and_reconciliation(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            prefix = "bootstrap/hosted-checkpoints/30706977380-1"
+            source_bytes = b"source-database"
+            files = {
+                "SHA256SUMS": b"sums",
+                "authority.json": b'{"kind":"hosted-production-authority-checkpoint"}',
+                "chip_strategy.db.zst": b"db-zstd",
+                "site.tar.zst": b"site-zstd",
+            }
+            objects = []
+            stored = {}
+            for index, (name, payload) in enumerate(files.items(), 1):
+                key = f"{prefix}/{name}"
+                generation = index + 10
+                stored[key] = (payload, generation)
+                objects.append(
+                    {
+                        "key": key,
+                        "generation": generation,
+                        "sha256": hashlib.sha256(payload).hexdigest(),
+                        "size": len(payload),
+                    }
+                )
+            reconciliation_payload = canonical_json(
+                {
+                    "schema_version": 1,
+                    "status": "success",
+                    "checkpoint": {
+                        "prefix": prefix,
+                        "source_database_sha256": hashlib.sha256(source_bytes).hexdigest(),
+                    },
+                    "reconciliation": {
+                        "historical_missing_before": 3,
+                        "historical_rows_inserted": 3,
+                        "historical_missing_after": 0,
+                    },
+                }
+            )
+            evidence_key = (
+                "evidence/reconciliation/20260801T120000Z-hosted-reconcile-deadbeef/"
+                + "9" * 64
+                + ".json"
+            )
+            stored[evidence_key] = (reconciliation_payload, 21)
+            evidence = {
+                "key": evidence_key,
+                "generation": 21,
+                "sha256": hashlib.sha256(reconciliation_payload).hexdigest(),
+            }
+            pointer = fixture(root)[1]
+            pointer["history_sources"] = {
+                "hosted_checkpoints": [
+                    {
+                        "prefix": prefix,
+                        "source_database_sha256": hashlib.sha256(source_bytes).hexdigest(),
+                        "objects": objects,
+                        "reconciliation_evidence": evidence,
+                    }
+                ]
+            }
+            store = HostedCheckpointStore(stored)
+
+            def restore(_bundle, database, site):
+                database.write_bytes(source_bytes)
+                (site / "static-api").mkdir(parents=True)
+                (site / "static-api" / "_manifest.json").write_text("{}")
+                return {"status": "restored"}
+
+            with (
+                patch("scripts.ops.gcp_cutover.validate_bundle", return_value={}),
+                patch("scripts.ops.gcp_cutover.restore_bundle", side_effect=restore),
+                patch(
+                    "scripts.ops.gcp_cutover.audit_full_history_migration.audit",
+                    return_value={"status": "success", "errors": []},
+                ),
+            ):
+                result = _audit_hosted_checkpoints(
+                    store,
+                    pointer,
+                    7,
+                    root / "audit",
+                    root / "candidate.db",
+                    root / "candidate-site",
+                )
+
+        self.assertEqual(result[0]["prefix"], prefix)
+        self.assertEqual(result[0]["historical_rows_inserted"], 3)
+
     def test_terraform_allows_atomic_cutover_job_removal_and_production_writer_switch(self):
         terraform = Path("ops/gcp/terraform/main.tf").read_text(encoding="utf-8")
         cutover = terraform.split(

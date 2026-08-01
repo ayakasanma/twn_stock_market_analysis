@@ -31,7 +31,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Iterator, Protocol
 
-from scripts.ops import oci_pipeline
+from scripts.ops import audit_full_history_migration, oci_pipeline, reconcile_history
 from scripts.ops.restore_authority_bundle import (
     BundleError,
     MAX_DATABASE_BYTES,
@@ -55,9 +55,23 @@ PRODUCTION_CUTOVER_KEY = "evidence/cutover/production.json"
 FULL_HISTORY_EVIDENCE_PREFIX = "evidence/migration/full-history-v2/"
 WRITER_ATTEMPT_PREFIX = "evidence/writer-attempts"
 PRELOADED_PREFIX = "bootstrap/preloaded"
+HOSTED_CHECKPOINT_PREFIX_RE = re.compile(
+    r"^bootstrap/hosted-checkpoints/[0-9]+-[1-9][0-9]*$"
+)
+HOSTED_CHECKPOINT_FILES = {
+    "SHA256SUMS",
+    "authority.json",
+    "chip_strategy.db.zst",
+    "site.tar.zst",
+}
+RECONCILIATION_STAGE = "hosted-reconcile"
 SCHEMA_VERSION = 1
 SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
 RELEASE_RE = re.compile(r"^[0-9]{8}T[0-9]{6}Z-[a-z0-9-]+-[0-9a-f]{8}$")
+RECONCILIATION_EVIDENCE_RE = re.compile(
+    r"^evidence/reconciliation/"
+    r"[0-9]{8}T[0-9]{6}Z-[a-z0-9-]+-[0-9a-f]{8}/[0-9a-f]{64}\.json$"
+)
 STAGES = (
     "market-close",
     "mainforce",
@@ -282,6 +296,73 @@ def _artifact(payload: object, *, label: str) -> StoredObject:
     return StoredObject(key=key, sha256=digest, size=size)
 
 
+def _validate_history_sources(payload: object) -> dict[str, Any] | None:
+    if payload is None:
+        return None
+    if not isinstance(payload, dict) or set(payload) != {"hosted_checkpoints"}:
+        raise AuthorityError("authority history_sources contract is invalid")
+    checkpoints = payload.get("hosted_checkpoints")
+    if not isinstance(checkpoints, list) or not checkpoints:
+        raise AuthorityError("authority hosted checkpoint history is empty")
+    prefixes: set[str] = set()
+    for checkpoint in checkpoints:
+        if not isinstance(checkpoint, dict) or set(checkpoint) != {
+            "prefix",
+            "source_database_sha256",
+            "objects",
+            "reconciliation_evidence",
+        }:
+            raise AuthorityError("authority hosted checkpoint binding is malformed")
+        prefix = str(checkpoint.get("prefix") or "")
+        if not HOSTED_CHECKPOINT_PREFIX_RE.fullmatch(prefix) or prefix in prefixes:
+            raise AuthorityError("authority hosted checkpoint prefix is invalid or duplicated")
+        prefixes.add(prefix)
+        if not SHA256_RE.fullmatch(str(checkpoint.get("source_database_sha256") or "")):
+            raise AuthorityError("authority hosted checkpoint database hash is invalid")
+        objects = checkpoint.get("objects")
+        if not isinstance(objects, list) or len(objects) != len(HOSTED_CHECKPOINT_FILES):
+            raise AuthorityError("authority hosted checkpoint object binding is incomplete")
+        observed: set[str] = set()
+        for row in objects:
+            if not isinstance(row, dict) or set(row) != {
+                "key",
+                "generation",
+                "sha256",
+                "size",
+            }:
+                raise AuthorityError("authority hosted checkpoint object is malformed")
+            key = str(row.get("key") or "")
+            name = key.rsplit("/", 1)[-1]
+            observed.add(name)
+            if (
+                key != f"{prefix}/{name}"
+                or name not in HOSTED_CHECKPOINT_FILES
+                or not isinstance(row.get("generation"), int)
+                or int(row["generation"]) <= 0
+                or not SHA256_RE.fullmatch(str(row.get("sha256") or ""))
+                or not isinstance(row.get("size"), int)
+                or int(row["size"]) <= 0
+            ):
+                raise AuthorityError("authority hosted checkpoint object contract is invalid")
+        if observed != HOSTED_CHECKPOINT_FILES:
+            raise AuthorityError("authority hosted checkpoint object names are incomplete")
+        evidence = checkpoint.get("reconciliation_evidence")
+        if not isinstance(evidence, dict) or set(evidence) != {
+            "key",
+            "generation",
+            "sha256",
+        }:
+            raise AuthorityError("authority reconciliation evidence binding is malformed")
+        if (
+            not RECONCILIATION_EVIDENCE_RE.fullmatch(str(evidence.get("key") or ""))
+            or not isinstance(evidence.get("generation"), int)
+            or int(evidence["generation"]) <= 0
+            or not SHA256_RE.fullmatch(str(evidence.get("sha256") or ""))
+        ):
+            raise AuthorityError("authority reconciliation evidence contract is invalid")
+    return payload
+
+
 def validate_pointer(payload: dict[str, Any]) -> dict[str, Any]:
     if set(payload) - {
         "schema_version",
@@ -296,6 +377,7 @@ def validate_pointer(payload: dict[str, Any]) -> dict[str, Any]:
         "manifest_sha256",
         "pipeline_status",
         "bootstrap_provenance",
+        "history_sources",
     }:
         raise AuthorityError("authority pointer contains unknown top-level fields")
     if payload.get("schema_version") != SCHEMA_VERSION:
@@ -305,7 +387,7 @@ def validate_pointer(payload: dict[str, Any]) -> dict[str, Any]:
         raise AuthorityError("authority pointer release ID is invalid")
     parse_utc(payload.get("updated_at"), label="authority updated_at")
     stage = str(payload.get("stage") or "")
-    if stage not in {*STAGES, "bootstrap"}:
+    if stage not in {*STAGES, "bootstrap", RECONCILIATION_STAGE}:
         raise AuthorityError("authority pointer stage is invalid")
     if payload.get("publish_target") not in {"none", "shadow", "production"}:
         raise AuthorityError("authority pointer publish target is invalid")
@@ -319,6 +401,7 @@ def validate_pointer(payload: dict[str, Any]) -> dict[str, Any]:
     _artifact(artifacts.get("site"), label="site")
     if artifacts.get("state") is not None:
         _artifact(artifacts.get("state"), label="state")
+    _validate_history_sources(payload.get("history_sources"))
     expected = payload.get("expected_session")
     if expected is not None and not re.fullmatch(r"[0-9]{4}-[0-9]{2}-[0-9]{2}", str(expected)):
         raise AuthorityError("authority pointer expected session is invalid")
@@ -582,6 +665,9 @@ def package_release(
             "state": state_object.as_dict(),
         },
     }
+    history_sources = record.get("history_sources", previous.get("history_sources"))
+    if history_sources is not None:
+        pointer["history_sources"] = history_sources
     validate_pointer(pointer)
     store.write_json(f"{prefix}/authority.json", pointer, if_generation_match=0)
     return pointer
@@ -780,6 +866,83 @@ def require_production_cutover(args: argparse.Namespace, store: ObjectStore) -> 
         raise AuthorityError(
             "production cutover source-history authority is unavailable or changed"
         )
+    hosted_audits = migration_report.get("hosted_checkpoint_audits")
+    hosted_summary = migration.get("hosted_checkpoints")
+    if (
+        not isinstance(hosted_audits, list)
+        or not hosted_audits
+        or not isinstance(hosted_summary, list)
+        or len(hosted_summary) != len(hosted_audits)
+    ):
+        raise AuthorityError("production cutover hosted-history evidence is missing")
+    for audit_row, summary_row in zip(hosted_audits, hosted_summary, strict=True):
+        if not isinstance(audit_row, dict) or not isinstance(summary_row, dict):
+            raise AuthorityError("production cutover hosted-history evidence is malformed")
+        binding = {
+            "prefix": audit_row.get("prefix"),
+            "source_database_sha256": audit_row.get("source_database_sha256"),
+            "objects": audit_row.get("objects"),
+            "reconciliation_evidence": audit_row.get("reconciliation_evidence"),
+        }
+        _validate_history_sources({"hosted_checkpoints": [binding]})
+        prefix = str(binding["prefix"])
+        expected_objects = {
+            str(row["key"]): int(row["generation"])
+            for row in binding["objects"]
+        }
+        evidence_binding = binding["reconciliation_evidence"]
+        reconciliation_raw, reconciliation_generation = store.read_bytes(
+            str(evidence_binding["key"])
+        )
+        if (
+            dict(store.list_objects(f"{prefix}/")) != expected_objects
+            or reconciliation_generation != evidence_binding["generation"]
+            or hashlib.sha256(reconciliation_raw).hexdigest()
+            != evidence_binding["sha256"]
+            or summary_row.get("prefix") != prefix
+            or summary_row.get("source_database_sha256")
+            != binding["source_database_sha256"]
+            or summary_row.get("reconciliation_evidence") != evidence_binding
+        ):
+            raise AuthorityError(
+                "production cutover hosted source-history authority changed"
+            )
+        try:
+            reconciliation_payload = json.loads(reconciliation_raw.decode("utf-8"))
+        except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+            raise AuthorityError(
+                "production cutover hosted reconciliation evidence is malformed"
+            ) from exc
+        reconciliation = (
+            reconciliation_payload.get("reconciliation")
+            if isinstance(reconciliation_payload, dict)
+            else None
+        )
+        checkpoint = (
+            reconciliation_payload.get("checkpoint")
+            if isinstance(reconciliation_payload, dict)
+            else None
+        )
+        audit_report = audit_row.get("report")
+        if (
+            not isinstance(reconciliation_payload, dict)
+            or reconciliation_payload.get("status") != "success"
+            or not isinstance(reconciliation, dict)
+            or reconciliation.get("historical_missing_after") != 0
+            or reconciliation.get("historical_rows_inserted")
+            != reconciliation.get("historical_missing_before")
+            or not isinstance(checkpoint, dict)
+            or checkpoint.get("prefix") != prefix
+            or checkpoint.get("source_database_sha256")
+            != binding["source_database_sha256"]
+            or not isinstance(audit_report, dict)
+            or audit_report.get("status") != "success"
+            or (audit_report.get("database") or {}).get("errors")
+            or (audit_report.get("site") or {}).get("missing_source_stock_data_urls")
+        ):
+            raise AuthorityError(
+                "production cutover hosted-history proof did not reach zero loss"
+            )
     return evidence
 
 
@@ -860,6 +1023,282 @@ def run_cloud_job(args: argparse.Namespace, store: ObjectStore) -> int:
         finally:
             # Cloud Run destroys the volume, but explicit cleanup avoids keeping
             # sensitive market data alive during a reused local test container.
+            for child in list(root.iterdir()) if root.exists() else []:
+                if child.name == "lost+found":
+                    continue
+                if child.is_dir() and not child.is_symlink():
+                    shutil.rmtree(child, ignore_errors=True)
+                else:
+                    child.unlink(missing_ok=True)
+
+
+def parse_checkpoint_generations(values: list[str]) -> dict[str, int]:
+    generations: dict[str, int] = {}
+    for value in values:
+        name, separator, raw_generation = value.partition("=")
+        if (
+            not separator
+            or name not in HOSTED_CHECKPOINT_FILES
+            or name in generations
+            or not raw_generation.isdigit()
+            or int(raw_generation) <= 0
+        ):
+            raise AuthorityError(f"invalid hosted checkpoint generation binding: {value}")
+        generations[name] = int(raw_generation)
+    if set(generations) != HOSTED_CHECKPOINT_FILES:
+        raise AuthorityError("hosted checkpoint must bind all four exact object generations")
+    return generations
+
+
+def _clear_work_root(root: Path) -> None:
+    if root.exists():
+        if root.is_symlink():
+            raise AuthorityError("Cloud Run work root may not be a symlink")
+        for child in root.iterdir():
+            if child.name == "lost+found":
+                continue
+            if child.is_dir() and not child.is_symlink():
+                shutil.rmtree(child)
+            else:
+                child.unlink()
+    else:
+        root.mkdir(parents=True)
+
+
+def _download_hosted_checkpoint(
+    store: ObjectStore,
+    *,
+    prefix: str,
+    expected_generations: dict[str, int],
+    root: Path,
+) -> tuple[dict[str, Any], Path, Path]:
+    if not HOSTED_CHECKPOINT_PREFIX_RE.fullmatch(prefix):
+        raise AuthorityError("hosted checkpoint prefix is invalid")
+    expected = {
+        f"{prefix}/{name}": expected_generations[name]
+        for name in HOSTED_CHECKPOINT_FILES
+    }
+    before = dict(store.list_objects(f"{prefix}/"))
+    if before != expected:
+        raise AuthorityError("hosted checkpoint object set or generations changed")
+
+    checkpoint_root = root / ".hosted-checkpoint"
+    bundle = checkpoint_root / "bundle"
+    source_database = checkpoint_root / "source.db"
+    source_site = checkpoint_root / "source-site"
+    bundle.mkdir(parents=True)
+    objects: list[dict[str, Any]] = []
+    for key in sorted(expected):
+        destination = bundle / key.rsplit("/", 1)[-1]
+        size = store.download_file(key, destination)
+        if size <= 0:
+            raise AuthorityError(f"hosted checkpoint object is empty: {key}")
+        objects.append(
+            {
+                "key": key,
+                "generation": expected[key],
+                "sha256": sha256_file(destination),
+                "size": size,
+            }
+        )
+    if dict(store.list_objects(f"{prefix}/")) != before:
+        raise AuthorityError("hosted checkpoint changed during download")
+
+    provenance = validate_bundle(bundle)
+    try:
+        authority = json.loads((bundle / "authority.json").read_text(encoding="utf-8"))
+    except (UnicodeError, json.JSONDecodeError) as exc:
+        raise AuthorityError("hosted checkpoint authority metadata is malformed") from exc
+    if (
+        not isinstance(authority, dict)
+        or authority.get("kind") != "hosted-production-authority-checkpoint"
+        or not re.fullmatch(
+            r"[0-9]{4}-[0-9]{2}-[0-9]{2}",
+            str(authority.get("database_latest_8358_kline") or ""),
+        )
+    ):
+        raise AuthorityError("hosted checkpoint provenance kind or target is invalid")
+    restored = restore_bundle(bundle, source_database, source_site)
+    validate_ephemeral_root(root)
+    binding = {
+        "status": "verified",
+        "kind": "hosted-production-authority-checkpoint",
+        "prefix": prefix,
+        "source_database_sha256": sha256_file(source_database),
+        "source_site_manifest_sha256": sha256_file(
+            source_site / "static-api" / "_manifest.json"
+        ),
+        "objects": objects,
+        "provenance": provenance,
+        "checkpoint_authority": authority,
+        "restore": restored,
+    }
+    return binding, source_database, source_site
+
+
+def reconcile_hosted_authority(args: argparse.Namespace, store: ObjectStore) -> int:
+    """Promote a candidate that is a historical superset of a frozen hosted DB."""
+    expected_generations = parse_checkpoint_generations(args.checkpoint_generation)
+    owner = os.getenv("CLOUD_RUN_EXECUTION", "local-reconcile") + ":hosted-reconcile"
+    with writer_lease(store, owner=owner, ttl_seconds=args.lease_ttl_seconds):
+        try:
+            store.read_json(PRODUCTION_CUTOVER_KEY)
+        except FileNotFoundError:
+            pass
+        else:
+            raise AuthorityError("hosted reconciliation is forbidden after production cutover")
+
+        previous, pointer_generation = store.read_json(POINTER_KEY)
+        validate_pointer(previous)
+        if previous.get("publish_target") != "shadow":
+            raise AuthorityError("hosted reconciliation requires a shadow authority")
+
+        root = args.root.resolve()
+        _clear_work_root(root)
+        try:
+            materialize_authority(store, previous, root)
+            validate_ephemeral_root(root)
+            checkpoint, source_database, source_site = _download_hosted_checkpoint(
+                store,
+                prefix=args.checkpoint_prefix,
+                expected_generations=expected_generations,
+                root=root,
+            )
+            checkpoint_target = str(
+                checkpoint["checkpoint_authority"]["database_latest_8358_kline"]
+            )
+            authority_target = str(previous.get("expected_session") or "")
+            if not authority_target or checkpoint_target > authority_target:
+                raise AuthorityError(
+                    "hosted checkpoint target is newer than the current shadow authority"
+                )
+
+            database = (root / "db" / "current" / "chip_strategy.db").resolve(
+                strict=True
+            )
+            site = (root / "site" / "current").resolve(strict=True)
+            reconciliation = reconcile_history.reconcile(source_database, database)
+            if (
+                reconciliation.get("status") != "success"
+                or reconciliation.get("historical_missing_after") != 0
+                or reconciliation.get("historical_rows_inserted")
+                != reconciliation.get("historical_missing_before")
+            ):
+                raise AuthorityError("hosted history reconciliation did not reach a zero gap")
+            migration_audit = audit_full_history_migration.audit(
+                source_database,
+                database,
+                source_site,
+                site,
+                source_archive=checkpoint,
+            )
+            if migration_audit.get("status") != "success":
+                raise AuthorityError(
+                    "reconciled authority failed the hosted full-history audit: "
+                    + "; ".join(str(error) for error in migration_audit.get("errors") or [])[:2000]
+                )
+            oci_pipeline.validate_database(database)
+            validate_ephemeral_root(root)
+
+            release_id = _release_id(RECONCILIATION_STAGE)
+            record = {
+                "run_id": release_id,
+                "stage": RECONCILIATION_STAGE,
+                "status": "success",
+                "publish_target": "shadow",
+                "expected_session": previous.get("expected_session"),
+                "database_promoted": True,
+                "site_promoted": False,
+                "checkpoint_prefix": args.checkpoint_prefix,
+                "historical_rows_inserted": reconciliation["historical_rows_inserted"],
+            }
+            evidence = {
+                "schema_version": 1,
+                "status": "success",
+                "platform": "gcp-cloud-run",
+                "prepared_at": utc_now(),
+                "release_id": release_id,
+                "pointer_generation_before": pointer_generation,
+                "previous_release_id": previous["release_id"],
+                "checkpoint": checkpoint,
+                "reconciliation": reconciliation,
+                "migration_audit": migration_audit,
+            }
+            evidence_raw = canonical_json(evidence)
+            evidence_sha256 = hashlib.sha256(evidence_raw).hexdigest()
+            evidence_key = (
+                f"evidence/reconciliation/{release_id}/{evidence_sha256}.json"
+            )
+            evidence_generation = store.write_bytes(
+                evidence_key,
+                evidence_raw,
+                if_generation_match=0,
+                content_type="application/json; charset=utf-8",
+            )
+            previous_history = previous.get("history_sources") or {
+                "hosted_checkpoints": []
+            }
+            previous_checkpoints = list(previous_history.get("hosted_checkpoints") or [])
+            if any(
+                row.get("prefix") == args.checkpoint_prefix
+                for row in previous_checkpoints
+                if isinstance(row, dict)
+            ):
+                raise AuthorityError("hosted checkpoint is already bound to the authority")
+            previous_checkpoints.append(
+                {
+                    "prefix": args.checkpoint_prefix,
+                    "source_database_sha256": checkpoint["source_database_sha256"],
+                    "objects": checkpoint["objects"],
+                    "reconciliation_evidence": {
+                        "key": evidence_key,
+                        "generation": evidence_generation,
+                        "sha256": evidence_sha256,
+                    },
+                }
+            )
+            record["history_sources"] = {
+                "hosted_checkpoints": previous_checkpoints
+            }
+            new_pointer = package_release(
+                store,
+                root,
+                previous,
+                record,
+                release_id=release_id,
+            )
+            if dict(store.list_objects(f"{args.checkpoint_prefix}/")) != {
+                f"{args.checkpoint_prefix}/{name}": generation
+                for name, generation in expected_generations.items()
+            }:
+                raise AuthorityError("hosted checkpoint changed before pointer commit")
+            store.write_json(
+                POINTER_KEY,
+                new_pointer,
+                if_generation_match=pointer_generation,
+            )
+            cleanup = prune_release_objects(store, new_pointer, previous)
+            print(
+                json.dumps(
+                    {
+                        "status": "committed",
+                        "release_id": release_id,
+                        "pointer": new_pointer,
+                        "evidence": {
+                            "key": evidence_key,
+                            "generation": evidence_generation,
+                            "sha256": evidence_sha256,
+                        },
+                        "historical_rows_inserted": reconciliation[
+                            "historical_rows_inserted"
+                        ],
+                        "cleanup": cleanup,
+                    },
+                    indent=2,
+                )
+            )
+            return 0
+        finally:
             for child in list(root.iterdir()) if root.exists() else []:
                 if child.name == "lost+found":
                     continue
@@ -970,6 +1409,15 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     seed = subparsers.add_parser("seed")
     seed.add_argument("--bundle", type=Path, required=True)
     subparsers.add_parser("seed-preloaded")
+    reconcile = subparsers.add_parser("reconcile-hosted")
+    reconcile.add_argument("--checkpoint-prefix", required=True)
+    reconcile.add_argument(
+        "--checkpoint-generation",
+        action="append",
+        default=[],
+        metavar="NAME=GENERATION",
+    )
+    reconcile.add_argument("--lease-ttl-seconds", type=int, default=10800)
     run = subparsers.add_parser("run")
     run.add_argument("stage", choices=STAGES)
     run.add_argument("--publish", choices=["none", "shadow", "production"], default=os.getenv("TWN_STOCK_PUBLISH", "shadow"))
@@ -990,8 +1438,17 @@ def main(argv: list[str] | None = None) -> int:
             return seed_authority(args, store)
         if args.command == "seed-preloaded":
             return seed_preloaded_authority(args, store)
+        if args.command == "reconcile-hosted":
+            return reconcile_hosted_authority(args, store)
         return run_cloud_job(args, store)
-    except (AuthorityError, BundleError, GenerationConflict, OSError, subprocess.CalledProcessError) as exc:
+    except (
+        AuthorityError,
+        BundleError,
+        GenerationConflict,
+        OSError,
+        reconcile_history.ReconciliationError,
+        subprocess.CalledProcessError,
+    ) as exc:
         print(f"ERROR: {exc}", file=sys.stderr)
         return 1
 

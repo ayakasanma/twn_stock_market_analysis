@@ -71,6 +71,26 @@ def source_archive_binding(source_db: Path) -> dict:
     }
 
 
+def hosted_checkpoint_binding(source_db: Path) -> dict:
+    names = ("SHA256SUMS", "authority.json", "chip_strategy.db.zst", "site.tar.zst")
+    prefix = "bootstrap/hosted-checkpoints/30706977380-1"
+    return {
+        "status": "verified",
+        "kind": "hosted-production-authority-checkpoint",
+        "prefix": prefix,
+        "source_database_sha256": file_sha256(source_db),
+        "objects": [
+            {
+                "key": f"{prefix}/{name}",
+                "generation": index + 11,
+                "sha256": f"{index + 11:064x}",
+                "size": index + 11,
+            }
+            for index, name in enumerate(names)
+        ],
+    }
+
+
 def write_site(path: Path, *, include_0056: bool) -> None:
     static = path / "static-api"
     static.mkdir(parents=True)
@@ -169,6 +189,32 @@ class FullHistoryMigrationAuditTests(unittest.TestCase):
         self.assertEqual(
             segment["preservation_location"],
             "verified_source_authority_archive",
+        )
+
+    def test_rebuilt_cache_key_accepts_verified_hosted_checkpoint(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            source_db = root / "source.db"
+            candidate_db = root / "candidate.db"
+            write_database(source_db)
+            write_database(candidate_db, omit_segment=True)
+            source_site = root / "source-site"
+            candidate_site = root / "candidate-site"
+            write_site(source_site, include_0056=True)
+            write_site(candidate_site, include_0056=True)
+
+            report = audit(
+                source_db,
+                candidate_db,
+                source_site,
+                candidate_site,
+                source_archive=hosted_checkpoint_binding(source_db),
+            )
+
+        self.assertEqual(report["status"], "success")
+        self.assertEqual(
+            report["source_archive"]["kind"],
+            "hosted-production-authority-checkpoint",
         )
 
     def test_authority_pointer_binds_candidate_manifest(self):
