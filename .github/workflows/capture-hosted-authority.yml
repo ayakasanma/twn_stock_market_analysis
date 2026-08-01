@@ -1,0 +1,184 @@
+name: Capture latest hosted production authority
+
+on:
+  workflow_dispatch:
+  pull_request:
+    types: [labeled]
+
+permissions:
+  contents: read
+  actions: read
+
+concurrency:
+  group: capture-hosted-production-authority
+  cancel-in-progress: false
+
+jobs:
+  capture:
+    if: >-
+      (github.event_name == 'workflow_dispatch' &&
+       github.ref == format('refs/heads/{0}', github.event.repository.default_branch) &&
+       github.actor == github.repository_owner) ||
+      (github.event_name == 'pull_request' &&
+       github.event.label.name == 'capture-hosted-authority' &&
+       github.event.pull_request.base.ref == github.event.repository.default_branch &&
+       github.event.pull_request.head.repo.full_name == github.repository &&
+       github.actor == github.repository_owner)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - name: Restore newest production SQLite cache
+        id: database
+        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: |
+            chip_strategy.db
+            chip_strategy.db-shm
+            chip_strategy.db-wal
+          key: hosted-authority-db-${{ github.run_id }}
+          restore-keys: |
+            static-market-db-
+          fail-on-cache-miss: true
+
+      - name: Restore newest validated Pages snapshot
+        id: pages
+        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: frontend/dist
+          key: hosted-authority-pages-${{ github.run_id }}
+          restore-keys: |
+            static-pages-dist-
+          fail-on-cache-miss: true
+
+      - name: Validate and seal the hosted authority checkpoint
+        env:
+          DB_CACHE_KEY: ${{ steps.database.outputs.cache-matched-key }}
+          SITE_CACHE_KEY: ${{ steps.pages.outputs.cache-matched-key }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          umask 077
+          case "${DB_CACHE_KEY}" in static-market-db-*) ;; *) exit 1 ;; esac
+          case "${SITE_CACHE_KEY}" in static-pages-dist-*) ;; *) exit 1 ;; esac
+          test -f chip_strategy.db
+          test ! -L chip_strategy.db
+          test -d frontend/dist
+          test ! -L frontend/dist
+          rm -rf authority-checkpoint
+          mkdir authority-checkpoint
+          sqlite3 chip_strategy.db ".backup 'authority-checkpoint/chip_strategy.db'"
+          sqlite3 authority-checkpoint/chip_strategy.db 'PRAGMA quick_check;' | grep -qx ok
+          test "$(sqlite3 authority-checkpoint/chip_strategy.db 'SELECT COUNT(*) FROM stock_basic;')" -ge 1800
+          test "$(sqlite3 authority-checkpoint/chip_strategy.db "SELECT COUNT(*) FROM kline_technical WHERE stock_id='8358';")" -gt 0
+          python3 - frontend/dist authority-checkpoint/authority.json <<'PY'
+          import hashlib
+          import json
+          import os
+          import pathlib
+          import re
+          import sqlite3
+          import sys
+          from datetime import datetime, timezone
+
+          site = pathlib.Path(sys.argv[1]).resolve(strict=True)
+          authority_path = pathlib.Path(sys.argv[2])
+          static = (site / "static-api").resolve(strict=True)
+          if not (site / "index.html").is_file():
+              raise SystemExit("site index.html is missing")
+          if any(path.is_symlink() for path in site.rglob("*")):
+              raise SystemExit("site snapshot contains a symlink")
+          manifest_path = static / "_manifest.json"
+          manifest_bytes = manifest_path.read_bytes()
+          manifest = json.loads(manifest_bytes)
+          rows = manifest.get("urls") or []
+          if int(manifest.get("exported_stock_count") or 0) < 1800:
+              raise SystemExit("site snapshot has fewer than 1,800 Taiwan stocks")
+          if int(manifest.get("count") or 0) != len(rows):
+              raise SystemExit("manifest URL count is inconsistent")
+          urls = [row.get("url") for row in rows]
+          files = [row.get("file") for row in rows]
+          if len(urls) != len(set(urls)) or len(files) != len(set(files)):
+              raise SystemExit("manifest contains duplicate URLs or files")
+          for filename in files:
+              if not isinstance(filename, str) or not filename.endswith(".json"):
+                  raise SystemExit("manifest contains an invalid asset filename")
+              if pathlib.Path(filename).name != filename:
+                  raise SystemExit("manifest asset escapes static-api")
+              asset = (static / filename).resolve(strict=True)
+              if asset.parent != static or not asset.is_file() or asset.stat().st_size <= 0:
+                  raise SystemExit("manifest asset is missing or empty")
+              json.loads(asset.read_text(encoding="utf-8"))
+          by_url = {row.get("url"): row for row in rows}
+          for url in (
+              "/api/stocks/8358/kline?limit=360&tf=D",
+              "/api/stocks/8358/kline?limit=200&tf=W",
+              "/api/stocks/8358/kline?limit=120&tf=M",
+          ):
+              row = by_url.get(url)
+              if not row or row.get("source") not in {"computed", "incremental_kline"}:
+                  raise SystemExit(f"missing validated 8358 asset: {url}")
+              payload = json.loads((static / row["file"]).read_text(encoding="utf-8"))
+              if int(payload.get("count") or 0) <= 0 or not payload.get("bars"):
+                  raise SystemExit(f"empty 8358 asset: {url}")
+          analysis = by_url.get("/api/stocks/8358/analysis")
+          if not analysis or analysis.get("source") != "computed":
+              raise SystemExit("missing computed 8358 analysis")
+          json.loads((static / analysis["file"]).read_text(encoding="utf-8"))
+
+          db_cache = os.environ["DB_CACHE_KEY"]
+          site_cache = os.environ["SITE_CACHE_KEY"]
+          pattern = re.compile(r"^static-(?:market-db|pages-dist)-(\d+)-(\d+)$")
+          db_match = pattern.fullmatch(db_cache)
+          site_match = pattern.fullmatch(site_cache)
+          if not db_match or not site_match:
+              raise SystemExit("production cache key format is invalid")
+          with sqlite3.connect("file:authority-checkpoint/chip_strategy.db?mode=ro", uri=True) as connection:
+              db_latest_kline = connection.execute(
+                  "SELECT MAX(date) FROM kline_technical WHERE stock_id = '8358'"
+              ).fetchone()[0]
+              stock_count = connection.execute("SELECT COUNT(*) FROM stock_basic").fetchone()[0]
+          payload = {
+              "schema_version": 1,
+              "kind": "hosted-production-authority-checkpoint",
+              "created_at": datetime.now(timezone.utc).isoformat(),
+              "git_sha": os.environ["GITHUB_SHA"],
+              "run_id": os.environ["GITHUB_RUN_ID"],
+              "run_attempt": os.environ["GITHUB_RUN_ATTEMPT"],
+              "database_cache_key": db_cache,
+              "database_cache_run_id": db_match.group(1),
+              "site_cache_key": site_cache,
+              "site_cache_run_id": site_match.group(1),
+              "manifest_sha256": hashlib.sha256(manifest_bytes).hexdigest(),
+              "manifest_as_of": manifest.get("as_of"),
+              "manifest_generated_at": manifest.get("generated_at"),
+              "database_latest_8358_kline": db_latest_kline,
+              "database_stock_count": stock_count,
+          }
+          authority_path.write_text(
+              json.dumps(payload, ensure_ascii=False, indent=2) + "\n",
+              encoding="utf-8",
+          )
+          PY
+          tar -C frontend/dist -cf - . | zstd -T0 -10 -o authority-checkpoint/site.tar.zst
+          zstd -T0 -10 --rm authority-checkpoint/chip_strategy.db
+          (cd authority-checkpoint && sha256sum authority.json chip_strategy.db.zst site.tar.zst >SHA256SUMS)
+          zstd -t authority-checkpoint/chip_strategy.db.zst
+          zstd -t authority-checkpoint/site.tar.zst
+          echo "Database cache: ${DB_CACHE_KEY}" >>"${GITHUB_STEP_SUMMARY}"
+          echo "Pages cache: ${SITE_CACHE_KEY}" >>"${GITHUB_STEP_SUMMARY}"
+
+      - name: Upload the private hosted authority checkpoint
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: hosted-production-authority-${{ github.run_id }}-${{ github.run_attempt }}
+          path: authority-checkpoint
+          if-no-files-found: error
+          retention-days: 3
+          compression-level: 0
+
+      - name: Remove restored authority bytes
+        if: always()
+        shell: bash
+        run: |
+          rm -f chip_strategy.db chip_strategy.db-shm chip_strategy.db-wal
+          rm -rf frontend/dist authority-checkpoint
