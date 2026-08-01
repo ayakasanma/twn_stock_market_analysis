@@ -521,6 +521,26 @@ class ProductionCutoverGateTests(unittest.TestCase):
         with self.assertRaisesRegex(AuthorityError, "source-history authority"):
             require_production_cutover(self.args(), store)
 
+    def test_production_writer_rejects_changed_hosted_history_archive(self):
+        store = FakeStore()
+        evidence = self.commit_evidence(store)
+        hosted = evidence["full_history_migration"]["hosted_checkpoints"][0]
+        key = f"{hosted['prefix']}/chip_strategy.db.zst"
+        payload, generation = store.objects[key]
+        store.objects[key] = (payload, generation + 1)
+        with self.assertRaisesRegex(AuthorityError, "hosted source-history authority"):
+            require_production_cutover(self.args(), store)
+
+    def test_production_writer_rejects_changed_hosted_reconciliation_evidence(self):
+        store = FakeStore()
+        evidence = self.commit_evidence(store)
+        hosted = evidence["full_history_migration"]["hosted_checkpoints"][0]
+        key = hosted["reconciliation_evidence"]["key"]
+        _, generation = store.objects[key]
+        store.objects[key] = (b"changed\n", generation)
+        with self.assertRaisesRegex(AuthorityError, "hosted source-history authority"):
+            require_production_cutover(self.args(), store)
+
 
 class EphemeralRootTests(unittest.TestCase):
     def test_requires_exact_real_configured_root(self):
