@@ -194,6 +194,56 @@ def _parse_tpex_roc_date(raw: str) -> date | None:
         return None
 
 
+def _parse_tpex_close_quote_rows(rows: object) -> list[dict]:
+    """Normalize one TPEx close-quote payload without trusting partial rows."""
+    if not isinstance(rows, list):
+        return []
+    out: list[dict] = []
+    for row in rows:
+        if not isinstance(row, dict):
+            continue
+        trade_date = _parse_tpex_roc_date(str(row.get("Date", "")))
+        stock_id = str(row.get("SecuritiesCompanyCode", "")).strip()
+        if trade_date is None or not stock_id.isdigit() or len(stock_id) != 4:
+            continue
+        out.append(
+            {
+                "date": trade_date,
+                "stock_id": stock_id,
+                "open": _to_float(row.get("Open")),
+                "high": _to_float(row.get("High")),
+                "low": _to_float(row.get("Low")),
+                "close": _to_float(row.get("Close")),
+                # Both TPEx close-quote feeds report shares.
+                "volume": _shares_to_lots(row.get("TradingShares")),
+            }
+        )
+    return out
+
+
+def _fetch_tpex_current_ohlcv(start: date, end: date) -> list[dict]:
+    """Fetch TPEx's exact end-date close snapshot before history rolls forward."""
+    rows: object = []
+    for attempt in range(3):
+        try:
+            response = requests.get(
+                "https://www.tpex.org.tw/openapi/v1/tpex_mainboard_quotes",
+                headers=_UA,
+                timeout=45,
+                verify=False,
+            )
+            response.raise_for_status()
+            rows = response.json()
+            break
+        except Exception:
+            if attempt == 2:
+                return []
+            time.sleep(1.5 * (attempt + 1))
+    if end < start:
+        return []
+    return [row for row in _parse_tpex_close_quote_rows(rows) if row["date"] == end]
+
+
 def _fetch_tpex_daily_ohlcv_range(start: date, end: date) -> list[dict]:
     rows = []
     for attempt in range(3):
@@ -209,53 +259,17 @@ def _fetch_tpex_daily_ohlcv_range(start: date, end: date) -> list[dict]:
             if attempt == 2:
                 return []
             time.sleep(1.5 * (attempt + 1))
-    parsed: list[tuple[date, dict]] = []
-    for r in rows:
-        d = _parse_tpex_roc_date(str(r.get("Date", "")))
-        if d is None:
-            continue
-        parsed.append((d, r))
-
-    out: list[dict] = []
-    for d, r in parsed:
-        if d < start or d > end:
-            continue
-        sid = str(r.get("SecuritiesCompanyCode", "")).strip()
-        if not sid.isdigit() or len(sid) != 4:
-            continue
-        out.append(
-            {
-                "date": d,
-                "stock_id": sid,
-                "open": _to_float(r.get("Open")),
-                "high": _to_float(r.get("High")),
-                "low": _to_float(r.get("Low")),
-                "close": _to_float(r.get("Close")),
-                # TPEx OpenAPI reports shares; kline_technical stores board lots.
-                "volume": _shares_to_lots(r.get("TradingShares")),
-            }
-        )
+    parsed = _parse_tpex_close_quote_rows(rows)
+    out = [row for row in parsed if start <= row["date"] <= end]
     # 若指定區間剛好沒有資料，回退到「最新可得交易日」（限 end 前 7 日內）
     if not out and parsed:
-        latest = max(d for d, _ in parsed if d <= end) if any(d <= end for d, _ in parsed) else None
+        latest = (
+            max(row["date"] for row in parsed if row["date"] <= end)
+            if any(row["date"] <= end for row in parsed)
+            else None
+        )
         if latest is not None and (end - latest).days <= 7:
-            for d, r in parsed:
-                if d != latest:
-                    continue
-                sid = str(r.get("SecuritiesCompanyCode", "")).strip()
-                if not sid.isdigit() or len(sid) != 4:
-                    continue
-                out.append(
-                    {
-                        "date": d,
-                        "stock_id": sid,
-                        "open": _to_float(r.get("Open")),
-                        "high": _to_float(r.get("High")),
-                        "low": _to_float(r.get("Low")),
-                        "close": _to_float(r.get("Close")),
-                        "volume": _shares_to_lots(r.get("TradingShares")),
-                    }
-                )
+            out.extend(row for row in parsed if row["date"] == latest)
     return out
 
 
@@ -502,10 +516,18 @@ def load_twse_public_data(db: Session, start: date, end: date, max_workers: int 
             inst_upsert += 1
         db.commit()
 
-    # TPEX 公開歷史日線（不含法人）
+    # TPEx's rolling historical feed can lag the just-closed session.  Merge the
+    # dedicated current close snapshot after it so the 13:45 writer can publish
+    # both listed and OTC candles before the 14:30 deadline.  The snapshot is
+    # accepted only when its own declared date falls inside this exact range.
     tpex_ohlcv = _fetch_tpex_daily_ohlcv_range(start, end)
+    tpex_current_ohlcv = _fetch_tpex_current_ohlcv(start, end)
+    tpex_by_key = {
+        (row["date"], row["stock_id"]): row
+        for row in [*tpex_ohlcv, *tpex_current_ohlcv]
+    }
     tpex_upsert = 0
-    for x in tpex_ohlcv:
+    for x in tpex_by_key.values():
         touched.add(x["stock_id"])
         db.merge(
             KLineTechnical(
@@ -521,7 +543,7 @@ def load_twse_public_data(db: Session, start: date, end: date, max_workers: int 
         tpex_upsert += 1
     db.commit()
     ind_updated = _recompute_kline_indicators(db, sorted(touched))
-    if inst_upsert > 0 or kline_upsert > 0:
+    if inst_upsert > 0 or kline_upsert > 0 or tpex_upsert > 0:
         try:
             from backend.services.screen_cache import invalidate_from_date
 
@@ -531,6 +553,11 @@ def load_twse_public_data(db: Session, start: date, end: date, max_workers: int 
     return {
         "kline_upserted": kline_upsert,
         "kline_tpex_upserted": tpex_upsert,
+        "kline_tpex_history_rows": len(tpex_ohlcv),
+        "kline_tpex_current_rows": len(tpex_current_ohlcv),
+        "kline_tpex_current_dates": sorted(
+            {row["date"].isoformat() for row in tpex_current_ohlcv}
+        ),
         "institutional_upserted": inst_upsert,
         "indicator_rows_updated": ind_updated,
         "stocks_touched": len(touched),
