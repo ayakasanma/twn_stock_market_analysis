@@ -1315,6 +1315,33 @@ def _download_hosted_checkpoint(
     return binding, source_database, source_site
 
 
+def _existing_hosted_checkpoint_index(
+    previous_checkpoints: list[dict[str, Any]],
+    *,
+    checkpoint_prefix: str,
+    checkpoint: dict[str, Any],
+) -> int | None:
+    """Return an exact existing binding so a repaired candidate can be reconciled again."""
+    matches = [
+        index
+        for index, row in enumerate(previous_checkpoints)
+        if isinstance(row, dict) and row.get("prefix") == checkpoint_prefix
+    ]
+    if len(matches) > 1:
+        raise AuthorityError("hosted checkpoint binding is duplicated")
+    if not matches:
+        return None
+    index = matches[0]
+    existing = previous_checkpoints[index]
+    if (
+        existing.get("source_database_sha256")
+        != checkpoint.get("source_database_sha256")
+        or existing.get("objects") != checkpoint.get("objects")
+    ):
+        raise AuthorityError("hosted checkpoint binding changed before reconciliation")
+    return index
+
+
 def reconcile_hosted_authority(args: argparse.Namespace, store: ObjectStore) -> int:
     """Promote a candidate that is a historical superset of a frozen hosted DB."""
     expected_generations = parse_checkpoint_generations(args.checkpoint_generation)
@@ -1403,6 +1430,18 @@ def reconcile_hosted_authority(args: argparse.Namespace, store: ObjectStore) -> 
                 "reconciliation": reconciliation,
                 "migration_audit": migration_audit,
             }
+            previous_history = previous.get("history_sources") or {
+                "hosted_checkpoints": []
+            }
+            previous_checkpoints = list(previous_history.get("hosted_checkpoints") or [])
+            existing_checkpoint_index = _existing_hosted_checkpoint_index(
+                previous_checkpoints,
+                checkpoint_prefix=args.checkpoint_prefix,
+                checkpoint=checkpoint,
+            )
+            evidence["checkpoint_binding_mode"] = (
+                "refreshed" if existing_checkpoint_index is not None else "added"
+            )
             evidence_raw = canonical_json(evidence)
             evidence_sha256 = hashlib.sha256(evidence_raw).hexdigest()
             evidence_key = (
@@ -1414,28 +1453,20 @@ def reconcile_hosted_authority(args: argparse.Namespace, store: ObjectStore) -> 
                 if_generation_match=0,
                 content_type="application/json; charset=utf-8",
             )
-            previous_history = previous.get("history_sources") or {
-                "hosted_checkpoints": []
+            checkpoint_binding = {
+                "prefix": args.checkpoint_prefix,
+                "source_database_sha256": checkpoint["source_database_sha256"],
+                "objects": checkpoint["objects"],
+                "reconciliation_evidence": {
+                    "key": evidence_key,
+                    "generation": evidence_generation,
+                    "sha256": evidence_sha256,
+                },
             }
-            previous_checkpoints = list(previous_history.get("hosted_checkpoints") or [])
-            if any(
-                row.get("prefix") == args.checkpoint_prefix
-                for row in previous_checkpoints
-                if isinstance(row, dict)
-            ):
-                raise AuthorityError("hosted checkpoint is already bound to the authority")
-            previous_checkpoints.append(
-                {
-                    "prefix": args.checkpoint_prefix,
-                    "source_database_sha256": checkpoint["source_database_sha256"],
-                    "objects": checkpoint["objects"],
-                    "reconciliation_evidence": {
-                        "key": evidence_key,
-                        "generation": evidence_generation,
-                        "sha256": evidence_sha256,
-                    },
-                }
-            )
+            if existing_checkpoint_index is None:
+                previous_checkpoints.append(checkpoint_binding)
+            else:
+                previous_checkpoints[existing_checkpoint_index] = checkpoint_binding
             record["history_sources"] = {
                 "hosted_checkpoints": previous_checkpoints
             }

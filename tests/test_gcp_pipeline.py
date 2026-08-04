@@ -18,6 +18,7 @@ from scripts.ops.gcp_pipeline import (
     RECONCILIATION_STAGE,
     StoredObject,
     canonical_json,
+    _existing_hosted_checkpoint_index,
     parse_checkpoint_generations,
     prune_release_objects,
     reconcile_hosted_authority,
@@ -391,6 +392,58 @@ class WriterAttemptTests(unittest.TestCase):
 
 
 class HostedReconciliationJobTests(unittest.TestCase):
+    def test_exact_existing_checkpoint_can_refresh_reconciliation_evidence(self):
+        prefix = "bootstrap/hosted-checkpoints/30706977380-1"
+        objects = [
+            {
+                "key": f"{prefix}/SHA256SUMS",
+                "generation": 11,
+                "sha256": "a" * 64,
+                "size": 247,
+            }
+        ]
+        checkpoint = {"source_database_sha256": "b" * 64, "objects": objects}
+        previous = [
+            {
+                "prefix": prefix,
+                "source_database_sha256": "b" * 64,
+                "objects": copy.deepcopy(objects),
+                "reconciliation_evidence": {
+                    "key": "evidence/reconciliation/old/old.json",
+                    "generation": 1,
+                    "sha256": "c" * 64,
+                },
+            }
+        ]
+
+        self.assertEqual(
+            _existing_hosted_checkpoint_index(
+                previous,
+                checkpoint_prefix=prefix,
+                checkpoint=checkpoint,
+            ),
+            0,
+        )
+
+    def test_existing_checkpoint_refresh_rejects_source_drift(self):
+        prefix = "bootstrap/hosted-checkpoints/30706977380-1"
+        checkpoint = {"source_database_sha256": "b" * 64, "objects": []}
+        previous = [
+            {
+                "prefix": prefix,
+                "source_database_sha256": "d" * 64,
+                "objects": [],
+                "reconciliation_evidence": {},
+            }
+        ]
+
+        with self.assertRaisesRegex(AuthorityError, "binding changed"):
+            _existing_hosted_checkpoint_index(
+                previous,
+                checkpoint_prefix=prefix,
+                checkpoint=checkpoint,
+            )
+
     def test_commits_reconciled_pointer_and_immutable_evidence(self):
         store = FakeStore()
         previous = valid_pointer()
