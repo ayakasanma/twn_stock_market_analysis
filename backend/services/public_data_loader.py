@@ -221,9 +221,71 @@ def _parse_tpex_close_quote_rows(rows: object) -> list[dict]:
     return out
 
 
+def _parse_tpex_exact_date_payload(payload: object, expected_date: date) -> list[dict]:
+    """Normalize TPEx's official date-addressable after-trading response."""
+    if not isinstance(payload, dict) or payload.get("stat") != "ok":
+        return []
+    if str(payload.get("date") or "") != expected_date.strftime("%Y%m%d"):
+        return []
+    tables = payload.get("tables") or []
+    if not isinstance(tables, list) or not tables or not isinstance(tables[0], dict):
+        return []
+    table = tables[0]
+    declared_date = _parse_roc_slash_date(str(table.get("date") or ""))
+    if declared_date != expected_date:
+        return []
+    rows = table.get("data") or []
+    if not isinstance(rows, list):
+        return []
+    out: list[dict] = []
+    for row in rows:
+        if not isinstance(row, list) or len(row) < 8:
+            continue
+        stock_id = str(row[0]).strip()
+        if not stock_id.isdigit() or len(stock_id) != 4:
+            continue
+        out.append(
+            {
+                "date": expected_date,
+                "stock_id": stock_id,
+                "open": _to_float(row[4]),
+                "high": _to_float(row[5]),
+                "low": _to_float(row[6]),
+                "close": _to_float(row[2]),
+                "volume": _shares_to_lots(row[7]),
+            }
+        )
+    return out
+
+
 def _fetch_tpex_current_ohlcv(start: date, end: date) -> list[dict]:
     """Fetch TPEx's exact end-date close snapshot before history rolls forward."""
-    rows: object = []
+    if end < start:
+        return []
+    # The date-addressable after-trading endpoint is the primary source.  The
+    # latest-only OpenAPI snapshot can remain on the prior session well after
+    # the 13:45 writer starts, while this official endpoint accepts an exact
+    # target and declares the returned date in both the root and table.
+    for attempt in range(3):
+        try:
+            response = requests.post(
+                "https://www.tpex.org.tw/www/zh-tw/afterTrading/otc",
+                data={"date": end.strftime("%Y%m%d"), "type": "EW", "response": "json"},
+                headers=_UA,
+                timeout=45,
+                verify=False,
+            )
+            response.raise_for_status()
+            parsed = _parse_tpex_exact_date_payload(response.json(), end)
+            if parsed:
+                return parsed
+        except Exception:
+            pass
+        if attempt < 2:
+            time.sleep(1.5 * (attempt + 1))
+
+    # Retain the latest-only OpenAPI as a bounded fallback, but accept it only
+    # when every row's own ROC date equals the requested target.
     for attempt in range(3):
         try:
             response = requests.get(
@@ -233,15 +295,15 @@ def _fetch_tpex_current_ohlcv(start: date, end: date) -> list[dict]:
                 verify=False,
             )
             response.raise_for_status()
-            rows = response.json()
-            break
+            return [
+                row
+                for row in _parse_tpex_close_quote_rows(response.json())
+                if row["date"] == end
+            ]
         except Exception:
-            if attempt == 2:
-                return []
-            time.sleep(1.5 * (attempt + 1))
-    if end < start:
-        return []
-    return [row for row in _parse_tpex_close_quote_rows(rows) if row["date"] == end]
+            if attempt < 2:
+                time.sleep(1.5 * (attempt + 1))
+    return []
 
 
 def _fetch_tpex_daily_ohlcv_range(start: date, end: date) -> list[dict]:

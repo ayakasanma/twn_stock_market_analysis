@@ -10,6 +10,7 @@ from sqlalchemy.orm import Session
 
 from backend.services.sinotrade_chip_loader import (
     SNAPSHOT_ROW_FLOOR_POLICY,
+    _fetch_sinotrade_mainforce_for_expected_date,
     _parse_mainforce_html,
     load_sinotrade_daily_chip,
     minimum_snapshot_rows_for_volume,
@@ -345,7 +346,10 @@ class SinotradeDailyChipLoaderTests(unittest.TestCase):
         with Session(self.engine) as db, patch(
             "backend.services.sinotrade_chip_loader._fetch_sinotrade_mainforce",
             side_effect=responses,
-        ) as fetch, patch("backend.services.sinotrade_chip_loader.time.sleep"):
+        ) as fetch, patch(
+            "backend.services.sinotrade_chip_loader._fetch_sinotrade_mainforce_by_date",
+            return_value=(stale_date, self._valid_rows()),
+        ), patch("backend.services.sinotrade_chip_loader.time.sleep"):
             result = load_sinotrade_daily_chip(
                 db,
                 ["2330"],
@@ -408,6 +412,9 @@ class SinotradeDailyChipLoaderTests(unittest.TestCase):
         with Session(self.engine) as db, patch(
             "backend.services.sinotrade_chip_loader._fetch_sinotrade_mainforce",
             return_value=(stale_date, self._valid_rows()),
+        ), patch(
+            "backend.services.sinotrade_chip_loader._fetch_sinotrade_mainforce_by_date",
+            return_value=(stale_date, self._valid_rows()),
         ):
             result = load_sinotrade_daily_chip(
                 db,
@@ -428,6 +435,47 @@ class SinotradeDailyChipLoaderTests(unittest.TestCase):
         self.assertEqual(result["skipped"][0]["skipped"], "untrusted_snapshot_wrong_date")
         self.assertEqual(result["skipped"][0]["source_trade_date"], "2026-07-10")
         self.assertEqual(result["skipped"][0]["expected_trade_date"], "2026-07-13")
+
+    def test_expected_date_falls_back_to_dated_page_when_latest_is_stale(self):
+        stale_date = date(2026, 7, 10)
+        rows = self._valid_rows()
+        with patch(
+            "backend.services.sinotrade_chip_loader._fetch_sinotrade_mainforce",
+            return_value=(stale_date, rows),
+        ) as latest, patch(
+            "backend.services.sinotrade_chip_loader._fetch_sinotrade_mainforce_by_date",
+            return_value=(self.trade_date, rows),
+        ) as dated:
+            trade_date, fetched, route = _fetch_sinotrade_mainforce_for_expected_date(
+                "2330",
+                self.trade_date,
+            )
+
+        self.assertEqual(trade_date, self.trade_date)
+        self.assertEqual(fetched, rows)
+        self.assertEqual(route, "exact_date_fallback")
+        latest.assert_called_once_with("2330")
+        dated.assert_called_once_with("2330", self.trade_date)
+
+    def test_loader_reports_dated_fallback_coverage(self):
+        rows = self._valid_rows()
+        with Session(self.engine) as db, patch(
+            "backend.services.sinotrade_chip_loader._fetch_sinotrade_mainforce",
+            return_value=(date(2026, 7, 10), rows),
+        ), patch(
+            "backend.services.sinotrade_chip_loader._fetch_sinotrade_mainforce_by_date",
+            return_value=(self.trade_date, rows),
+        ):
+            result = load_sinotrade_daily_chip(
+                db,
+                ["2330"],
+                expected_trade_date=self.trade_date,
+                max_workers=1,
+            )
+
+        self.assertEqual(result["stocks_loaded"], 1)
+        self.assertEqual(result["source_route_counts"], {"exact_date_fallback": 1})
+        self.assertEqual(result["items"][0]["source_route"], "exact_date_fallback")
 
     def test_manual_latest_endpoints_do_not_use_override_without_date_validation(self):
         from backend import main as api_main

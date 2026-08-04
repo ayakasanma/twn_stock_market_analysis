@@ -7,6 +7,7 @@ from unittest.mock import Mock, patch
 from backend.services.public_data_loader import (
     _fetch_tpex_current_ohlcv,
     _parse_tpex_close_quote_rows,
+    _parse_tpex_exact_date_payload,
 )
 
 
@@ -41,31 +42,71 @@ class TpexCloseQuoteTests(unittest.TestCase):
         self.assertEqual(rows[0]["stock_id"], "8358")
         self.assertEqual(rows[0]["volume"], 1234)
 
-    @patch("backend.services.public_data_loader.time.sleep")
+    def test_exact_date_parser_requires_both_declared_dates(self):
+        payload = {
+            "stat": "ok",
+            "date": "20260731",
+            "tables": [
+                {
+                    "date": "115/07/31",
+                    "data": [
+                        ["8358", "金居", "31.80", "+0.30", "31.50", "32.00", "31.10", "1,234,000"],
+                        ["00679B", "債券 ETF", "27.00", "0", "27.00", "27.10", "26.90", "1,000"],
+                    ],
+                }
+            ],
+        }
+
+        rows = _parse_tpex_exact_date_payload(payload, date(2026, 7, 31))
+
+        self.assertEqual([row["stock_id"] for row in rows], ["8358"])
+        self.assertEqual(rows[0]["volume"], 1234)
+        self.assertEqual(
+            _parse_tpex_exact_date_payload(payload, date(2026, 7, 30)),
+            [],
+        )
+        payload["tables"][0]["date"] = "115/07/30"
+        self.assertEqual(
+            _parse_tpex_exact_date_payload(payload, date(2026, 7, 31)),
+            [],
+        )
+
     @patch("backend.services.public_data_loader.requests.get")
-    def test_current_feed_is_date_bounded_and_retries_transport_errors(self, get, sleep):
+    @patch("backend.services.public_data_loader.requests.post")
+    def test_current_feed_prefers_official_exact_date_query(self, post, get):
         response = Mock()
         response.raise_for_status.return_value = None
-        response.json.return_value = [
-            {
-                "Date": "1150731",
-                "SecuritiesCompanyCode": "8358",
-                "Open": "31.50",
-                "High": "32.00",
-                "Low": "31.10",
-                "Close": "31.80",
-                "TradingShares": "1234000",
-            }
-        ]
-        get.side_effect = [RuntimeError("temporary"), response]
+        response.json.return_value = {
+            "stat": "ok",
+            "date": "20260731",
+            "tables": [
+                {
+                    "date": "115/07/31",
+                    "data": [
+                        ["8358", "金居", "31.80", "+0.30", "31.50", "32.00", "31.10", "1,234,000"]
+                    ],
+                }
+            ],
+        }
+        post.return_value = response
 
         rows = _fetch_tpex_current_ohlcv(date(2026, 7, 31), date(2026, 7, 31))
 
         self.assertEqual([row["stock_id"] for row in rows], ["8358"])
-        self.assertEqual(get.call_count, 2)
-        sleep.assert_called_once()
+        post.assert_called_once()
+        self.assertEqual(post.call_args.kwargs["data"]["date"], "20260731")
+        get.assert_not_called()
 
-        get.side_effect = None
+    @patch("backend.services.public_data_loader.time.sleep")
+    @patch("backend.services.public_data_loader.requests.get")
+    @patch("backend.services.public_data_loader.requests.post")
+    def test_current_feed_falls_back_but_still_rejects_wrong_date(self, post, get, sleep):
+        exact = Mock()
+        exact.raise_for_status.return_value = None
+        exact.json.return_value = {"stat": "ok", "date": "20260730", "tables": []}
+        post.return_value = exact
+        response = Mock()
+        response.raise_for_status.return_value = None
         get.return_value = response
         response.json.return_value = [
             {
@@ -82,6 +123,9 @@ class TpexCloseQuoteTests(unittest.TestCase):
             _fetch_tpex_current_ohlcv(date(2026, 7, 1), date(2026, 7, 31)),
             [],
         )
+        self.assertEqual(post.call_count, 3)
+        get.assert_called_once()
+        self.assertEqual(sleep.call_count, 2)
 
 
 if __name__ == "__main__":

@@ -217,6 +217,41 @@ def _fetch_sinotrade_mainforce_by_date(stock_id: str, d: date) -> tuple[date | N
     return _parse_mainforce_html(text)
 
 
+def _fetch_sinotrade_mainforce_for_expected_date(
+    stock_id: str,
+    expected_trade_date: date,
+) -> tuple[date | None, list[dict], str]:
+    """Prefer the latest page, then use the exact-date page when it is stale."""
+    latest_error: Exception | None = None
+    latest_date: date | None = None
+    latest_items: list[dict] = []
+    try:
+        latest_date, latest_items = _fetch_sinotrade_mainforce(stock_id)
+        if latest_date == expected_trade_date and latest_items:
+            return latest_date, latest_items, "latest"
+    except (requests.RequestException, ValueError) as exc:
+        latest_error = exc
+
+    try:
+        dated_date, dated_items = _fetch_sinotrade_mainforce_by_date(
+            stock_id,
+            expected_trade_date,
+        )
+        if dated_date == expected_trade_date and dated_items:
+            return dated_date, dated_items, "exact_date_fallback"
+    except requests.RequestException:
+        if latest_error is not None:
+            raise latest_error
+        raise
+    except ValueError:
+        if latest_error is not None:
+            raise latest_error
+
+    if latest_error is not None:
+        raise latest_error
+    return latest_date, latest_items, "latest"
+
+
 def load_sinotrade_daily_chip(
     db: Session,
     stock_ids: list[str],
@@ -239,7 +274,16 @@ def load_sinotrade_daily_chip(
 
     def fetch_one(sid: str, request_attempt: int) -> dict:
         try:
-            trade_date, items = _fetch_sinotrade_mainforce(sid)
+            if expected_trade_date is None:
+                trade_date, items = _fetch_sinotrade_mainforce(sid)
+                source_route = "latest"
+            else:
+                trade_date, items, source_route = (
+                    _fetch_sinotrade_mainforce_for_expected_date(
+                        sid,
+                        expected_trade_date,
+                    )
+                )
             source_trade_date = str(trade_date) if trade_date is not None else None
             if expected_trade_date is not None and trade_date != expected_trade_date:
                 return {
@@ -250,6 +294,7 @@ def load_sinotrade_daily_chip(
                     "expected_trade_date": expected_trade_date.isoformat(),
                     "received_rows": len(items),
                     "request_attempts": request_attempt,
+                    "source_route": source_route,
                     "items": [],
                 }
             d = trade_date_override or trade_date
@@ -267,6 +312,7 @@ def load_sinotrade_daily_chip(
                 "source_trade_date": source_trade_date,
                 "loaded": len(items),
                 "request_attempts": request_attempt,
+                "source_route": source_route,
                 "items": items,
             }
         except requests.RequestException as exc:
@@ -333,6 +379,7 @@ def load_sinotrade_daily_chip(
                     "error": result["error"],
                     "minimum_rows": minimum_rows,
                     "request_attempts": int(result.get("request_attempts") or 1),
+                    "source_route": result.get("source_route"),
                 }
             )
             continue
@@ -347,6 +394,7 @@ def load_sinotrade_daily_chip(
                     "received_rows": int(result.get("received_rows") or 0),
                     "minimum_rows": minimum_rows,
                     "request_attempts": int(result.get("request_attempts") or 1),
+                    "source_route": result.get("source_route"),
                 }
             )
             continue
@@ -364,6 +412,7 @@ def load_sinotrade_daily_chip(
                     "received_rows": len(result.get("items") or []),
                     "minimum_rows": minimum_rows,
                     "request_attempts": int(result.get("request_attempts") or 1),
+                    "source_route": result.get("source_route"),
                 }
             )
             continue
@@ -398,6 +447,7 @@ def load_sinotrade_daily_chip(
                     "loaded": n,
                     "minimum_rows": minimum_rows,
                     "request_attempts": int(result.get("request_attempts") or 1),
+                    "source_route": result.get("source_route"),
                 }
             )
         except Exception as exc:
@@ -500,6 +550,18 @@ def load_sinotrade_daily_chip(
             and int(row.get("loaded") or 0) < int(row.get("minimum_rows") or 1)
         ),
         "source_date_counts": source_date_counts,
+        "source_route_counts": {
+            route: sum(
+                1
+                for row in details
+                if int(row.get("loaded") or 0) > 0 and row.get("source_route") == route
+            )
+            for route in ("latest", "exact_date_fallback")
+            if any(
+                int(row.get("loaded") or 0) > 0 and row.get("source_route") == route
+                for row in details
+            )
+        },
         "trade_dates": list(source_date_counts),
         "stocks_empty_or_untrusted": len(skipped),
         "skipped_count": len(skipped),
