@@ -500,7 +500,7 @@ def collect_stock_ids(*payloads: Any, limit: int = 80) -> list[str]:
     return list(dict.fromkeys(ids))[:limit]
 
 
-STATIC_TAIWAN_CHART_ANCHORS = ("0050", "0056")
+STATIC_TAIWAN_CHART_ANCHORS = ("0050", "0052", "0056")
 
 
 def available_static_chart_anchor_ids(db) -> list[str]:

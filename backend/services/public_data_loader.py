@@ -607,9 +607,12 @@ def load_twse_public_data(db: Session, start: date, end: date, max_workers: int 
     ind_updated = _recompute_kline_indicators(db, sorted(touched))
     if inst_upsert > 0 or kline_upsert > 0 or tpex_upsert > 0:
         try:
-            from backend.services.screen_cache import invalidate_from_date
+            from backend.services.screen_cache import invalidate_as_of
 
-            invalidate_from_date(db, start)
+            # The current screen is rebuilt by the full refresh.  Preserve
+            # earlier dated cache rows as historical evidence instead of
+            # deleting every snapshot in a rolling backfill window.
+            invalidate_as_of(db, as_of=end)
         except Exception:
             pass
     return {

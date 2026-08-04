@@ -42,6 +42,7 @@ class StaticExportQualityTests(unittest.TestCase):
                     """
                     INSERT INTO kline_technical(date, stock_id, close) VALUES
                     ('2026-07-30', '0050', 52.5),
+                    ('2026-07-30', '0052', 148.4),
                     ('2026-07-30', '0056', 38.2),
                     ('2026-07-30', '2330', 1200),
                     ('2026-07-30', '00919', 0)
@@ -49,7 +50,7 @@ class StaticExportQualityTests(unittest.TestCase):
                 )
             )
         with Session(engine) as db:
-            self.assertEqual(available_static_chart_anchor_ids(db), ["0050", "0056"])
+            self.assertEqual(available_static_chart_anchor_ids(db), ["0050", "0052", "0056"])
 
     def test_parallel_stock_bundles_preserve_manifest_order(self):
         def producer(stock_id):

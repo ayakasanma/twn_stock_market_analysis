@@ -358,6 +358,7 @@ def bootstrap_free_data(
 
     _report("補抓三大法人（TWSE 公開）", 56)
     inst_res: dict[str, Any] = {"skipped": True}
+    latest_d = None
     latest_row = db.execute(text("SELECT MAX(date) FROM kline_technical")).fetchone()
     if latest_row and latest_row[0]:
         from datetime import date as _date, timedelta as _td
@@ -384,7 +385,11 @@ def bootstrap_free_data(
 
     try:
         from backend.services.screen_cache import invalidate_as_of
-        invalidate_as_of(db)
+        # Screening rows are dated, derived history.  A market refresh only
+        # invalidates the newest snapshot that it can change; deleting the
+        # whole table would silently discard previously published sessions.
+        if latest_d is not None:
+            invalidate_as_of(db, as_of=latest_d)
     except Exception:
         pass
 
