@@ -268,6 +268,8 @@ test("position plan applies market and chip multiplier to the disclosed cap", ()
   assert.equal(plan.base_max_pct, 3);
   assert.ok(Math.abs(plan.adjusted_max_pct - 0.525) < 1e-10);
   assert.equal(plan.initial_pct, 0.131);
+  assert.equal(plan.is_integrated, false);
+  assert.equal(plan.valuation_multiplier_pct, null);
 });
 
 test("integrated valuation reduction takes priority in the displayed position plan", () => {
@@ -290,6 +292,8 @@ test("integrated valuation reduction takes priority in the displayed position pl
   assert.equal(plan.base_max_pct, 3);
   assert.equal(plan.adjusted_max_pct, 0.975);
   assert.equal(plan.initial_pct, 0.244);
+  assert.equal(plan.is_integrated, true);
+  assert.equal(plan.valuation_multiplier_pct, 65);
 });
 
 test("counter-regime pilot remains executable only with explicit risk data and tiny canonical cap", () => {

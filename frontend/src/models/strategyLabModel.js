@@ -380,6 +380,8 @@ export function passedCriterionLabels(item, limit = 3) {
 export function positionPlan(item) {
   const plan = item?.right_side || {};
   const integrated = item?.integrated || {};
+  const integratedMax = finiteNumber(integrated.effective_max_position_pct);
+  const integratedInitial = finiteNumber(integrated.suggested_initial_position_pct);
   const canonicalMultiplier = finiteNumber(plan.effective_position_multiplier) ?? finiteNumber(plan.position_multiplier);
   const valuationMultiplier = finiteNumber(integrated.valuation_position_multiplier);
   const multiplier = finiteNumber(integrated.effective_position_multiplier)
@@ -387,10 +389,10 @@ export function positionPlan(item) {
       ? canonicalMultiplier * valuationMultiplier
       : canonicalMultiplier);
   const baseMax = finiteNumber(plan.max_position_pct);
-  const adjustedMax = finiteNumber(integrated.effective_max_position_pct)
+  const adjustedMax = integratedMax
     ?? finiteNumber(plan.effective_max_position_pct)
     ?? (baseMax != null && multiplier != null ? baseMax * multiplier : baseMax);
-  const initial = finiteNumber(integrated.suggested_initial_position_pct)
+  const initial = integratedInitial
     ?? finiteNumber(plan.suggested_initial_position_pct)
     ?? (adjustedMax != null && finiteNumber(plan.starter_pct_of_planned_position) != null
       ? adjustedMax * finiteNumber(plan.starter_pct_of_planned_position) / 100
@@ -401,6 +403,8 @@ export function positionPlan(item) {
     base_max_pct: baseMax,
     adjusted_max_pct: adjustedMax,
     initial_pct: initial,
+    is_integrated: integratedMax != null && integratedInitial != null,
+    valuation_multiplier_pct: valuationMultiplier == null ? null : valuationMultiplier * 100,
   };
 }
 

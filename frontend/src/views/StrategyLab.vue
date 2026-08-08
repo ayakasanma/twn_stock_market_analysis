@@ -161,13 +161,13 @@
                     <div><span>觸發價</span><strong>{{ money(item.right_side?.trigger_price) }}</strong></div>
                     <div><span>追價上限</span><strong>{{ money(item.right_side?.chase_cap) }}</strong></div>
                     <div><span>防守價</span><strong>{{ money(item.right_side?.stop) }}</strong></div>
-                    <div><span>換算部位上限</span><strong>{{ adjustedPositionText(item) }}</strong></div>
+                    <div><span>{{ positionLimitLabel(item) }}</span><strong>{{ adjustedPositionText(item) }}</strong></div>
                   </div>
                   <div class="reason-chips positive-reasons" aria-label="右側條件通過原因">
                     <span v-for="reason in strategyPasses(item)" :key="reason">{{ reason }}</span>
                   </div>
                   <p class="right-evidence-line">固定規則時間切分：平均 {{ signedPct(item.backtest?.walk_forward_market?.avg_return_pct) }} · 中位 {{ signedPct(item.backtest?.walk_forward_market?.median_return_pct) }} · 勝率 {{ pct(item.backtest?.walk_forward_market?.win_rate_pct) }} · PF {{ profitFactor(item.backtest?.walk_forward_market) }} · n={{ integer(item.backtest?.walk_forward_market?.sample_count) }}。低勝率趨勢策略可能頻繁停損，靠少數大波段拉動期望。</p>
-                  <p class="position-note">起始約占投組 {{ starterPositionText(item) }} · 盤勢×籌碼係數 {{ positionMultiplierText(item) }}；不是滿倉指示。</p>
+                  <p class="position-note">起始約占投組 {{ starterPositionText(item) }} · 盤勢×籌碼係數 {{ positionMultiplierText(item) }}；{{ positionAdjustmentNote(item) }}</p>
                 </article>
               </div>
               <div v-else class="radar-empty">
@@ -313,8 +313,9 @@
               <div><span>觸發價</span><strong>{{ money(item.right_side.trigger_price) }}</strong><small>次一交易日才判定</small></div>
               <div><span>追價上限</span><strong>{{ money(item.right_side.chase_cap) }}</strong><small>超過即放棄</small></div>
               <div><span>防守</span><strong>{{ money(item.right_side.stop) }}</strong><small>時間出場 {{ item.exit?.time_stop_days || "-" }} 日</small></div>
-              <div><span>換算部位上限</span><strong>{{ adjustedPositionText(item) }}</strong><small>係數 {{ positionMultiplierText(item) }}</small></div>
+              <div><span>{{ positionLimitLabel(item) }}</span><strong>{{ adjustedPositionText(item) }}</strong><small>係數 {{ positionMultiplierText(item) }}</small></div>
             </div>
+            <p v-if="hasStrategyTradePlan(item) && item.execution_lane === 'right_side'" class="position-note">{{ positionAdjustmentNote(item) }}</p>
             <div v-else-if="hasStrategyTradePlan(item)" class="trade-plan">
               <div><span>{{ item.decision === "buy_on_confirmation" ? "建議區" : "條件觀察區" }}</span><strong>{{ range(item.entry?.range) }}</strong><small>有效 {{ item.entry?.valid_bars || "-" }} 根</small></div>
               <div><span>{{ usesTimeExit(item) ? "災難停損" : "防守" }}</span><strong>{{ money(item.exit?.stop) }}</strong><small>{{ usesTimeExit(item) ? "期間不設移動停利" : `移動停利 ${pct(item.exit?.trailing_stop_pct)}` }}</small></div>
@@ -548,6 +549,16 @@ function rightSideTone(item) { return item?.right_side?.status === "actionable" 
 function adjustedPositionText(item) { const value = positionPlan(item).adjusted_max_pct; return value == null ? "依風險預算" : `約 ${value.toFixed(value < 1 ? 2 : 1)}%`; }
 function starterPositionText(item) { const value = positionPlan(item).initial_pct; return value == null ? "依風險預算" : `${value.toFixed(value < 1 ? 2 : 1)}%`; }
 function positionMultiplierText(item) { const value = positionPlan(item).multiplier_pct; return value == null ? "待補" : `${value.toFixed(0)}%`; }
+function positionLimitLabel(item) { return positionPlan(item).is_integrated ? "最終部位硬上限" : "策略基礎上限"; }
+function positionAdjustmentNote(item) {
+  const plan = positionPlan(item);
+  if (plan.is_integrated) {
+    return plan.valuation_multiplier_pct == null
+      ? "已納入個股風險折減，不是滿倉指示。"
+      : `已納入估值風險係數 ${plan.valuation_multiplier_pct.toFixed(0)}%，不是滿倉指示。`;
+  }
+  return "這是策略基礎部位；點入個股頁後會再依估值與個股風險折減，個股頁數字才是最終硬上限。";
+}
 function pilotExpectationLabel(item) {
   const value = finite(item?.right_side?.regime_evidence?.avg_return_pct);
   if (value == null) return "目前盤勢證據缺失，不得視為一般推薦";
