@@ -8,7 +8,7 @@
       <router-link :to="{ path: '/strategies', query: { family } }">開啟策略實驗室</router-link>
     </div>
 
-    <p v-if="loading" class="muted">讀取最長十年回測與樣本外驗證…</p>
+    <p v-if="loading" class="muted">讀取最長十年回測與時間切分驗證…</p>
     <p v-else-if="error" class="evidence-warning">回測證據暫時無法讀取：{{ error }}</p>
     <p v-else-if="payload?.status !== 'ready'" class="evidence-warning">
       回測尚未達可用狀態（{{ payload?.reason || payload?.status || "無資料" }}），本頁篩選結果不可視為已驗證勝率。
@@ -16,12 +16,12 @@
     <template v-else>
       <div class="evidence-grid">
         <div>
-          <span>{{ isAvoid ? "樣本外避跌效益" : "樣本外淨平均" }}</span>
+          <span>{{ isAvoid ? "時間切分避跌效益" : "時間切分淨平均" }}</span>
           <strong :class="metricTone(walkMetrics?.avg_return_pct)">{{ pct(walkMetrics?.avg_return_pct) }}</strong>
           <small>{{ isAvoid ? "空手避免後續跌幅，不是假設放空" : "已扣交易成本，walk-forward" }}</small>
         </div>
         <div>
-          <span>樣本外勝率</span>
+          <span>時間切分勝率</span>
           <strong>{{ pct(walkMetrics?.win_rate_pct) }}</strong>
           <small>95% 區間 {{ interval(walkMetrics?.win_rate_ci95) }}</small>
         </div>
@@ -31,14 +31,14 @@
           <small>{{ statusLabel(walkMetrics?.status) }} · 穩定度 {{ walkMetrics?.stability_grade || "-" }}</small>
         </div>
         <div>
-          <span>樣本外最大回落</span>
+          <span>時間切分最大回落</span>
           <strong :class="metricTone(walkMetrics?.max_drawdown_pct)">{{ pct(walkMetrics?.max_drawdown_pct) }}</strong>
           <small>等權出場日群組曲線</small>
         </div>
       </div>
 
       <p v-if="!isActionable" class="evidence-warning">
-        樣本外樣本數、淨期望與 Profit Factor 尚未同時過門檻；規則會保留為研究觀察，通過前不顯示買進／技術減碼價位。
+        時間切分樣本數、淨期望與 Profit Factor 尚未同時過門檻；規則會保留為研究觀察，通過前不顯示買進／技術減碼價位。
       </p>
 
       <div class="variant-line">

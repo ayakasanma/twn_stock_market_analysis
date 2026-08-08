@@ -8,23 +8,24 @@
 
 ## 策略家族
 
-每個家族保留公開規則基線與少量事前定義的條件／出場版本，避免只展示調參後最好看的版本。Model v7 不降低樣本外門檻，而是明確區分三種出場／評估政策：多方既有 `bracket_trailing` 使用停損、停利與達 5% 浮盈後的 7% peak trailing；新增 `time_or_emergency_stop` 持有到預定日數，只保留災難停損，不設固定目標或移動停利；避跌家族固定為 `avoidance_horizon`，只衡量固定觀察期的避跌效益，不模擬放空，也不輸出停損、目標或移動停利。
+每個家族保留公開規則基線與少量事前定義的條件／出場版本，避免只展示調參後最好看的版本。Model v8 不降低樣本外門檻，而是明確區分三種出場／評估政策：多方既有 `bracket_trailing` 使用停損、停利與達 5% 浮盈後的 7% peak trailing；`time_or_emergency_stop` 持有到預定日數，只保留災難停損，不設固定目標或移動停利；避跌家族固定為 `avoidance_horizon`，只衡量固定觀察期的避跌效益，不模擬放空，也不輸出停損、目標或移動停利。v8 另為突破、持續性動能與 signed-volume 各加一個少量、事前固定的 `next_session_stop_limit` 右側版本；它不是把原本回檔策略直接改名，也不能借用同家族其他版本的正期望。
 
 | 家族 | 基線 | 條件／出場檢驗 |
 | --- | --- | --- |
-| `breakout` | 60 日壓力、量增、月線向上 | 限制單日漲幅／月線乖離，空頭不追；另測 20 日持有＋20% 災難停損 |
+| `breakout` | 60 日壓力、量增、月線向上 | 限制單日漲幅／月線乖離，空頭不追；另測 20 日持有＋20% 災難停損及 ATR 控價右側版本 |
 | `boll_squeeze` | 帶寬小於 5%、月線日斜率至少 0.4% 後突破上軌 | 加量價確認與禁追條件 |
 | `ma20_pullback` | 多頭排列、回月線、量縮 | 加中期續強與盤勢確認 |
 | `floor_reversal` | 自身一年負乖離尾端、黑 K、二倍量 | 只在盤整／空頭並排除加速破底；另測 20 日修復持有＋15% 災難停損 |
 | `distribution_warning` | 高檔爆量黑 K | 加跌破 5MA／非多頭確認；這是避開訊號，不是假設放空 |
-| `persistent_momentum` | 六個月中至少五個月正報酬、126 日相對強度前 20%、季線之上且具基本流動性 | 提高相對強度門檻、排除空頭與極端單日漲跌；另測 20 日持有＋20% 災難停損；依公開台股動能研究與 FinLab 公開文章獨立實作 |
-| `signed_volume_continuation` | 方向成交量 20 日比率、20 日動能與均線多頭共同確認 | 提高方向成交量門檻，限制追高與異常量比；另測 20 日持有＋20% 災難停損；依公開台股 signed-volume 研究獨立實作 |
+| `persistent_momentum` | 六個月中至少五個月正報酬、126 日相對強度前 20%、季線之上且具基本流動性 | 提高相對強度門檻、排除空頭與極端單日漲跌；另測 20 日持有＋20% 災難停損及貼近 20 日壓力的 ATR 控價右側版本；依公開台股動能研究與 FinLab 公開文章獨立實作 |
+| `signed_volume_continuation` | 方向成交量 20 日比率、20 日動能與均線多頭共同確認 | 提高方向成交量門檻，限制追高與異常量比；另測 20 日持有＋20% 災難停損及相對強弱＋ATR 控價右側版本；依公開台股 signed-volume 研究獨立實作 |
 
 公開參考網址與每個 variant 的 `source_urls` 一起輸出。不得複製文章全文、圖片、付費 UI 或不可再散布的資料。
 
 ## 不可變更的回測防呆
 
-- 訊號只使用交易日 `t` 收盤後已知欄位；成交價是 `t+1` 開盤，不可用訊號日收盤成交。
+- 訊號只使用交易日 `t` 收盤後已知欄位。一般版本成交價是 `t+1` 開盤；右側版本只在 `t+1` stop-limit 規則成交，兩者都不可用訊號日收盤成交。
+- 右側 `trigger=max(t 日收盤, t 日 prior-20-day high)`；`chase_cap=min(trigger+0.5 ATR, trigger×1.025)`。次日開盤位於 trigger–cap 時以開盤成交；開盤低於 trigger、盤中 high 觸發時以 trigger 保守成交；開盤高於 cap 或整日未觸發則整筆略過。成交同日若低點碰停損仍採先成交再停損的保守順序。
 - 指標全部是 trailing window。新增未來資料後，舊日期的 features 與 masks 必須不變。
 - `open/high/low/close` 必須完整且為正、`volume` 必須大於零；停牌／無成交的零量 placeholder 不得進入 feature、持有期、盤勢或今日決策。
 - 多單成本採買賣各 0.1425% 手續費、賣出 0.3% 證交稅、每邊 10 bps 滑價。這是保守的完整費率假設，不假設券商折扣；修改時需同步 payload、測試與本文件。
@@ -53,21 +54,28 @@
 `stock_decisions` 對每個有 K 線的四碼股票只輸出一筆當日決策：
 
 - `buy_on_confirmation`：觸發後三根內且未過度乖離，可在確認後分批。
+- `buy_on_confirmation` 且 `execution_lane=right_side`：只有該 exact stop-limit variant 的固定規則時間切分結果與當前 regime 結果都通過，且當日趨勢、相對強弱、位置與量價均通過時，才提供一根有效的 trigger–cap 價帶；開高超過 cap 絕不改價追單。
+- `right_side.status=experimental_pilot`：不是一般可執行等級。只在 fixed-rule 時間切分驗證通過、唯一失敗項為當前空頭 regime、其他七項條件全過、資料日精確、三項籌碼全過且無 material exit veto 時，才允許 stop-limit 逆風小倉；當前 regime 仍須至少 100 筆、平均報酬 > -0.50%、PF >= 0.90，且最近 12 個月至少 100 筆、平均報酬 > 0、PF > 1，避免把明顯失效的策略包裝成逆勢機會。有效最大部位不得超過投組 0.5%、首次試單不得超過 0.25%，UI 必須揭露當前 regime 的負期望／PF<1，不能稱為 evidence-supported buy。
 - `wait_pullback`：有近期訊號但不宜追價，只等月線／突破區回測。
 - `avoid_or_reduce`：出現高檔轉弱 veto，優先於多方訊號。
 - `wait_for_signal`：目前沒有有效訊號；不製造買點，`entry.range=[]`。
-- `wait_chip_confirmation`：技術訊號存在，但近 5 日分點主力續買、TDCC 小額級距戶數下降、TDCC 總戶數下降未全數可用且通過；三項必須全過才可升級為買進。
+- `wait_right_side_confirmation`：exact 右側 variant 已觸發，但固定規則時間切分／當前 regime／趨勢／相對強弱／位置／量價至少一項未通過；不提供進場區。
+- `wait_chip_confirmation`：技術訊號存在，但近期籌碼不足。回檔與一般突破仍需近 5 日分點主力續買、TDCC 小額級距戶數下降、TDCC 總戶數下降三項全過；右側只允許一個縮半的 starter 例外：分點主力續買必須通過，且兩個 TDCC 集中訊號至少一項通過。這不是完整籌碼確認，payload 必須標 `conditional_pass` 並揭露部位倍率。
 - `wait_backtest_evidence`：技術訊號存在，但同家族 walk-forward 樣本外淨期望不大於 0、Profit Factor 不大於 1，或樣本少於 30。此狀態不得顯示進場區、停損或目標，也不得由高建倉分數覆蓋。
 
-每筆決策另有 `market_view`，無論是否已有可執行訊號，都必須輸出 `bullish` 或 `bearish` 的當下方向傾向、`-100..100` 分數、信心與實際 coverage。趨勢與方向成交量是可由 K 線重建的核心；缺少產業相對強弱、籌碼、估值或題材時維持 unknown 並從分母排除，不得補零。題材只是一個最高 10% 權重的機會 overlay：已確認產品／公司揭露／驗證導入／市場敘事依證據狀態給不同強度。有可追溯來源的未實現題材不能只因尚未貢獻營收就被排除，應保留為 qualification/ramp 或 market-narrative opportunity；但它不能進入歷史標籤、不能代表已量產或已實現營收，也不能繞過樣本外 evidence gate。即使沒有其他因子，仍以當日 K 棒的確定性 tie-breaker 給方向，但信心必須維持 low。
+每筆決策另有 `market_view`，無論是否已有可執行訊號，都必須輸出 `bullish` 或 `bearish` 的相容方向、`-100..100` 分數、`bias_band` 強弱、信心與實際 coverage。偏多的既有相容門檻只是加權分數大於 0，不應把弱市中偏多檔數少誤解為門檻很高；UI 必須同時揭露市場廣度、中位報酬與弱偏多／弱偏空區間。趨勢、126 日橫截面相對強弱與方向成交量是可由 K 線重建的核心；當日籌碼以明示的 10% current-context overlay 納入，缺少產業相對強弱、估值或題材時維持 unknown 並從分母排除，不得補零。題材只是一個最高 10% 權重的機會 overlay：已確認產品／公司揭露／驗證導入／市場敘事依證據狀態給不同強度。有可追溯來源的未實現題材不能只因尚未貢獻營收就被排除，應保留為 qualification/ramp 或 market-narrative opportunity；但它不能進入歷史標籤、不能代表已量產或已實現營收，也不能繞過樣本外 evidence gate。即使沒有其他因子，仍以當日 K 棒的確定性 tie-breaker 給方向，但信心必須維持 low。
 
 `current_signals` 只列目前有效觸發，可能一檔多策略；每個家族的今日規則必須使用最近一個 walk-forward fold 實際選出的 variant，不得固定挑「優化版」或事後最好看的版本。`stock_decisions` 每檔最多一筆，供 entry signals 與個股 analysis 使用。沒有 active signal 時，偏空股票監看 `distribution_warning`，偏多股票依自身相對動能與趨勢監看 `persistent_momentum`、`breakout` 或 `ma20_pullback`；不可再用全市場 bear regime 將大多數股票一律指派為 `floor_reversal`。`backtest.stock` 只計該 selected variant 在該股的實際樣本。
 
-「樣本可評估」與「可執行」是兩件事。`evidence_policy` 只有在樣本外 `sample_count>=30`、扣成本 `avg_return_pct>0` 且 `profit_factor>1` 時才讓該家族產生技術買進／減碼建議。唯一的表示例外是「沒有任何虧損交易」：此時 JSON 的 `profit_factor=null` 代表數學上的無限大，只有 `win_rate_pct=100` 且其他門檻都通過時才視為 PF 分支通過；一般缺值不可套用這個例外。未通過則保留研究訊號但套用 `wait_backtest_evidence`。分點＋投信同步賣出的近期 exit veto 仍可獨立成立。
+「樣本可評估」與「可執行」是兩件事。`evidence_policy` 只有在樣本外 `sample_count>=30`、扣成本 `avg_return_pct>0` 且 `profit_factor>1` 時才讓該家族產生技術買進／減碼建議。唯一的表示例外是「沒有任何虧損交易」：此時 JSON 的 `profit_factor=null` 代表數學上的無限大，只有 `win_rate_pct=100` 且其他門檻都通過時才視為 PF 分支通過；一般缺值不可套用這個例外。右側推薦不得借用 family selector 的結果：exact variant 必須排除第一個有訊號曆年後，以未重新選參數的 `fixed_rule_temporal_validation` 自己通過同一硬門檻，且當前 regime 至少 100 筆、淨期望 >0、PF>1。exact 歷史 mask 與今日計畫共用 `technical_market_view_score>=20`、趨勢、相對強弱、突破位置、量比與單日漲幅條件；突破右側另共用相對強弱至少 70% 與 signed-volume 為正，不能在今日額外加未回測的篩選。未成交或跳空超價的 stop-limit 訊號不啟動 cooldown，讓下一個仍符合條件的交易日可重新掛單。這是回溯式時間切分驗證，不是尚未發生的前瞻實盤 OOS，也不是機率；payload 必須明示 evidence class。未通過則只保留研究／接近條件訊號。
 
-entry signals 會再把估值、價格位置、法人、ETF 與分點分數合併為 `integrated` 判斷。即使技術＋近期籌碼通過，若綜合建倉分數低於 62 或估值為昂貴／瘋狂，最終仍是等待，不可讓技術卡覆蓋風險 veto。
+2026-08-04 以正式 authority 副本完成的唯讀全市場 v8 稽核證實「偏多數量少」不是分數閾值過高：1,972 檔可用品種中 418 檔偏多（21.2%），但全市場僅 23.47% 站上月線、20 日中位報酬為 -8.407%，盤勢為 `bear_high_vol`。三個 exact 右側版本的固定規則時間切分皆通過，當前空頭高波動分組卻都未達一般推薦門檻；只有 signed-volume 的當前分組仍落在逆風試單安全地板內，因此 2006 東和鋼鐵以初始 0.25%、硬上限 0.5% 列為 `experimental_pilot`，6669 緯穎則因當前分組平均 -1.124%、PF 0.799 維持觀察。這份結果用來驗證門檻語意，不可把單一日期候選硬編成永久白名單。
 
-出場另有近期 veto：近 5 日分點主力與近 2 日投信同時淨賣時，`exit_alert.triggered=true`，entry signal 最終改為避開／減碼。公開規則另提到投信持股超過 15% 的出場準備，但目前沒有可長期、可稽核的權威持股比例序列，因此明示 `unavailable_no_authoritative_holding_series`，不可自行估算成已通過或失敗。
+entry signals 會再把估值、價格位置、法人、ETF 與分點分數合併為 `integrated` 判斷。綜合建倉分數低於 62 對一般回檔／突破仍是硬等待；估值為昂貴／瘋狂時，一般回檔／突破也仍等待。只有已通過 exact 固定規則時間切分、regime、stop-limit 價帶、近期籌碼與完整出場資料的 `right_side` 不再被這個偏向回檔的綜合分數或估值單獨二次否決，否則會把動能策略重新套回低乖離邏輯；其原始綜合分數與風險旗標仍完整揭露，昂貴／瘋狂估值的部位倍率固定再降為 0.65。這項分流不能覆蓋 evidence、價格上限、同步賣出、資料品質或部位硬上限 veto。
+
+所有可執行右側計畫都要輸出可驗算的部位算術：`effective_position_multiplier = market_regime_multiplier × chip_position_multiplier`、`effective_max_position_pct = max_position_pct × effective_position_multiplier`、`suggested_initial_position_pct = effective_max_position_pct × starter_pct / 100`。entry signals 遇昂貴／瘋狂估值時，再把後兩者乘 0.65；前端不可自行放大或把 conditional／experimental 當完整部位。觸發價、追價上限與防守價另須套用上市櫃普通股的官方六級升降單位；買進觸發價向上、買進上限與保護停損向下取合法價位，且歷史 `_entry_fill` 與當日計畫共用同一 helper。級距以 [TWSE 升降單位說明](https://www.twse.com.tw/downloads/zh/trading/introduce/introduce004.pdf) 與 [TPEx 上櫃交易制度](https://www.tpex.org.tw/zh-tw/mainboard/trading/rules/system.html) 為準；例如 83.66 元的追價上限會保守取 83.6 元，不可輸出無法掛單的價格。
+
+出場另有近期 veto，但不能只看正負號：近 5 日分點淨賣須達最新日成交量 1%，且近 2 日投信淨賣須達同期成交量 0.2%，兩者同時成立才令 `exit_alert.triggered=true`，canonical strategy payload 與 entry signal 都必須立即清空買價並改為避開／減碼。公開規則另提到投信持股超過 15% 的出場準備，但目前沒有可長期、可稽核的權威持股比例序列，因此明示 `unavailable_no_authoritative_holding_series`，不可自行估算成已通過或失敗。
 
 ## 資料與更新
 
@@ -84,7 +92,7 @@ entry signals 會再把估值、價格位置、法人、ETF 與分點分數合�
 - `/api/market/entry-signals?limit=5000` 會嵌入對應 `strategy_validation`、追價判斷與出場計畫。
 - `/api/stocks/{stock_id}/analysis` 會嵌入單一 `strategy_decision`。不要建立「每股 × 每策略」檔案。
 - snapshot 保存於 `strategy_lab_snapshot`，以 `as_of + MODEL_VERSION + source_watermark` 讀取，僅留最近五日。watermark 追蹤 K 線、分點、法人與 TDCC 的列數／最新日期／最後 rowid，以及策略實際使用數值欄位的總和與 rowid 加權總和，所以同日原列覆寫也會失效；正式靜態匯出在 mutating refresh 後仍固定 `force=True` 重算一次，作為最終防線。
-- 正式靜態匯出先要求至少 1,800 檔四碼台股並包含 8358；8358 的 D/W/M K 線與 `/analysis` 四個資產都必須 computed/nonempty，不能使用全市場 1% 容錯。策略大市場發布閘門另要求 `status=ready`、七個指定 family ID 全數存在、至少四個有 30 筆以上樣本的 variant、至少四個各自有 30 筆以上樣本的不同家族，且至少一個多方家族同時通過樣本外 n≥30、扣成本淨期望 >0、PF>1。`stock_decisions` 缺口與無效 `market_view` 缺口各自不得超過 `max(5, ceil(股票數 × 1%))`；重複或 insufficient 家族物件不可湊數。2026-07-13 正式 cache 唯讀驗證有三個多方家族通過，因此此門檻是經正式資料證實後才啟用，不能為湊數放寬 n／期望值／PF。任一閘門失敗都應保留上一版。
+- 正式靜態匯出先要求至少 1,800 檔四碼台股並包含 8358；8358 的 D/W/M K 線與 `/analysis` 四個資產都必須 computed/nonempty，不能使用全市場 1% 容錯。策略大市場發布閘門另要求 `status=ready`、七個指定 family ID 全數存在、至少四個有 30 筆以上樣本的 variant、至少四個各自有 30 筆以上樣本的不同家族，且至少一個多方家族同時通過樣本外 n≥30、扣成本淨期望 >0、PF>1。`stock_decisions` 缺口與無效 `market_view` 缺口各自不得超過 `max(5, ceil(股票數 × 1%))`；重複或 insufficient 家族物件不可湊數。v8 的 actionable／conditional 右側項目還必須逐筆驗 `scope=fixed_rule_temporal_validation` 與明示 evidence class、exact variant 與 current-regime criteria 都通過、進場價／追價上限／停損完整、籌碼狀態相符且無 exit veto；summary 數量不一致也直接擋下。2026-07-13 正式 cache 唯讀驗證有三個多方家族通過，因此基礎門檻是經正式資料證實後才啟用，不能為湊數放寬 n／期望值／PF。任一閘門失敗都應保留上一版。
 - `.github/workflows/validate-strategy-research.yml` 在策略 PR／手動 dispatch 時還原最新正式 cache，但只用 restore action 並先建立 runner 私有副本。`scripts/export_strategy_research.py` 對副本採 SQLite `mode=ro`＋`PRAGMA query_only=ON`，直接呼叫 `build_strategy_lab_payload()`、套用上述同一個 production validator，產出 compact summary 與 full payload；它不使用 snapshot、不保存 `static-market-db-`／SQLite cache、不抓外部資料也不部署（Python dependency cache 可照常使用）。這是合併前的研究證據，不取代正式 deploy 的 freshness 與 asset gates。
 - `coverage.branch` 同時回傳市場可見日期、個股視窗中位覆蓋天數、`target_trading_days=60`、`stocks_with_60_days` 與相容用的 `stocks_with_45_days`；UI 應優先讀 `stocks_with_target_days`，不可只用市場曾出現過 60 個日期就宣稱每檔都已達標。
 

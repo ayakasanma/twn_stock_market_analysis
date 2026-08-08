@@ -249,6 +249,463 @@ class StaticExportQualityTests(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, "actionable_long_families=0"):
             validate_strategy_lab_payload(payload, 1000)
 
+    def test_v8_static_contract_accepts_only_consistent_actionable_right_side_plan(self):
+        decisions = [
+            {
+                "stock_id": f"{1000 + idx:04d}",
+                "market_view": {"stance": "bullish", "score": 20.0, "coverage_ratio": 0.6},
+            }
+            for idx in range(995)
+        ]
+        candidate = {
+            "stock_id": "1000",
+            "as_of": "2026-08-04",
+            "signal_date": "2026-08-04",
+            "regime": "bear_high_vol",
+            "decision": "buy_on_confirmation",
+            "chase": "chase_allowed",
+            "execution_lane": "right_side",
+            "entry": {
+                "range": [100.0, 102.0],
+                "valid_bars": 1,
+                "trigger": "next-session stop-limit band",
+            },
+            "exit": {"stop": 90.0, "targets": []},
+            "right_side": {
+                "status": "actionable",
+                "trigger_price": 100.0,
+                "chase_cap": 102.0,
+                "stop": 90.0,
+                "entry_policy": "next_session_stop_limit",
+                "market_regime_multiplier": 0.35,
+                "chip_position_multiplier": 1.0,
+                "effective_position_multiplier": 0.35,
+                "max_position_pct": 3.0,
+                "effective_max_position_pct": 1.05,
+                "starter_pct_of_planned_position": 25,
+                "suggested_initial_position_pct": 0.263,
+                "regime_evidence": {
+                    "regime": "bear_high_vol",
+                    "sample_count": 100,
+                    "avg_return_pct": 0.1,
+                    "profit_factor": 1.01,
+                },
+                "criteria": [
+                    {"id": "fixed_rule_temporal_validation", "state": "pass"},
+                    {"id": "current_regime_evidence", "state": "pass"},
+                    {"id": "market_view", "state": "pass"},
+                    {"id": "trend_alignment", "state": "pass"},
+                    {"id": "relative_strength", "state": "pass"},
+                    {"id": "breakout_location", "state": "pass"},
+                    {"id": "orderly_volume", "state": "pass"},
+                    {"id": "controlled_day_move", "state": "pass"},
+                ],
+            },
+            "evidence_gate": {
+                "actionable": True,
+                "scope": "fixed_rule_temporal_validation",
+                "evidence_class": "retrospective_temporal_validation_not_untouched_prospective_oos",
+                "sample_count": 30,
+                "avg_return_pct": 0.1,
+                "profit_factor": 1.01,
+            },
+            "chip_confirmation": {"status": "pass"},
+            "exit_alert": {"triggered": False, "status": "available"},
+        }
+        payload = {
+            "status": "ready",
+            "model_version": "warrant-brother-open-data-v8",
+            "as_of": "2026-08-04",
+            "regime": {"regime": "bear_high_vol"},
+            "families": [
+                {"family": family, "metrics": {"status": "ready", "sample_count": 40}}
+                for family in sorted(EXPECTED_STRATEGY_FAMILIES)
+            ],
+            "variants": [
+                {"family": family, "metrics": {"sample_count": 40}}
+                for family in sorted(EXPECTED_STRATEGY_FAMILIES)
+            ],
+            "current_count": 1,
+            "evidence_policy": {"actionable_long_family_count": 2},
+            "stock_decisions": decisions,
+            "right_side_candidates": [candidate],
+            "right_side_summary": {
+                "candidate_count": 1,
+                "actionable_count": 1,
+                "conditional_count": 0,
+                "status_counts": {"actionable": 1},
+            },
+        }
+
+        validation = validate_strategy_lab_payload(payload, 1000)
+
+        self.assertEqual(validation["strategy_lab_right_side_actionable_count"], 1)
+        self.assertEqual(validation["strategy_lab_right_side_conditional_count"], 0)
+
+        candidate["evidence_gate"] = {
+            "actionable": False,
+            "scope": "fixed_rule_temporal_validation",
+            "evidence_class": "retrospective_temporal_validation_not_untouched_prospective_oos",
+        }
+        with self.assertRaisesRegex(RuntimeError, "invalid_right_side"):
+            validate_strategy_lab_payload(payload, 1000)
+
+        candidate["evidence_gate"] = {
+            "actionable": True,
+            "scope": "family_walk_forward",
+            "evidence_class": "retrospective_temporal_validation_not_untouched_prospective_oos",
+        }
+        with self.assertRaisesRegex(RuntimeError, "invalid_right_side"):
+            validate_strategy_lab_payload(payload, 1000)
+
+        candidate["evidence_gate"]["scope"] = "fixed_rule_temporal_validation"
+        candidate["evidence_gate"]["evidence_class"] = None
+        with self.assertRaisesRegex(RuntimeError, "invalid_right_side"):
+            validate_strategy_lab_payload(payload, 1000)
+
+        candidate["evidence_gate"]["evidence_class"] = (
+            "retrospective_temporal_validation_not_untouched_prospective_oos"
+        )
+        candidate["evidence_gate"].update(
+            sample_count=30,
+            avg_return_pct=0.1,
+            profit_factor=1.01,
+        )
+        candidate["right_side"]["criteria"][1]["state"] = "fail"
+        with self.assertRaisesRegex(RuntimeError, "invalid_right_side"):
+            validate_strategy_lab_payload(payload, 1000)
+
+        candidate["right_side"]["criteria"][1]["state"] = "pass"
+        inconsistent_execution_fields = (
+            (candidate["entry"], "valid_bars", 2),
+            (candidate["right_side"], "trigger_price", 99.0),
+            (candidate["right_side"], "chase_cap", 103.0),
+            (candidate["right_side"], "stop", 91.0),
+            (candidate["right_side"], "entry_policy", "next_session_open"),
+        )
+        for target, key, invalid_value in inconsistent_execution_fields:
+            with self.subTest(field=key):
+                original_value = target[key]
+                target[key] = invalid_value
+                with self.assertRaisesRegex(RuntimeError, "invalid_right_side"):
+                    validate_strategy_lab_payload(payload, 1000)
+                target[key] = original_value
+
+        candidate["right_side"]["stop"] = 101.0
+        candidate["exit"]["stop"] = 101.0
+        with self.assertRaisesRegex(RuntimeError, "invalid_right_side"):
+            validate_strategy_lab_payload(payload, 1000)
+
+        candidate["right_side"]["stop"] = 90.0
+        candidate["exit"]["stop"] = 90.0
+        inconsistent_position_fields = (
+            ("effective_position_multiplier", 0.40),
+            ("effective_max_position_pct", 1.20),
+            ("suggested_initial_position_pct", 0.30),
+        )
+        for key, invalid_value in inconsistent_position_fields:
+            with self.subTest(field=key):
+                original_value = candidate["right_side"][key]
+                candidate["right_side"][key] = invalid_value
+                with self.assertRaisesRegex(RuntimeError, "invalid_right_side"):
+                    validate_strategy_lab_payload(payload, 1000)
+                candidate["right_side"][key] = original_value
+
+        candidate["right_side"]["stop"] = -1.0
+        candidate["exit"]["stop"] = -1.0
+        with self.assertRaisesRegex(RuntimeError, "invalid_right_side"):
+            validate_strategy_lab_payload(payload, 1000)
+        candidate["right_side"]["stop"] = 90.0
+        candidate["exit"]["stop"] = 90.0
+
+        raw_evidence_tampering = (
+            (candidate["evidence_gate"], "sample_count", 29),
+            (candidate["evidence_gate"], "avg_return_pct", 0.0),
+            (candidate["evidence_gate"], "profit_factor", 1.0),
+            (candidate["right_side"]["regime_evidence"], "sample_count", 99),
+            (candidate["right_side"]["regime_evidence"], "avg_return_pct", 0.0),
+            (candidate["right_side"]["regime_evidence"], "profit_factor", 1.0),
+            (candidate, "as_of", "2026-08-03"),
+            (candidate, "signal_date", "2026-08-03"),
+        )
+        for target, key, invalid_value in raw_evidence_tampering:
+            with self.subTest(tampered_field=key, value=invalid_value):
+                original_value = target[key]
+                target[key] = invalid_value
+                with self.assertRaisesRegex(RuntimeError, "invalid_right_side"):
+                    validate_strategy_lab_payload(payload, 1000)
+                target[key] = original_value
+
+    def test_v8_static_contract_rejects_right_side_summary_or_chip_mismatch(self):
+        decisions = [
+            {
+                "stock_id": f"{1000 + idx:04d}",
+                "market_view": {"stance": "bullish", "score": 20.0, "coverage_ratio": 0.6},
+            }
+            for idx in range(995)
+        ]
+        candidate = {
+            "stock_id": "1000",
+            "as_of": "2026-08-04",
+            "signal_date": "2026-08-04",
+            "regime": "bear_high_vol",
+            "decision": "buy_on_confirmation",
+            "chase": "chase_allowed",
+            "execution_lane": "right_side",
+            "entry": {
+                "range": [100.0, 102.0],
+                "valid_bars": 1,
+                "trigger": "next-session stop-limit band",
+            },
+            "exit": {"stop": 90.0, "targets": []},
+            "right_side": {
+                "status": "conditional",
+                "trigger_price": 100.0,
+                "chase_cap": 102.0,
+                "stop": 90.0,
+                "entry_policy": "next_session_stop_limit",
+                "market_regime_multiplier": 0.35,
+                "chip_position_multiplier": 0.5,
+                "effective_position_multiplier": 0.175,
+                "max_position_pct": 3.0,
+                "effective_max_position_pct": 0.525,
+                "starter_pct_of_planned_position": 25,
+                "suggested_initial_position_pct": 0.131,
+                "regime_evidence": {
+                    "regime": "bear_high_vol",
+                    "sample_count": 100,
+                    "avg_return_pct": 0.1,
+                    "profit_factor": 1.01,
+                },
+                "criteria": [
+                    {"id": "fixed_rule_temporal_validation", "state": "pass"},
+                    {"id": "current_regime_evidence", "state": "pass"},
+                    {"id": "market_view", "state": "pass"},
+                    {"id": "trend_alignment", "state": "pass"},
+                    {"id": "relative_strength", "state": "pass"},
+                    {"id": "breakout_location", "state": "pass"},
+                    {"id": "orderly_volume", "state": "pass"},
+                    {"id": "controlled_day_move", "state": "pass"},
+                ],
+            },
+            "evidence_gate": {
+                "actionable": True,
+                "scope": "fixed_rule_temporal_validation",
+                "evidence_class": "retrospective_temporal_validation_not_untouched_prospective_oos",
+                "sample_count": 30,
+                "avg_return_pct": 0.1,
+                "profit_factor": 1.01,
+            },
+            "chip_confirmation": {"status": "pass"},
+            "exit_alert": {"triggered": False, "status": "available"},
+        }
+        payload = {
+            "status": "ready",
+            "model_version": "warrant-brother-open-data-v8",
+            "as_of": "2026-08-04",
+            "regime": {"regime": "bear_high_vol"},
+            "families": [
+                {"family": family, "metrics": {"status": "ready", "sample_count": 40}}
+                for family in sorted(EXPECTED_STRATEGY_FAMILIES)
+            ],
+            "variants": [
+                {"family": family, "metrics": {"sample_count": 40}}
+                for family in sorted(EXPECTED_STRATEGY_FAMILIES)
+            ],
+            "evidence_policy": {"actionable_long_family_count": 2},
+            "stock_decisions": decisions,
+            "right_side_candidates": [candidate],
+            "right_side_summary": {
+                "candidate_count": 1,
+                "actionable_count": 0,
+                "conditional_count": 0,
+                "status_counts": {"conditional": 1},
+            },
+        }
+
+        with self.assertRaisesRegex(RuntimeError, "invalid_right_side"):
+            validate_strategy_lab_payload(payload, 1000)
+
+    def test_v8_static_contract_recomputes_experimental_pilot_evidence(self):
+        decisions = [
+            {
+                "stock_id": f"{1000 + idx:04d}",
+                "market_view": {"stance": "bullish", "score": 20.0, "coverage_ratio": 0.6},
+            }
+            for idx in range(995)
+        ]
+        candidate = {
+            "stock_id": "1000",
+            "as_of": "2026-08-04",
+            "signal_date": "2026-08-04",
+            "regime": "bear_high_vol",
+            "decision": "buy_on_confirmation",
+            "chase": "chase_allowed",
+            "execution_lane": "right_side",
+            "entry": {
+                "range": [100.0, 102.0],
+                "valid_bars": 1,
+                "trigger": "next-session stop-limit band",
+            },
+            "exit": {"stop": 90.0, "targets": []},
+            "right_side": {
+                "status": "experimental_pilot",
+                "risk_class": "counter_regime_experimental",
+                "trigger_price": 100.0,
+                "chase_cap": 102.0,
+                "stop": 90.0,
+                "entry_policy": "next_session_stop_limit",
+                "market_regime_multiplier": 0.25,
+                "chip_position_multiplier": 1.0,
+                "effective_position_multiplier": 0.25,
+                "max_position_pct": 2.0,
+                "effective_max_position_pct": 0.5,
+                "starter_pct_of_planned_position": 50,
+                "suggested_initial_position_pct": 0.25,
+                "criteria": [
+                    {"id": "fixed_rule_temporal_validation", "state": "pass"},
+                    {"id": "current_regime_evidence", "state": "fail"},
+                    {"id": "market_view", "state": "pass"},
+                    {"id": "trend_alignment", "state": "pass"},
+                    {"id": "relative_strength", "state": "pass"},
+                    {"id": "breakout_location", "state": "pass"},
+                    {"id": "orderly_volume", "state": "pass"},
+                    {"id": "controlled_day_move", "state": "pass"},
+                ],
+                "regime_evidence": {
+                    "regime": "bear_high_vol",
+                    "sample_count": 100,
+                    "avg_return_pct": -0.499,
+                    "profit_factor": 0.9,
+                },
+                "pilot_safety": {
+                    "regime_not_catastrophic": True,
+                    "regime_avg_return_floor_exclusive_pct": -0.5,
+                    "regime_profit_factor_floor_inclusive": 0.9,
+                    "recent_12m_pass": True,
+                    "recent_12m": {
+                        "sample_count": 100,
+                        "avg_return_pct": 0.001,
+                        "profit_factor": 1.001,
+                    },
+                    "recent_minimum_sample_count": 100,
+                },
+            },
+            "evidence_gate": {
+                "actionable": True,
+                "scope": "fixed_rule_temporal_validation",
+                "evidence_class": "retrospective_temporal_validation_not_untouched_prospective_oos",
+                "sample_count": 30,
+                "avg_return_pct": 0.1,
+                "profit_factor": 1.01,
+            },
+            "chip_confirmation": {"status": "pass"},
+            "exit_alert": {"triggered": False, "status": "available"},
+        }
+        payload = {
+            "status": "ready",
+            "model_version": "warrant-brother-open-data-v8",
+            "as_of": "2026-08-04",
+            "regime": {"regime": "bear_high_vol"},
+            "families": [
+                {"family": family, "metrics": {"status": "ready", "sample_count": 40}}
+                for family in sorted(EXPECTED_STRATEGY_FAMILIES)
+            ],
+            "variants": [
+                {"family": family, "metrics": {"sample_count": 40}}
+                for family in sorted(EXPECTED_STRATEGY_FAMILIES)
+            ],
+            "current_count": 1,
+            "evidence_policy": {"actionable_long_family_count": 2},
+            "stock_decisions": decisions,
+            "right_side_candidates": [candidate],
+            "right_side_summary": {
+                "candidate_count": 1,
+                "actionable_count": 0,
+                "conditional_count": 0,
+                "experimental_pilot_count": 1,
+                "status_counts": {"experimental_pilot": 1},
+            },
+        }
+
+        validation = validate_strategy_lab_payload(payload, 1000)
+        self.assertEqual(validation["strategy_lab_right_side_experimental_pilot_count"], 1)
+
+        invalid_values = (
+            (payload["regime"], "regime", "bull_high_vol"),
+            (candidate["right_side"]["regime_evidence"], "sample_count", 99),
+            (candidate["right_side"]["regime_evidence"], "avg_return_pct", -0.5),
+            (candidate["right_side"]["regime_evidence"], "profit_factor", 0.899),
+            (candidate["right_side"]["pilot_safety"]["recent_12m"], "sample_count", 99),
+            (candidate["right_side"]["pilot_safety"]["recent_12m"], "avg_return_pct", 0.0),
+            (candidate["right_side"]["pilot_safety"]["recent_12m"], "profit_factor", 1.0),
+        )
+        for target, key, invalid_value in invalid_values:
+            with self.subTest(field=key, value=invalid_value):
+                original_value = target[key]
+                target[key] = invalid_value
+                with self.assertRaisesRegex(RuntimeError, "invalid_right_side"):
+                    validate_strategy_lab_payload(payload, 1000)
+                target[key] = original_value
+
+    def test_v8_static_contract_keeps_blocked_exit_data_non_executable(self):
+        decisions = [
+            {
+                "stock_id": f"{1000 + idx:04d}",
+                "market_view": {"stance": "bullish", "score": 20.0, "coverage_ratio": 0.6},
+            }
+            for idx in range(995)
+        ]
+        candidate = {
+            "stock_id": "1000",
+            "as_of": "2026-08-04",
+            "signal_date": "2026-08-04",
+            "decision": "wait_chip_confirmation",
+            "chase": "do_not_chase",
+            "execution_lane": "confirmation",
+            "entry": {"range": [], "valid_bars": 0},
+            "exit": {"stop": None, "targets": []},
+            "right_side": {"status": "blocked_exit_data"},
+            "exit_alert": {
+                "triggered": False,
+                "status": "insufficient",
+                "reason_codes": ["material_exit_inputs_incomplete"],
+            },
+        }
+        payload = {
+            "status": "ready",
+            "model_version": "warrant-brother-open-data-v8",
+            "as_of": "2026-08-04",
+            "families": [
+                {"family": family, "metrics": {"status": "ready", "sample_count": 40}}
+                for family in sorted(EXPECTED_STRATEGY_FAMILIES)
+            ],
+            "variants": [
+                {"family": family, "metrics": {"sample_count": 40}}
+                for family in sorted(EXPECTED_STRATEGY_FAMILIES)
+            ],
+            "evidence_policy": {"actionable_long_family_count": 2},
+            "stock_decisions": decisions,
+            "right_side_candidates": [candidate],
+            "right_side_summary": {
+                "candidate_count": 1,
+                "actionable_count": 0,
+                "conditional_count": 0,
+                "status_counts": {"blocked_exit_data": 1},
+            },
+        }
+
+        validation = validate_strategy_lab_payload(payload, 1000)
+        self.assertEqual(validation["strategy_lab_right_side_actionable_count"], 0)
+
+        candidate["decision"] = "buy_on_confirmation"
+        candidate["chase"] = "chase_allowed"
+        candidate["execution_lane"] = "right_side"
+        candidate["entry"] = {"range": [100.0, 102.0], "valid_bars": 1}
+        candidate["exit"] = {"stop": 90.0, "targets": []}
+        with self.assertRaisesRegex(RuntimeError, "invalid_right_side"):
+            validate_strategy_lab_payload(payload, 1000)
+
     def test_unsafe_quarantined_strategy_decision_blocks_wide_export(self):
         decisions = [
             {

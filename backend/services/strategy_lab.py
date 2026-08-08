@@ -8,6 +8,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta
+from decimal import Decimal, InvalidOperation, ROUND_CEILING, ROUND_FLOOR
 import hashlib
 import json
 import math
@@ -26,7 +27,7 @@ from backend.services.screening_bulk import (
 )
 
 
-MODEL_VERSION = "warrant-brother-open-data-v7"
+MODEL_VERSION = "warrant-brother-open-data-v8"
 HORIZONS = (1, 3, 5, 10, 20)
 BUY_COMMISSION_PCT = 0.1425
 SELL_COMMISSION_PCT = 0.1425
@@ -36,7 +37,8 @@ ROUND_TRIP_COST_PCT = BUY_COMMISSION_PCT + SELL_COMMISSION_PCT + SELL_TAX_PCT
 
 _MARKET_VIEW_WEIGHTS = {
     "trend": 0.35,
-    "industry_relative_strength": 0.20,
+    "cross_section_relative_strength": 0.10,
+    "industry_relative_strength": 0.10,
     "signed_volume": 0.15,
     "chip": 0.10,
     "valuation": 0.10,
@@ -68,6 +70,9 @@ class StrategyDefinition:
     description: str
     source_urls: tuple[str, ...]
     exit_policy: str = "bracket_trailing"
+    entry_policy: str = "next_session_open"
+    chase_cap_atr: float = 0.0
+    chase_cap_pct: float = 0.0
 
 
 SOURCES = {
@@ -88,6 +93,11 @@ SOURCES = {
 COST_SOURCES = {
     "commission": "https://www.twse.com.tw/zh/about/company/guide.html",
     "transaction_tax": "https://www.etax.nat.gov.tw/etwmain/tax-info/understanding/tax-knowledge/rwG2M1N",
+}
+
+ORDER_PRICE_SOURCES = {
+    "twse_common_stock_tick": "https://www.twse.com.tw/downloads/zh/trading/introduce/introduce004.pdf",
+    "tpex_common_stock_tick": "https://www.tpex.org.tw/zh-tw/mainboard/trading/rules/system.html",
 }
 
 VALIDATION_SOURCES = {
@@ -111,6 +121,12 @@ STRATEGIES: tuple[StrategyDefinition, ...] = (
         "量價突破與非追高條件成立後，以 20 日時間出場保留趨勢，只保留 20% 災難停損且不設固定停利或移動停利。",
         (SOURCES["system"], SOURCES["finlab_exit_timing"]),
         "time_or_emergency_stop",
+    ),
+    StrategyDefinition(
+        "breakout_right_side", "breakout", "量價突破＋ATR 控價右側進場", "long", True, 20, 10.0, 0.0, 21,
+        "突破後只在次日觸及觸發價且未超過 ATR／百分比上限時成交，以 20 日時間出場檢驗可控價追價。",
+        (SOURCES["system"], SOURCES["regime"], SOURCES["finlab_exit_timing"]),
+        "time_or_emergency_stop", "next_session_stop_limit", 0.50, 2.5,
     ),
     StrategyDefinition(
         "boll_squeeze_base", "boll_squeeze", "布林窄帶突破基線", "long", False, 10, 5.0, 10.0, 10,
@@ -177,6 +193,12 @@ STRATEGIES: tuple[StrategyDefinition, ...] = (
         "time_or_emergency_stop",
     ),
     StrategyDefinition(
+        "persistent_momentum_right_side", "persistent_momentum", "持續性動能＋右側控價進場", "long", True, 20, 12.0, 0.0, 21,
+        "相對強勢且接近 20 日壓力的持續性動能，只在次日 stop-limit 價帶內成交，避免無上限追價。",
+        (SOURCES["persistent_momentum_research"], SOURCES["finlab_momentum"], SOURCES["finlab_exit_timing"]),
+        "time_or_emergency_stop", "next_session_stop_limit", 0.50, 2.5,
+    ),
+    StrategyDefinition(
         "signed_volume_base", "signed_volume_continuation", "Signed-volume 延續基線", "long", False, 20, 7.0, 14.0, 15,
         "20 日方向成交量明顯偏多、20 日報酬為正且多頭排列，測試量價延續而非單日爆量。",
         (SOURCES["signed_volume_research"],),
@@ -192,6 +214,12 @@ STRATEGIES: tuple[StrategyDefinition, ...] = (
         (SOURCES["signed_volume_research"],),
         "time_or_emergency_stop",
     ),
+    StrategyDefinition(
+        "signed_volume_right_side", "signed_volume_continuation", "Signed-volume＋右側控價進場", "long", True, 20, 10.0, 0.0, 21,
+        "方向成交量與相對強弱同時成立，且價格貼近 20 日壓力時，只在次日 stop-limit 價帶內成交。",
+        (SOURCES["signed_volume_research"], SOURCES["finlab_exit_timing"]),
+        "time_or_emergency_stop", "next_session_stop_limit", 0.50, 2.5,
+    ),
 )
 
 
@@ -201,6 +229,42 @@ def _finite(value: Any, digits: int = 4) -> float | None:
     except (TypeError, ValueError):
         return None
     return round(number, digits) if math.isfinite(number) else None
+
+
+def _tw_stock_tick_size(price: Any) -> Decimal | None:
+    """Return the TWSE/TPEx common-stock tick for a positive order price."""
+    try:
+        value = Decimal(str(price))
+    except (InvalidOperation, TypeError, ValueError):
+        return None
+    if not value.is_finite() or value <= 0:
+        return None
+    if value < Decimal("10"):
+        return Decimal("0.01")
+    if value < Decimal("50"):
+        return Decimal("0.05")
+    if value < Decimal("100"):
+        return Decimal("0.1")
+    if value < Decimal("500"):
+        return Decimal("0.5")
+    if value < Decimal("1000"):
+        return Decimal("1")
+    return Decimal("5")
+
+
+def _round_tw_stock_price(price: Any, *, direction: str) -> float | None:
+    """Round a common-stock order price to a valid tick without widening risk.
+
+    Buy-stop triggers round upward; buy limits and protective sell stops round
+    downward. Exact band boundaries remain legal prices in both adjacent bands.
+    """
+    tick = _tw_stock_tick_size(price)
+    if tick is None or direction not in {"up", "down"}:
+        return None
+    value = Decimal(str(price))
+    rounding = ROUND_CEILING if direction == "up" else ROUND_FLOOR
+    rounded = (value / tick).to_integral_value(rounding=rounding) * tick
+    return float(rounded) if rounded > 0 else None
 
 
 def _json_ready(value: Any) -> Any:
@@ -233,6 +297,26 @@ def _scaled_market_view_component(value: Any, full_scale: float) -> float | None
     if number is None or full_scale <= 0:
         return None
     return max(-100.0, min(100.0, number / full_scale * 100.0))
+
+
+def _market_bias_band(score: Any, *, quarantined: bool = False) -> str:
+    """Expose direction strength without breaking the legacy binary stance contract."""
+    if quarantined:
+        return "unavailable"
+    value = _finite(score, 8) or 0.0
+    if value >= 45.0:
+        return "strong_bullish"
+    if value >= 10.0:
+        return "bullish"
+    if value > 0.0:
+        return "weak_bullish"
+    if value <= -45.0:
+        return "strong_bearish"
+    if value <= -10.0:
+        return "bearish"
+    if value < 0.0:
+        return "weak_bearish"
+    return "neutral"
 
 
 def _research_quality(stock_history: pd.DataFrame) -> dict[str, Any]:
@@ -318,6 +402,7 @@ def _market_view(stock_history: pd.DataFrame) -> dict[str, Any]:
         return {
             "stance": "bearish",
             "score": 0.0,
+            "bias_band": "unavailable",
             "confidence": "low",
             "coverage_ratio": 0.0,
             "drivers": [],
@@ -368,6 +453,19 @@ def _market_view(stock_history: pd.DataFrame) -> dict[str, Any]:
                     {"id": component_id, "value": _finite(value, 4), "score": _finite(score, 2)}
                     for component_id, value, score in trend_components
                 ],
+            }
+        )
+
+    relative_rank = None if quality_quarantined else _finite(latest.get("ret126_market_pct"), 8)
+    if relative_rank is not None:
+        relative_score = max(-100.0, min(100.0, (relative_rank - 0.5) * 200.0))
+        drivers.append(
+            {
+                "id": "cross_section_relative_strength",
+                "weight": _MARKET_VIEW_WEIGHTS["cross_section_relative_strength"],
+                "score": _finite(relative_score, 2),
+                "percentile": _finite(relative_rank, 4),
+                "relative_leader": relative_rank >= 0.80,
             }
         )
 
@@ -452,6 +550,7 @@ def _market_view(stock_history: pd.DataFrame) -> dict[str, Any]:
     return {
         "stance": stance,
         "score": _finite(weighted_score, 2) or 0.0,
+        "bias_band": _market_bias_band(weighted_score, quarantined=quality_quarantined),
         "confidence": confidence,
         "coverage_ratio": _finite(coverage_ratio, 2) or 0.0,
         "drivers": drivers,
@@ -560,6 +659,7 @@ def _with_theme_opportunity(
             else "bullish" if weighted_score > 0 else "bearish"
         ),
         "score": _finite(weighted_score, 2) or 0.0,
+        "bias_band": _market_bias_band(weighted_score, quarantined=quality_quarantined),
         "confidence": confidence,
         "coverage_ratio": _finite(coverage_ratio, 2) or 0.0,
         "drivers": drivers,
@@ -678,6 +778,43 @@ def build_kline_features(
     )
     df["signed_volume20"] = signed_sum20 / volume_sum20.replace(0, np.nan)
     del signed_volume, signed_sum20, volume_sum20
+    # Point-in-time OHLCV-only context used by both the historical mask and
+    # today's right-side gate.  This mirrors the pre-theme/pre-chip market
+    # view exactly enough to avoid validating a broader historical signal and
+    # applying an untested extra context filter only in live recommendations.
+    ma20_vs_ma60_pct = (df["ma20"] / df["ma60"].replace(0, np.nan) - 1.0) * 100.0
+    trend_components = pd.concat(
+        [
+            (df["ma20_gap_pct"] / 8.0 * 100.0).clip(-100.0, 100.0),
+            (ma20_vs_ma60_pct / 8.0 * 100.0).clip(-100.0, 100.0),
+            (df["ma20_slope_pct"] / 0.5 * 100.0).clip(-100.0, 100.0),
+            (df["ret20_pct"] / 15.0 * 100.0).clip(-100.0, 100.0),
+        ],
+        axis=1,
+    )
+    trend_context_score = trend_components.mean(axis=1, skipna=True)
+    relative_context_score = ((df["ret126_market_pct"] - 0.5) * 200.0).clip(-100.0, 100.0)
+    signed_context_score = (df["signed_volume20"] * 100.0).clip(-100.0, 100.0)
+    context_components = pd.concat(
+        [trend_context_score, relative_context_score, signed_context_score],
+        axis=1,
+    )
+    context_weights = pd.Series([0.35, 0.10, 0.15], index=context_components.columns)
+    context_available_weight = context_components.notna().mul(context_weights, axis=1).sum(axis=1)
+    df["technical_market_view_score"] = (
+        context_components.mul(context_weights, axis=1).sum(axis=1, min_count=1)
+        / context_available_weight.replace(0, np.nan)
+    )
+    del (
+        ma20_vs_ma60_pct,
+        trend_components,
+        trend_context_score,
+        relative_context_score,
+        signed_context_score,
+        context_components,
+        context_weights,
+        context_available_weight,
+    )
     std20 = _rolling(grouped, "close", 20, op="std")
     df["boll_upper"] = df["ma20"] + std20 * 2.0
     df["boll_lower"] = df["ma20"] - std20 * 2.0
@@ -694,6 +831,9 @@ def build_kline_features(
         axis=1,
     ).max(axis=1)
     df["atr14"] = true_range.groupby(research_groups).transform(lambda s: s.rolling(14, min_periods=10).mean())
+    df["breakout_extension_atr"] = (
+        (df["close"] - df["prior20_high"]) / df["atr14"].replace(0, np.nan)
+    )
     del previous_close, true_range
     df["volatility20"] = df["day_return_pct"].groupby(research_groups).transform(
         lambda s: s.rolling(20, min_periods=15).std()
@@ -730,11 +870,13 @@ def build_kline_features(
         "volume_ratio",
         "median20_traded_value_million",
         "signed_volume20",
+        "technical_market_view_score",
         "boll_upper",
         "boll_lower",
         "boll_width_pct",
         "prev_boll_width_pct",
         "atr14",
+        "breakout_extension_atr",
         "volatility20",
         "ma_gap_q10",
     )
@@ -830,6 +972,23 @@ def strategy_masks(features: pd.DataFrame) -> dict[str, pd.Series]:
         & (features["close"] > features["ma20"])
         & (features["ma20"] > features["ma60"])
     )
+    # Right-side variants use the same point-in-time signal features as their
+    # parent families, but require an orderly continuation near the prior
+    # 20-session high.  The next-session stop-limit fill is simulated
+    # separately in ``evaluate_strategy_records``; this mask alone never
+    # assumes that a chase order was filled.
+    right_side_location = (
+        liquid
+        & (features["close"] > features["ma20"])
+        & (features["ma20"] > features["ma60"])
+        & (features["ma20_slope_pct"] > 0)
+        & features["day_return_pct"].between(0.0, 5.0)
+        & features["volume_ratio"].between(0.60, 3.0)
+        & (features["prior20_high"].notna())
+        & (features["close"] >= features["prior20_high"] * 0.98)
+        & features["breakout_extension_atr"].between(-0.25, 0.75)
+        & (features["technical_market_view_score"] >= 20.0)
+    )
     return {
         "breakout_base": breakout,
         "breakout_no_chase": breakout
@@ -840,6 +999,11 @@ def strategy_masks(features: pd.DataFrame) -> dict[str, pd.Series]:
         & features["day_return_pct"].between(0.0, 5.0)
         & (features["ma20_gap_pct"] <= 10.0)
         & (features["trend_regime"] != "bear"),
+        "breakout_right_side": breakout
+        & right_side_location
+        & (features["volume_ratio"] >= 1.20)
+        & (features["ret126_market_pct"] >= 0.70)
+        & (features["signed_volume20"] > 0),
         "boll_squeeze_base": boll,
         "boll_squeeze_confirmed": boll
         & features["volume_ratio"].between(1.10, 3.0)
@@ -864,6 +1028,10 @@ def strategy_masks(features: pd.DataFrame) -> dict[str, pd.Series]:
         & (features["ret126_market_pct"] >= 0.85)
         & features["day_return_pct"].between(-4.0, 5.0),
         "persistent_momentum_hold20": persistent_momentum,
+        "persistent_momentum_right_side": persistent_momentum
+        & right_side_location
+        & (features["ret126_market_pct"] >= 0.85)
+        & (features["signed_volume20"] > 0),
         "signed_volume_base": signed_volume_continuation,
         "signed_volume_confirmed": signed_volume_continuation
         & (features["signed_volume20"] >= 0.30)
@@ -871,6 +1039,10 @@ def strategy_masks(features: pd.DataFrame) -> dict[str, pd.Series]:
         & features["day_return_pct"].between(-3.0, 5.0)
         & features["volume_ratio"].between(0.60, 3.0),
         "signed_volume_hold20": signed_volume_continuation,
+        "signed_volume_right_side": signed_volume_continuation
+        & right_side_location
+        & (features["ret126_market_pct"] >= 0.70)
+        & (features["signed_volume20"] >= 0.30),
     }
 
 
@@ -900,13 +1072,24 @@ def _managed_exit(
     reason = "time_stop"
     highs: list[float] = []
     lows: list[float] = []
-    for _, bar in bars.iterrows():
+    for bar_number, (_, bar) in enumerate(bars.iterrows()):
         open_ = float(bar["open"])
         high = float(bar["high"])
         low = float(bar["low"])
         highs.append(high)
         lows.append(low)
-        if open_ <= stop:
+        # For an intraday stop-limit entry the session opened below the fill
+        # price and only became a position after ``high`` touched the trigger.
+        # Treating that earlier opening print as a gap-stop would exit a trade
+        # before it existed.  The daily bar cannot reveal whether the later
+        # stop happened before or after the trigger, so the declared
+        # conservative sensitivity is: assume a fill, then stop at the stop.
+        intraday_entry_bar = bool(
+            bar_number == 0
+            and definition.entry_policy == "next_session_stop_limit"
+            and open_ < entry_open
+        )
+        if open_ <= stop and not intraday_entry_bar:
             exit_price, reason = open_, "gap_stop"
             exit_date = str(pd.Timestamp(bar["date"]).date())
             break
@@ -946,6 +1129,69 @@ def _dedupe_indices(indices: Iterable[int], cooldown: int) -> list[int]:
     return selected
 
 
+def _entry_fill(
+    signal_bar: pd.Series | dict[str, Any],
+    entry_bar: pd.Series | dict[str, Any],
+    definition: StrategyDefinition,
+) -> dict[str, Any]:
+    """Return a conservative next-session fill for the declared entry policy."""
+    open_price = _finite(entry_bar.get("open"), 8)
+    high_price = _finite(entry_bar.get("high"), 8)
+    volume = _finite(entry_bar.get("volume"), 8)
+    if open_price is None or high_price is None or open_price <= 0 or high_price <= 0 or not volume or volume <= 0:
+        return {"status": "invalid_entry", "price": None, "trigger": None, "cap": None}
+    if definition.entry_policy != "next_session_stop_limit":
+        return {
+            "status": "filled",
+            "price": open_price,
+            "trigger": open_price,
+            "cap": open_price,
+            "fill_rule": "next_session_open",
+        }
+
+    signal_close = _finite(signal_bar.get("close"), 8)
+    prior_high = _finite(signal_bar.get("prior20_high"), 8)
+    atr = _finite(signal_bar.get("atr14"), 8)
+    if signal_close is None or signal_close <= 0 or prior_high is None or prior_high <= 0 or atr is None or atr <= 0:
+        return {"status": "invalid_entry", "price": None, "trigger": None, "cap": None}
+    raw_trigger = max(signal_close, prior_high)
+    trigger = _round_tw_stock_price(raw_trigger, direction="up")
+    raw_cap = min(
+        raw_trigger + atr * definition.chase_cap_atr,
+        raw_trigger * (1.0 + definition.chase_cap_pct / 100.0),
+    )
+    cap = _round_tw_stock_price(raw_cap, direction="down")
+    if trigger is None or cap is None or cap < trigger:
+        return {"status": "invalid_entry", "price": None, "trigger": trigger, "cap": cap}
+    if open_price > cap:
+        return {
+            "status": "chase_cap_exceeded",
+            "price": None,
+            "trigger": trigger,
+            "cap": cap,
+        }
+    if open_price >= trigger:
+        fill_price = open_price
+        fill_rule = "open_inside_stop_limit_band"
+    elif high_price >= trigger:
+        fill_price = trigger
+        fill_rule = "intraday_trigger_conservative_fill"
+    else:
+        return {
+            "status": "not_triggered",
+            "price": None,
+            "trigger": trigger,
+            "cap": cap,
+        }
+    return {
+        "status": "filled",
+        "price": fill_price,
+        "trigger": trigger,
+        "cap": cap,
+        "fill_rule": fill_rule,
+    }
+
+
 def evaluate_strategy_records(features: pd.DataFrame) -> tuple[pd.DataFrame, dict[str, int]]:
     masks = strategy_masks(features)
     definition_map = {definition.id: definition for definition in STRATEGIES}
@@ -955,6 +1201,8 @@ def evaluate_strategy_records(features: pd.DataFrame) -> tuple[pd.DataFrame, dic
         "invalid_entry": 0,
         "limit_locked": 0,
         "research_quality_quarantine": 0,
+        "right_side_not_triggered": 0,
+        "right_side_chase_cap_exceeded": 0,
     }
     for stock_id, original in features.groupby("stock_id", sort=False):
         original = original.sort_values("date")
@@ -964,7 +1212,18 @@ def evaluate_strategy_records(features: pd.DataFrame) -> tuple[pd.DataFrame, dic
             signal_positions = np.flatnonzero(
                 masks[strategy_id].loc[original.index].fillna(False).to_numpy()
             )
-            for signal_idx in _dedupe_indices(signal_positions, definition.cooldown_days):
+            candidate_positions = (
+                signal_positions
+                if definition.entry_policy == "next_session_stop_limit"
+                else _dedupe_indices(signal_positions, definition.cooldown_days)
+            )
+            last_filled_signal_idx = -10_000
+            for signal_idx in candidate_positions:
+                if (
+                    definition.entry_policy == "next_session_stop_limit"
+                    and int(signal_idx) - last_filled_signal_idx <= definition.cooldown_days
+                ):
+                    continue
                 entry_idx = signal_idx + 1
                 max_horizon = max(HORIZONS)
                 if entry_idx >= len(group) or signal_idx + max_horizon >= len(group):
@@ -981,8 +1240,16 @@ def evaluate_strategy_records(features: pd.DataFrame) -> tuple[pd.DataFrame, dic
                         skipped["research_quality_quarantine"] += 1
                         continue
                 entry_bar = group.iloc[entry_idx]
-                entry_open = _finite(entry_bar["open"], 8)
-                if entry_open is None or entry_open <= 0 or float(entry_bar["volume"] or 0) <= 0:
+                signal_row = group.iloc[signal_idx]
+                fill = _entry_fill(signal_row, entry_bar, definition)
+                if fill["status"] == "not_triggered":
+                    skipped["right_side_not_triggered"] += 1
+                    continue
+                if fill["status"] == "chase_cap_exceeded":
+                    skipped["right_side_chase_cap_exceeded"] += 1
+                    continue
+                entry_open = _finite(fill.get("price"), 8)
+                if fill["status"] != "filled" or entry_open is None or entry_open <= 0:
                     skipped["invalid_entry"] += 1
                     continue
                 previous_close = float(group.iloc[signal_idx]["close"])
@@ -1021,7 +1288,6 @@ def evaluate_strategy_records(features: pd.DataFrame) -> tuple[pd.DataFrame, dic
                 else:
                     exit_price, exit_date, exit_reason, mfe, mae = _managed_exit(primary_bars, entry_open, definition)
                     managed_return = _net_long_return(entry_open, exit_price)
-                signal_row = group.iloc[signal_idx]
                 records.append(
                     {
                         "strategy_id": strategy_id,
@@ -1031,6 +1297,16 @@ def evaluate_strategy_records(features: pd.DataFrame) -> tuple[pd.DataFrame, dic
                         "stock_id": str(stock_id),
                         "signal_date": str(pd.Timestamp(signal_row["date"]).date()),
                         "entry_date": str(pd.Timestamp(entry_bar["date"]).date()),
+                        "entry_policy": definition.entry_policy,
+                        "entry_fill_rule": fill.get("fill_rule"),
+                        "entry_price": entry_open,
+                        "entry_trigger": _finite(fill.get("trigger"), 4),
+                        "entry_cap": _finite(fill.get("cap"), 4),
+                        "entry_day_sequence_ambiguous": bool(
+                            fill.get("fill_rule") == "intraday_trigger_conservative_fill"
+                            and float(entry_bar["low"])
+                            <= entry_open * (1.0 - definition.stop_pct / 100.0)
+                        ),
                         "exit_date": exit_date,
                         "year": int(pd.Timestamp(signal_row["date"]).year),
                         "regime": str(signal_row.get("regime") or "unknown"),
@@ -1041,6 +1317,10 @@ def evaluate_strategy_records(features: pd.DataFrame) -> tuple[pd.DataFrame, dic
                         **horizon_returns,
                     }
                 )
+                if definition.entry_policy == "next_session_stop_limit":
+                    # An unfilled stop-limit order never starts the strategy's
+                    # cooldown; the next exact-date signal may be placed again.
+                    last_filled_signal_idx = int(signal_idx)
     return pd.DataFrame(records), skipped
 
 
@@ -1211,6 +1491,13 @@ def walk_forward_family(trades: pd.DataFrame, family: str) -> dict[str, Any]:
 
 def _variant_payload(trades: pd.DataFrame, definition: StrategyDefinition, as_of: date) -> dict[str, Any]:
     subset = trades[trades["strategy_id"] == definition.id]
+    years_available = sorted(int(value) for value in subset.get("year", pd.Series(dtype=int)).dropna().unique())
+    fixed_oos_start_year = years_available[1] if len(years_available) >= 2 else None
+    fixed_oos = (
+        subset[subset["year"] >= fixed_oos_start_year]
+        if fixed_oos_start_year is not None
+        else subset.iloc[0:0]
+    )
     yearly = [
         {"year": int(year), **_compact_metric(summarize_trades(group))}
         for year, group in subset.groupby("year")
@@ -1235,6 +1522,9 @@ def _variant_payload(trades: pd.DataFrame, definition: StrategyDefinition, as_of
         "source_urls": list(definition.source_urls),
         "primary_horizon_days": definition.primary_horizon,
         "exit_policy": definition.exit_policy,
+        "entry_policy": definition.entry_policy,
+        "chase_cap_atr": definition.chase_cap_atr or None,
+        "chase_cap_pct": definition.chase_cap_pct or None,
         "stop_pct": definition.stop_pct,
         "emergency_stop_pct": (
             definition.stop_pct
@@ -1243,6 +1533,22 @@ def _variant_payload(trades: pd.DataFrame, definition: StrategyDefinition, as_of
         ),
         "fixed_target_pct": definition.target_pct or None,
         "metrics": summarize_trades(subset),
+        "entry_day_sequence_ambiguous_count": int(
+            subset.get("entry_day_sequence_ambiguous", pd.Series(dtype=bool)).fillna(False).sum()
+        ),
+        "fixed_rule_temporal_validation": {
+            "start_year": fixed_oos_start_year,
+            "selection": "first_signal_calendar_year_excluded_then_fixed_rule_evaluated_without_reselection",
+            "evidence_class": "retrospective_temporal_validation_not_untouched_prospective_oos",
+            "metrics": _compact_metric(summarize_trades(fixed_oos)),
+            "entry_day_sequence_ambiguous_count": int(
+                fixed_oos.get("entry_day_sequence_ambiguous", pd.Series(dtype=bool)).fillna(False).sum()
+            ),
+            "by_regime": [
+                {"regime": str(regime), **_compact_metric(summarize_trades(group))}
+                for regime, group in fixed_oos.groupby("regime")
+            ],
+        },
         "recent_12m": _compact_metric(summarize_trades(recent)),
         "by_year": yearly,
         "by_regime": regimes,
@@ -1312,17 +1618,275 @@ def _family_evidence_gate(
     }
 
 
+def _variant_evidence_gate(
+    variant_payload: dict[str, Any] | None,
+    direction: str,
+) -> dict[str, Any]:
+    fixed = (variant_payload or {}).get("fixed_rule_temporal_validation") or {}
+    gate = _family_evidence_gate(
+        {
+            "status": ((fixed.get("metrics") or {}).get("status")),
+            "metrics": fixed.get("metrics") or {},
+        },
+        direction,
+    )
+    return {
+        **gate,
+        "scope": "fixed_rule_temporal_validation",
+        "evidence_class": fixed.get("evidence_class"),
+        "start_year": fixed.get("start_year"),
+        "entry_policy": (variant_payload or {}).get("entry_policy"),
+        "note": "回溯式固定規則時間切分驗證；不是未觸碰的前瞻樣本外結果，也不是上漲機率。",
+    }
+
+
+def _right_side_execution_plan(
+    row: pd.Series,
+    definition: StrategyDefinition,
+    market_view: dict[str, Any],
+    variant_payload: dict[str, Any] | None,
+    evidence_gate: dict[str, Any],
+) -> dict[str, Any]:
+    """Build a bounded right-side plan that is aligned with the tested fill rule."""
+    close = _finite(row.get("close"), 8)
+    ma20 = _finite(row.get("ma20"), 8)
+    ma60 = _finite(row.get("ma60"), 8)
+    slope = _finite(row.get("ma20_slope_pct"), 8)
+    prior_high = _finite(row.get("prior20_high"), 8)
+    atr = _finite(row.get("atr14"), 8)
+    day_return = _finite(row.get("day_return_pct"), 8)
+    volume_ratio = _finite(row.get("volume_ratio"), 8)
+    extension_atr = _finite(row.get("breakout_extension_atr"), 8)
+    relative_rank = _finite(row.get("ret126_market_pct"), 8)
+    signed_volume = _finite(row.get("signed_volume20"), 8)
+    market_score = _finite(row.get("technical_market_view_score"), 8)
+    regime = str(row.get("regime") or "unknown")
+
+    fixed = (variant_payload or {}).get("fixed_rule_temporal_validation") or {}
+    regime_metric = next(
+        (
+            item
+            for item in (fixed.get("by_regime") or [])
+            if str(item.get("regime") or "") == regime
+        ),
+        {},
+    )
+    regime_sample = int(regime_metric.get("sample_count") or 0)
+    regime_avg = _finite(regime_metric.get("avg_return_pct"), 4)
+    regime_pf = _finite(regime_metric.get("profit_factor"), 4)
+    regime_win_rate = _finite(regime_metric.get("win_rate_pct"), 4)
+    regime_pf_pass = bool(
+        (regime_pf is not None and regime_pf > 1.0)
+        or (regime_pf is None and regime_win_rate is not None and regime_win_rate >= 100.0)
+    )
+    regime_pass = bool(
+        regime_sample >= 100
+        and regime_avg is not None
+        and regime_avg > 0
+        and regime_pf_pass
+    )
+    regime_not_catastrophic = bool(
+        regime_avg is not None
+        and regime_avg > -0.50
+        and regime_pf is not None
+        and regime_pf >= 0.90
+    )
+    recent_metric = (variant_payload or {}).get("recent_12m") or {}
+    recent_sample = int(recent_metric.get("sample_count") or 0)
+    recent_avg = _finite(recent_metric.get("avg_return_pct"), 4)
+    recent_pf = _finite(recent_metric.get("profit_factor"), 4)
+    recent_win_rate = _finite(recent_metric.get("win_rate_pct"), 4)
+    recent_pf_pass = bool(
+        (recent_pf is not None and recent_pf > 1.0)
+        or (recent_pf is None and recent_win_rate is not None and recent_win_rate >= 100.0)
+    )
+    recent_pass = bool(
+        recent_sample >= 100
+        and recent_avg is not None
+        and recent_avg > 0
+        and recent_pf_pass
+    )
+
+    trend_pass = bool(
+        close is not None
+        and ma20 is not None
+        and ma60 is not None
+        and slope is not None
+        and close > ma20 > ma60
+        and slope > 0
+    )
+    view_pass = bool(
+        market_view.get("quality_status") != "quarantined"
+        and market_score is not None
+        and market_score >= 20.0
+    )
+    location_pass = bool(
+        close is not None
+        and prior_high is not None
+        and atr is not None
+        and atr > 0
+        and close >= prior_high * 0.98
+        and extension_atr is not None
+        and -0.25 <= extension_atr <= 0.75
+    )
+    volume_pass = bool(volume_ratio is not None and 0.60 <= volume_ratio <= 3.0)
+    day_pass = bool(day_return is not None and 0.0 <= day_return <= 5.0)
+    relative_pass = bool(
+        relative_rank is not None
+        and relative_rank >= (0.85 if definition.family == "persistent_momentum" else 0.70)
+        and signed_volume is not None
+        and signed_volume > 0
+    )
+    criteria = [
+        {"id": "fixed_rule_temporal_validation", "state": "pass" if evidence_gate.get("actionable") else "fail", "weight": 25},
+        {"id": "current_regime_evidence", "state": "pass" if regime_pass else "fail", "weight": 15},
+        {"id": "market_view", "state": "pass" if view_pass else "fail", "weight": 15},
+        {"id": "trend_alignment", "state": "pass" if trend_pass else "fail", "weight": 15},
+        {"id": "relative_strength", "state": "pass" if relative_pass else "fail", "weight": 10},
+        {"id": "breakout_location", "state": "pass" if location_pass else "fail", "weight": 10},
+        {"id": "orderly_volume", "state": "pass" if volume_pass else "fail", "weight": 5},
+        {"id": "controlled_day_move", "state": "pass" if day_pass else "fail", "weight": 5},
+    ]
+    blocking_reasons = [item["id"] for item in criteria if item["state"] != "pass"]
+    recommendation_score = sum(int(item["weight"]) for item in criteria if item["state"] == "pass")
+    technical_ready = not blocking_reasons
+    experimental_pilot_ready = bool(
+        evidence_gate.get("actionable")
+        and regime in {"bear_high_vol", "bear_normal_vol"}
+        and not regime_pass
+        and regime_sample >= 100
+        and regime_not_catastrophic
+        and recent_pass
+        and blocking_reasons == ["current_regime_evidence"]
+        and recommendation_score >= 85
+    )
+
+    raw_trigger = max(close, prior_high) if close is not None and prior_high is not None else None
+    raw_chase_cap = (
+        min(
+            raw_trigger + atr * definition.chase_cap_atr,
+            raw_trigger * (1.0 + definition.chase_cap_pct / 100.0),
+        )
+        if raw_trigger is not None and atr is not None and atr > 0
+        else None
+    )
+    trigger = _round_tw_stock_price(raw_trigger, direction="up")
+    chase_cap = _round_tw_stock_price(raw_chase_cap, direction="down")
+    stop = _round_tw_stock_price(
+        chase_cap * (1.0 - definition.stop_pct / 100.0)
+        if chase_cap is not None
+        else None,
+        direction="down",
+    )
+    price_contract_valid = bool(
+        trigger is not None
+        and chase_cap is not None
+        and stop is not None
+        and 0 < stop < trigger <= chase_cap
+    )
+    if not price_contract_valid:
+        technical_ready = False
+        experimental_pilot_ready = False
+        if "valid_tw_stock_tick_price_band" not in blocking_reasons:
+            blocking_reasons.append("valid_tw_stock_tick_price_band")
+    regime_multiplier = {
+        "bear_high_vol": 0.35,
+        "bear_normal_vol": 0.50,
+        "range_high_vol": 0.55,
+        "range_normal_vol": 0.70,
+        "bull_high_vol": 0.75,
+        "bull_normal_vol": 1.00,
+    }.get(regime, 0.50)
+    if experimental_pilot_ready:
+        regime_multiplier = 0.25
+    max_position_pct = (
+        2.0
+        if experimental_pilot_ready
+        else 3.0 if regime.startswith("bear") else 5.0
+    )
+    starter_pct = (
+        50
+        if experimental_pilot_ready
+        else 25 if regime.startswith("bear") else 35
+    )
+    return {
+        "status": (
+            "technical_ready"
+            if technical_ready
+            else "experimental_pilot_ready"
+            if experimental_pilot_ready
+            else "watch"
+        ),
+        "risk_class": (
+            "counter_regime_experimental"
+            if experimental_pilot_ready
+            else "evidence_supported_right_side"
+            if technical_ready
+            else "watch_only"
+        ),
+        "recommendation_score": recommendation_score,
+        "criteria": criteria,
+        "blocking_reasons": blocking_reasons,
+        "trigger_price": _finite(trigger, 2),
+        "chase_cap": _finite(chase_cap, 2),
+        "stop": _finite(stop, 2),
+        "stop_rule": "fixed_from_chase_cap; never wider than the tested actual-fill stop percentage",
+        "backtest_stop_rule": "actual_fill_price_times_one_minus_stop_pct",
+        "entry_policy": definition.entry_policy,
+        "fill_rule": "next session: open inside band, or intraday touch of trigger; skip above cap",
+        "daily_bar_sequence_policy": "when an intraday trigger candle also crosses the stop, count stop-first after fill as conservative sensitivity because daily OHLC cannot resolve sequence",
+        "max_open_gap_pct": definition.chase_cap_pct,
+        "extension_atr": _finite(extension_atr, 2),
+        "market_regime_multiplier": regime_multiplier,
+        "starter_pct_of_planned_position": starter_pct,
+        "max_position_pct": max_position_pct,
+        "regime_evidence": {"regime": regime, **_compact_metric(regime_metric)},
+        "pilot_safety": {
+            "regime_not_catastrophic": regime_not_catastrophic,
+            "regime_avg_return_floor_exclusive_pct": -0.50,
+            "regime_profit_factor_floor_inclusive": 0.90,
+            "recent_12m_pass": recent_pass,
+            "recent_12m": _compact_metric(recent_metric),
+            "recent_minimum_sample_count": 100,
+        },
+        "abort_conditions": [
+            "open_above_chase_cap",
+            "right_side_trigger_not_touched",
+            "branch_and_trust_material_sell_alert",
+            "close_falls_below_breakout_structure",
+            "data_quality_quarantined",
+        ],
+        "note": "rank_not_probability; theme_never_grants_permission",
+        "experimental_policy": (
+            "global_temporal_validation_passed_but_current_bear_regime_failed; full_chip_confirmation_and_0.5pct_effective_cap_required"
+            if experimental_pilot_ready
+            else None
+        ),
+    }
+
+
 def _current_signal_rows(
     features: pd.DataFrame,
     masks: dict[str, pd.Series],
     trades: pd.DataFrame,
     family_payloads: dict[str, dict[str, Any]],
     names: dict[str, str],
+    variant_payloads: dict[str, dict[str, Any]] | None = None,
 ) -> list[dict[str, Any]]:
-    definitions = {
-        definition.id: definition
-        for definition in _decision_definitions(family_payloads).values()
-    }
+    selected_definitions = _decision_definitions(family_payloads)
+    definitions = {definition.id: definition for definition in selected_definitions.values()}
+    # Exact stop-limit variants are independently reported even when the
+    # family-level walk-forward selector currently prefers a different exit
+    # variant. Their own retrospective fixed-rule temporal validation remains
+    # a separate hard gate and is never described as untouched prospective OOS.
+    definitions.update(
+        {
+            definition.id: definition
+            for definition in STRATEGIES
+            if definition.entry_policy == "next_session_stop_limit"
+        }
+    )
+    variant_payloads = variant_payloads or {}
     trade_groups = (
         trades.groupby(["stock_id", "strategy_id"], sort=False).indices
         if not trades.empty and {"stock_id", "strategy_id"}.issubset(trades.columns)
@@ -1340,19 +1904,35 @@ def _current_signal_rows(
         # ``stock_decisions`` and suppress current signal/price construction.
         if market_view.get("quality_status") == "quarantined":
             continue
+        if int(((market_view.get("quality") or {}).get("latest_bar_lag_days") or 0)) != 0:
+            # A research view may remain usable for a short exchange/data lag,
+            # but a one-session stop-limit order may only be created from the
+            # exact payload target session.
+            continue
         for strategy_id, definition in definitions.items():
             positions = np.flatnonzero(masks[strategy_id].loc[original.index].fillna(False).to_numpy())
             if not len(positions):
                 continue
             signal_position = int(positions[-1])
             age = len(original) - 1 - signal_position
-            if age > (3 if definition.family in {"breakout", "boll_squeeze"} else 0):
+            max_age = (
+                0
+                if definition.entry_policy == "next_session_stop_limit"
+                else 3 if definition.family in {"breakout", "boll_squeeze"} else 0
+            )
+            if age > max_age:
                 continue
             row = original.iloc[-1]
             close = float(row["close"])
             ma20 = _finite(row.get("ma20"), 4)
             atr = _finite(row.get("atr14"), 4) or close * 0.025
             gap = _finite(row.get("ma20_gap_pct"), 3)
+            right_side: dict[str, Any] | None = None
+            evidence_gate = (
+                _variant_evidence_gate(variant_payloads.get(definition.id), definition.direction)
+                if definition.entry_policy == "next_session_stop_limit"
+                else _family_evidence_gate(family_payloads.get(definition.family), definition.direction)
+            )
             if definition.direction == "avoid":
                 decision = "avoid_or_reduce"
                 chase = "do_not_chase"
@@ -1360,10 +1940,44 @@ def _current_signal_rows(
                 stop = None
                 targets: list[float] = []
                 risk_reward = None
+                execution_lane = "risk"
+            elif definition.entry_policy == "next_session_stop_limit":
+                right_side = _right_side_execution_plan(
+                    row,
+                    definition,
+                    market_view,
+                    variant_payloads.get(definition.id),
+                    evidence_gate,
+                )
+                if not evidence_gate["actionable"]:
+                    decision = "wait_backtest_evidence"
+                    chase = "do_not_chase"
+                    execution_lane = "evidence"
+                    entry_range = []
+                    stop = None
+                    targets = []
+                    risk_reward = None
+                elif right_side["status"] in {"technical_ready", "experimental_pilot_ready"}:
+                    decision = "buy_on_confirmation"
+                    chase = "chase_allowed"
+                    execution_lane = "right_side"
+                    entry_range = [right_side["trigger_price"], right_side["chase_cap"]]
+                    stop = right_side["stop"]
+                    targets = []
+                    risk_reward = None
+                else:
+                    decision = "wait_right_side_confirmation"
+                    chase = "do_not_chase"
+                    execution_lane = "confirmation"
+                    entry_range = []
+                    stop = None
+                    targets = []
+                    risk_reward = None
             else:
                 if definition.family in {"breakout", "boll_squeeze"} and age <= 3 and (gap is None or gap <= 8.0) and float(row.get("day_return_pct") or 0) <= 5.0:
                     decision = "buy_on_confirmation"
                     chase = "chase_allowed"
+                    execution_lane = "breakout"
                     breakout_floor = (
                         float(row.get("prior60_high") or close * 0.99)
                         if definition.family == "breakout"
@@ -1374,6 +1988,7 @@ def _current_signal_rows(
                 else:
                     decision = "wait_pullback"
                     chase = "pullback_only"
+                    execution_lane = "pullback"
                     centre = ma20 or close * 0.97
                     entry_low, entry_high = centre * 0.99, centre * 1.02
                 entry_mid = (entry_low + entry_high) / 2.0
@@ -1390,19 +2005,20 @@ def _current_signal_rows(
                     else None
                 )
             technical_decision = decision
-            evidence_gate = _family_evidence_gate(
-                family_payloads.get(definition.family),
-                definition.direction,
-            )
             if not evidence_gate["actionable"]:
                 decision = "wait_backtest_evidence"
                 chase = "do_not_chase"
+                execution_lane = "evidence"
                 entry_range = []
                 stop = None
                 targets = []
                 risk_reward = None
             history_positions = trade_groups.get((str(stock_id), definition.id))
             stock_history = trades.iloc[history_positions] if history_positions is not None else trades.iloc[0:0]
+            plan_visible = bool(
+                evidence_gate["actionable"]
+                and decision in {"buy_on_confirmation", "wait_pullback", "avoid_or_reduce"}
+            )
             current.append(
                 {
                     "stock_id": str(stock_id),
@@ -1417,44 +2033,82 @@ def _current_signal_rows(
                     "decision": decision,
                     "technical_decision": technical_decision,
                     "chase": chase,
+                    "execution_lane": execution_lane,
                     "entry": {
                         "range": [_finite(value, 2) for value in entry_range],
-                        "valid_bars": 3 if evidence_gate["actionable"] else 0,
+                        "valid_bars": (
+                            1
+                            if decision == "buy_on_confirmation"
+                            and definition.entry_policy == "next_session_stop_limit"
+                            else 3 if decision in {"buy_on_confirmation", "wait_pullback"} else 0
+                        ),
+                        "trigger": (
+                            "下一交易日僅在觸發價至追價上限內成交；開高超過上限或未觸發即放棄。"
+                            if right_side is not None
+                            else None
+                        ),
                     },
                     "exit": {
                         "stop": _finite(stop, 2),
                         "targets": [_finite(value, 2) for value in targets],
-                        "time_stop_days": definition.primary_horizon if evidence_gate["actionable"] else None,
+                        "time_stop_days": definition.primary_horizon if plan_visible else None,
                         "trailing_stop_pct": (
                             7.0
-                            if evidence_gate["actionable"] and definition.exit_policy == "bracket_trailing"
+                            if plan_visible and definition.exit_policy == "bracket_trailing"
                             else None
                         ),
-                        "policy": definition.exit_policy if evidence_gate["actionable"] else None,
+                        "policy": definition.exit_policy if plan_visible else None,
                         "backtest_rule_aligned": True,
+                        "backtest_alignment_grade": (
+                            "conservative_daily_ohlcv_sequence_sensitivity"
+                            if right_side is not None
+                            else "exact_declared_daily_bar_rule"
+                        ),
                     },
                     "risk_reward": _finite(risk_reward, 2),
                     "evidence_gate": evidence_gate,
+                    "right_side": right_side,
                     "market_view": market_view,
                     "research_quality": market_view.get("quality"),
                     "is_active_signal": True,
                     "technical": {
                         "ma20": ma20,
                         "ma20_gap_pct": gap,
+                        "ma60": _finite(row.get("ma60"), 4),
+                        "ma20_slope_pct": _finite(row.get("ma20_slope_pct"), 4),
                         "volume_ratio": _finite(row.get("volume_ratio"), 2),
                         "day_return_pct": _finite(row.get("day_return_pct"), 2),
+                        "signed_volume20": _finite(row.get("signed_volume20"), 3),
+                        "relative_strength_percentile": _finite(row.get("ret126_market_pct"), 3),
+                        "prior20_high": _finite(row.get("prior20_high"), 2),
+                        "atr14": _finite(row.get("atr14"), 2),
+                        "breakout_extension_atr": _finite(row.get("breakout_extension_atr"), 2),
+                        "technical_market_view_score": _finite(row.get("technical_market_view_score"), 2),
                     },
                     "backtest": {
                         "stock": _compact_metric(summarize_trades(stock_history)),
                         "walk_forward_market": _compact_metric(
-                            (family_payloads.get(definition.family) or {}).get("metrics") or {}
+                            (
+                                ((variant_payloads.get(definition.id) or {}).get("fixed_rule_temporal_validation") or {}).get("metrics")
+                                if definition.entry_policy == "next_session_stop_limit"
+                                else (family_payloads.get(definition.family) or {}).get("metrics")
+                            )
+                            or {}
                         ),
                     },
                 }
             )
     current.sort(
         key=lambda item: (
-            item["decision"] == "avoid_or_reduce",
+            {
+                "buy_on_confirmation": 6,
+                "wait_pullback": 5,
+                "wait_right_side_confirmation": 4,
+                "wait_chip_confirmation": 3,
+                "wait_backtest_evidence": 2,
+                "avoid_or_reduce": 1,
+            }.get(str(item.get("decision") or ""), 0),
+            float(((item.get("right_side") or {}).get("recommendation_score") or 0)),
             ((item.get("backtest") or {}).get("walk_forward_market") or {}).get("avg_return_pct") or -999,
         ),
         reverse=True,
@@ -1602,6 +2256,19 @@ def _apply_current_chip_confirmations(
     retail_map = bulk_custodian_structure(db, as_of)
     custodian_map = bulk_custodian_change(db, as_of)
     trust_map = bulk_trust_metrics(db, as_of)
+    volume_map = {
+        str(row[0]): float(row[1] or 0.0)
+        for row in db.execute(
+            text(
+                """
+                SELECT stock_id, volume
+                FROM kline_technical
+                WHERE date=(SELECT MAX(date) FROM kline_technical WHERE date<=:as_of)
+                """
+            ),
+            {"as_of": as_of},
+        ).fetchall()
+    } if db is not None else {}
     output: list[dict[str, Any]] = []
     for original in decisions:
         item = dict(original)
@@ -1612,6 +2279,7 @@ def _apply_current_chip_confirmations(
         custodian = custodian_map.get(sid) or {}
         custodian_change = custodian.get("delta")
         trust_net_2d = (trust_map.get(sid) or {}).get("net_2d_lots")
+        trust_ratio_2d = (trust_map.get(sid) or {}).get("ratio_2d_pct")
         states = [
             {
                 "id": "main_5d_buy",
@@ -1634,43 +2302,209 @@ def _apply_current_chip_confirmations(
         ]
         available = sum(1 for state in states if state["state"] != "unknown")
         passed = sum(1 for state in states if state["state"] == "pass")
+        branch_pass = states[0]["state"] == "pass"
+        ownership_available = sum(1 for state in states[1:] if state["state"] != "unknown")
+        ownership_passed = sum(1 for state in states[1:] if state["state"] == "pass")
+        strong_confirmation = available == 3 and passed == 3
+        conditional_confirmation = bool(
+            not strong_confirmation
+            and branch_pass
+            and ownership_available >= 1
+            and ownership_passed >= 1
+        )
         item.setdefault("technical_decision", str(item.get("decision") or ""))
         item["chip_confirmation"] = {
-            "status": "pass" if available == 3 and passed == 3 else "insufficient" if available < 3 else "fail",
+            "status": (
+                "pass"
+                if strong_confirmation
+                else "conditional_pass"
+                if conditional_confirmation
+                else "insufficient"
+                if available < 3
+                else "fail"
+            ),
             "pass_count": passed,
             "available_count": available,
             "required_count": 3,
+            "right_side_minimum_count": 2,
+            "right_side_requires_main_5d_buy": True,
+            "position_multiplier": 1.0 if strong_confirmation else 0.5 if conditional_confirmation else 0.0,
             "factors": states,
-            "coverage_note": "近期分點與 TDCC 疊加確認；不屬於多年技術回測樣本",
+            "coverage_note": "完整部位需三項全過；右側小倉可接受主力買超加任一 TDCC 集中訊號，不屬於多年技術回測樣本",
         }
+        # Chip data exists for today's decision even though it is excluded from
+        # the historical OHLCV masks. Add it as a disclosed 10% current-context
+        # driver instead of continuing to label the factor as missing.
+        branch_component = 100.0 if states[0]["state"] == "pass" else -100.0 if states[0]["state"] == "fail" else None
+        ownership_components = [
+            100.0 if state["state"] == "pass" else -100.0
+            for state in states[1:]
+            if state["state"] != "unknown"
+        ]
+        chip_parts: list[tuple[float, float]] = []
+        if branch_component is not None:
+            chip_parts.append((branch_component, 0.60))
+        if ownership_components:
+            chip_parts.append((sum(ownership_components) / len(ownership_components), 0.40))
+        if chip_parts and (item.get("market_view") or {}).get("quality_status") != "quarantined":
+            chip_weight_total = sum(weight for _, weight in chip_parts)
+            chip_score = sum(score * weight for score, weight in chip_parts) / chip_weight_total
+            view = dict(item.get("market_view") or {})
+            drivers = [
+                dict(driver)
+                for driver in (view.get("drivers") or [])
+                if str(driver.get("id") or "") != "chip"
+            ]
+            drivers.append(
+                {
+                    "id": "chip",
+                    "weight": _MARKET_VIEW_WEIGHTS["chip"],
+                    "score": _finite(chip_score, 2),
+                    "status": item["chip_confirmation"]["status"],
+                    "note": "current_context_only_excluded_from_long_horizon_backtest",
+                }
+            )
+            base_score = float(view.get("score") or 0.0)
+            blended_score = base_score * 0.90 + chip_score * 0.10
+            available_weight = sum(float(driver.get("weight") or 0.0) for driver in drivers)
+            coverage_ratio = available_weight / sum(_MARKET_VIEW_WEIGHTS.values())
+            confidence = (
+                "high"
+                if coverage_ratio >= 0.70 and abs(blended_score) >= 45.0
+                else "medium"
+                if coverage_ratio >= 0.60 and abs(blended_score) >= 20.0
+                else "low"
+            )
+            item["market_view"] = {
+                **view,
+                "stance": "bullish" if blended_score > 0 else "bearish",
+                "score": _finite(blended_score, 2) or 0.0,
+                "bias_band": _market_bias_band(blended_score),
+                "confidence": confidence,
+                "coverage_ratio": _finite(coverage_ratio, 2) or 0.0,
+                "drivers": drivers,
+                "missing_factors": [
+                    factor
+                    for factor in _MARKET_VIEW_WEIGHTS
+                    if factor not in {str(driver.get("id") or "") for driver in drivers}
+                ],
+                "chip_policy": "fixed_10pct_current_context_overlay_never_bypasses_oos_gate",
+            }
+        latest_volume = float(volume_map.get(sid) or 0.0)
+        branch_ratio_5d_pct = (
+            float(branch_net) / latest_volume * 100.0
+            if branch_net is not None and latest_volume > 0
+            else None
+        )
         exit_triggered = bool(
             branch_net is not None
             and trust_net_2d is not None
-            and float(branch_net) < 0
-            and float(trust_net_2d) < 0
+            and branch_ratio_5d_pct is not None
+            and trust_ratio_2d is not None
+            and branch_ratio_5d_pct <= -1.0
+            and float(trust_ratio_2d) <= -0.20
+        )
+        exit_data_complete = bool(
+            branch_net is not None
+            and latest_volume > 0
+            and trust_net_2d is not None
+            and trust_ratio_2d is not None
         )
         item["exit_alert"] = {
             "triggered": exit_triggered,
-            "rule": "broker_branch_5d_and_investment_trust_2d_both_sell",
+            "status": "available" if exit_data_complete else "insufficient",
+            "reason_codes": [] if exit_data_complete else ["material_exit_inputs_incomplete"],
+            "rule": "material_broker_branch_5d_and_investment_trust_2d_synchronized_sell",
+            "thresholds": {"branch_net_vs_latest_volume_pct_max": -1.0, "trust_2d_volume_pct_max": -0.20},
             "factors": [
                 {
                     "id": "main_5d_sell",
                     "state": "unknown" if branch_net is None else "pass" if float(branch_net) < 0 else "fail",
                     "value": _finite(branch_net, 2),
+                    "ratio_pct": _finite(branch_ratio_5d_pct, 3),
                     "source": "broker_branch",
                 },
                 {
                     "id": "trust_2d_sell",
                     "state": "unknown" if trust_net_2d is None else "pass" if float(trust_net_2d) < 0 else "fail",
                     "value": _finite(trust_net_2d, 2),
+                    "ratio_pct": _finite(trust_ratio_2d, 3),
                     "source": "institutional_daily",
                 },
             ],
             "trust_holding_over_15pct": "unavailable_no_authoritative_holding_series",
         }
-        if item.get("decision") in {"buy_on_confirmation", "wait_pullback"} and not (available == 3 and passed == 3):
+        right_side_plan = dict(item.get("right_side") or {})
+        is_right_side = item.get("execution_lane") == "right_side" and item.get("decision") == "buy_on_confirmation"
+        is_experimental_pilot = bool(
+            is_right_side
+            and right_side_plan.get("status") == "experimental_pilot_ready"
+        )
+        confirmation_allowed = (
+            strong_confirmation
+            if is_experimental_pilot
+            else strong_confirmation or conditional_confirmation
+            if is_right_side
+            else strong_confirmation
+        )
+        if is_right_side and not exit_data_complete:
+            confirmation_allowed = False
+        if right_side_plan:
+            right_side_plan["chip_status"] = item["chip_confirmation"]["status"]
+            right_side_plan["chip_position_multiplier"] = item["chip_confirmation"]["position_multiplier"]
+            effective_multiplier = _finite(
+                float(right_side_plan.get("market_regime_multiplier") or 0.0)
+                * float(item["chip_confirmation"]["position_multiplier"] or 0.0),
+                3,
+            )
+            base_max_position = float(right_side_plan.get("max_position_pct") or 0.0)
+            starter_fraction = float(right_side_plan.get("starter_pct_of_planned_position") or 0.0) / 100.0
+            right_side_plan["position_multiplier"] = effective_multiplier
+            right_side_plan["effective_position_multiplier"] = effective_multiplier
+            right_side_plan["effective_max_position_pct"] = _finite(
+                base_max_position * float(effective_multiplier or 0.0),
+                3,
+            )
+            right_side_plan["suggested_initial_position_pct"] = _finite(
+                base_max_position * float(effective_multiplier or 0.0) * starter_fraction,
+                3,
+            )
+            if exit_triggered:
+                right_side_plan["status"] = "blocked_exit_alert"
+            elif is_right_side and not exit_data_complete:
+                right_side_plan["status"] = "blocked_exit_data"
+            elif is_experimental_pilot and strong_confirmation:
+                right_side_plan["status"] = "experimental_pilot"
+            elif is_right_side and confirmation_allowed:
+                right_side_plan["status"] = "actionable" if strong_confirmation else "conditional"
+            elif is_right_side:
+                right_side_plan["status"] = "blocked_chip_confirmation"
+            item["right_side"] = right_side_plan
+        # The strategy-lab payload is itself a canonical consumer contract.
+        # Do not rely on the later entry-signal integration layer to remove a
+        # buy range when a material synchronized sell veto is already known.
+        if exit_triggered:
+            item["decision"] = "avoid_or_reduce"
+            item["chase"] = "do_not_chase"
+            item["execution_lane"] = "risk"
+            item["entry"] = {
+                **(item.get("entry") or {}),
+                "range": [],
+                "valid_bars": 0,
+            }
+            item["exit"] = {
+                **(item.get("exit") or {}),
+                "stop": None,
+                "targets": [],
+                "time_stop_days": None,
+                "trailing_stop_pct": None,
+                "policy": None,
+            }
+            item["risk_reward"] = None
+        if item.get("decision") in {"buy_on_confirmation", "wait_pullback"} and not confirmation_allowed:
             item["decision"] = "wait_chip_confirmation"
             item["chase"] = "do_not_chase"
+            item["execution_lane"] = "confirmation"
             item["entry"] = {
                 **(item.get("entry") or {}),
                 "range": [],
@@ -1687,6 +2521,163 @@ def _apply_current_chip_confirmations(
             item["risk_reward"] = None
         output.append(item)
     return output
+
+
+def _market_context_summary(
+    decisions: list[dict[str, Any]],
+    regime: dict[str, Any] | None,
+) -> dict[str, Any]:
+    usable = [
+        item
+        for item in decisions
+        if (item.get("market_view") or {}).get("quality_status") != "quarantined"
+    ]
+    bullish = sum(1 for item in usable if (item.get("market_view") or {}).get("stance") == "bullish")
+    bearish = sum(1 for item in usable if (item.get("market_view") or {}).get("stance") == "bearish")
+    bands: dict[str, int] = {}
+    coverage_values: list[float] = []
+    relative_leaders = 0
+    for item in usable:
+        view = item.get("market_view") or {}
+        band = str(view.get("bias_band") or "unknown")
+        bands[band] = bands.get(band, 0) + 1
+        coverage = _finite(view.get("coverage_ratio"), 8)
+        if coverage is not None:
+            coverage_values.append(coverage)
+        if any(
+            driver.get("id") == "cross_section_relative_strength" and driver.get("relative_leader") is True
+            for driver in (view.get("drivers") or [])
+        ):
+            relative_leaders += 1
+    total = len(usable)
+    breadth = _finite((regime or {}).get("breadth_above_ma20"), 4)
+    median_return = _finite((regime or {}).get("median_return_20d"), 3)
+    weak_directional = sum(
+        count
+        for band, count in bands.items()
+        if band in {"weak_bullish", "weak_bearish", "neutral"}
+    )
+    return {
+        "total": total,
+        "bullish_count": bullish,
+        "bearish_count": bearish,
+        "bullish_ratio": _finite(bullish / total if total else None, 4),
+        "bearish_ratio": _finite(bearish / total if total else None, 4),
+        "weak_directional_count": weak_directional,
+        "bias_bands": bands,
+        "relative_leader_count": relative_leaders,
+        "average_coverage_ratio": _finite(np.mean(coverage_values) if coverage_values else None, 3),
+        "breadth_above_ma20": breadth,
+        "median_return_20d_pct": median_return,
+        "regime": str((regime or {}).get("regime") or "unknown"),
+        "stance_threshold": "weighted_score_above_zero_is_bullish; threshold_is_not_the_bottleneck",
+        "interpretation": (
+            "weak_market_breadth_not_threshold_strictness"
+            if breadth is not None and breadth < 0.40 and median_return is not None and median_return < 0
+            else "mixed_or_constructive_market"
+        ),
+    }
+
+
+def _right_side_radar(
+    current_signals: list[dict[str, Any]],
+) -> tuple[dict[str, Any], list[dict[str, Any]]]:
+    grouped: dict[str, list[dict[str, Any]]] = {}
+    for item in current_signals:
+        if item.get("right_side"):
+            grouped.setdefault(str(item.get("stock_id") or ""), []).append(item)
+    status_priority = {
+        "actionable": 5,
+        "conditional": 4,
+        "experimental_pilot": 3.5,
+        "blocked_chip_confirmation": 3,
+        "blocked_exit_data": 3,
+        "watch": 2,
+        "blocked_exit_alert": 1,
+    }
+    candidates: list[dict[str, Any]] = []
+    status_counts: dict[str, int] = {}
+    for stock_id, items in grouped.items():
+        chosen = max(
+            items,
+            key=lambda item: (
+                status_priority.get(str((item.get("right_side") or {}).get("status") or ""), 0),
+                float((item.get("right_side") or {}).get("recommendation_score") or 0.0),
+            ),
+        )
+        candidate = dict(chosen)
+        status = str((candidate.get("right_side") or {}).get("status") or "watch")
+        observed_families = sorted(
+            {str(item.get("family") or "") for item in items if item.get("family")}
+        )
+        observed_strategies = sorted(
+            {
+                str(item.get("strategy_id") or "")
+                for item in items
+                if item.get("strategy_id")
+            }
+        )
+        executable_statuses = {"actionable", "conditional", "experimental_pilot"}
+        qualified_items = [
+            item
+            for item in items
+            if status in executable_statuses
+            and str((item.get("right_side") or {}).get("status") or "") == status
+            and item.get("decision") == "buy_on_confirmation"
+            and item.get("chase") == "chase_allowed"
+            and item.get("execution_lane") == "right_side"
+        ]
+        qualified_families = sorted(
+            {
+                str(item.get("family") or "")
+                for item in qualified_items
+                if item.get("family")
+            }
+        )
+        qualified_strategies = sorted(
+            {
+                str(item.get("strategy_id") or "")
+                for item in qualified_items
+                if item.get("strategy_id")
+            }
+        )
+        # ``confluence_*`` remains the UI-facing compatibility contract, but it
+        # now counts only plans that are executable in the chosen lane/status.
+        # Keep every observed family separately for diagnostics so a watch-only
+        # sibling can never be presented as confirming an executable pilot.
+        candidate["qualified_count"] = len(qualified_strategies)
+        candidate["confluence_count"] = len(qualified_strategies)
+        candidate["confluence_families"] = qualified_families
+        candidate["confluence_strategies"] = qualified_strategies
+        candidate["observed_count"] = len(observed_strategies)
+        candidate["observed_families"] = observed_families
+        candidate["observed_strategies"] = observed_strategies
+        status_counts[status] = status_counts.get(status, 0) + 1
+        candidates.append(candidate)
+    candidates.sort(
+        key=lambda item: (
+            status_priority.get(str((item.get("right_side") or {}).get("status") or ""), 0),
+            float((item.get("right_side") or {}).get("recommendation_score") or 0.0),
+            float((item.get("market_view") or {}).get("score") or -999.0),
+        ),
+        reverse=True,
+    )
+    summary = {
+        "candidate_count": len(candidates),
+        "actionable_count": status_counts.get("actionable", 0),
+        "conditional_count": status_counts.get("conditional", 0),
+        "experimental_pilot_count": status_counts.get("experimental_pilot", 0),
+        "watch_count": (
+            status_counts.get("watch", 0)
+            + status_counts.get("blocked_chip_confirmation", 0)
+            + status_counts.get("blocked_exit_data", 0)
+        ),
+        "blocked_exit_count": status_counts.get("blocked_exit_alert", 0),
+        "status_counts": status_counts,
+        "policy": "fixed_rule_temporal_validation_then_stop_limit_position_and_chip_guards",
+        "not_probability": True,
+    }
+    return summary, candidates
 
 
 def build_strategy_lab_payload(db: Session, as_of: date | None = None) -> dict[str, Any]:
@@ -1741,14 +2732,27 @@ def build_strategy_lab_payload(db: Session, as_of: date | None = None) -> dict[s
             "as_of": str(as_of),
         }
     variants = [_variant_payload(trades, definition, as_of) for definition in STRATEGIES]
+    variant_payloads = {str(item.get("id") or ""): item for item in variants}
     families = {definition.family for definition in STRATEGIES}
     family_payloads = {family: walk_forward_family(trades, family) for family in sorted(families)}
     family_evidence_gates = {
         family: _family_evidence_gate(payload, str(payload.get("direction") or "long"))
         for family, payload in family_payloads.items()
     }
+    right_side_variant_gates = {
+        definition.id: _variant_evidence_gate(variant_payloads.get(definition.id), definition.direction)
+        for definition in STRATEGIES
+        if definition.entry_policy == "next_session_stop_limit"
+    }
     masks = strategy_masks(features)
-    current = _current_signal_rows(features, masks, trades, family_payloads, names)
+    current = _current_signal_rows(
+        features,
+        masks,
+        trades,
+        family_payloads,
+        names,
+        variant_payloads,
+    )
     from backend.services.company_profile import load_company_profile_cache
     from backend.services.industry_taxonomy import load_stock_segments
 
@@ -1782,6 +2786,9 @@ def build_strategy_lab_payload(db: Session, as_of: date | None = None) -> dict[s
     current = overlaid[:current_count]
     stock_decisions = overlaid[current_count:]
     recent_market = market.tail(1).to_dict("records")
+    recent_regime = _json_ready(recent_market[0]) if recent_market else {}
+    market_context = _market_context_summary(stock_decisions, recent_regime)
+    right_side_summary, right_side_candidates = _right_side_radar(current)
     branch_coverage = db.execute(
         text(
             """
@@ -1852,11 +2859,19 @@ def build_strategy_lab_payload(db: Session, as_of: date | None = None) -> dict[s
             ),
             "family_count": len(family_evidence_gates),
             "family_gates": family_evidence_gates,
+            "right_side_variant_count": len(right_side_variant_gates),
+            "actionable_right_side_variant_count": sum(
+                1 for item in right_side_variant_gates.values() if item["actionable"]
+            ),
+            "right_side_variant_gates": right_side_variant_gates,
         },
-        "regime": _json_ready(recent_market[0]) if recent_market else {},
+        "regime": recent_regime,
+        "market_context": market_context,
+        "right_side_summary": right_side_summary,
+        "right_side_candidates": right_side_candidates,
         "methodology": {
             "signal_timing": "day_t_after_close",
-            "entry_timing": "next_trading_day_open",
+            "entry_timing": "next_trading_day_open; declared right-side variants use a next-session stop-limit trigger/cap fill",
             "costs": {
                 "buy_commission_pct": BUY_COMMISSION_PCT,
                 "sell_commission_pct": SELL_COMMISSION_PCT,
@@ -1885,9 +2900,19 @@ def build_strategy_lab_payload(db: Session, as_of: date | None = None) -> dict[s
                 "raw_chart_ohlcv": "preserved_unchanged_for_audit",
             },
             "current_chip_confirmation": {
-                "rule": "all_three_required_before_long_entry",
+                "rule": "all_three_for_full_position; right_side_starter_allows_main_5d_buy_plus_one_tdcc_confirmation",
                 "factors": ["broker_branch_5d_net_buy", "tdcc_small_accounts_decrease", "tdcc_total_accounts_decrease"],
                 "history_boundary": "recent overlay only; excluded from long-horizon technical metrics",
+            },
+            "right_side_entry": {
+                "rule": "exact_variant_fixed_rule_temporal_validation_then_next_session_stop_limit",
+                "evidence_note": "retrospective temporal validation, not an untouched prospective result or probability",
+                "fill": "open within trigger-cap band, else trigger touch; skip when open above cap or trigger untouched",
+                "valid_bars": 1,
+                "max_chase": "minimum_of_0.5_ATR_and_2.5pct_above_trigger",
+                "positioning": "bear/high-vol market and conditional chip confirmation reduce size; they never enlarge it",
+                "counter_regime_pilot": "when only current bear-regime evidence fails, a score-85 exact-date setup with full 3-of-3 chip confirmation may use a stop-limit pilot capped at 0.5% of portfolio; it is not evidence-supported normal sizing",
+                "theme_policy": "ranking context only; never grants trade permission",
             },
         },
         "coverage": {
@@ -1951,6 +2976,9 @@ def build_strategy_lab_payload(db: Session, as_of: date | None = None) -> dict[s
         ] + [
             {"url": url, "role": key, "kind": "validation_research"}
             for key, url in VALIDATION_SOURCES.items()
+        ] + [
+            {"url": url, "role": key, "kind": "official_order_price_increment"}
+            for key, url in ORDER_PRICE_SOURCES.items()
         ],
         "limitations": [
             "公開文章的成功案例不是可稽核的總勝率；本頁數字全由專案資料獨立計算。",

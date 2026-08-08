@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import math
 from collections import defaultdict
 from datetime import date, datetime, timedelta
 from typing import Any
@@ -27,6 +28,7 @@ _NON_ACTIONABLE_PRICE_DECISIONS = {
     "avoid_or_reduce",
     "wait_backtest_evidence",
     "wait_chip_confirmation",
+    "wait_right_side_confirmation",
     "wait_for_signal",
     "wait_integrated_confirmation",
 }
@@ -92,7 +94,16 @@ def _apply_evidence_veto_to_plan(
     if decision not in _NON_ACTIONABLE_PRICE_DECISIONS:
         return plan, exit_plan
     return (
-        {**plan, "buy_range": [], "tranches": [], "risk_stop": None},
+        {
+            **plan,
+            "buy_range": [],
+            "tranches": [],
+            "risk_stop": None,
+            "order_type": None,
+            "trigger_price": None,
+            "chase_cap": None,
+            "valid_bars": 0,
+        },
         {
             "stop": None,
             "targets": [],
@@ -101,6 +112,94 @@ def _apply_evidence_veto_to_plan(
             "policy": None,
         },
     )
+
+
+def _right_side_execution_is_valid(decision: dict[str, Any] | None) -> bool:
+    """Validate the complete canonical right-side execution and size contract."""
+    if not decision or decision.get("execution_lane") != "right_side":
+        return False
+    if decision.get("decision") != "buy_on_confirmation" or decision.get("chase") != "chase_allowed":
+        return False
+    if decision.get("evidence_gate", {}).get("actionable") is not True:
+        return False
+    exit_alert = decision.get("exit_alert") or {}
+    if exit_alert.get("status") != "available" or exit_alert.get("triggered") is True:
+        return False
+    entry = decision.get("entry") or {}
+    exit_plan = decision.get("exit") or {}
+    price_range = entry.get("range") or []
+    right_side = decision.get("right_side") or {}
+    if right_side.get("status") not in {"actionable", "conditional", "experimental_pilot"}:
+        return False
+    if right_side.get("entry_policy") != "next_session_stop_limit" or entry.get("valid_bars") != 1:
+        return False
+    if not isinstance(price_range, list) or len(price_range) != 2:
+        return False
+    try:
+        low, high = (float(price_range[0]), float(price_range[1]))
+        trigger = float(right_side.get("trigger_price"))
+        cap = float(right_side.get("chase_cap"))
+        stop = float(right_side.get("stop"))
+        exit_stop = float(exit_plan.get("stop"))
+        base_max = float(right_side.get("max_position_pct"))
+        multiplier = float(right_side.get("effective_position_multiplier"))
+        effective_max = float(right_side.get("effective_max_position_pct"))
+        initial = float(right_side.get("suggested_initial_position_pct"))
+        starter_pct = float(right_side.get("starter_pct_of_planned_position"))
+    except (TypeError, ValueError):
+        return False
+    values = (low, high, trigger, cap, stop, exit_stop, base_max, multiplier, effective_max, initial, starter_pct)
+    if not all(math.isfinite(value) for value in values):
+        return False
+    price_contract = bool(
+        0 < stop < trigger <= cap
+        and 0 < low <= high
+        and math.isclose(low, trigger, abs_tol=0.011)
+        and math.isclose(high, cap, abs_tol=0.011)
+        and math.isclose(exit_stop, stop, abs_tol=0.011)
+    )
+    position_contract = bool(
+        0 < base_max <= 5
+        and 0 < multiplier <= 1
+        and 0 < effective_max <= base_max
+        and 0 < initial <= effective_max
+        and 0 < starter_pct <= 100
+        and math.isclose(effective_max, base_max * multiplier, abs_tol=0.011)
+        and math.isclose(initial, effective_max * starter_pct / 100.0, abs_tol=0.011)
+    )
+    pilot_contract = bool(
+        right_side.get("status") != "experimental_pilot"
+        or (effective_max <= 0.5 and initial <= 0.25)
+    )
+    return price_contract and position_contract and pilot_contract
+
+
+def _right_side_position_context(
+    decision: dict[str, Any] | None,
+    valuation_tier: str | None,
+    *,
+    executable: bool,
+) -> dict[str, float] | None:
+    """Return one canonical, valuation-adjusted right-side position contract."""
+    if not executable or not _right_side_execution_is_valid(decision):
+        return None
+    right_side = decision.get("right_side") or {}
+    try:
+        base_max = float(right_side.get("max_position_pct"))
+        canonical_multiplier = float(right_side.get("effective_position_multiplier"))
+        canonical_max = float(right_side.get("effective_max_position_pct"))
+        canonical_initial = float(right_side.get("suggested_initial_position_pct"))
+    except (TypeError, ValueError):
+        return None
+    valuation_multiplier = 0.65 if valuation_tier in {"昂貴", "瘋狂"} else 1.0
+    return {
+        "base_max_position_pct": round(base_max, 3),
+        "canonical_position_multiplier": round(canonical_multiplier, 6),
+        "valuation_position_multiplier": valuation_multiplier,
+        "effective_position_multiplier": round(canonical_multiplier * valuation_multiplier, 6),
+        "effective_max_position_pct": round(canonical_max * valuation_multiplier, 3),
+        "suggested_initial_position_pct": round(canonical_initial * valuation_multiplier, 3),
+    }
 
 
 def build_entry_signals(
@@ -349,6 +448,7 @@ def build_entry_signals(
         )
         plan = _entry_plan(close, ma20, setup_score, day_chg)
         validation = (strategy_decisions or {}).get(sid)
+        validation_lane = ""
         chase_veto = any("追價" in flag or "乖離" in flag for flag in risks)
         chase = "do_not_chase" if chase_veto else "pullback_only"
         exit_plan: dict[str, Any] = {
@@ -358,11 +458,24 @@ def build_entry_signals(
             "policy": None,
         }
         if validation:
+            validation_lane = str(validation.get("execution_lane") or "")
             chase = str(validation.get("chase") or chase)
-            validated_entry = ((validation.get("entry") or {}).get("range") or [])
+            validated_entry_plan = validation.get("entry") or {}
+            validated_entry = validated_entry_plan.get("range") or []
             validated_exit = validation.get("exit") or {}
             if len(validated_entry) == 2:
                 plan["buy_range"] = validated_entry
+                if validation_lane == "right_side":
+                    right_side = validation.get("right_side") or {}
+                    plan.update(
+                        {
+                            "tranches": [],
+                            "order_type": "next_session_stop_limit",
+                            "trigger_price": right_side.get("trigger_price", validated_entry[0]),
+                            "chase_cap": right_side.get("chase_cap", validated_entry[1]),
+                            "valid_bars": int(validated_entry_plan.get("valid_bars") or 1),
+                        }
+                    )
             if validated_exit.get("stop") is not None:
                 plan["risk_stop"] = validated_exit.get("stop")
             exit_plan = {
@@ -382,7 +495,8 @@ def build_entry_signals(
                 "buy_on_confirmation": "確認後分批建倉",
                 "wait_pullback": "等待回檔",
                 "wait_chip_confirmation": "等待籌碼確認",
-                "wait_backtest_evidence": "樣本外證據不支持進場",
+                "wait_right_side_confirmation": "等待右側價格確認",
+                "wait_backtest_evidence": "固定規則時間切分證據不支持進場",
                 "avoid_or_reduce": "避開／減碼",
                 "wait_for_signal": "等待策略觸發",
             }.get(validation_decision, action)
@@ -398,9 +512,21 @@ def build_entry_signals(
                 )
             if not exit_alert_triggered and validation_decision == "buy_on_confirmation":
                 integrated_blockers = []
-                if setup_score < 62:
+                # The generic setup score is intentionally pullback-oriented
+                # (valuation, MA20 location, ETF and branch coverage).  A
+                # right-side plan has already passed its own stricter temporal,
+                # trend, relative-strength, volume, chip, exit-data, stop-limit
+                # and hard-cap contract, so reusing the pullback cutoff here
+                # would double-veto the exact momentum trades this lane exists
+                # to surface.  Keep the score visible, but do not block that
+                # independently validated execution lane with it.
+                if setup_score < 62 and validation_lane != "right_side":
                     integrated_blockers.append("綜合建倉分數尚未達 62")
-                if tier in {"昂貴", "瘋狂"}:
+                # A pre-validated stop-limit right-side lane already has a hard
+                # chase cap and smaller position budget. Valuation still lowers
+                # its score/size but is not, by itself, a technical momentum
+                # veto. Pullback/breakout plans retain the conservative block.
+                if tier in {"昂貴", "瘋狂"} and validation_lane != "right_side":
                     integrated_blockers.append(f"估值為{tier}")
                 if integrated_blockers:
                     action = "等待綜合條件確認"
@@ -411,8 +537,35 @@ def build_entry_signals(
                         exit_plan,
                         "wait_integrated_confirmation",
                     )
-            if chase_veto:
+            if chase_veto and validation_lane != "right_side":
                 chase = "do_not_chase"
+            if (
+                validation_decision == "buy_on_confirmation"
+                and validation_lane == "right_side"
+                and not _right_side_execution_is_valid(validation)
+            ):
+                action = "等待綜合條件確認"
+                chase = "do_not_chase"
+                risks.append("右側價格、停損、證據或部位硬上限契約不完整")
+                plan, exit_plan = _apply_evidence_veto_to_plan(
+                    plan,
+                    exit_plan,
+                    "wait_integrated_confirmation",
+                )
+        executable_right_side = bool(
+            validation
+            and validation_lane == "right_side"
+            and str(validation.get("decision") or "") == "buy_on_confirmation"
+            and action == "確認後分批建倉"
+            and chase == "chase_allowed"
+            and len(plan.get("buy_range") or []) == 2
+            and plan.get("risk_stop") is not None
+        )
+        position_plan = _right_side_position_context(
+            validation,
+            tier,
+            executable=executable_right_side,
+        )
         out.append(
             {
                 "stock_id": sid,
@@ -441,6 +594,7 @@ def build_entry_signals(
                     "branch": round(branch_score, 1),
                 },
                 "entry_plan": plan,
+                "position_plan": position_plan,
                 "suggest_buy_range": plan["buy_range"],
                 "suggest_stop_loss": plan["risk_stop"],
                 "exit_plan": exit_plan,
@@ -481,9 +635,18 @@ def integrate_strategy_decision(
         final_decision = "wait_for_signal"
     elif raw_decision == "wait_chip_confirmation":
         final_decision = "wait_chip_confirmation"
+    elif raw_decision == "wait_right_side_confirmation":
+        final_decision = "wait_right_side_confirmation"
     elif raw_decision == "wait_backtest_evidence":
         final_decision = "wait_backtest_evidence"
-    elif raw_decision == "buy_on_confirmation" and action == "確認後分批建倉":
+    elif (
+        raw_decision == "buy_on_confirmation"
+        and action == "確認後分批建倉"
+        and (
+            merged.get("execution_lane") != "right_side"
+            or _right_side_execution_is_valid(merged)
+        )
+    ):
         final_decision = "buy_on_confirmation"
     elif raw_decision == "wait_pullback" and action == "等待回檔":
         final_decision = "wait_pullback"
@@ -505,6 +668,12 @@ def integrate_strategy_decision(
             "policy": None,
         }
         merged["risk_reward"] = None
+    executable_right_side = final_decision == "buy_on_confirmation" and decision.get("execution_lane") == "right_side"
+    position_context = _right_side_position_context(
+        decision,
+        entry_signal.get("valuation_tier"),
+        executable=executable_right_side,
+    )
     merged["integrated"] = {
         "action": action,
         "chase": entry_signal.get("chase"),
@@ -513,5 +682,19 @@ def integrate_strategy_decision(
         "score_breakdown": entry_signal.get("score_breakdown") or {},
         "risk_flags": entry_signal.get("risk_flags") or [],
         "reasons": entry_signal.get("reasons") or [],
+        "execution_lane": decision.get("execution_lane"),
+        "right_side": decision.get("right_side"),
+        "valuation_position_multiplier": (
+            position_context.get("valuation_position_multiplier") if position_context else None
+        ),
+        "effective_position_multiplier": (
+            position_context.get("effective_position_multiplier") if position_context else None
+        ),
+        "effective_max_position_pct": (
+            position_context.get("effective_max_position_pct") if position_context else None
+        ),
+        "suggested_initial_position_pct": (
+            position_context.get("suggested_initial_position_pct") if position_context else None
+        ),
     }
     return merged

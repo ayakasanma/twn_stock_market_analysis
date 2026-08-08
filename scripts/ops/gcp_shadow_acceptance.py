@@ -69,6 +69,9 @@ STAGE_POLICY = {
     "full": {"deadline": time(19, 15), "site": True, "memory_gb": 8},
     "etf": {"deadline": time(23, 5), "site": True, "memory_gb": 4},
 }
+SITE_WRITER_STAGES = frozenset(
+    stage for stage, policy in STAGE_POLICY.items() if policy["site"]
+)
 WRITER_STAGES = frozenset(
     {"market-close", "mainforce", "full", "etf", "kline-backfill", "mainforce-backfill"}
 )
@@ -256,6 +259,16 @@ def _run_errors(
     site_stage = stage in STAGE_POLICY and STAGE_POLICY[stage]["site"]
     if site_stage and (not record.get("site_promoted") or not report.get("site_promoted")):
         errors.append("site writer did not promote its site candidate")
+    if site_stage:
+        candidate_manifest = str(report.get("candidate_manifest_sha256") or "")
+        authority_manifest = str(report.get("authority_manifest_sha256") or "")
+        if report.get("authority_commit_status") != "committed":
+            errors.append("site writer has no committed authority pointer")
+        if (
+            not SHA256_RE.fullmatch(candidate_manifest)
+            or authority_manifest != candidate_manifest
+        ):
+            errors.append("site writer candidate/authority manifest identity is invalid")
     if report.get("cloudflare_rollback"):
         errors.append("writer attempted a Cloudflare rollback")
     started = parse_datetime(record.get("started_at"))
@@ -391,6 +404,9 @@ def _backup_errors(
         errors.append("backup has no valid independent final-guard marker")
     if not evidence.get("_backup_objects_present"):
         errors.append("backup generation-pinned GCS objects are missing")
+    backup_started = parse_datetime(evidence.get("backup_started_at"))
+    snapshot_declared = "authority_snapshot_at" in evidence
+    authority_snapshot = parse_datetime(evidence.get("authority_snapshot_at"))
     restored = parse_datetime(evidence.get("restore_verified_at"))
     verified = parse_datetime(evidence.get("verified_at"))
     morning_start = datetime.combine(date.fromisoformat(session) + timedelta(days=1), time(0), TAIPEI)
@@ -399,6 +415,13 @@ def _backup_errors(
         errors.append("backup has no successful restore/final verification")
     elif not (etf_finished < restored <= verified <= now):
         errors.append("backup restore/final timestamps are not ordered after ETF")
+    if snapshot_declared and (
+        backup_started is None
+        or authority_snapshot is None
+        or restored is None
+        or not backup_started <= authority_snapshot <= restored
+    ):
+        errors.append("backup authority snapshot timestamp is missing or unordered")
     if restored is None or verified is None or not (
         morning_start <= restored.astimezone(TAIPEI) <= morning_end
         and morning_start <= verified.astimezone(TAIPEI) <= morning_end
@@ -497,6 +520,58 @@ def _compact_run(record: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+def _final_site_lineage(
+    rows: list[dict[str, Any]],
+    *,
+    snapshot_at: datetime,
+    not_before: datetime,
+) -> tuple[datetime, str] | None:
+    """Return the last committed shadow site lineage captured by a backup.
+
+    ETF is normally the final publisher, but an exact corrective full can run
+    later and intentionally become the authority that the next-morning backup
+    snapshots.  Binding the backup to the ETF hash unconditionally would then
+    reject the correct final site.  The lineage therefore comes from the raw
+    session rows rather than the deadline-filtered stage selection.  It may not
+    predate the selected ETF publisher, and its upper bound is the lease-held
+    pointer snapshot rather than the backup invocation time.  A late corrective
+    full can therefore supply the bytes that the backup actually captured while
+    its deadline error still makes the session invalid.
+    """
+    candidates: list[tuple[datetime, str]] = []
+    for record in rows:
+        report = record.get("report") or {}
+        finished = parse_datetime(record.get("finished_at"))
+        started = parse_datetime(record.get("started_at"))
+        manifest_sha256 = str(report.get("candidate_manifest_sha256") or "")
+        authority_manifest_sha256 = str(report.get("authority_manifest_sha256") or "")
+        if (
+            record.get("stage") not in SITE_WRITER_STAGES
+            or record.get("malformed")
+            or record.get("column_mismatches")
+            or record.get("status") != "success"
+            or report.get("status") != "success"
+            or not record.get("database_promoted")
+            or not report.get("database_promoted")
+            or not record.get("site_promoted")
+            or not report.get("site_promoted")
+            or record.get("publish_target") != "shadow"
+            or report.get("publish_target") != "shadow"
+            or report.get("authority_commit_status") != "committed"
+            or report.get("cloudflare_rollback")
+            or started is None
+            or finished is None
+            or started > finished
+            or finished < not_before
+            or finished > snapshot_at
+            or not SHA256_RE.fullmatch(manifest_sha256)
+            or authority_manifest_sha256 != manifest_sha256
+        ):
+            continue
+        candidates.append((finished, manifest_sha256))
+    return max(candidates, key=lambda item: item[0]) if candidates else None
+
+
 def evaluate_session(
     session: str,
     *,
@@ -533,23 +608,42 @@ def evaluate_session(
 
     matching_backups: list[tuple[datetime, dict[str, Any], list[str]]] = []
     etf = selected.get("etf")
-    if etf:
-        etf_finished = parse_datetime(etf.get("finished_at"))
-        site_hash = str((etf.get("report") or {}).get("candidate_manifest_sha256") or "")
-        if etf_finished:
-            for evidence in backups:
-                if evidence.get("authority_target_date") != session:
+    etf_finished = parse_datetime(etf.get("finished_at")) if etf else None
+    if etf and etf_finished:
+        for evidence in backups:
+            if evidence.get("authority_target_date") != session:
+                continue
+            backup_started_at = parse_datetime(evidence.get("backup_started_at"))
+            if backup_started_at is None:
+                continue
+            if "authority_snapshot_at" in evidence:
+                snapshot_at = parse_datetime(evidence.get("authority_snapshot_at"))
+                if snapshot_at is None:
                     continue
-                backup_errors = _backup_errors(
-                    evidence,
-                    session=session,
-                    etf_finished=etf_finished,
-                    site_manifest_sha256=site_hash,
-                    now=now,
-                )
-                verified = parse_datetime(evidence.get("verified_at"))
-                if verified:
-                    matching_backups.append((verified, evidence, backup_errors))
+            else:
+                # Legacy immutable backups predate the lease-held snapshot
+                # field.  Retain their original conservative invocation-time
+                # cutoff; every newly created backup declares the stronger
+                # authority-specific timestamp.
+                snapshot_at = backup_started_at
+            final_site = _final_site_lineage(
+                rows,
+                snapshot_at=snapshot_at,
+                not_before=etf_finished,
+            )
+            if final_site is None:
+                continue
+            final_site_finished, site_hash = final_site
+            backup_errors = _backup_errors(
+                evidence,
+                session=session,
+                etf_finished=final_site_finished,
+                site_manifest_sha256=site_hash,
+                now=now,
+            )
+            verified = parse_datetime(evidence.get("verified_at"))
+            if verified:
+                matching_backups.append((verified, evidence, backup_errors))
     valid_backups = [row for row in matching_backups if not row[2]]
     backup: dict[str, Any] | None = None
     if valid_backups:

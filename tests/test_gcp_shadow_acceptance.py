@@ -5,15 +5,19 @@ import json
 import unittest
 from datetime import datetime, timezone
 from typing import Any
+from unittest.mock import patch
 
 from scripts.ops.gcp_pipeline import AuthorityError, canonical_json
 from scripts.ops.gcp_shadow_acceptance import (
     STAGE_POLICY,
     _backup_errors,
+    _final_site_lineage,
     _load_backups,
     _load_writer_attempts,
     _merge_writer_runs,
     _resource_errors,
+    _run_errors,
+    evaluate_session,
 )
 
 
@@ -38,6 +42,57 @@ class RawStore:
         return json.loads(raw), generation
 
 
+def site_writer_record(
+    run_id: str,
+    *,
+    stage: str,
+    started_at: str,
+    finished_at: str,
+    manifest_sha256: str,
+    authority_manifest_sha256: str | None = None,
+    status: str = "success",
+    database_promoted: bool = True,
+    site_promoted: bool = True,
+    publish_target: str = "shadow",
+    commit_status: str = "committed",
+    cloudflare_rollback: bool = False,
+    target: str = "2026-08-04",
+) -> dict[str, object]:
+    authority_manifest = (
+        manifest_sha256
+        if authority_manifest_sha256 is None
+        else authority_manifest_sha256
+    )
+    report = {
+        "run_id": run_id,
+        "stage": stage,
+        "started_at": started_at,
+        "finished_at": finished_at,
+        "status": status,
+        "database_promoted": database_promoted,
+        "site_promoted": site_promoted,
+        "publish_target": publish_target,
+        "authority_commit_status": commit_status,
+        "candidate_manifest_sha256": manifest_sha256,
+        "authority_manifest_sha256": authority_manifest,
+        "cloudflare_rollback": cloudflare_rollback,
+    }
+    return {
+        "run_id": run_id,
+        "stage": stage,
+        "target": target,
+        "started_at": started_at,
+        "finished_at": finished_at,
+        "status": status,
+        "database_promoted": database_promoted,
+        "site_promoted": site_promoted,
+        "publish_target": publish_target,
+        "report": report,
+        "malformed": None,
+        "column_mismatches": [],
+    }
+
+
 class BackupAcceptanceTests(unittest.TestCase):
     def _evidence(self) -> dict[str, object]:
         mib = 1024 * 1024
@@ -48,6 +103,7 @@ class BackupAcceptanceTests(unittest.TestCase):
             "_backup_objects_present": True,
             "evidence_commit_state": "awaiting_guard",
             "backup_started_at": "2026-07-29T17:30:00+00:00",
+            "authority_snapshot_at": "2026-07-29T17:31:00+00:00",
             "restore_verified_at": "2026-07-29T17:45:00+00:00",
             "verified_at": "2026-07-29T17:46:00+00:00",
             "authority_target_date": "2026-07-29",
@@ -118,6 +174,169 @@ class BackupAcceptanceTests(unittest.TestCase):
             authority_pointer_generation=8,
         )
         self.assertIn("backup authority generation differs from the current pointer", errors)
+
+    def test_corrective_full_after_etf_is_the_final_site_lineage(self) -> None:
+        rows = [
+            site_writer_record(
+                "etf",
+                stage="etf",
+                started_at="2026-08-04T14:40:00Z",
+                finished_at="2026-08-04T14:45:00Z",
+                manifest_sha256="3" * 64,
+            ),
+            site_writer_record(
+                "corrective-full",
+                stage="full",
+                started_at="2026-08-04T15:00:00Z",
+                finished_at="2026-08-04T16:30:00Z",
+                manifest_sha256="4" * 64,
+            ),
+            site_writer_record(
+                "rejected",
+                stage="full",
+                started_at="2026-08-04T16:31:00Z",
+                finished_at="2026-08-04T16:40:00Z",
+                manifest_sha256="5" * 64,
+                commit_status="rejected",
+            ),
+            site_writer_record(
+                "after-backup-started",
+                stage="full",
+                started_at="2026-08-04T17:31:00Z",
+                finished_at="2026-08-04T17:40:00Z",
+                manifest_sha256="6" * 64,
+            ),
+        ]
+
+        lineage = _final_site_lineage(
+            rows,
+            snapshot_at=datetime(2026, 8, 4, 17, 30, tzinfo=timezone.utc),
+            not_before=datetime(2026, 8, 4, 14, 45, tzinfo=timezone.utc),
+        )
+
+        self.assertIsNotNone(lineage)
+        assert lineage is not None
+        self.assertEqual(lineage[0], datetime(2026, 8, 4, 16, 30, tzinfo=timezone.utc))
+        self.assertEqual(lineage[1], "4" * 64)
+
+    def test_late_committed_writer_matches_backup_but_keeps_session_invalid(self) -> None:
+        def writer(
+            stage: str,
+            run_id: str,
+            *,
+            finished_at: str,
+            manifest_sha256: str,
+            site_promoted: bool,
+        ) -> dict[str, object]:
+            report = {
+                "run_id": run_id,
+                "stage": stage,
+                "started_at": "2026-08-04T05:00:00Z",
+                "finished_at": finished_at,
+                "status": "success",
+                "database_promoted": True,
+                "site_promoted": site_promoted,
+                "publish_target": "shadow",
+                "authority_commit_status": "committed",
+                "candidate_manifest_sha256": manifest_sha256,
+                "authority_manifest_sha256": manifest_sha256,
+            }
+            return {
+                "run_id": run_id,
+                "stage": stage,
+                "target": "2026-08-04",
+                "started_at": report["started_at"],
+                "finished_at": finished_at,
+                "status": "success",
+                "database_promoted": True,
+                "site_promoted": site_promoted,
+                "publish_target": "shadow",
+                "report": report,
+                "malformed": None,
+                "column_mismatches": [],
+            }
+
+        rows = [
+            writer(
+                "market-close",
+                "market-close",
+                finished_at="2026-08-04T06:00:00Z",
+                manifest_sha256="1" * 64,
+                site_promoted=True,
+            ),
+            writer(
+                "mainforce",
+                "mainforce",
+                finished_at="2026-08-04T09:00:00Z",
+                manifest_sha256="1" * 64,
+                site_promoted=False,
+            ),
+            writer(
+                "full",
+                "clean-full",
+                finished_at="2026-08-04T11:00:00Z",
+                manifest_sha256="2" * 64,
+                site_promoted=True,
+            ),
+            writer(
+                "etf",
+                "etf",
+                finished_at="2026-08-04T14:45:00Z",
+                manifest_sha256="3" * 64,
+                site_promoted=True,
+            ),
+            writer(
+                "full",
+                "late-corrective-full",
+                finished_at="2026-08-04T16:30:00Z",
+                manifest_sha256="4" * 64,
+                site_promoted=True,
+            ),
+        ]
+        backup = {
+            "authority_target_date": "2026-08-04",
+            "backup_started_at": "2026-08-04T17:30:00Z",
+            "authority_snapshot_at": "2026-08-04T17:31:00Z",
+            "verified_at": "2026-08-04T17:46:00Z",
+            "backup_release": "20260804T173000Z",
+            "authority_release_id": "release-1",
+        }
+
+        def fake_run_errors(record: dict[str, object], **_: object) -> list[str]:
+            if record.get("run_id") == "late-corrective-full":
+                return ["writer missed its Taipei completion deadline"]
+            return []
+
+        with (
+            patch(
+                "scripts.ops.gcp_shadow_acceptance._run_errors",
+                side_effect=fake_run_errors,
+            ),
+            patch(
+                "scripts.ops.gcp_shadow_acceptance._backup_errors",
+                return_value=[],
+            ) as backup_errors,
+        ):
+            result = evaluate_session(
+                "2026-08-04",
+                runs=rows,
+                backups=[backup],
+                coverage={"2026-08-04": 1900},
+                shadow_url="https://shadow.example.test",
+                now=datetime(2026, 8, 4, 18, 0, tzinfo=timezone.utc),
+            )
+
+        self.assertEqual(result["status"], "invalid")
+        self.assertIn(
+            "full late-corrective-full: writer missed its Taipei completion deadline",
+            result["errors"],
+        )
+        self.assertEqual(result["backup"]["backup_release"], "20260804T173000Z")
+        self.assertEqual(backup_errors.call_args.kwargs["site_manifest_sha256"], "4" * 64)
+        self.assertEqual(
+            backup_errors.call_args.kwargs["etf_finished"],
+            datetime(2026, 8, 4, 16, 30, tzinfo=timezone.utc),
+        )
 
 
 class WriterResourcePolicyTests(unittest.TestCase):

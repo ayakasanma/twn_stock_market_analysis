@@ -55,15 +55,15 @@
               <strong :class="r.setup_score >= 78 ? 'positive' : (r.setup_score >= 66 ? 'warn' : 'muted')">
                 {{ r.setup_score?.toFixed(1) }}
               </strong>
-              <span>{{ r.action }}</span>
+              <span>{{ entryActionLabel(r) }}</span>
             </td>
             <td class="validation-cell">
-              <strong v-if="hasExecutablePlan(r)" :class="chaseClass(r.chase)">{{ chaseLabel(r.chase) }}</strong>
+              <strong v-if="hasExecutablePlan(r)" :class="isPilotRow(r) ? 'warn' : chaseClass(r.chase)">{{ executionRecommendationLabel(r) }}</strong>
               <strong v-else class="muted">目前無可執行進場計畫</strong>
               <template v-if="r.strategy_validation">
                 <span>{{ strategyFamilyLabel(r.strategy_validation.family) }}</span>
                 <small v-if="r.strategy_validation.is_active_signal === false" class="warn">目前未觸發，只顯示條件式歷史</small>
-                <small>樣本外 n={{ fmtInt(r.strategy_validation.backtest?.walk_forward_market?.sample_count) }}</small>
+                <small>時間切分 n={{ fmtInt(r.strategy_validation.backtest?.walk_forward_market?.sample_count) }}</small>
                 <small>{{ r.strategy_validation.family === "distribution_warning" ? "避跌效益" : "淨平均" }} <b :class="metricClass(r.strategy_validation.backtest?.walk_forward_market?.avg_return_pct)">{{ pct(r.strategy_validation.backtest?.walk_forward_market?.avg_return_pct) }}</b> · 勝率 {{ pct(r.strategy_validation.backtest?.walk_forward_market?.win_rate_pct) }}</small>
               </template>
               <small v-else>今日無經回測策略訊號，維持觀察</small>
@@ -77,6 +77,9 @@
               <template v-if="hasExecutablePlan(r)">
                 <strong>{{ r.suggest_buy_range?.[0] }} - {{ r.suggest_buy_range?.[1] }}</strong>
                 <span>{{ trancheLabel(r.entry_plan) }}</span>
+                <small v-if="r.position_plan?.effective_max_position_pct != null">
+                  部位硬上限 {{ fmtNumber(r.position_plan.effective_max_position_pct) }}%；初始 {{ fmtNumber(r.position_plan.suggested_initial_position_pct) }}%
+                </small>
                 <small>風險停損 {{ r.suggest_stop_loss }}</small>
                 <small v-if="r.exit_plan?.targets?.length || r.exit_plan?.time_stop_days">
                   <template v-if="r.exit_plan?.targets?.length">目標 {{ r.exit_plan.targets.join(" / ") }} · </template>時間出場 {{ r.exit_plan.time_stop_days || "-" }} 日
@@ -148,6 +151,11 @@
 import { ref, onMounted } from "vue";
 import { cachedFetch, fetchJson, isStaticApiMode } from "../stores/apiCache";
 import StockSearch from "../components/StockSearch.vue";
+import {
+  chaseLabel as sharedStrategyChaseLabel,
+  hasExecutablePlan as hasStrategyExecutablePlan,
+  isExperimentalPilot as isStrategyExperimentalPilot,
+} from "../models/strategyLabModel";
 
 const WATCHLIST_KEY = "chip_strategy_watchlist_v1";
 const WATCHLIST_LEGACY_BACKUP_KEY = "chip_strategy_watchlist_v1_migrated_backup";
@@ -396,6 +404,9 @@ async function scanBuildCandidates() {
 }
 
 function trancheLabel(plan) {
+  if (plan?.order_type === "next_session_stop_limit") {
+    return "次日 stop-limit；未觸發或超過追價上限即放棄";
+  }
   const items = plan?.tranches || [];
   return items.map((x) => `${x.label} ${x.weight_pct}% @ ${x.limit_price}`).join("；") || "-";
 }
@@ -428,29 +439,53 @@ function metricClass(value) {
 
 function hasExecutablePlan(row) {
   const validation = row?.strategy_validation;
-  const decision = validation?.final_decision || validation?.decision;
   const range = row?.suggest_buy_range;
+  const canonicalRange = validation?.entry?.range;
+  const stop = Number(row?.suggest_stop_loss);
+  const canonicalStop = Number(validation?.exit?.stop);
+  const low = Number(range?.[0]);
+  const high = Number(range?.[1]);
+  const canonicalLow = Number(canonicalRange?.[0]);
+  const canonicalHigh = Number(canonicalRange?.[1]);
   return Boolean(
-    validation
-    && validation.is_active_signal !== false
-    && validation.evidence_gate?.actionable !== false
-    && ["buy_on_confirmation", "wait_pullback"].includes(decision)
+    hasStrategyExecutablePlan(validation)
     && Array.isArray(range)
     && range.length === 2
-    && range.every((value) => value != null && Number.isFinite(Number(value)))
+    && Array.isArray(canonicalRange)
+    && canonicalRange.length === 2
+    && [low, high, canonicalLow, canonicalHigh, stop, canonicalStop].every(Number.isFinite)
+    && low > 0
+    && high >= low
+    && stop > 0
+    && Math.abs(low - canonicalLow) <= 0.011
+    && Math.abs(high - canonicalHigh) <= 0.011
+    && Math.abs(stop - canonicalStop) <= 0.011
   );
 }
 
 function executionBlockReason(row) {
   if (!row?.strategy_validation) return "今日沒有經回測且已觸發的策略訊號";
+  if (row.strategy_validation.decision === "wait_right_side_confirmation") return "等待右側觸發價、相對強弱與量能條件";
   if (row.strategy_validation.evidence_gate?.actionable === false || row.strategy_validation.decision === "wait_backtest_evidence") {
-    return "樣本外淨期望／PF 未過門檻";
+    return "時間切分淨期望／PF 未過門檻";
   }
   return "訊號或確認條件尚未成立";
 }
 
 function chaseLabel(value) {
-  return ({ chase_allowed: "突破初段可追", pullback_only: "只等回檔", do_not_chase: "暫不追高，等待條件" })[value] || "等待確認";
+  return sharedStrategyChaseLabel(value);
+}
+
+function isPilotRow(row) {
+  return isStrategyExperimentalPilot(row?.strategy_validation);
+}
+
+function entryActionLabel(row) {
+  return isPilotRow(row) ? "逆風小倉試單（非一般推薦）" : row?.action;
+}
+
+function executionRecommendationLabel(row) {
+  return isPilotRow(row) ? "逆風小倉試單 · 嚴守追價上限" : chaseLabel(row?.chase);
 }
 
 function chaseClass(value) {

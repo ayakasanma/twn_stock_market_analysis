@@ -109,13 +109,13 @@
 
     <section
       v-if="!isGlobal && analysis?.strategy_decision"
-      :class="['card', 'strategy-decision-card', strategyDecisionClass(analysis.strategy_decision.final_decision || analysis.strategy_decision.decision)]"
+      :class="['card', 'strategy-decision-card', strategyIsExperimentalPilot ? 'decision-pilot' : strategyDecisionClass(analysis.strategy_decision.final_decision || analysis.strategy_decision.decision)]"
     >
       <div class="strategy-decision-head">
         <div>
           <p class="eyebrow">DIRECTIONAL VIEW · BACKTESTED EXECUTION</p>
           <h3 v-if="strategyMarketView" :class="strategyMarketViewClass(strategyMarketView.stance)">{{ strategyMarketViewLabel(strategyMarketView.stance) }}</h3>
-          <h3 v-else>{{ strategyDecisionLabel(analysis.strategy_decision.final_decision || analysis.strategy_decision.decision) }}</h3>
+          <h3 v-else>{{ strategyIsExperimentalPilot ? "逆風小倉試單（非一般推薦）" : strategyDecisionLabel(analysis.strategy_decision.final_decision || analysis.strategy_decision.decision) }}</h3>
           <p v-if="strategyMarketView">
             方向分數 {{ fmtNumber(strategyMarketView.score, 0) }} · {{ strategyMarketConfidenceLabel(strategyMarketView.confidence) }}
             <template v-if="strategyMarketView.coverage_ratio != null"> · 資料覆蓋 {{ Math.round(Number(strategyMarketView.coverage_ratio) * 100) }}%</template>
@@ -136,13 +136,16 @@
           <p>{{ strategyFamilyLabel(analysis.strategy_decision.family) }} · {{ analysis.strategy_decision.signal_date ? `訊號日 ${analysis.strategy_decision.signal_date}` : "目前未觸發" }} · {{ strategyRegimeLabel(analysis.strategy_decision.regime) }}</p>
         </div>
         <div class="strategy-decision-action">
-          <strong>{{ strategyDecisionLabel(analysis.strategy_decision.final_decision || analysis.strategy_decision.decision) }}</strong>
+          <strong>{{ strategyIsExperimentalPilot ? "逆風小倉試單（非一般推薦）" : strategyDecisionLabel(analysis.strategy_decision.final_decision || analysis.strategy_decision.decision) }}</strong>
           <small v-if="strategyExecutionActive">{{ strategyChaseLabel(analysis.strategy_decision.integrated?.chase || analysis.strategy_decision.chase) }}</small>
           <small v-else>目前不提供進場、停損或目標價</small>
           <router-link :to="{ path: '/strategies', query: { family: analysis.strategy_decision.family } }">查看完整回測</router-link>
         </div>
       </div>
-      <div class="strategy-decision-grid">
+      <div
+        class="strategy-decision-grid"
+        :class="{ 'has-right-side-position': strategyExecutionActive && analysis.strategy_decision.execution_lane === 'right_side' }"
+      >
         <div v-if="!strategyExecutionActive" class="strategy-watch-condition">
           <span>下一步觀察條件</span>
           <strong>{{ strategyWatchCondition(analysis.strategy_decision) }}</strong>
@@ -165,8 +168,13 @@
           <small v-if="strategyUsesTimeExit(analysis.strategy_decision)">不設固定停利或移動停利</small>
           <small v-else>風險報酬比 {{ fmtNumber(analysis.strategy_decision.risk_reward, 2) }}</small>
         </div>
+        <div v-if="strategyExecutionActive && analysis.strategy_decision.execution_lane === 'right_side'">
+          <span>{{ strategyIsExperimentalPilot ? "逆風試單硬上限" : "右側部位硬上限" }}</span>
+          <strong>{{ fmtPct(strategyPositionPlan.adjusted_max_pct) }}</strong>
+          <small>建議初始 {{ fmtPct(strategyPositionPlan.initial_pct) }}；超過追價上限即放棄</small>
+        </div>
         <div class="strategy-evidence-metric">
-          <span>市場樣本外證據</span>
+          <span>市場時間切分證據</span>
           <strong :class="metricTone(analysis.strategy_decision.backtest?.walk_forward_market?.avg_return_pct)">{{ analysis.strategy_decision.family === "distribution_warning" ? "避跌效益" : "淨平均" }} {{ fmtPct(analysis.strategy_decision.backtest?.walk_forward_market?.avg_return_pct) }}</strong>
           <small>勝率 {{ fmtPct(analysis.strategy_decision.backtest?.walk_forward_market?.win_rate_pct) }} · n={{ formatInteger(analysis.strategy_decision.backtest?.walk_forward_market?.sample_count) }}</small>
         </div>
@@ -176,8 +184,12 @@
         <span>{{ strategyQualitySummary(strategyMarketView) }}</span>
       </div>
       <div v-if="analysis.strategy_decision.evidence_gate?.actionable === false" class="strategy-evidence-veto">
-        <strong>樣本外執行門檻尚未通過：先把技術訊號列為研究觀察</strong>
+        <strong>時間切分執行門檻尚未通過：先把技術訊號列為研究觀察</strong>
         <span>淨期望 {{ fmtPct(analysis.strategy_decision.evidence_gate.avg_return_pct) }} · PF {{ fmtNumber(analysis.strategy_decision.evidence_gate.profit_factor, 2) }} · n={{ formatInteger(analysis.strategy_decision.evidence_gate.sample_count) }}</span>
+      </div>
+      <div v-if="strategyIsExperimentalPilot" class="strategy-evidence-veto">
+        <strong>逆風小倉試單，不是一般買進推薦</strong>
+        <span>目前空頭盤勢證據未過一般門檻；有效部位上限 {{ fmtPct(strategyPositionPlan.adjusted_max_pct) }}、初始部位 {{ fmtPct(strategyPositionPlan.initial_pct) }}，超過追價上限即放棄。</span>
       </div>
       <div v-if="analysis.strategy_decision.chip_confirmation" class="strategy-chip-confirmation">
         <FactorStateBadges :items="analysis.strategy_decision.chip_confirmation.factors" />
@@ -192,7 +204,7 @@
         <span>估值 {{ analysis.strategy_decision.integrated.valuation_tier || "未知" }}</span>
         <span v-if="analysis.strategy_decision.integrated.risk_flags?.length">風險：{{ analysis.strategy_decision.integrated.risk_flags.join("、") }}</span>
       </div>
-      <p class="strategy-decision-note">訊號在收盤後成立、下一交易日開盤進場，已計交易成本；分點與集保仍只依其實際覆蓋期判讀。若目前未觸發，本卡只顯示等待條件，不製造進場價。</p>
+      <p class="strategy-decision-note">訊號在收盤後成立；一般策略下一交易日開盤進場，右側策略只按次日 stop-limit 觸發價至追價上限成交，並已計交易成本。分點與集保仍只依其實際覆蓋期判讀；未觸發時不製造進場價。</p>
     </section>
 
     <div class="card chart-wrap analysis-chart-card">
@@ -714,6 +726,13 @@ import { createChart, ColorType, LineStyle } from "lightweight-charts";
 import { cachedFetch, fetchJson, isStaticApiMode } from "../stores/apiCache";
 import StockSearch from "../components/StockSearch.vue";
 import FactorStateBadges from "../components/FactorStateBadges.vue";
+import {
+  chaseLabel as sharedStrategyChaseLabel,
+  decisionLabel as sharedStrategyDecisionLabel,
+  hasExecutablePlan as hasStrategyExecutablePlan,
+  isExperimentalPilot,
+  positionPlan,
+} from "../models/strategyLabModel";
 
 const route = useRoute();
 const stockId = ref("2330");
@@ -753,14 +772,9 @@ const selectedSegmentId = ref("");
 const strategyMarketView = computed(() => analysis.value?.strategy_decision?.market_view || null);
 const strategyViewDrivers = computed(() => topStrategyViewDrivers(strategyMarketView.value));
 const strategyThemeOpportunity = computed(() => strategyThemeFromView(strategyMarketView.value));
-const strategyExecutionActive = computed(() => {
-  const decision = analysis.value?.strategy_decision;
-  if (!decision || decision.is_active_signal === false || decision.evidence_gate?.actionable === false) return false;
-  const finalDecision = decision.final_decision || decision.decision;
-  if (!["buy_on_confirmation", "wait_pullback"].includes(finalDecision)) return false;
-  const range = decision.entry?.range;
-  return Array.isArray(range) && range.length === 2 && range.every((value) => value != null && Number.isFinite(Number(value)));
-});
+const strategyExecutionActive = computed(() => hasStrategyExecutablePlan(analysis.value?.strategy_decision));
+const strategyIsExperimentalPilot = computed(() => isExperimentalPilot(analysis.value?.strategy_decision));
+const strategyPositionPlan = computed(() => positionPlan(analysis.value?.strategy_decision));
 const hasSpeculativeThemes = computed(() => (supplyChain.value?.themes || []).some((theme) =>
   ["qualification_and_ramp_watch", "market_narrative_watch"].includes(theme?.status)
 ));
@@ -900,11 +914,11 @@ function fmtNumber(v, digits = 2) {
 }
 
 function strategyDecisionLabel(value) {
-  return ({ buy_on_confirmation: "確認後分批買進", wait_pullback: "等待回檔條件", wait_chip_confirmation: "等待籌碼確認", wait_backtest_evidence: "等待樣本外證據", wait_integrated_confirmation: "等待綜合條件確認", avoid_or_reduce: "避開／減碼", wait_for_signal: "等待策略觸發" })[value] || "策略觀察";
+  return sharedStrategyDecisionLabel(value);
 }
 
 function strategyChaseLabel(value) {
-  return ({ chase_allowed: "突破初段可分批評估", pullback_only: "以回檔條件為主", do_not_chase: "等待更合適的觸發條件" })[value] || "等待確認";
+  return sharedStrategyChaseLabel(value);
 }
 
 function strategyMarketViewLabel(value) {
@@ -979,8 +993,9 @@ function strategyWatchCondition(decision) {
   if (trigger) return trigger;
   const finalDecision = decision?.final_decision || decision?.decision;
   return ({
+    wait_right_side_confirmation: "等待價格進入右側觸發帶，且盤勢、相對強弱與量能條件同時通過。",
     wait_chip_confirmation: "等待近期分點買超與集保集中條件同時確認。",
-    wait_backtest_evidence: "等待同策略的樣本外淨期望與獲利因子通過執行門檻。",
+    wait_backtest_evidence: "等待同策略的時間切分淨期望與獲利因子通過執行門檻。",
     wait_integrated_confirmation: "等待價格、估值與籌碼的綜合條件改善。",
     avoid_or_reduce: "等待出貨警示解除，再重新檢查趨勢與籌碼。",
     wait_for_signal: "等待所選策略的價格與成交量條件成立。",
@@ -1027,7 +1042,7 @@ function strategyTargets(values) {
 }
 
 function strategyDecisionClass(value) {
-  return ({ buy_on_confirmation: "decision-buy", wait_pullback: "decision-wait", wait_chip_confirmation: "decision-wait", wait_backtest_evidence: "decision-wait", wait_integrated_confirmation: "decision-wait", avoid_or_reduce: "decision-avoid", wait_for_signal: "decision-wait" })[value] || "";
+  return ({ buy_on_confirmation: "decision-buy", wait_pullback: "decision-wait", wait_right_side_confirmation: "decision-wait", wait_chip_confirmation: "decision-wait", wait_backtest_evidence: "decision-wait", wait_integrated_confirmation: "decision-wait", avoid_or_reduce: "decision-avoid", wait_for_signal: "decision-wait" })[value] || "";
 }
 
 function profileSourceLabel(value) {
@@ -2699,6 +2714,7 @@ onUnmounted(() => {
 .analysis-strip em { display: block; margin-top: 0.15rem; color: var(--muted); font-size: 0.7rem; font-style: normal; line-height: 1.3; }
 .strategy-decision-card { margin-top: 1rem; margin-bottom: 0; border-top: 4px solid var(--border-strong); border-radius: 8px; }
 .strategy-decision-card.decision-buy { border-top-color: var(--positive); }
+.strategy-decision-card.decision-pilot { border-top-color: var(--warn); }
 .strategy-decision-card.decision-wait { border-top-color: var(--warn); }
 .strategy-decision-card.decision-avoid { border-top-color: var(--negative); }
 .strategy-decision-head { display: flex; justify-content: space-between; gap: 1rem; align-items: flex-start; }
@@ -2724,6 +2740,7 @@ onUnmounted(() => {
 .strategy-decision-grid > div:last-child { border-right: 0; }
 .strategy-decision-grid > div:only-child { grid-column: 1 / -1; }
 .strategy-decision-grid > .strategy-watch-condition { grid-column: span 3; background: var(--panel); }
+.strategy-decision-grid.has-right-side-position > .strategy-evidence-metric { grid-column: span 3; border-right: 0; }
 .strategy-decision-grid span, .strategy-decision-grid small { display: block; color: var(--muted); font-size: .66rem; line-height: 1.4; }
 .strategy-decision-grid strong { display: block; margin: .18rem 0; font-size: .86rem; overflow-wrap: anywhere; }
 .strategy-decision-note { margin: .65rem 0 0; color: var(--muted); font-size: .68rem; line-height: 1.45; }
@@ -2918,7 +2935,8 @@ onUnmounted(() => {
   .strategy-decision-grid > div:nth-child(2) { border-right: 0; }
   .strategy-decision-grid > div:nth-child(-n+2) { border-bottom: 1px solid var(--border); }
   .strategy-decision-grid > .strategy-watch-condition,
-  .strategy-decision-grid > .strategy-evidence-metric { grid-column: 1 / -1; border-right: 0; }
+  .strategy-decision-grid > .strategy-evidence-metric,
+  .strategy-decision-grid.has-right-side-position > .strategy-evidence-metric { grid-column: 1 / -1; border-right: 0; }
 }
 
 @media (max-width: 640px) {
@@ -2954,6 +2972,7 @@ onUnmounted(() => {
   .strategy-decision-grid > div { border-right: 0; border-bottom: 1px solid var(--border); }
   .strategy-decision-grid > div:last-child { border-bottom: 0; }
   .strategy-decision-grid > .strategy-watch-condition,
-  .strategy-decision-grid > .strategy-evidence-metric { grid-column: auto; }
+  .strategy-decision-grid > .strategy-evidence-metric,
+  .strategy-decision-grid.has-right-side-position > .strategy-evidence-metric { grid-column: auto; }
 }
 </style>

@@ -359,23 +359,26 @@ ETF 獨立排程使用 `scripts/refresh_etf_stage.py`：每次先同步 TWSE 清
 
 ## 策略實驗室與回測快照
 
-`backend/services/strategy_lab.py` 建立量價突破、布林窄帶、月線拉回、地板反轉、高檔轉弱、報酬持續性動能與 signed-volume 延續七個家族，保留公開規則基線、預先定義的條件過濾與出場版本。Model v7 為突破、地板反轉、持續性動能、signed-volume 增加 20 日時間出場＋15%／20% 災難停損版本；這些版本沒有固定停利或移動停利，既有多方版本仍用 bracket＋達 5% 浮盈後的 7% peak trailing。高檔轉弱避跌版本明確使用 `avoidance_horizon`：只衡量固定觀察期避跌效益，不模擬放空或輸出 trailing policy。完整方法、成本與欄位契約見 `docs/strategy-backtest.md`。
+`backend/services/strategy_lab.py` 建立量價突破、布林窄帶、月線拉回、地板反轉、高檔轉弱、報酬持續性動能與 signed-volume 延續七個家族，保留公開規則基線、預先定義的條件過濾與出場版本。Model v8 延續 20 日時間出場＋災難停損版本，另為突破、持續性動能與 signed-volume 各加一個 exact `next_session_stop_limit` 右側版本；trigger、0.5 ATR／2.5% chase cap、未觸發／跳空超價不成交與成交同日停損都在回測與今日計畫共用，不能只改 UI 產生追價推薦。高檔轉弱避跌版本仍只衡量固定觀察期避跌效益，不模擬放空。完整方法、成本與欄位契約見 `docs/strategy-backtest.md`。
 
 規則參考只取自 payload `sources` 所列公開文章，交易成本則以 TWSE 與財政部官方頁為準；這些網頁不是每日自動抓取的市場資料來源。匯出階段會在 valuation/review queue 之後先建立 `/api/market/strategy-lab`，再把 `stock_decisions` 傳給 entry signals 與逐股 analysis，順序不可顛倒。
 
-- 訊號在 `t` 日收盤後成立，只能用 `t+1` 開盤成交；不可退回同日收盤回測。
+- 訊號在 `t` 日收盤後成立；一般版本只能用 `t+1` 開盤成交，右側版本只能按 `t+1` stop-limit trigger/cap 模型成交；不可退回同日收盤回測。
 - 多單扣買賣各 0.1425% 手續費、賣出 0.3% 證交稅及每邊 10 bps 滑價；同根 K 棒停利停損採停損先發生。
 - 指標同時呈現 Wilson 95% 勝率區間、扣成本平均／中位報酬、Profit Factor、MDD、MFE/MAE、逐年、景氣 regime 與 expanding-window 下一年樣本外結果；family payload 另列只由每折實際選中版本組成的 1／3／5／10／20 日 OOS 診斷，不能混入未選版本。每個測試年只能使用 1 月 1 日前已出場的交易選版本，跨年未完成交易不可洩漏到訓練集。
 - 多年結果只代表可由 K 線重建的技術基線。`daily_chip` 目標 60 個交易日、法人與 TDCC 的實際覆蓋另列，缺資料是 unknown，絕不能用零或法人代理冒充分點歷史。
 - 研究特徵會在「相鄰 K 棒日曆間隔超過 14 日」或「未調整單日絕對報酬超過 35%」處切段，切段前後的報酬、rolling 指標、訊號、回測標籤與市場 breadth 不得串接；界線後不足 20 根或最新有效 K 棒落後 `as_of` 超過 7 日時，該股 `research_quality.status=quarantined`。原始 D/W/M 圖仍顯示資料庫真實 OHLCV，不能為了回測而改寫、平滑或刪除圖表 K 棒。
-- 每檔 `stock_decisions` 都有 `market_view` 偏多／偏空方向。趨勢與 signed-volume 只按可用權重正規化；產業、籌碼、估值缺少時從分母移除。有來源的未實現題材不應只因尚未貢獻營收就被刪除；應按 confirmed／qualification-and-ramp／market-narrative 狀態保留，並只作最多 10% 的 current-context opportunity tilt。它不進歷史回測、不代表機率或已實現營收，也不能繞過 evidence/chip/integrated veto。沒有 active signal 時，偏空個股監看高檔轉弱，偏多個股按自身相對動能／趨勢監看持續性動能、突破或回檔，不得再由全市場 bear regime 把幾乎所有股票一律標成地板反轉。
+- 每檔 `stock_decisions` 都有 `market_view` 偏多／偏空相容方向及 `bias_band`。方向加入 point-in-time 的 126 日橫截面相對強弱；當日籌碼以固定 10% current-context overlay 納入並重新揭露 coverage，產業、估值缺少時仍從分母移除。偏多相容門檻只是分數 >0，UI 必須同時顯示市場廣度／中位報酬與弱方向區間，不能把弱市中偏多數量少誤稱為嚴格閾值。有來源的未實現題材保留為最多 10% opportunity tilt，但不能繞過 evidence/chip/integrated veto。
 - 被研究品質隔離的股票仍維持偏多／偏空畫面契約，但只能是低信心觀察：不使用異常技術分量、不套題材 opportunity tilt，不得輸出 entry／stop／target，且 UI 必須顯示 `research_quality` 原因。正式寬版匯出若發現隔離決策仍帶有效進出價或高信心，必須直接擋下，不能以全市場 1% fallback 容錯放行。
-- 多方技術訊號還要通過近 5 日分點淨買、TDCC 小額戶數下降、TDCC 總戶數下降三項近期閘門；必須三項全過，否則是 `wait_chip_confirmation`。布林窄帶基線保留公開條件：前一日帶寬 <5%、月線日斜率至少 0.4%、收盤突破上軌。
-- 近 5 日分點與近 2 日投信同時轉賣是出場 veto，entry signals 會改為避開／減碼。投信持股 >15% 因缺少可稽核長期持股比例 authority，必須維持 unavailable，不能從買賣超反推。
+- 一般多方技術訊號仍需近 5 日分點淨買、TDCC 小額戶數下降、TDCC 總戶數下降三項全過。exact 右側版本可有 `conditional_pass` 小倉：分點必須淨買，兩個 TDCC 至少一項集中，籌碼部位倍率固定 0.5；三項全過才是 1.0。它只調小部位，不能繞過 exact 固定規則時間切分、current-regime、價格 cap 或 exit veto。
+- 近 5 日分點淨賣達最新成交量 1% 且近 2 日投信淨賣達同期成交量 0.2% 才是 material exit veto；只看負號不再足夠。觸發時 canonical strategy JSON 與 entry signals 都要清空進場／停損並改為避開／減碼。投信持股 >15% 因缺少可稽核長期持股比例 authority，必須維持 unavailable，不能從買賣超反推。
 - 今日訊號使用最近 walk-forward fold 選出的 variant，不是固定 optimized variant。只有樣本外至少 30 筆、扣成本淨期望 >0 且 PF>1 才可執行；若沒有任何虧損交易，PF 以 null 表示無限大，只有 `win_rate_pct=100` 且其餘門檻都通過時才視為通過 PF 分支。否則 `wait_backtest_evidence`，不得輸出進場／停損／目標。這個 evidence veto 優先於建倉分數與近期籌碼通過。
+- 右側 variant 不得借用 family OOS：其固定規則需排除第一個可用曆年後獨立通過 n≥30／淨期望>0／PF>1，且當前 regime 需 n≥100 並通過同一方向門檻。只有 `current_signals.right_side` 的 exact evidence、regime、價格、籌碼、exit 全過才能進 `right_side_candidates` actionable/conditional；recommendation score 是條件完成度，不是上漲機率。
+- 唯一的逆風例外是 `experimental_pilot`：fixed-rule 時間切分通過、當前 bear regime 是唯一失敗、其餘條件分數 85、精確資料日、三項籌碼全過、material-exit inputs 完整且未觸發時，才保留 stop-limit 小倉。當前 regime 仍須 `n>=100`、平均報酬 `>-0.50%`、`PF>=0.90`，最近 12 個月亦須 `n>=100`、平均報酬 `>0`、`PF>1`；effective max 必須 <=0.5% 投組、initial <=0.25%，status／risk class／負 regime metric 都要輸出，發布 validator 驗證部位乘法與上限，不能把它算進一般 actionable count。
+- exact 右側歷史 mask 與今日計畫必須共用 `technical_market_view_score>=20`、趨勢／相對強弱／位置／量價門檻；未成交或跳空超價的 stop-limit 訊號不啟動 cooldown。同一根日 K 觸發後又碰停損時，以成交後停損的保守敏感度計入並輸出 ambiguity count，不能假設盤中順序有利。
 - `strategy_lab_snapshot` 以 `as_of`、`MODEL_VERSION` 與 K 線／分點／法人／TDCC `source_watermark` cache；watermark 包含列數、日期、rowid 及數值／加權總和，原列覆寫也會失效。靜態 exporter 在 refresh 後必須再以 `force=True` 重建一次，不可為省數分鐘移除。
 - canonical API／static URL 是 `/api/market/strategy-lab`。`stock_decisions` 每檔一筆，嵌入 entry signals 與既有 per-stock analysis；`current_signals` 只列當日有效觸發。
-- 發布閘門要求七個指定 family ID 全數存在，且大型市場至少四個 ready variants、四個各自具有至少 30 筆樣本的不同家族，以及至少一個通過 n≥30、扣成本淨期望 >0、PF>1 的多方家族。`stock_decisions` 缺口與無效 `market_view` 缺口各自不得超過 `max(5, ceil(股票數 × 1%))`；重複／insufficient 家族不可湊數。2026-07-13 正式 cache 唯讀驗證有三個多方家族通過後，`strategy_lab_actionable_long_family_count` 才從 manifest 監控值升為硬閘門；未來退回零會阻止部署，不可用降低 evidence 門檻修復。
+- 發布閘門要求七個指定 family ID 全數存在，且大型市場至少四個 ready variants、四個各自具有至少 30 筆樣本的不同家族，以及至少一個通過 n≥30、扣成本淨期望 >0、PF>1 的多方家族。`stock_decisions` 缺口與無效 `market_view` 缺口各自不得超過 `max(5, ceil(股票數 × 1%))`；重複／insufficient 家族不可湊數。v8 另逐筆 fail-close 驗證右側 scope、exact/current-regime criteria、entry/cap/stop、籌碼狀態、exit veto 及 summary count。2026-07-13 正式 cache 唯讀驗證有三個多方家族通過後，`strategy_lab_actionable_long_family_count` 才從 manifest 監控值升為硬閘門；未來退回零會阻止部署，不可用降低 evidence 門檻修復。
 - 策略變更合併前由 `.github/workflows/validate-strategy-research.yml` 對最新正式 cache 做唯讀全市場重算。workflow 先查 repository default branch 最新 `static-market-db-` exact key，再只用 `actions/cache/restore` 還原，避免誤讀 feature-branch cache；把 DB／WAL／SHM 複製到暫存目錄後執行 `scripts/export_strategy_research.py --min-stock-count 1800`。腳本以 SQLite `mode=ro`＋`query_only` 呼叫 `build_strategy_lab_payload()`，不讀／寫 `strategy_lab_snapshot`，並沿用正式 exporter 的 `validate_strategy_lab_payload()`。輸出 14 日 compact/full JSON artifact；不得加入 `static-market-db-`／SQLite cache save、Cloudflare／市場資料 secrets、Wrangler、外部刷新或 `market-database-writer` concurrency，Python dependency cache 不在此限。失敗時先下載 artifact 比 family evidence、decision／market-view coverage 與 database `unchanged`，不要把這個研究 workflow 改成部署流程。
 
 公開文章只是可重現條件的研究參考。本系統是獨立實作，不得宣稱「權證小哥授權」或沿用文章案例的勝率；正式數字只能來自本機／Actions 回測。
@@ -440,6 +443,7 @@ SCHEDULER_ENABLED=false ./venv/bin/uvicorn backend.main:app --host 0.0.0.0 --por
 | Cloud Run Wrangler 回報 `/app/.wrangler/tmp` 權限錯誤 | `/app` 是唯讀映像；Pages 部署必須從該次執行的可寫 `runs/<run-id>` 目錄啟動，且不得把 `.wrangler` 放進候選 `dist`。失敗的 candidate 不可提交 GCS current pointer，修正映像後重跑該 stage。 |
 | Pages 第一次建立 preview alias 後短暫 HTTP 522 | Cloudflare 邊緣可能在部署完成後約 1–2 分鐘才可從 Cloud Run 區域讀取；HTTP／manifest smoke 最多等 3 分鐘（18 次、每次 10 秒），仍失敗就 rollback 並禁止 GCS current pointer 前進。不可因本機瀏覽器已可開啟就略過遠端 smoke。 |
 | Cloud Run `full` 在 `export_static_api.py` 以 `-9` 結束 | 先確認 execution 未逾時、GCS pointer 未前進，再查 `run.googleapis.com/container/memory/utilizations` 與結尾 logs。正式 GCP full limit 是 2 vCPU／8 GiB，acceptance 也必須按 8 GiB 核對；不可把失敗候選手動寫入 current，或只重跑 Pages deploy。 |
+| GCP 次晨 backup 全部驗證成功，但 02:15 acceptance 報 `backup site hash differs from the final validated site lineage` | 先按完成時間比較該 session 所有 clean site-writing runs。ETF 通常是最後一個 publisher，但 ETF 後若另有 corrective `full`，acceptance 必須以較晚 full 的 manifest 與完成時間綁定 backup；不可永遠固定拿 ETF hash 比對，也不可改寫既有 backup／attempt evidence 或手動替代自動 acceptance。 |
 | Cloud Scheduler 的 OIDC `POST /dispatch` 回 500、服務說 environment incomplete | Cloud Run 不保證自動注入 project id；dispatcher service 的 Terraform 必須顯式設定 `GOOGLE_CLOUD_PROJECT=var.project_id`，另保留 bucket／region／job prefix。先 pause scheduler，修正並 apply 後手動 `gcloud scheduler jobs run`，只有 HTTP 2xx、dispatcher 回 idle/dispatched 且 scheduler status 清空才 resume；不可把 endpoint 改成匿名。 |
 | dispatcher 已啟動 writer，但後續每五分鐘回 500，log 顯示 `run.operations.get denied` | Job-level `roles/run.invoker` 只能啟動 job；LRO 是 regional project resource。保留 Terraform 的最小 custom role `twnStockDispatcherOperationViewer`（僅 `run.operations.get`）及 dispatcher binding，讓既有 marker 能協調到 terminal-success。補權限後先手動 dispatch 驗 2xx，再確認下一個 Cloud Scheduler 自動 tick 的 `status` 清空；不要重送仍在執行的 writer。 |
 | Oracle ETF 顯示 `cacheable_partial` | 確認 `safe_partial_persist=true`、`target_rows_committed>0`、持股與配息 gate 均正常；這輪 DB 可前進但 site 必須不變，等待 22:40 重試。其他 failure 一律應為 `reject` |

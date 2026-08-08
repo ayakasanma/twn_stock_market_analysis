@@ -350,6 +350,14 @@ def run_backup(args: argparse.Namespace, store: ObjectStore, r2: R2Store | None)
     with writer_lease(store, owner=owner, ttl_seconds=args.lease_ttl_seconds):
         pointer, pointer_generation = store.read_json(POINTER_KEY)
         validate_pointer(pointer)
+        # ``started`` is intentionally the wall-clock duration origin and may
+        # precede a wait for the global writer lease.  Capture a second,
+        # authority-specific timestamp only after the lease is held and the
+        # exact generation-pinned pointer has been read.  Acceptance uses this
+        # instant as its lineage cutoff so a writer that completed while this
+        # backup was waiting for the lease is not incorrectly excluded.
+        authority_snapshot_at = utc_now()
+        authority_pointer_sha256 = sha256_bytes(canonical_json(pointer))
         root = args.root.resolve()
         if root.exists():
             for child in root.iterdir():
@@ -377,12 +385,13 @@ def run_backup(args: argparse.Namespace, store: ObjectStore, r2: R2Store | None)
             _zstd(site_tar, release / "site.tar.zst")
             metadata = {
                 "schema_version": 1,
-                "created_at": utc_now(),
+                "created_at": authority_snapshot_at,
+                "authority_snapshot_at": authority_snapshot_at,
                 "authority_pointer_generation": pointer_generation,
                 "authority_release_id": pointer["release_id"],
                 "authority_stage": pointer["stage"],
                 "authority_target_date": pointer.get("expected_session"),
-                "authority_pointer_sha256": sha256_bytes(canonical_json(pointer)),
+                "authority_pointer_sha256": authority_pointer_sha256,
                 "source_database_sha256": sha256_file(source_database),
                 "site_manifest_sha256": pointer["manifest_sha256"],
                 "site_deployment_kind": pointer["site_deployment_kind"],
@@ -442,6 +451,7 @@ def run_backup(args: argparse.Namespace, store: ObjectStore, r2: R2Store | None)
                 "evidence_commit_state": "pending",
                 "backup_release": stamp,
                 "backup_started_at": started.isoformat(),
+                "authority_snapshot_at": authority_snapshot_at,
                 "local_restore_verified_at": local_restore_verified_at,
                 "restore_verified_at": restore_verified_at,
                 "elapsed_seconds": round(time.monotonic() - started_monotonic, 3),

@@ -836,6 +836,330 @@ def validate_strategy_lab_payload(
             ):
                 unsafe_quarantined.append(str(item.get("stock_id") or "unknown"))
     invalid_market_views = max(decision_count - valid_market_views, 0)
+    right_side_items = list((payload or {}).get("right_side_candidates") or [])
+    right_side_summary = dict((payload or {}).get("right_side_summary") or {})
+    right_side_invalid: list[str] = []
+    right_side_ids: set[str] = set()
+    right_side_actionable = 0
+    right_side_conditional = 0
+    right_side_experimental_pilot = 0
+    right_side_status_counts: dict[str, int] = {}
+    payload_as_of = str((payload or {}).get("as_of") or "").strip()
+    payload_regime = str(((payload or {}).get("regime") or {}).get("regime") or "")
+    allowed_right_side_statuses = {
+        "actionable",
+        "conditional",
+        "experimental_pilot",
+        "watch",
+        "blocked_chip_confirmation",
+        "blocked_exit_data",
+        "blocked_exit_alert",
+    }
+    for item in right_side_items:
+        stock_id = str(item.get("stock_id") or "").strip().upper()
+        plan = item.get("right_side") or {}
+        plan_status = str(plan.get("status") or "")
+        if not stock_id or stock_id in right_side_ids:
+            right_side_invalid.append(stock_id or "missing_stock_id")
+            continue
+        right_side_ids.add(stock_id)
+        right_side_status_counts[plan_status] = right_side_status_counts.get(plan_status, 0) + 1
+        candidate_exact_date = bool(
+            payload_as_of
+            and str(item.get("as_of") or "").strip() == payload_as_of
+            and str(item.get("signal_date") or "").strip() == payload_as_of
+        )
+        if not candidate_exact_date:
+            right_side_invalid.append(stock_id)
+        if plan_status not in allowed_right_side_statuses:
+            right_side_invalid.append(stock_id)
+            continue
+        if plan_status in {"actionable", "conditional", "experimental_pilot"}:
+            entry = item.get("entry") or {}
+            exit_plan = item.get("exit") or {}
+            exit_alert = item.get("exit_alert") or {}
+            entry_range = list(entry.get("range") or [])
+            chip_status = str((item.get("chip_confirmation") or {}).get("status") or "")
+            evidence_gate = item.get("evidence_gate") or {}
+            criteria = {
+                str(criterion.get("id") or ""): str(criterion.get("state") or "")
+                for criterion in (plan.get("criteria") or [])
+                if isinstance(criterion, dict)
+            }
+            required_criteria = {
+                "fixed_rule_temporal_validation",
+                "current_regime_evidence",
+                "market_view",
+                "trend_alignment",
+                "relative_strength",
+                "breakout_location",
+                "orderly_volume",
+                "controlled_day_move",
+            }
+            criteria_valid = set(criteria) == required_criteria and all(
+                state
+                == (
+                    "fail"
+                    if plan_status == "experimental_pilot"
+                    and criterion_id == "current_regime_evidence"
+                    else "pass"
+                )
+                for criterion_id, state in criteria.items()
+            )
+            try:
+                trigger_price = float(plan.get("trigger_price"))
+                chase_cap = float(plan.get("chase_cap"))
+                plan_stop = float(plan.get("stop"))
+                exit_stop = float(exit_plan.get("stop"))
+                effective_multiplier = float(plan.get("effective_position_multiplier"))
+                effective_max_position = float(plan.get("effective_max_position_pct"))
+                suggested_initial_position = float(plan.get("suggested_initial_position_pct"))
+                base_max_position = float(plan.get("max_position_pct"))
+                market_multiplier = float(plan.get("market_regime_multiplier"))
+                chip_multiplier = float(plan.get("chip_position_multiplier"))
+                starter_pct = float(plan.get("starter_pct_of_planned_position"))
+                entry_valid_bars = int(entry.get("valid_bars") or 0)
+                fixed_sample_count = float(evidence_gate.get("sample_count"))
+                fixed_avg_return = float(evidence_gate.get("avg_return_pct"))
+                fixed_profit_factor = float(evidence_gate.get("profit_factor"))
+                regime_evidence = plan.get("regime_evidence") or {}
+                item_regime = str(item.get("regime") or "")
+                evidence_regime = str(regime_evidence.get("regime") or "")
+                current_regime_sample_count = float(regime_evidence.get("sample_count"))
+                current_regime_avg_return = float(regime_evidence.get("avg_return_pct"))
+                current_regime_profit_factor = float(regime_evidence.get("profit_factor"))
+                prices_valid = (
+                    len(entry_range) == 2
+                    and all(math.isfinite(float(value)) and float(value) > 0 for value in entry_range)
+                    and all(
+                        math.isfinite(value)
+                        for value in (trigger_price, chase_cap, plan_stop, exit_stop)
+                    )
+                    and 0.0 < plan_stop < trigger_price <= chase_cap
+                    and math.isclose(float(entry_range[0]), trigger_price, rel_tol=0.0, abs_tol=0.011)
+                    and math.isclose(float(entry_range[1]), chase_cap, rel_tol=0.0, abs_tol=0.011)
+                    and math.isclose(exit_stop, plan_stop, rel_tol=0.0, abs_tol=0.011)
+                )
+                position_valid = (
+                    all(
+                        math.isfinite(value)
+                        for value in (
+                            effective_multiplier,
+                            effective_max_position,
+                            suggested_initial_position,
+                            base_max_position,
+                            market_multiplier,
+                            chip_multiplier,
+                            starter_pct,
+                        )
+                    )
+                    and 0.0 < effective_multiplier <= 1.0
+                    and 0.0 < suggested_initial_position <= effective_max_position <= base_max_position <= 5.0
+                    and 0.0 < market_multiplier <= 1.0
+                    and 0.0 < chip_multiplier <= 1.0
+                    and 0.0 < starter_pct <= 100.0
+                    and math.isclose(
+                        effective_multiplier,
+                        market_multiplier * chip_multiplier,
+                        rel_tol=0.0,
+                        abs_tol=0.0015,
+                    )
+                    and math.isclose(
+                        effective_max_position,
+                        base_max_position * effective_multiplier,
+                        rel_tol=0.0,
+                        abs_tol=0.0015,
+                    )
+                    and math.isclose(
+                        suggested_initial_position,
+                        effective_max_position * starter_pct / 100.0,
+                        rel_tol=0.0,
+                        abs_tol=0.0015,
+                    )
+                )
+                fixed_evidence_valid = bool(
+                    all(
+                        math.isfinite(value)
+                        for value in (
+                            fixed_sample_count,
+                            fixed_avg_return,
+                            fixed_profit_factor,
+                        )
+                    )
+                    and fixed_sample_count >= 30
+                    and fixed_avg_return > 0.0
+                    and fixed_profit_factor > 1.0
+                )
+                normal_regime_evidence_valid = bool(
+                    payload_regime
+                    and item_regime == payload_regime
+                    and evidence_regime == payload_regime
+                    and all(
+                        math.isfinite(value)
+                        for value in (
+                            current_regime_sample_count,
+                            current_regime_avg_return,
+                            current_regime_profit_factor,
+                        )
+                    )
+                    and current_regime_sample_count >= 100
+                    and current_regime_avg_return > 0.0
+                    and current_regime_profit_factor > 1.0
+                )
+                pilot_safety_valid = True
+                if plan_status == "experimental_pilot":
+                    pilot_safety = plan.get("pilot_safety") or {}
+                    recent_12m = pilot_safety.get("recent_12m") or {}
+                    recent_sample_count = float(recent_12m.get("sample_count"))
+                    recent_avg_return = float(recent_12m.get("avg_return_pct"))
+                    recent_profit_factor = float(recent_12m.get("profit_factor"))
+                    declared_regime_avg_floor = float(
+                        pilot_safety.get("regime_avg_return_floor_exclusive_pct")
+                    )
+                    declared_regime_pf_floor = float(
+                        pilot_safety.get("regime_profit_factor_floor_inclusive")
+                    )
+                    declared_recent_minimum = float(
+                        pilot_safety.get("recent_minimum_sample_count")
+                    )
+                    pilot_safety_valid = (
+                        payload_regime.startswith("bear_")
+                        and item_regime == payload_regime
+                        and evidence_regime == payload_regime
+                        and all(
+                            math.isfinite(value)
+                            for value in (
+                                current_regime_sample_count,
+                                current_regime_avg_return,
+                                current_regime_profit_factor,
+                                recent_sample_count,
+                                recent_avg_return,
+                                recent_profit_factor,
+                                declared_regime_avg_floor,
+                                declared_regime_pf_floor,
+                                declared_recent_minimum,
+                            )
+                        )
+                        and current_regime_sample_count >= 100
+                        and current_regime_avg_return > -0.5
+                        and current_regime_profit_factor >= 0.9
+                        and recent_sample_count >= 100
+                        and recent_avg_return > 0.0
+                        and recent_profit_factor > 1.0
+                        and declared_regime_avg_floor == -0.5
+                        and declared_regime_pf_floor == 0.9
+                        and declared_recent_minimum == 100
+                        and pilot_safety.get("regime_not_catastrophic") is True
+                        and pilot_safety.get("recent_12m_pass") is True
+                    )
+            except (TypeError, ValueError):
+                prices_valid = False
+                position_valid = False
+                fixed_evidence_valid = False
+                normal_regime_evidence_valid = False
+                pilot_safety_valid = False
+                entry_valid_bars = 0
+                effective_max_position = float("inf")
+                suggested_initial_position = float("inf")
+            if (
+                item.get("decision") != "buy_on_confirmation"
+                or item.get("chase") != "chase_allowed"
+                or item.get("execution_lane") != "right_side"
+                or evidence_gate.get("actionable") is not True
+                or evidence_gate.get("scope") != "fixed_rule_temporal_validation"
+                or evidence_gate.get("evidence_class")
+                != "retrospective_temporal_validation_not_untouched_prospective_oos"
+                or not fixed_evidence_valid
+                or criteria.get("fixed_rule_temporal_validation") != "pass"
+                or not criteria_valid
+                or (
+                    plan_status in {"actionable", "conditional"}
+                    and not normal_regime_evidence_valid
+                )
+                or (
+                    plan_status == "experimental_pilot"
+                    and (
+                        plan.get("risk_class") != "counter_regime_experimental"
+                        or not pilot_safety_valid
+                        or effective_max_position > 0.5
+                        or suggested_initial_position > 0.25
+                    )
+                )
+                or plan.get("entry_policy") != "next_session_stop_limit"
+                or entry_valid_bars != 1
+                or bool(exit_alert.get("triggered"))
+                or exit_alert.get("status") != "available"
+                or not prices_valid
+                or not position_valid
+                or (plan_status == "actionable" and chip_status != "pass")
+                or (plan_status == "conditional" and chip_status != "conditional_pass")
+                or (plan_status == "experimental_pilot" and chip_status != "pass")
+            ):
+                right_side_invalid.append(stock_id)
+            if plan_status == "actionable":
+                right_side_actionable += 1
+            elif plan_status == "conditional":
+                right_side_conditional += 1
+            else:
+                right_side_experimental_pilot += 1
+        else:
+            entry = item.get("entry") or {}
+            exit_plan = item.get("exit") or {}
+            exit_alert = item.get("exit_alert") or {}
+            try:
+                valid_bars = int(entry.get("valid_bars") or 0)
+            except (TypeError, ValueError):
+                valid_bars = -1
+            non_executable = bool(
+                item.get("decision") != "buy_on_confirmation"
+                and item.get("chase") == "do_not_chase"
+                and not list(entry.get("range") or [])
+                and valid_bars == 0
+                and exit_plan.get("stop") is None
+                and not list(exit_plan.get("targets") or [])
+            )
+            exit_data_contract = bool(
+                plan_status != "blocked_exit_data"
+                or (
+                    exit_alert.get("status") == "insufficient"
+                    and "material_exit_inputs_incomplete"
+                    in list(exit_alert.get("reason_codes") or [])
+                )
+            )
+            exit_alert_contract = bool(
+                plan_status != "blocked_exit_alert"
+                or (
+                    exit_alert.get("triggered") is True
+                    and item.get("decision") == "avoid_or_reduce"
+                )
+            )
+            if not non_executable or not exit_data_contract or not exit_alert_contract:
+                right_side_invalid.append(stock_id)
+    if str((payload or {}).get("model_version") or "").endswith("-v8"):
+        declared_status_counts = dict(right_side_summary.get("status_counts") or {})
+        try:
+            normalized_declared_status_counts = {
+                str(key): int(value or 0)
+                for key, value in declared_status_counts.items()
+                if int(value or 0) > 0
+            }
+            summary_counts_valid = (
+                int(right_side_summary.get("candidate_count") or 0) == len(right_side_items)
+                and int(right_side_summary.get("actionable_count") or 0) == right_side_actionable
+                and int(right_side_summary.get("conditional_count") or 0) == right_side_conditional
+                and int(right_side_summary.get("experimental_pilot_count") or 0)
+                == right_side_experimental_pilot
+            )
+        except (TypeError, ValueError):
+            normalized_declared_status_counts = {}
+            summary_counts_valid = False
+        if (
+            not right_side_summary
+            or not summary_counts_valid
+            or normalized_declared_status_counts
+            != {key: value for key, value in right_side_status_counts.items() if value > 0}
+        ):
+            right_side_invalid.append("summary_mismatch")
     evidence_policy = dict((payload or {}).get("evidence_policy") or {})
     actionable_long_family_count = int(
         evidence_policy.get("actionable_long_family_count") or 0
@@ -849,6 +1173,7 @@ def validate_strategy_lab_payload(
         or decision_count < minimum_decisions
         or invalid_market_views > allowed_decision_gaps
         or unsafe_quarantined
+        or right_side_invalid
     ):
         raise RuntimeError(
             "strategy lab coverage failed: "
@@ -857,8 +1182,9 @@ def validate_strategy_lab_payload(
             f"missing_families={missing_families}, decisions={decision_count}/{stock_count} "
             f"(minimum {minimum_decisions}), valid_market_views={valid_market_views}/{decision_count}, "
             f"unsafe_quarantined={unsafe_quarantined[:5]}"
+            f", invalid_right_side={right_side_invalid[:5]}"
         )
-    return {
+    result = {
         "strategy_lab_status": status,
         "strategy_lab_ready_variants": ready_variants,
         "strategy_lab_family_count": len(ready_family_ids),
@@ -868,6 +1194,15 @@ def validate_strategy_lab_payload(
         "strategy_lab_market_view_count": valid_market_views,
         "strategy_lab_quarantined_decision_count": quarantined_decisions,
     }
+    if right_side_summary or str((payload or {}).get("model_version") or "").endswith("-v8"):
+        result.update(
+            {
+                "strategy_lab_right_side_actionable_count": right_side_actionable,
+                "strategy_lab_right_side_conditional_count": right_side_conditional,
+                "strategy_lab_right_side_experimental_pilot_count": right_side_experimental_pilot,
+            }
+        )
+    return result
 
 
 def stock_kline_payload_from_daily(

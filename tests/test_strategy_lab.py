@@ -3,7 +3,7 @@ from __future__ import annotations
 import math
 import unittest
 from datetime import date, timedelta
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
 import numpy as np
 import pandas as pd
@@ -21,7 +21,11 @@ from backend.services.strategy_lab import (
     _current_signal_rows,
     _decision_definitions,
     _family_evidence_gate,
+    _entry_fill,
     _market_view,
+    _right_side_radar,
+    _right_side_execution_plan,
+    _round_tw_stock_price,
     _with_theme_opportunity,
     _stock_decision_rows,
     build_kline_features,
@@ -152,7 +156,7 @@ class StrategyPointInTimeTests(unittest.TestCase):
         self.assertEqual({driver["id"] for driver in view["drivers"]}, {"trend", "signed_volume"})
         self.assertEqual(
             set(view["missing_factors"]),
-            {"industry_relative_strength", "chip", "valuation", "theme_opportunity"},
+            {"cross_section_relative_strength", "industry_relative_strength", "chip", "valuation", "theme_opportunity"},
         )
         self.assertIn("not_probability", view["note"])
 
@@ -196,6 +200,34 @@ class StrategyPointInTimeTests(unittest.TestCase):
         self.assertEqual(view["confidence"], "low")
         self.assertEqual(view["coverage_ratio"], 0.0)
         self.assertEqual(view["tie_breaker"]["used"], "intraday_return_pct")
+
+    def test_market_view_exposes_cross_section_relative_strength_and_bias_band(self):
+        features, _ = build_kline_features(_raw_kline(days=180))
+        stock = features[features["stock_id"] == "2330"]
+
+        view = _market_view(stock)
+
+        relative = next(
+            driver
+            for driver in view["drivers"]
+            if driver["id"] == "cross_section_relative_strength"
+        )
+        self.assertGreaterEqual(relative["percentile"], 0.0)
+        self.assertLessEqual(relative["percentile"], 1.0)
+        self.assertEqual(relative["relative_leader"], relative["percentile"] >= 0.80)
+        self.assertIn(
+            view["bias_band"],
+            {
+                "strong_bullish",
+                "bullish",
+                "weak_bullish",
+                "neutral",
+                "weak_bearish",
+                "bearish",
+                "strong_bearish",
+            },
+        )
+        self.assertNotIn("cross_section_relative_strength", view["missing_factors"])
 
     def test_positive_walk_forward_expectancy_can_pass_evidence_gate(self):
         gate = _family_evidence_gate(
@@ -527,19 +559,200 @@ class StrategyPointInTimeTests(unittest.TestCase):
         self.assertEqual(waiting["exit"]["targets"], [])
         self.assertIsNone(waiting["exit"]["stop"])
 
+    def test_right_side_chip_confirmation_allows_reduced_starter_when_main_buy_and_one_tdcc_pass(self):
+        db = MagicMock()
+        db.execute.return_value.fetchall.return_value = [("2330", 10_000.0)]
+        base = {
+            "stock_id": "2330",
+            "decision": "buy_on_confirmation",
+            "technical_decision": "buy_on_confirmation",
+            "execution_lane": "right_side",
+            "chase": "chase_allowed",
+            "entry": {"range": [100.0, 102.0], "valid_bars": 1},
+            "exit": {"stop": 90.0, "targets": [], "time_stop_days": 20, "policy": "time_or_emergency_stop"},
+            "right_side": {
+                "status": "technical_ready",
+                "market_regime_multiplier": 0.35,
+                "starter_pct_of_planned_position": 25,
+                "max_position_pct": 3.0,
+            },
+            "market_view": {"score": 30.0, "quality_status": "usable", "drivers": [], "missing_factors": ["chip"]},
+        }
+        with patch("backend.services.strategy_lab.bulk_branch_nets", return_value={"2330": {5: 120.0}}), patch(
+            "backend.services.strategy_lab.bulk_custodian_structure",
+            return_value={"2330": {"available": True, "small_people_change": -15}},
+        ), patch(
+            "backend.services.strategy_lab.bulk_custodian_change",
+            return_value={"2330": {"delta": 20}},
+        ), patch(
+            "backend.services.strategy_lab.bulk_trust_metrics",
+            return_value={"2330": {"net_2d_lots": 10.0, "ratio_2d_pct": 0.1}},
+        ):
+            result = _apply_current_chip_confirmations(db, date(2026, 7, 10), [base])[0]
+
+        self.assertEqual(result["decision"], "buy_on_confirmation")
+        self.assertEqual(result["chip_confirmation"]["status"], "conditional_pass")
+        self.assertEqual(result["right_side"]["status"], "conditional")
+        self.assertEqual(result["right_side"]["position_multiplier"], 0.175)
+        self.assertEqual(result["right_side"]["effective_max_position_pct"], 0.525)
+        self.assertEqual(result["right_side"]["suggested_initial_position_pct"], 0.131)
+
+    def test_right_side_candidate_blocks_when_material_exit_inputs_are_incomplete(self):
+        db = MagicMock()
+        db.execute.return_value.fetchall.return_value = [("2330", 10_000.0)]
+        candidate = {
+            "stock_id": "2330",
+            "decision": "buy_on_confirmation",
+            "technical_decision": "buy_on_confirmation",
+            "chase": "chase_allowed",
+            "execution_lane": "right_side",
+            "entry": {"range": [100.0, 102.0], "valid_bars": 1},
+            "exit": {"stop": 90.0, "targets": [], "time_stop_days": 20},
+            "right_side": {
+                "status": "technical_ready",
+                "market_regime_multiplier": 0.35,
+                "starter_pct_of_planned_position": 25,
+                "max_position_pct": 3.0,
+            },
+        }
+        with patch("backend.services.strategy_lab.bulk_branch_nets", return_value={"2330": {5: 120.0}}), patch(
+            "backend.services.strategy_lab.bulk_custodian_structure",
+            return_value={"2330": {"available": True, "small_people_change": -15}},
+        ), patch(
+            "backend.services.strategy_lab.bulk_custodian_change",
+            return_value={"2330": {"delta": -20}},
+        ), patch("backend.services.strategy_lab.bulk_trust_metrics", return_value={}):
+            result = _apply_current_chip_confirmations(db, date(2026, 7, 10), [candidate])[0]
+
+        self.assertEqual(result["exit_alert"]["status"], "insufficient")
+        self.assertIn("material_exit_inputs_incomplete", result["exit_alert"]["reason_codes"])
+        self.assertEqual(result["right_side"]["status"], "blocked_exit_data")
+        self.assertEqual(result["decision"], "wait_chip_confirmation")
+        self.assertEqual(result["chase"], "do_not_chase")
+        self.assertEqual(result["entry"]["range"], [])
+        self.assertEqual(result["entry"]["valid_bars"], 0)
+        self.assertIsNone(result["exit"]["stop"])
+
+    def test_right_side_radar_does_not_count_watch_only_variant_as_confluence(self):
+        signals = [
+            {
+                "stock_id": "2006",
+                "family": "signed_volume_continuation",
+                "strategy_id": "signed_volume_right_side",
+                "decision": "buy_on_confirmation",
+                "chase": "chase_allowed",
+                "execution_lane": "right_side",
+                "right_side": {
+                    "status": "experimental_pilot",
+                    "recommendation_score": 85,
+                },
+            },
+            {
+                "stock_id": "2006",
+                "family": "breakout",
+                "strategy_id": "breakout_right_side",
+                "decision": "wait_right_side_confirmation",
+                "chase": "do_not_chase",
+                "execution_lane": "confirmation",
+                "right_side": {"status": "watch", "recommendation_score": 85},
+            },
+        ]
+
+        summary, candidates = _right_side_radar(signals)
+
+        self.assertEqual(summary["candidate_count"], 1)
+        self.assertEqual(summary["experimental_pilot_count"], 1)
+        self.assertEqual(len(candidates), 1)
+        candidate = candidates[0]
+        self.assertEqual(candidate["qualified_count"], 1)
+        self.assertEqual(candidate["confluence_count"], 1)
+        self.assertEqual(candidate["confluence_families"], ["signed_volume_continuation"])
+        self.assertEqual(candidate["confluence_strategies"], ["signed_volume_right_side"])
+        self.assertEqual(candidate["observed_count"], 2)
+        self.assertEqual(candidate["observed_families"], ["breakout", "signed_volume_continuation"])
+        self.assertEqual(
+            candidate["observed_strategies"],
+            ["breakout_right_side", "signed_volume_right_side"],
+        )
+
     def test_recent_main_and_trust_selling_sets_exit_alert(self):
+        db = MagicMock()
+        db.execute.return_value.fetchall.return_value = [("2330", 10_000.0)]
         with patch("backend.services.strategy_lab.bulk_branch_nets", return_value={"2330": {5: -120.0}}), patch(
             "backend.services.strategy_lab.bulk_custodian_structure", return_value={}
         ), patch("backend.services.strategy_lab.bulk_custodian_change", return_value={}), patch(
             "backend.services.strategy_lab.bulk_trust_metrics",
-            return_value={"2330": {"net_2d_lots": -30.0}},
+            return_value={"2330": {"net_2d_lots": -30.0, "ratio_2d_pct": -0.5}},
         ):
             result = _apply_current_chip_confirmations(
-                None,
+                db,
                 date(2026, 7, 10),
                 [{"stock_id": "2330", "decision": "wait_for_signal", "chase": "do_not_chase"}],
             )[0]
         self.assertTrue(result["exit_alert"]["triggered"])
+
+    def test_material_exit_alert_clears_canonical_right_side_execution_prices(self):
+        db = MagicMock()
+        db.execute.return_value.fetchall.return_value = [("2330", 10_000.0)]
+        candidate = {
+            "stock_id": "2330",
+            "decision": "buy_on_confirmation",
+            "technical_decision": "buy_on_confirmation",
+            "chase": "chase_allowed",
+            "execution_lane": "right_side",
+            "entry": {"range": [100.0, 102.0], "valid_bars": 1},
+            "exit": {
+                "stop": 90.0,
+                "targets": [],
+                "time_stop_days": 20,
+                "trailing_stop_pct": None,
+                "policy": "time_or_emergency_stop",
+            },
+            "risk_reward": 1.5,
+            "right_side": {
+                "status": "technical_ready",
+                "market_regime_multiplier": 0.35,
+            },
+        }
+        with patch("backend.services.strategy_lab.bulk_branch_nets", return_value={"2330": {5: -120.0}}), patch(
+            "backend.services.strategy_lab.bulk_custodian_structure", return_value={}
+        ), patch("backend.services.strategy_lab.bulk_custodian_change", return_value={}), patch(
+            "backend.services.strategy_lab.bulk_trust_metrics",
+            return_value={"2330": {"net_2d_lots": -30.0, "ratio_2d_pct": -0.5}},
+        ):
+            result = _apply_current_chip_confirmations(db, date(2026, 7, 10), [candidate])[0]
+
+        self.assertTrue(result["exit_alert"]["triggered"])
+        self.assertEqual(result["decision"], "avoid_or_reduce")
+        self.assertEqual(result["chase"], "do_not_chase")
+        self.assertEqual(result["execution_lane"], "risk")
+        self.assertEqual(result["right_side"]["status"], "blocked_exit_alert")
+        self.assertEqual(result["entry"]["range"], [])
+        self.assertEqual(result["entry"]["valid_bars"], 0)
+        self.assertIsNone(result["exit"]["stop"])
+        self.assertEqual(result["exit"]["targets"], [])
+        self.assertIsNone(result["risk_reward"])
+
+    def test_tiny_synchronized_selling_does_not_set_material_exit_alert(self):
+        db = MagicMock()
+        db.execute.return_value.fetchall.return_value = [("2330", 10_000.0)]
+        with patch("backend.services.strategy_lab.bulk_branch_nets", return_value={"2330": {5: -1.0}}), patch(
+            "backend.services.strategy_lab.bulk_custodian_structure", return_value={}
+        ), patch("backend.services.strategy_lab.bulk_custodian_change", return_value={}), patch(
+            "backend.services.strategy_lab.bulk_trust_metrics",
+            return_value={"2330": {"net_2d_lots": -1.0, "ratio_2d_pct": -0.5}},
+        ):
+            result = _apply_current_chip_confirmations(
+                db,
+                date(2026, 7, 10),
+                [{"stock_id": "2330", "decision": "wait_for_signal", "chase": "do_not_chase"}],
+            )[0]
+
+        self.assertFalse(result["exit_alert"]["triggered"])
+        branch_factor = next(
+            factor for factor in result["exit_alert"]["factors"] if factor["id"] == "main_5d_sell"
+        )
+        self.assertEqual(branch_factor["ratio_pct"], -0.01)
 
     def test_every_covered_stock_gets_one_explicit_wait_decision_when_no_signal_is_active(self):
         features, _ = build_kline_features(_raw_kline())
@@ -779,8 +992,296 @@ class StrategyPointInTimeTests(unittest.TestCase):
                 "invalid_entry": 0,
                 "limit_locked": 0,
                 "research_quality_quarantine": 0,
+                "right_side_not_triggered": 0,
+                "right_side_chase_cap_exceeded": 0,
             },
         )
+
+    def test_right_side_stop_limit_fill_is_capped_and_requires_trigger(self):
+        definition = next(item for item in STRATEGIES if item.id == "persistent_momentum_right_side")
+        signal = {"close": 100.0, "prior20_high": 101.0, "atr14": 4.0}
+
+        filled = _entry_fill(signal, {"open": 100.0, "high": 102.0, "volume": 1000}, definition)
+        too_high = _entry_fill(signal, {"open": 104.0, "high": 105.0, "volume": 1000}, definition)
+        untouched = _entry_fill(signal, {"open": 99.0, "high": 100.5, "volume": 1000}, definition)
+
+        self.assertEqual(filled["status"], "filled")
+        self.assertEqual(filled["price"], 101.0)
+        self.assertEqual(filled["cap"], 103.0)
+        self.assertEqual(too_high["status"], "chase_cap_exceeded")
+        self.assertEqual(untouched["status"], "not_triggered")
+
+    def test_right_side_prices_follow_twse_tpex_common_stock_ticks(self):
+        cases = [
+            (9.991, 10.0, 9.99),
+            (10.011, 10.05, 10.0),
+            (49.991, 50.0, 49.95),
+            (50.011, 50.1, 50.0),
+            (83.66, 83.7, 83.6),
+            (100.01, 100.5, 100.0),
+            (500.2, 501.0, 500.0),
+            (1001.0, 1005.0, 1000.0),
+        ]
+        for raw, rounded_up, rounded_down in cases:
+            self.assertEqual(_round_tw_stock_price(raw, direction="up"), rounded_up)
+            self.assertEqual(_round_tw_stock_price(raw, direction="down"), rounded_down)
+
+        definition = next(item for item in STRATEGIES if item.id == "signed_volume_right_side")
+        plan = _right_side_execution_plan(
+            pd.Series(
+                {
+                    "close": 82.5,
+                    "ma20": 72.0,
+                    "ma60": 69.0,
+                    "ma20_slope_pct": 0.9,
+                    "prior20_high": 81.4,
+                    "atr14": 2.33,
+                    "day_return_pct": 2.6,
+                    "volume_ratio": 1.6,
+                    "breakout_extension_atr": 0.47,
+                    "ret126_market_pct": 0.9,
+                    "signed_volume20": 0.5,
+                    "regime": "bear_high_vol",
+                    "technical_market_view_score": 70.0,
+                }
+            ),
+            definition,
+            {"score": 70.0, "quality_status": "usable"},
+            {
+                "fixed_rule_temporal_validation": {
+                    "by_regime": [
+                        {
+                            "regime": "bear_high_vol",
+                            "sample_count": 120,
+                            "avg_return_pct": 0.4,
+                            "profit_factor": 1.2,
+                        }
+                    ]
+                }
+            },
+            {"actionable": True},
+        )
+        self.assertEqual(plan["trigger_price"], 82.5)
+        self.assertEqual(plan["chase_cap"], 83.6)
+        self.assertEqual(plan["stop"], 75.2)
+
+    def test_right_side_plan_requires_positive_evidence_in_the_exact_current_regime(self):
+        definition = next(item for item in STRATEGIES if item.id == "persistent_momentum_right_side")
+        row = pd.Series(
+            {
+                "close": 101.0,
+                "ma20": 98.0,
+                "ma60": 95.0,
+                "ma20_slope_pct": 0.4,
+                "prior20_high": 100.0,
+                "atr14": 4.0,
+                "day_return_pct": 2.0,
+                "volume_ratio": 1.5,
+                "breakout_extension_atr": 0.25,
+                "ret126_market_pct": 0.90,
+                "signed_volume20": 0.35,
+                "regime": "bear_high_vol",
+                "technical_market_view_score": 45.0,
+            }
+        )
+        view = {"score": 45.0, "quality_status": "usable"}
+        fixed_rule_gate = {"actionable": True}
+        positive_regime = {
+            "fixed_rule_temporal_validation": {
+                "by_regime": [
+                    {
+                        "regime": "bear_high_vol",
+                        "status": "ready",
+                        "sample_count": 120,
+                        "avg_return_pct": 0.4,
+                        "profit_factor": 1.2,
+                    }
+                ]
+            }
+        }
+
+        ready = _right_side_execution_plan(
+            row,
+            definition,
+            view,
+            positive_regime,
+            fixed_rule_gate,
+        )
+        self.assertEqual(ready["status"], "technical_ready")
+        self.assertEqual(ready["market_regime_multiplier"], 0.35)
+        self.assertEqual(ready["regime_evidence"]["sample_count"], 120)
+
+        negative_regime = {
+            "fixed_rule_temporal_validation": {
+                "by_regime": [
+                    {
+                        "regime": "bear_high_vol",
+                        "status": "ready",
+                        "sample_count": 120,
+                        "avg_return_pct": -0.1,
+                        "profit_factor": 0.95,
+                    }
+                ]
+            },
+            "recent_12m": {
+                "status": "ready",
+                "sample_count": 120,
+                "avg_return_pct": 0.4,
+                "profit_factor": 1.2,
+            },
+        }
+        blocked = _right_side_execution_plan(
+            row,
+            definition,
+            view,
+            negative_regime,
+            fixed_rule_gate,
+        )
+        self.assertEqual(blocked["status"], "experimental_pilot_ready")
+        self.assertIn("current_regime_evidence", blocked["blocking_reasons"])
+        self.assertEqual(blocked["risk_class"], "counter_regime_experimental")
+        self.assertEqual(blocked["market_regime_multiplier"], 0.25)
+        self.assertEqual(blocked["max_position_pct"], 2.0)
+        self.assertEqual(blocked["starter_pct_of_planned_position"], 50)
+
+        negative_regime["fixed_rule_temporal_validation"]["by_regime"][0]["avg_return_pct"] = -0.6
+        catastrophic = _right_side_execution_plan(
+            row,
+            definition,
+            view,
+            negative_regime,
+            fixed_rule_gate,
+        )
+        self.assertEqual(catastrophic["status"], "watch")
+        self.assertFalse(catastrophic["pilot_safety"]["regime_not_catastrophic"])
+
+        negative_regime["fixed_rule_temporal_validation"]["by_regime"][0]["avg_return_pct"] = -0.1
+        negative_regime["recent_12m"]["avg_return_pct"] = -0.1
+        recent_negative = _right_side_execution_plan(
+            row,
+            definition,
+            view,
+            negative_regime,
+            fixed_rule_gate,
+        )
+        self.assertEqual(recent_negative["status"], "watch")
+        self.assertFalse(recent_negative["pilot_safety"]["recent_12m_pass"])
+
+    def test_current_right_side_signal_cannot_use_negative_fixed_rule_temporal_evidence(self):
+        features = pd.DataFrame(
+            [
+                {
+                    "stock_id": "2330",
+                    "date": pd.Timestamp("2026-08-04"),
+                    "close": 101.0,
+                    "ma20": 98.0,
+                    "ma60": 95.0,
+                    "ma20_slope_pct": 0.4,
+                    "prior20_high": 100.0,
+                    "atr14": 4.0,
+                    "day_return_pct": 2.0,
+                    "volume_ratio": 1.5,
+                    "breakout_extension_atr": 0.25,
+                    "ret126_market_pct": 0.90,
+                    "signed_volume20": 0.35,
+                    "regime": "bear_high_vol",
+                    "ma20_gap_pct": 3.0,
+                }
+            ]
+        )
+        masks = {definition.id: pd.Series(False, index=features.index) for definition in STRATEGIES}
+        masks["persistent_momentum_right_side"].iloc[0] = True
+        family_payloads = {
+            definition.family: {
+                "direction": definition.direction,
+                "selections": [
+                    {
+                        "test_year": 2026,
+                        "selected_strategy_id": next(
+                            candidate.id
+                            for candidate in STRATEGIES
+                            if candidate.family == definition.family
+                            and candidate.entry_policy != "next_session_stop_limit"
+                        ),
+                    }
+                ],
+                "metrics": {
+                    "status": "ready",
+                    "sample_count": 100,
+                    "avg_return_pct": 0.5,
+                    "profit_factor": 1.2,
+                },
+            }
+            for definition in STRATEGIES
+        }
+        variant_payloads = {
+            "persistent_momentum_right_side": {
+                "entry_policy": "next_session_stop_limit",
+                "fixed_rule_temporal_validation": {
+                    "start_year": 2017,
+                    "evidence_class": "retrospective_temporal_validation_not_untouched_prospective_oos",
+                    "metrics": {
+                        "status": "ready",
+                        "sample_count": 500,
+                        "avg_return_pct": -0.1,
+                        "profit_factor": 0.98,
+                        "win_rate_pct": 49.0,
+                    },
+                    "by_regime": [
+                        {
+                            "regime": "bear_high_vol",
+                            "status": "ready",
+                            "sample_count": 120,
+                            "avg_return_pct": 0.5,
+                            "profit_factor": 1.2,
+                        }
+                    ],
+                },
+            }
+        }
+        view = {
+            "stance": "bullish",
+            "score": 45.0,
+            "bias_band": "strong_bullish",
+            "confidence": "medium",
+            "coverage_ratio": 0.6,
+            "drivers": [],
+            "missing_factors": [],
+            "quality_status": "usable",
+            "quality": {"status": "usable"},
+        }
+
+        with patch("backend.services.strategy_lab._market_view", return_value=view):
+            rows = _current_signal_rows(
+                features,
+                masks,
+                pd.DataFrame(columns=["stock_id", "strategy_id", "return_pct"]),
+                family_payloads,
+                {"2330": "台積電"},
+                variant_payloads,
+            )
+
+        row = next(item for item in rows if item["strategy_id"] == "persistent_momentum_right_side")
+        self.assertEqual(row["decision"], "wait_backtest_evidence")
+        self.assertEqual(row["execution_lane"], "evidence")
+        self.assertEqual(row["entry"]["range"], [])
+        self.assertEqual(row["evidence_gate"]["scope"], "fixed_rule_temporal_validation")
+        self.assertFalse(row["evidence_gate"]["actionable"])
+
+        stale_view = {
+            **view,
+            "quality": {"status": "usable", "latest_bar_lag_days": 1},
+        }
+        with patch("backend.services.strategy_lab._market_view", return_value=stale_view):
+            stale_rows = _current_signal_rows(
+                features,
+                masks,
+                pd.DataFrame(columns=["stock_id", "strategy_id", "return_pct"]),
+                family_payloads,
+                {"2330": "台積電"},
+                variant_payloads,
+            )
+        self.assertEqual(stale_rows, [])
 
     def test_round_trip_return_includes_commission_tax_and_two_sided_slippage(self):
         flat_return = _net_long_return(100.0, 100.0)
@@ -801,6 +1302,21 @@ class StrategyPointInTimeTests(unittest.TestCase):
         self.assertEqual((exit_price, exit_date, reason), (94.0, "2025-01-03", "stop_first_same_bar"))
         self.assertAlmostEqual(mfe, 13.0)
         self.assertAlmostEqual(mae, -7.0)
+
+    def test_intraday_stop_limit_fill_cannot_exit_at_the_earlier_open(self):
+        definition = next(item for item in STRATEGIES if item.id == "breakout_right_side")
+        bars = pd.DataFrame(
+            [
+                {"date": "2025-01-03", "open": 90.0, "high": 102.0, "low": 89.0, "close": 95.0},
+                {"date": "2025-01-06", "open": 95.0, "high": 96.0, "low": 94.0, "close": 95.0},
+            ]
+        )
+
+        exit_price, exit_date, reason, _, _ = _managed_exit(bars, 100.0, definition)
+
+        self.assertEqual(exit_date, "2025-01-03")
+        self.assertEqual(reason, "risk_stop")
+        self.assertEqual(exit_price, 90.0)
 
     def test_hold20_exit_keeps_the_trend_until_time_stop(self):
         definition = next(item for item in STRATEGIES if item.id == "persistent_momentum_hold20")
