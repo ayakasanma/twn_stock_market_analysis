@@ -133,6 +133,18 @@ class FullHistoryMigrationAuditTests(unittest.TestCase):
         self.assertEqual(report["status"], "success")
         self.assertEqual(report["database"]["errors"], [])
         self.assertEqual(report["site"]["missing_source_stock_data_urls"], [])
+        kline = next(
+            row
+            for row in report["database"]["tables"]
+            if row["table"] == "kline_technical"
+        )
+        self.assertEqual(kline["source_temporal_value_count"], 1)
+        self.assertEqual(kline["candidate_temporal_value_count"], 2)
+        self.assertEqual(kline["missing_source_temporal_values"], 0)
+        self.assertEqual(
+            report["database"]["historical_missing_source_temporal_value_count"],
+            0,
+        )
 
     def test_missing_historical_key_and_prior_stock_assets_fail(self):
         with tempfile.TemporaryDirectory() as temporary:
@@ -153,6 +165,15 @@ class FullHistoryMigrationAuditTests(unittest.TestCase):
             "kline_technical: 1 source primary keys are absent from both "
             "the candidate and a verified source authority archive",
             report["database"]["errors"],
+        )
+        kline = next(
+            row
+            for row in report["database"]["tables"]
+            if row["table"] == "kline_technical"
+        )
+        self.assertEqual(kline["missing_source_temporal_values"], 1)
+        self.assertEqual(
+            kline["missing_source_temporal_value_samples"], ["2026-07-20"]
         )
         self.assertEqual(len(report["site"]["missing_source_stock_data_urls"]), 4)
 

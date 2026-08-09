@@ -33,6 +33,8 @@ npm run dev
 
 ## 雲端部署
 
+五個官方交易日只用來驗證排程可靠度，不是資料保留範圍。正式切換的完整歷史稽核會逐表、逐 primary key、逐日期／月份主鍵值及逐一既有 D/W/M/analysis URL 對照所有永久 source archives；任一來源交易日／期別缺失都 fail closed，並把明確數量寫入不可變 cutover evidence。
+
 完全免費且最快的部署路徑是 Cloudflare Pages 靜態前端，加上盤後背景工作產生靜態 JSON cache。使用者開頁時只讀 CDN 靜態檔，不等待後端抓資料。正式站是 <https://twn-stock-market-analysis.pages.dev/>；部署與首次建立 Pages 專案的步驟見 `docs/deployment.md`。
 
 背景工作正在從 GitHub-hosted Actions 遷移到 `ops/gcp/` 的 GCP Cloud Run 主路徑，使用 Cloud Run Jobs 的獨立 ext4 暫存磁碟運算、同區 Cloud Storage 保存壓縮 authority，Cloudflare Pages 仍負責公開網站。Oracle Always Free A1 因區域實體容量不足只保留為回退資產。GCP writer 以隔離 SQLite candidate 執行每日 K 線、分點、ETF、全站 export 與歷史回補，保留既有 freshness、1,800 檔、8358 與 fallback 閘門，成功後才以世代條件原子提升資料指標；必須先完成官方 TWSE 日曆的連續五個 shadow 交易日、盤後時限、Cloudflare/Chromium、資源峰值及逐日隔離還原驗收，才會停止舊排程並切正式 authority。五日只驗排程可靠度；正式切換還會逐表、逐主鍵與逐一既有 D/W/M/analysis URL 對照完整舊資料，明示重建而被取代的 current-state 列則永久保存於 generation-pinned portable source archive。

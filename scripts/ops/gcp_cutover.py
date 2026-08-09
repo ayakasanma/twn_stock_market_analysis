@@ -497,6 +497,18 @@ def _prove_full_history_migration(
             "candidate_database_sha256": report["candidate"]["database_sha256"],
             "source_table_count": report["database"]["source_table_count"],
             "candidate_table_count": report["database"]["candidate_table_count"],
+            "historical_preservation_table_count": report["database"][
+                "historical_preservation_table_count"
+            ],
+            "historical_temporal_table_count": report["database"][
+                "historical_temporal_table_count"
+            ],
+            "historical_source_temporal_value_count": report["database"][
+                "historical_source_temporal_value_count"
+            ],
+            "historical_missing_source_temporal_value_count": report["database"][
+                "historical_missing_source_temporal_value_count"
+            ],
             "source_stock_data_url_count": report["site"][
                 "source_stock_data_url_count"
             ],

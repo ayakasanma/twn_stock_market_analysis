@@ -6,6 +6,8 @@
 
 ## Google Cloud Run 正式遷移路徑（2026-07）
 
+完整資料搬移不受五日觀察窗限制。正式 cutover 的 schema-v2 audit 逐主鍵驗 39 個歷史表，並對每張以日期／月份為主鍵軸的表逐一比較所有 distinct temporal values；報告明列來源／候選時間值數量、缺失數與樣本，任一來源交易日或期別缺失都拒絕 production。成功 marker 會綁定這些彙總值、所有舊 D/W/M/analysis URL 與 generation-pinned source archives。
+
 Oracle Tokyo A1 長期回覆 `OUT_OF_HOST_CAPACITY` 後，GCP Cloud Run 已取代 A1 成為正式遷移主路徑；Oracle waiter 只保留為回退資產，不再反覆嘗試遷移。`ops/gcp/terraform/` 建立 `us-west1` 的 Cloud Run Jobs、同區 Standard Cloud Storage authority bucket、Artifact Registry、Secret Manager、單一 dispatcher service 與單一五分鐘 Cloud Scheduler。Cloudflare Pages 仍是公開 CDN；Vercel Hobby 的每日 cron／300 秒函式與 Cloudflare Workers Free 的 10 ms CPU 都不足以跑約 45 分鐘的完整 SQLite exporter，所以不能取代背景 writer。
 
 GCP 路徑不把 SQLite 放在 Cloud Storage FUSE。每個 writer 先用 GCS generation precondition 建立全域 lease，再把 `authority/current.json` 指向的 DB/site/state 壓縮檔下載到 10 GiB 專用 ephemeral ext4、逐檔驗 SHA-256／zstd／SQLite quick-check／1,800 檔／8358／完整 site contract，才呼叫既有 candidate pipeline。新 release 全部以 `ifGenerationMatch=0` 上傳，最後 current pointer 用原 generation CAS；若 Pages 已上傳但 pointer 競爭失敗，必須重新部署先前 site 並重跑 exact manifest 與 Chromium smoke。GCS 只保留最新八個 release 加 current／previous／共享 site 引用，避免超過 5 GB Always Free；不可用 last-writer-wins 覆寫 current 或讓兩個 writer 同時執行。

@@ -14,6 +14,8 @@
 
 ### GCP Cloud Run 容量獨立候選
 
+完整歷史稽核現在除了逐一比對 39 個歷史表的全部來源 primary keys，也會對每個以日期／月份為主鍵軸的表明列來源與候選 distinct temporal value 數量、缺失數及樣本；任一來源交易日／期別缺失都 fail closed。`gcp_cutover.py` 會把歷史表數、時間軸表數、來源 table-session pairs 與缺失總數寫入不可變 schema-v2 proof／production marker，讓「所有交易日」成為可直接讀取的切換證據，而不是只由五日排程 gate 或 min/max 日期推測。
+
 `scripts/ops/gcp_pipeline.py` 是 Cloud Run Jobs 唯一 writer 包裝器。Cloud Storage 只保存封閉壓縮 artifacts 與 `authority/current.json`，SQLite 實際讀寫必須位於每次 execution 的 10 GiB dedicated ephemeral ext4；禁止把 GCS FUSE 當 SQLite authority。每輪先以 `ifGenerationMatch=0` 建立 `authority/writer-lease.json`，下載 pointer 指定的 DB/site/state 並驗 size、SHA-256、zstd、DB quick-check／1,800 四碼股票／8358、manifest hash 與相符的 full/kline/ETF site contract。候選仍由 `oci_pipeline.run_pipeline` 執行，但只透過注入的 exact `/workspace` ephemeral validator；OCI CLI 預設仍強制 UUID-bound data volume，不能讓 Cloud Run 例外削弱 OCI fail-closed mount gate。
 
 Cloud Run writer 採分階段資源：`full` 為 2 vCPU／8 GiB，其餘 writer 為 1 vCPU／4 GiB；GCP 五日 gate 逐階段比對實際 memory limit，並一律要求 peak <=90%、zero OOM。Cloud Run 容器根 cgroup 目前不提供 `memory.peak`，因此只有環境可證明是 Cloud Run、任務 terminal-success 且 `/proc/meminfo` 的 host swap 精確為 0 時，才可改用清楚標記的 `process-tree-rusage-upper-bound`：父程序 maxRSS 加上已等待子程序的最大 maxRSS。Reader 會重算此上界、要求 <=90%，並要求 cgroup memory-events／OOM 欄位明示 unavailable 而非偽造為 0；失敗工作、非 Cloud Run 或有 swap 一律拒絕。OCI 的 systemd 驗收仍只接受 unit-wide cgroup-v2，不受此例外影響。2026-07-30 首次 `full` 以 2 vCPU／6 GiB 執行，市場刷新完成後剛進靜態匯出即被 `-9` 終止；Cloud Monitoring 顯示分鐘取樣由約 0.7 GiB 快速升至至少 3.6 GiB，瞬間峰值未被低頻取樣完整捕捉，GCS current pointer 依設計未前進。改為 8 GiB 後 full 以 4,436.872 秒完成、匯出 1,979 檔股票／8,184 URLs 並通過遠端 Chromium；第一筆 v7 ETF 真實 execution 也以 peak 596,832,256／effective 4,106,555,392 bytes、swap 0、OOM null 驗證 maxRSS fallback 契約。不得降回 6 GiB。

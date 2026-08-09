@@ -288,6 +288,46 @@ def compare_databases(
             temporal_column = date_column(source_columns, source_pk)
             if temporal_column and temporal_column in candidate_by_name:
                 column = quote_identifier(temporal_column)
+                source_temporal_sql = (
+                    f"SELECT DISTINCT {column} AS value "
+                    f"FROM source.{quote_identifier(table)} "
+                    f"WHERE {column} IS NOT NULL"
+                )
+                candidate_temporal_sql = (
+                    f"SELECT DISTINCT {column} AS value "
+                    f"FROM main.{quote_identifier(table)} "
+                    f"WHERE {column} IS NOT NULL"
+                )
+                missing_temporal_sql = (
+                    f"{source_temporal_sql} EXCEPT {candidate_temporal_sql}"
+                )
+                source_temporal_count = int(
+                    scalar(
+                        connection,
+                        f"SELECT COUNT(*) FROM ({source_temporal_sql})",
+                    )
+                    or 0
+                )
+                candidate_temporal_count = int(
+                    scalar(
+                        connection,
+                        f"SELECT COUNT(*) FROM ({candidate_temporal_sql})",
+                    )
+                    or 0
+                )
+                missing_temporal_count = int(
+                    scalar(
+                        connection,
+                        f"SELECT COUNT(*) FROM ({missing_temporal_sql})",
+                    )
+                    or 0
+                )
+                missing_temporal_samples = [
+                    row[0]
+                    for row in connection.execute(
+                        f"{missing_temporal_sql} ORDER BY value LIMIT 10"
+                    ).fetchall()
+                ]
                 source_min, source_max = connection.execute(
                     f"SELECT MIN({column}), MAX({column}) "
                     f"FROM source.{quote_identifier(table)} WHERE {column} IS NOT NULL"
@@ -301,6 +341,21 @@ def compare_databases(
                 report["source_max"] = source_max
                 report["candidate_min"] = candidate_min
                 report["candidate_max"] = candidate_max
+                report["source_temporal_value_count"] = source_temporal_count
+                report["candidate_temporal_value_count"] = candidate_temporal_count
+                report["missing_source_temporal_values"] = missing_temporal_count
+                report["missing_source_temporal_value_samples"] = (
+                    missing_temporal_samples
+                )
+                if missing_temporal_count and not (
+                    classification == "rebuilt_current_state"
+                    and source_archive_verified
+                ):
+                    errors.append(
+                        f"{table}: {missing_temporal_count} source "
+                        f"{temporal_column} values are absent from both the candidate "
+                        "and a verified source authority archive"
+                    )
                 if classification == "historical_preservation" and source_count:
                     if source_min is not None and (
                         candidate_min is None or str(candidate_min) > str(source_min)
@@ -332,6 +387,12 @@ def compare_databases(
             )
             table_reports.append(report)
 
+        historical_temporal_reports = [
+            row
+            for row in table_reports
+            if row["classification"] == "historical_preservation"
+            and row.get("temporal_column")
+        ]
         return {
             "ok": not errors,
             "source_quick_check": source_quick_check,
@@ -341,6 +402,15 @@ def compare_databases(
             "historical_preservation_table_count": sum(
                 row["classification"] == "historical_preservation"
                 for row in table_reports
+            ),
+            "historical_temporal_table_count": len(historical_temporal_reports),
+            "historical_source_temporal_value_count": sum(
+                int(row.get("source_temporal_value_count") or 0)
+                for row in historical_temporal_reports
+            ),
+            "historical_missing_source_temporal_value_count": sum(
+                int(row.get("missing_source_temporal_values") or 0)
+                for row in historical_temporal_reports
             ),
             "rebuilt_current_state_tables": sorted(REBUILT_CURRENT_STATE_TABLES),
             "source_archive_verified": source_archive_verified,
