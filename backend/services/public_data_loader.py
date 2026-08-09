@@ -1,6 +1,8 @@
 # backend/services/public_data_loader.py
 from __future__ import annotations
 
+import csv
+import re
 import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import date, timedelta
@@ -89,20 +91,12 @@ def _fetch_twse_daily_ohlcv(d: date) -> list[dict]:
     return out
 
 
-def _fetch_twse_institutional(d: date) -> list[InstitutionalDaily]:
-    j = requests.get(
-        "https://www.twse.com.tw/fund/T86",
-        params={"response": "json", "date": d.strftime("%Y%m%d"), "selectType": "ALLBUT0999"},
-        headers=_UA,
-        timeout=25,
-        verify=False,
-    ).json()
-    if j.get("stat") != "OK":
-        return []
-    rows = j.get("data") or []
+def _parse_twse_institutional_rows(d: date, rows: list[list]) -> list[InstitutionalDaily]:
     out: list[InstitutionalDaily] = []
+
     def cell(row: list, idx: int) -> str:
         return row[idx] if idx < len(row) else "0"
+
     for r in rows:
         sid = str(r[0]).strip()
         if not sid.isdigit() or len(sid) != 4:
@@ -219,6 +213,72 @@ def _parse_tpex_close_quote_rows(rows: object) -> list[dict]:
             }
         )
     return out
+
+
+def _parse_twse_institutional_payload(payload: dict, d: date) -> list[InstitutionalDaily]:
+    """Parse only an exact-date official TWSE T86 JSON response."""
+    if payload.get("stat") != "OK" or str(payload.get("date") or "") != d.strftime("%Y%m%d"):
+        return []
+    rows = payload.get("data") or []
+    if not isinstance(rows, list):
+        return []
+    return _parse_twse_institutional_rows(d, rows)
+
+
+def _parse_twse_institutional_csv(raw: bytes, d: date) -> list[InstitutionalDaily]:
+    """Parse TWSE's independently rendered CP950 T86 download, exact date only."""
+    text_csv = raw.decode("cp950", errors="strict").lstrip("\ufeff")
+    reader = csv.reader(StringIO(text_csv))
+    rows = list(reader)
+    if len(rows) < 3 or not rows[0]:
+        return []
+    match = re.search(r"(\d{3})年(\d{2})月(\d{2})日", str(rows[0][0]))
+    if not match:
+        return []
+    declared = date(int(match.group(1)) + 1911, int(match.group(2)), int(match.group(3)))
+    if declared != d:
+        return []
+    return _parse_twse_institutional_rows(d, rows[2:])
+
+
+def _fetch_twse_institutional(d: date) -> list[InstitutionalDaily]:
+    """Fetch exact-date T86 with an official JSON/CSV failover.
+
+    The JSON view was unavailable from Cloud Run for the entire 2026-08-07
+    mainforce window even though the independently rendered official CSV later
+    remained accessible.  A missing TWSE half left only 779 TPEx stocks and
+    permanently invalidated that session.  Both paths are the same TWSE T86
+    report; each parser independently proves the report's declared date before
+    any row can be committed.
+    """
+    endpoint = "https://www.twse.com.tw/rwd/zh/fund/T86"
+    base_params = {"date": d.strftime("%Y%m%d"), "selectType": "ALLBUT0999"}
+    failures: list[str] = []
+    for response_type in ("json", "csv"):
+        try:
+            response = requests.get(
+                endpoint,
+                params={**base_params, "response": response_type},
+                headers=_UA,
+                timeout=30,
+                verify=False,
+            )
+            response.raise_for_status()
+            parsed = (
+                _parse_twse_institutional_payload(response.json(), d)
+                if response_type == "json"
+                else _parse_twse_institutional_csv(response.content, d)
+            )
+            if parsed:
+                return parsed
+            failures.append(f"{response_type}: empty or wrong declared date")
+        except Exception as exc:
+            failures.append(f"{response_type}: {type(exc).__name__}")
+    print(
+        f"TWSE T86 exact-date fetch failed for {d.isoformat()}: " + "; ".join(failures),
+        flush=True,
+    )
+    return []
 
 
 def _parse_tpex_exact_date_payload(payload: object, expected_date: date) -> list[dict]:

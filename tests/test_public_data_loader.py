@@ -6,8 +6,11 @@ from unittest.mock import Mock, patch
 
 from backend.services.public_data_loader import (
     _fetch_tpex_current_ohlcv,
+    _fetch_twse_institutional,
     _parse_tpex_close_quote_rows,
     _parse_tpex_exact_date_payload,
+    _parse_twse_institutional_csv,
+    _parse_twse_institutional_payload,
 )
 
 
@@ -126,6 +129,68 @@ class TpexCloseQuoteTests(unittest.TestCase):
         self.assertEqual(post.call_count, 3)
         get.assert_called_once()
         self.assertEqual(sleep.call_count, 2)
+
+
+class TwseInstitutionalTests(unittest.TestCase):
+    @staticmethod
+    def _row(stock_id: str = "2330") -> list[str]:
+        row = ["0"] * 19
+        row[0] = stock_id
+        row[2], row[3] = "1,000", "200"
+        row[5], row[6] = "300", "100"
+        row[8], row[9] = "500", "250"
+        row[12], row[13] = "80", "20"
+        row[15], row[16] = "40", "10"
+        return row
+
+    def test_json_parser_requires_exact_declared_date(self):
+        target = date(2026, 8, 7)
+        payload = {"stat": "OK", "date": "20260807", "data": [self._row()]}
+
+        parsed = _parse_twse_institutional_payload(payload, target)
+
+        self.assertEqual(len(parsed), 4)
+        self.assertEqual({row.stock_id for row in parsed}, {"2330"})
+        payload["date"] = "20260806"
+        self.assertEqual(_parse_twse_institutional_payload(payload, target), [])
+
+    def test_csv_parser_requires_exact_roc_date(self):
+        target = date(2026, 8, 7)
+        header = [f"欄位{i}" for i in range(19)]
+        raw = (
+            "115年08月07日 三大法人買賣超日報\r\n"
+            + ",".join(header)
+            + "\r\n"
+            + ",".join(self._row())
+            + "\r\n"
+        ).encode("cp950")
+
+        self.assertEqual(len(_parse_twse_institutional_csv(raw, target)), 4)
+        self.assertEqual(_parse_twse_institutional_csv(raw, date(2026, 8, 6)), [])
+
+    @patch("backend.services.public_data_loader.requests.get")
+    def test_fetch_falls_back_to_official_csv_when_json_is_unavailable(self, get):
+        target = date(2026, 8, 7)
+        json_response = Mock()
+        json_response.raise_for_status.return_value = None
+        json_response.json.return_value = {"stat": "很抱歉，沒有符合條件的資料!"}
+        csv_response = Mock()
+        csv_response.raise_for_status.return_value = None
+        csv_response.content = (
+            "115年08月07日 三大法人買賣超日報\r\n"
+            + ",".join([f"欄位{i}" for i in range(19)])
+            + "\r\n"
+            + ",".join(self._row())
+            + "\r\n"
+        ).encode("cp950")
+        get.side_effect = [json_response, csv_response]
+
+        parsed = _fetch_twse_institutional(target)
+
+        self.assertEqual(len(parsed), 4)
+        self.assertEqual(get.call_count, 2)
+        self.assertEqual(get.call_args_list[0].kwargs["params"]["response"], "json")
+        self.assertEqual(get.call_args_list[1].kwargs["params"]["response"], "csv")
 
 
 if __name__ == "__main__":
