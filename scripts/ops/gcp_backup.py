@@ -63,6 +63,16 @@ BACKUP_FILES = frozenset(
 )
 
 
+def _format_precise_utc(value: datetime) -> str:
+    """Serialize one UTC instant with an explicit six-digit fraction."""
+
+    if value.tzinfo is None:
+        raise ValueError("backup timestamp must be timezone-aware")
+    return value.astimezone(timezone.utc).isoformat(timespec="microseconds").replace(
+        "+00:00", "Z"
+    )
+
+
 def sha256_bytes(value: bytes) -> str:
     return hashlib.sha256(value).hexdigest()
 
@@ -356,7 +366,10 @@ def run_backup(args: argparse.Namespace, store: ObjectStore, r2: R2Store | None)
         # exact generation-pinned pointer has been read.  Acceptance uses this
         # instant as its lineage cutoff so a writer that completed while this
         # backup was waiting for the lease is not incorrectly excluded.
-        authority_snapshot_at = utc_now()
+        # Keep sub-second precision here. ``backup_started_at`` also retains
+        # microseconds, so truncating only this lease-held instant can make a
+        # correctly ordered pair appear inverted to acceptance.
+        authority_snapshot_at = _format_precise_utc(datetime.now(timezone.utc))
         authority_pointer_sha256 = sha256_bytes(canonical_json(pointer))
         root = args.root.resolve()
         if root.exists():

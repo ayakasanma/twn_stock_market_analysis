@@ -175,6 +175,66 @@ class BackupAcceptanceTests(unittest.TestCase):
         )
         self.assertIn("backup authority generation differs from the current pointer", errors)
 
+    def test_legacy_same_second_snapshot_quantization_passes(self) -> None:
+        evidence = self._evidence()
+        evidence.update(
+            {
+                "backup_started_at": "2026-08-10T17:30:20.329214+00:00",
+                "authority_snapshot_at": "2026-08-10T17:30:20Z",
+                "restore_verified_at": "2026-08-10T17:35:10Z",
+                "verified_at": "2026-08-10T17:35:12Z",
+                "authority_target_date": "2026-08-10",
+            }
+        )
+        errors = _backup_errors(
+            evidence,
+            session="2026-08-10",
+            etf_finished=datetime(2026, 8, 10, 14, 45, tzinfo=timezone.utc),
+            site_manifest_sha256="3" * 64,
+            now=datetime(2026, 8, 10, 18, 0, tzinfo=timezone.utc),
+        )
+        self.assertNotIn("backup authority snapshot timestamp is missing or unordered", errors)
+
+    def test_legacy_snapshot_one_second_early_still_fails(self) -> None:
+        evidence = self._evidence()
+        evidence.update(
+            {
+                "backup_started_at": "2026-08-10T17:30:20.329214+00:00",
+                "authority_snapshot_at": "2026-08-10T17:30:19Z",
+                "restore_verified_at": "2026-08-10T17:35:10Z",
+                "verified_at": "2026-08-10T17:35:12Z",
+                "authority_target_date": "2026-08-10",
+            }
+        )
+        errors = _backup_errors(
+            evidence,
+            session="2026-08-10",
+            etf_finished=datetime(2026, 8, 10, 14, 45, tzinfo=timezone.utc),
+            site_manifest_sha256="3" * 64,
+            now=datetime(2026, 8, 10, 18, 0, tzinfo=timezone.utc),
+        )
+        self.assertIn("backup authority snapshot timestamp is missing or unordered", errors)
+
+    def test_fractional_snapshot_before_start_still_fails(self) -> None:
+        evidence = self._evidence()
+        evidence.update(
+            {
+                "backup_started_at": "2026-08-10T17:30:20.329214+00:00",
+                "authority_snapshot_at": "2026-08-10T17:30:20.100000Z",
+                "restore_verified_at": "2026-08-10T17:35:10Z",
+                "verified_at": "2026-08-10T17:35:12Z",
+                "authority_target_date": "2026-08-10",
+            }
+        )
+        errors = _backup_errors(
+            evidence,
+            session="2026-08-10",
+            etf_finished=datetime(2026, 8, 10, 14, 45, tzinfo=timezone.utc),
+            site_manifest_sha256="3" * 64,
+            now=datetime(2026, 8, 10, 18, 0, tzinfo=timezone.utc),
+        )
+        self.assertIn("backup authority snapshot timestamp is missing or unordered", errors)
+
     def test_corrective_full_after_etf_is_the_final_site_lineage(self) -> None:
         rows = [
             site_writer_record(

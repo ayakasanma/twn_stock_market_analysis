@@ -63,6 +63,9 @@ CALENDAR_KEY = "evidence/calendar/twse-holiday-calendar.json"
 CURRENT_REPORT_KEY = "evidence/acceptance/current.json"
 HISTORY_PREFIX = "evidence/acceptance/history"
 SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
+LEGACY_WHOLE_SECOND_UTC_RE = re.compile(
+    r"^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z$"
+)
 STAGE_POLICY = {
     "market-close": {"deadline": time(14, 30), "site": True, "memory_gb": 4},
     "mainforce": {"deadline": time(17, 5), "site": False, "memory_gb": 4},
@@ -154,6 +157,24 @@ def _strict_date(value: object) -> str | None:
 
 def _deadline(session: str, stage: str) -> datetime:
     return datetime.combine(date.fromisoformat(session), STAGE_POLICY[stage]["deadline"], TAIPEI)
+
+
+def _snapshot_not_before_backup_start(
+    *,
+    backup_started: datetime,
+    authority_snapshot: datetime,
+    raw_authority_snapshot: object,
+) -> bool:
+    if backup_started <= authority_snapshot:
+        return True
+    # Legacy backup writers truncated only the lease-held snapshot to a whole
+    # second. Accept exactly that same-UTC-second serialization shape, not a
+    # general clock-skew allowance; the lineage cutoff remains unchanged.
+    if not LEGACY_WHOLE_SECOND_UTC_RE.fullmatch(str(raw_authority_snapshot or "")):
+        return False
+    return authority_snapshot.astimezone(timezone.utc) == backup_started.astimezone(
+        timezone.utc
+    ).replace(microsecond=0)
 
 
 def _resource_errors(report: dict[str, Any], *, memory_gb: float) -> list[str]:
@@ -415,13 +436,20 @@ def _backup_errors(
         errors.append("backup has no successful restore/final verification")
     elif not (etf_finished < restored <= verified <= now):
         errors.append("backup restore/final timestamps are not ordered after ETF")
-    if snapshot_declared and (
-        backup_started is None
-        or authority_snapshot is None
-        or restored is None
-        or not backup_started <= authority_snapshot <= restored
-    ):
-        errors.append("backup authority snapshot timestamp is missing or unordered")
+    if snapshot_declared:
+        snapshot_ordered = (
+            backup_started is not None
+            and authority_snapshot is not None
+            and restored is not None
+            and _snapshot_not_before_backup_start(
+                backup_started=backup_started,
+                authority_snapshot=authority_snapshot,
+                raw_authority_snapshot=evidence.get("authority_snapshot_at"),
+            )
+            and authority_snapshot <= restored
+        )
+        if not snapshot_ordered:
+            errors.append("backup authority snapshot timestamp is missing or unordered")
     if restored is None or verified is None or not (
         morning_start <= restored.astimezone(TAIPEI) <= morning_end
         and morning_start <= verified.astimezone(TAIPEI) <= morning_end

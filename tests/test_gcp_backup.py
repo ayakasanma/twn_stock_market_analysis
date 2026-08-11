@@ -2,10 +2,16 @@ from __future__ import annotations
 
 import tempfile
 import unittest
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
-from scripts.ops.gcp_backup import _parse_sums, _prune_gcs_backups, _write_sums
+from scripts.ops.gcp_backup import (
+    _format_precise_utc,
+    _parse_sums,
+    _prune_gcs_backups,
+    _write_sums,
+)
 from scripts.ops.gcp_pipeline import AuthorityError, canonical_json
 
 
@@ -32,6 +38,10 @@ class RetentionStore:
 
 
 class BackupManifestTests(unittest.TestCase):
+    def test_authority_snapshot_timestamp_keeps_subsecond_precision(self) -> None:
+        value = datetime(2026, 8, 12, 1, 30, 20, 329214, tzinfo=timezone.utc)
+        self.assertEqual(_format_precise_utc(value), "2026-08-12T01:30:20.329214Z")
+
     def test_closed_manifest_round_trip(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
