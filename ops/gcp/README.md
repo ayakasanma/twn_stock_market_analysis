@@ -101,6 +101,25 @@ source probes into separate Cloud Run Jobs: a normal pre-publication miss would
 then become immutable failed-writer evidence and reset the five-session gate
 even if a later job publishes before the 14:30 deadline.
 
+Mainforce likewise has one 16:20 persistent execution, but its coordinator is
+held outside the GCS writer lease until 17:55 Taipei because the exact-date
+Sinotrade tables publish gradually. The common absolute-window supervisor
+refuses a child start at or after 17:57, terminates the complete child process
+group at 18:18, and gives the GCS lease an explicit same-day 18:19 expiry. The
+child performs exactly one existing strict all-market refresh and validation;
+previous-session repair remains owned by `mainforce-backfill`. Because the
+outer waiter is not part of the child's process rusage tree, the supervisor
+passes its PID and the child accepts Cloud Run's process-only memory fallback
+only after that PID equals its live parent and `/proc/<pid>/status` supplies a
+positive kernel `VmHWM`. That supervisor peak is added to coordinator self and
+waited-child peaks; missing identity or inconsistent arithmetic fails closed.
+
+Catch-up windows retain the original Taipei schedule date even when they cross
+midnight. In particular, a weekday 23:30 `mainforce-backfill` that cannot start
+before midnight because the writer lease is active remains eligible through
+01:30 under the prior day's marker; it expires before 01:31 and never becomes a
+new-day core-session event.
+
 ## Bootstrap and shadow rollout
 
 Use a dedicated project with billing enabled.  The authority bucket must be in

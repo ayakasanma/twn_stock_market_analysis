@@ -19,6 +19,7 @@ from scripts.ops.gcp_pipeline import (
     StoredObject,
     canonical_json,
     _existing_hosted_checkpoint_index,
+    _refresh_mainforce_resource_usage,
     parse_checkpoint_generations,
     prune_release_objects,
     reconcile_hosted_authority,
@@ -337,6 +338,21 @@ class LeaseTests(unittest.TestCase):
             self.assertIn("authority/writer-lease.json", store.objects)
         self.assertNotIn("authority/writer-lease.json", store.objects)
 
+    def test_explicit_mainforce_expiry_can_be_shorter_than_one_hour(self):
+        store = FakeStore()
+        expiry = datetime.now(timezone.utc) + timedelta(minutes=20)
+        with writer_lease(
+            store,
+            owner="mainforce",
+            ttl_seconds=10800,
+            expires_at=expiry,
+        ):
+            payload, _ = store.read_json("authority/writer-lease.json")
+            self.assertEqual(
+                payload["expires_at"],
+                expiry.isoformat(timespec="seconds").replace("+00:00", "Z"),
+            )
+
     def test_live_lease_refuses_second_writer(self):
         store = FakeStore()
         live = {
@@ -365,6 +381,27 @@ class LeaseTests(unittest.TestCase):
 
 
 class WriterAttemptTests(unittest.TestCase):
+    def test_mainforce_resource_is_resampled_at_writer_journal_boundary(self):
+        record = {"stage": "mainforce", "status": "success"}
+        evidence = {"available": True, "memory_peak_bytes": 123}
+        with patch(
+            "scripts.ops.gcp_pipeline.oci_pipeline.capture_resource_usage",
+            return_value=evidence,
+        ) as capture:
+            _refresh_mainforce_resource_usage(record)
+
+        capture.assert_called_once_with(terminal_success=True)
+        self.assertEqual(record["resource_usage"], evidence)
+
+        failed = {"stage": "mainforce", "status": "failed"}
+        with patch(
+            "scripts.ops.gcp_pipeline.oci_pipeline.capture_resource_usage",
+            side_effect=RuntimeError("missing supervisor"),
+        ):
+            _refresh_mainforce_resource_usage(failed)
+        self.assertFalse(failed["resource_usage"]["available"])
+        self.assertEqual(failed["resource_usage"]["scope"], "unavailable")
+
     def test_failed_candidate_is_written_once_to_immutable_journal(self):
         store = FakeStore()
         record = {
@@ -378,17 +415,37 @@ class WriterAttemptTests(unittest.TestCase):
             "site_promoted": False,
         }
 
-        key = write_writer_attempt(store, record)
+        image = "us-west1-docker.pkg.dev/test/twn-stock/pipeline@sha256:" + "a" * 64
+        with patch.dict(os.environ, {"TWN_STOCK_PIPELINE_IMAGE": image}):
+            key = write_writer_attempt(store, record)
 
         self.assertEqual(key, "evidence/writer-attempts/20260730T010203-full-42.json")
         self.assertEqual(store.objects[key][0]["record"], record)
-        with self.assertRaises(GenerationConflict):
+        self.assertEqual(store.objects[key][0]["pipeline_image"], image)
+        self.assertEqual(store.objects[key][0]["schedule_policy_version"], 2)
+        with (
+            patch.dict(os.environ, {"TWN_STOCK_PIPELINE_IMAGE": image}),
+            self.assertRaises(GenerationConflict),
+        ):
             write_writer_attempt(store, record)
 
     def test_nonterminal_or_unsafe_attempt_is_rejected(self):
         store = FakeStore()
         with self.assertRaises(AuthorityError):
             write_writer_attempt(store, {"run_id": "../bad", "stage": "full", "status": "running"})
+
+    def test_writer_attempt_requires_immutable_image_digest(self):
+        store = FakeStore()
+        record = {
+            "run_id": "20260812T010203-full-42",
+            "stage": "full",
+            "status": "failed",
+        }
+        for image in ("", "example/pipeline:latest", "example@sha256:bad"):
+            with self.subTest(image=image), patch.dict(
+                os.environ, {"TWN_STOCK_PIPELINE_IMAGE": image}, clear=False
+            ), self.assertRaisesRegex(AuthorityError, "immutable pipeline image"):
+                write_writer_attempt(store, record)
 
 
 class HostedReconciliationJobTests(unittest.TestCase):

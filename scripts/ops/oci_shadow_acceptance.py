@@ -48,8 +48,8 @@ SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
 GIB = 1024**3
 STAGE_POLICY = {
     "market-close": {"deadline": time(14, 30), "kind": "kline", "site": True},
-    "mainforce": {"deadline": time(17, 5), "kind": None, "site": False},
-    "full": {"deadline": time(19, 15), "kind": "full", "site": True},
+    "mainforce": {"deadline": time(18, 20), "kind": None, "site": False},
+    "full": {"deadline": time(20, 35), "kind": "full", "site": True},
     "etf": {"deadline": time(23, 5), "kind": "etf", "site": True},
 }
 WRITER_STAGES = frozenset(

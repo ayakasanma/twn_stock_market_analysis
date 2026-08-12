@@ -127,6 +127,29 @@ def site_fixture(*, source: str = "computed", date: str = "2026-07-21"):
 
 
 class OciPipelineTests(unittest.TestCase):
+    def test_weekday_full_timer_starts_after_mainforce_deadline_with_runtime_margin(self):
+        timer = Path("ops/oci/systemd/twn-stock-full.timer").read_text(
+            encoding="utf-8"
+        )
+        verify_timer = Path("ops/oci/systemd/twn-stock-verify.timer").read_text(
+            encoding="utf-8"
+        )
+        self.assertIn("OnCalendar=Mon..Fri *-*-* 18:25:00", timer)
+        self.assertNotIn("OnCalendar=Mon..Fri *-*-* 17:10:00", timer)
+        self.assertIn("OnCalendar=Sat *-*-* 09:30:00", timer)
+        self.assertNotIn("OnCalendar=Mon..Fri *-*-* 18:20:00", verify_timer)
+        self.assertIn("OnCalendar=Mon..Fri *-*-* 20:35:00", verify_timer)
+
+        mainforce_deadline_seconds = (18 * 60 + 20) * 60
+        full_start_seconds = (18 * 60 + 25) * 60
+        full_deadline_seconds = (20 * 60 + 35) * 60
+        timer_accuracy_seconds = 15
+        self.assertGreater(full_start_seconds, mainforce_deadline_seconds)
+        self.assertLessEqual(
+            full_start_seconds + timer_accuracy_seconds + 7500,
+            full_deadline_seconds,
+        )
+
     def test_market_close_uses_one_bounded_persistent_writer_with_source_retries(self):
         command, report = stage_command("market-close", "python", Path("run"))
         self.assertEqual(report, Path("run/market-close.json"))
@@ -134,6 +157,13 @@ class OciPipelineTests(unittest.TestCase):
         self.assertEqual(command[command.index("--attempts") + 1], "3")
         self.assertIn("--retry-seconds", command)
         self.assertEqual(command[command.index("--retry-seconds") + 1], "300")
+
+    def test_mainforce_runs_one_strict_all_market_attempt(self):
+        command, report = stage_command("mainforce", "python", Path("run"))
+        self.assertEqual(report, Path("run/mainforce.json"))
+        self.assertEqual(command[command.index("--attempts") + 1], "1")
+        self.assertEqual(command[command.index("--retry-seconds") + 1], "0")
+        self.assertFalse(any("probe" in part or "budget" in part for part in command))
 
     def test_mainforce_backfill_uses_taipei_weekday_for_batch_size(self):
         from scripts.ops.oci_pipeline import _mainforce_backfill_limit
@@ -355,6 +385,107 @@ class OciPipelineTests(unittest.TestCase):
                     terminal_success=False,
                 )
             self.assertFalse(failed_report["available"])
+
+    def test_resource_usage_cloud_run_mainforce_includes_live_supervisor_peak(self):
+        from scripts.ops.mainforce_window import CHILD_MARKER, SUPERVISOR_PID_ENV
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            proc = root / "proc"
+            cgroup = root / "cgroup"
+            supervisor_pid = 321
+            (proc / "self").mkdir(parents=True)
+            (proc / str(supervisor_pid)).mkdir(parents=True)
+            cgroup.mkdir()
+            (proc / "meminfo").write_text(
+                "MemTotal:       4194304 kB\nSwapTotal:            0 kB\n",
+                encoding="utf-8",
+            )
+            (proc / "self" / "cgroup").write_text("0::/\n", encoding="utf-8")
+            (proc / str(supervisor_pid) / "status").write_text(
+                "Name:\tpython\nPid:\t321\nVmHWM:\t262144 kB\n",
+                encoding="utf-8",
+            )
+            fake_resource = SimpleNamespace(
+                RUSAGE_SELF=0,
+                RUSAGE_CHILDREN=-1,
+                getrusage=lambda target: SimpleNamespace(
+                    ru_utime=1.0,
+                    ru_stime=0.5,
+                    ru_maxrss=256 * 1024 if target == 0 else 2 * 1024 * 1024,
+                ),
+            )
+            with patch.dict(
+                os.environ,
+                {
+                    "CLOUD_RUN_JOB": "twn-stock-mainforce",
+                    CHILD_MARKER: "1",
+                    SUPERVISOR_PID_ENV: str(supervisor_pid),
+                },
+            ), patch("scripts.ops.oci_pipeline.os.getppid", return_value=supervisor_pid), patch.dict(
+                sys.modules, {"resource": fake_resource}
+            ):
+                report = capture_resource_usage(
+                    proc_root=proc,
+                    cgroup_root=cgroup,
+                    terminal_success=True,
+                )
+
+            self.assertTrue(report["available"])
+            self.assertEqual(report["scope"], "process-tree-rusage-upper-bound")
+            self.assertEqual(report["memory_peak_bytes"], int(2.5 * 1024**3))
+            self.assertEqual(report["memory_peak_ratio"], 0.625)
+            self.assertEqual(
+                report["memory_peak_semantics"],
+                "supervisor_maxrss_plus_parent_maxrss_plus_"
+                "max_waited_child_maxrss_upper_bound",
+            )
+            self.assertEqual(
+                report["process"]["supervisor_peak_rss_bytes"], 256 * 1024**2
+            )
+            self.assertEqual(report["process"]["supervisor_pid"], supervisor_pid)
+
+    def test_resource_usage_cloud_run_mainforce_rejects_stale_supervisor_pid(self):
+        from scripts.ops.mainforce_window import CHILD_MARKER, SUPERVISOR_PID_ENV
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            proc = root / "proc"
+            cgroup = root / "cgroup"
+            (proc / "self").mkdir(parents=True)
+            cgroup.mkdir()
+            (proc / "meminfo").write_text(
+                "MemTotal:       4194304 kB\nSwapTotal:            0 kB\n",
+                encoding="utf-8",
+            )
+            (proc / "self" / "cgroup").write_text("0::/\n", encoding="utf-8")
+            fake_resource = SimpleNamespace(
+                RUSAGE_SELF=0,
+                RUSAGE_CHILDREN=-1,
+                getrusage=lambda target: SimpleNamespace(
+                    ru_utime=1.0,
+                    ru_stime=0.5,
+                    ru_maxrss=256 * 1024 if target == 0 else 2 * 1024 * 1024,
+                ),
+            )
+            with patch.dict(
+                os.environ,
+                {
+                    "CLOUD_RUN_JOB": "twn-stock-mainforce",
+                    CHILD_MARKER: "1",
+                    SUPERVISOR_PID_ENV: "321",
+                },
+            ), patch("scripts.ops.oci_pipeline.os.getppid", return_value=654), patch.dict(
+                sys.modules, {"resource": fake_resource}
+            ):
+                report = capture_resource_usage(
+                    proc_root=proc,
+                    cgroup_root=cgroup,
+                    terminal_success=True,
+                )
+
+            self.assertFalse(report["available"])
+            self.assertIn("does not match the live parent", report["process"]["supervisor_error"])
 
     def test_sqlite_online_backup_is_independent(self):
         with tempfile.TemporaryDirectory() as directory:

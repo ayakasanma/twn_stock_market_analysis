@@ -27,9 +27,17 @@ variable "artifact_repository" {
 }
 
 variable "pipeline_image" {
-  description = "Immutable digest or tag built from Dockerfile.pipeline."
+  description = "Immutable @sha256 digest reference built from Dockerfile.pipeline."
   type        = string
   default     = ""
+
+  validation {
+    condition = (
+      var.pipeline_image == "" ||
+      can(regex("@sha256:[0-9a-f]{64}$", var.pipeline_image))
+    )
+    error_message = "pipeline_image must be empty or an immutable @sha256 digest reference."
+  }
 }
 
 variable "runtime_enabled" {

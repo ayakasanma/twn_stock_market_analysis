@@ -29,12 +29,12 @@ locals {
     mainforce = {
       cpu     = "1"
       memory  = "4Gi"
-      timeout = "5400s"
+      timeout = "7200s"
     }
     full = {
       cpu     = "2"
       memory  = "8Gi"
-      timeout = "9000s"
+      timeout = "7500s"
     }
     etf = {
       cpu     = "1"
@@ -334,6 +334,10 @@ resource "google_cloud_run_v2_job" "backup" {
           name  = "TWN_STOCK_GCS_BUCKET"
           value = google_storage_bucket.authority.name
         }
+        env {
+          name  = "TWN_STOCK_PIPELINE_IMAGE"
+          value = var.pipeline_image
+        }
         dynamic "env" {
           for_each = var.r2_backup_enabled ? { endpoint = var.r2_endpoint, bucket = var.r2_bucket } : {}
           content {
@@ -422,6 +426,10 @@ resource "google_cloud_run_v2_job" "acceptance" {
           value = google_storage_bucket.authority.name
         }
         env {
+          name  = "TWN_STOCK_PIPELINE_IMAGE"
+          value = var.pipeline_image
+        }
+        env {
           name  = "TWN_STOCK_GCP_MIN_FREE_GB"
           value = "1"
         }
@@ -502,6 +510,10 @@ resource "google_cloud_run_v2_job" "cutover" {
         env {
           name  = "TWN_STOCK_GCS_BUCKET"
           value = google_storage_bucket.authority.name
+        }
+        env {
+          name  = "TWN_STOCK_PIPELINE_IMAGE"
+          value = var.pipeline_image
         }
         env {
           name  = "TWN_STOCK_GCP_MIN_FREE_GB"
@@ -592,6 +604,10 @@ resource "google_cloud_run_v2_job" "writer" {
         env {
           name  = "TWN_STOCK_GCS_BUCKET"
           value = google_storage_bucket.authority.name
+        }
+        env {
+          name  = "TWN_STOCK_PIPELINE_IMAGE"
+          value = var.pipeline_image
         }
         env {
           name  = "TWN_STOCK_GCP_REGION"
@@ -700,6 +716,10 @@ resource "google_cloud_run_v2_job" "bootstrap" {
             memory = "4Gi"
           }
         }
+        env {
+          name  = "TWN_STOCK_PIPELINE_IMAGE"
+          value = var.pipeline_image
+        }
         volume_mounts {
           name       = "workspace"
           mount_path = "/workspace"
@@ -802,6 +822,10 @@ resource "google_cloud_run_v2_service" "dispatcher" {
       env {
         name  = "TWN_STOCK_GCS_BUCKET"
         value = google_storage_bucket.authority.name
+      }
+      env {
+        name  = "TWN_STOCK_PIPELINE_IMAGE"
+        value = var.pipeline_image
       }
       env {
         name  = "GOOGLE_CLOUD_PROJECT"

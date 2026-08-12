@@ -12,6 +12,7 @@ from unittest.mock import patch
 
 from scripts.ops.oci_shadow_acceptance import (
     GIB,
+    STAGE_POLICY,
     _latest_backup_errors,
     build_report,
     evaluate_session,
@@ -29,6 +30,12 @@ SITE_MANIFEST = b'{"fixture":"shadow-acceptance"}\n'
 WEEKEND_SITE_MANIFEST = b'{"fixture":"weekend-full"}\n'
 SHA = hashlib.sha256(SITE_MANIFEST).hexdigest()
 WEEKEND_SHA = hashlib.sha256(WEEKEND_SITE_MANIFEST).hexdigest()
+
+
+class SharedDeadlinePolicyTests(unittest.TestCase):
+    def test_oci_uses_the_same_mainforce_and_full_deadlines(self) -> None:
+        self.assertEqual(STAGE_POLICY["mainforce"]["deadline"].isoformat(), "18:20:00")
+        self.assertEqual(STAGE_POLICY["full"]["deadline"].isoformat(), "20:35:00")
 
 
 def policy(required_sessions=5):

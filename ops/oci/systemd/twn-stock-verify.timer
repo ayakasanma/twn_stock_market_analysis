@@ -4,8 +4,7 @@ Description=Verify promoted database and Pages snapshot after scheduled stages
 [Timer]
 OnCalendar=Mon..Fri *-*-* 14:25:00
 OnCalendar=Mon..Fri *-*-* 14:35:00
-OnCalendar=Mon..Fri *-*-* 17:05:00
-OnCalendar=Mon..Fri *-*-* 19:15:00
+OnCalendar=Mon..Fri *-*-* 20:35:00
 OnCalendar=Mon..Fri *-*-* 23:05:00
 Unit=twn-stock@verify.service
 AccuracySec=15s

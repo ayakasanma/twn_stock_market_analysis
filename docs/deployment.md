@@ -36,7 +36,7 @@ Cloud Run Jobs 的 CPU／RAM 有月免費額度，但 10 GiB dedicated ephemeral
 
 GCP IAM 不使用預設帳號作捷徑。Cloud Build 固定使用 `twn-stock-builder`，所有 Jobs 使用 `twn-stock-pipeline`，dispatcher／Scheduler 分別使用自己的 service account。2026-07-31 稽核證明 Compute Engine default service account 未被任何 live resource 引用，且以 30 日視窗查詢現有 audit log 無活動，因此已移除其 Google 自動授予的 project `roles/editor`；不要加回。Terraform 以 `google_project_default_service_accounts.deprivilege` 固定 `DEPRIVILEGE`，保留帳號但持續移除自動基本權限，禁止改成 `DELETE`／`DISABLE`。未來新增資源必須配置專用最小權限帳號。Authority bucket 維持 uniform bucket-level access、`public_access_prevention=enforced`，IAM 不得出現 `allUsers`／`allAuthenticatedUsers`。
 
-Cloud Run 容器根 cgroup 不一定暴露 `memory.peak`。Writer／backup 若確定在 Cloud Run、工作 terminal-success 且 host swap 精確為 0，資源證據會改以明確標記的 `process-tree-rusage-upper-bound` 保存父程序 maxRSS 加最大已等待子程序 maxRSS；五日 gate 會重算上界並要求不超過配置 RAM 的 90%，且 cgroup OOM 欄位必須保持 unavailable，不能補成假 0。任何失敗、非 Cloud Run、有 swap 或算式不一致都 fail closed；Oracle 仍只接受 systemd unit-wide cgroup-v2。
+Cloud Run 容器根 cgroup 不一定暴露 `memory.peak`。Writer／backup 若確定在 Cloud Run、工作 terminal-success 且 host swap 精確為 0，資源證據會改以明確標記的 `process-tree-rusage-upper-bound` 保存父程序 maxRSS 加最大已等待子程序 maxRSS；被外層絕對時鐘 supervisor 包裝的 `mainforce` 還必須驗證傳入 PID 等於 live parent，並把該 `/proc/<pid>/status` 的 kernel `VmHWM` 加入上界。五日 gate 會重算完整上界並要求不超過配置 RAM 的 90%，且 cgroup OOM 欄位必須保持 unavailable，不能補成假 0。任何失敗、非 Cloud Run、有 swap、supervisor 身分／峰值缺失或算式不一致都 fail closed；Oracle 仍只接受 systemd unit-wide cgroup-v2。
 
 ## Oracle Always Free 遷移執行手冊（2026-07）
 
@@ -224,12 +224,14 @@ terraform apply oracle-a1-cleanup.tfplan
 | --- | --- | --- |
 | 平日 13:35、13:50、14:05、14:15 | `market-close` | K-line candidate、D/W/M incremental、目標 14:30 前 |
 | 平日 14:25、14:35 | `verify` | authority 與當日 market-close run |
-| 平日 16:20／17:05 | `mainforce`／verify | 法人 + 最新分點 |
-| 平日 17:10／19:15；週六 09:30 | `full`／verify | 全站 authoritative export |
+| 平日 16:20（terminal deadline 18:20） | `mainforce` | 法人 + 最新分點；單一 persistent execution |
+| 平日 18:25／20:35；週六 09:30 | `full`／verify | 全站 authoritative export；在 18:20 mainforce terminal gate 後才啟動，且 18:20 不另跑 verify，避免等待同一 writer lock |
 | 平日 20:40、22:40／23:05 | `etf`／verify | ETF 持股、價格、配息、toolkit |
 | Tue–Sat 02:30；Sat 11:00 | `kline-backfill` | 每批 240；無 token 仍硬上限 240 |
 | 平日 23:30；Sun 02:20 | `mainforce-backfill` | 平日 60、週日 240 |
 | 每日 01:30／04:30 | backup／release sync | SQLite+site 備份；reviewed main 原子 release |
+
+`mainforce` 只有 16:20 這一個 persistent execution。共用 `scripts/ops/mainforce_window.py` 在完整 coordinator 外層等待：GCP 尚未取得 authority lease，OCI 已唯讀確認 data volume 身分但尚未取得 `pipeline.lock`；17:55 才啟動 child，17:57（含）後拒絕啟動，18:18 對整個 process group 送 TERM／KILL，GCP lease 明確在同日 18:19 到期。Child 只執行一次既有 exact-date strict all-market refresh+validation；不做樣本探測，也不在 live window 修補上一交易日，歷史缺口交給 `mainforce-backfill`。因此 authority restore／clone、prerequisite、promotion、package、pointer、journal、cleanup 與 lease／lock release 全部受同一絕對截止限制；7,200 秒 Cloud Run timeout 只是額外平台護欄。既有動態 95% coverage、5% failure/untrusted 與成交量 row-floor 不變，dispatcher 不得建立第二個 mainforce execution。
 
 `mainforce-backfill` 批次必須以 Asia/Taipei 的星期判斷，不可使用容器 UTC 日期；指定日歷史頁無分點表只能記為 `upstream_history_unavailable` 並保留 unknown，其他未預期錯誤必須使 writer 非零結束，避免不完整回填被 maintenance gate 誤當乾淨成功。
 
@@ -249,7 +251,7 @@ ETF report 的 `persistence_class=publishable` 才能 export；`cacheable_partia
 
 ### 5. Shadow、正式切換與回復
 
-保持 `TWN_STOCK_PUBLISH=shadow` 至少五個官方交易日，且 `TWN_STOCK_SHADOW_REQUIRED_SESSIONS` 不可設為 5 以下。`scripts/ops/oci_shadow_acceptance.py` 由 23:05 verify 與次日 01:30 restore-tested backup 自動 collect；它用 TWSE official calendar 防止整日未跑被略過，並把上一官方年度合併留在 cache，避免一月跨年窗口把未知休市日當 weekday。它驗四個 stage 時限／target／promotion、local+remote manifest hash、HTTP+Chromium、full freshness/fallback/strategy/timing、cgroup memory/swap/OOM、lock wait、磁碟與逐日備份。1 OCPU／6 GB 的硬門檻是 peak <=90%、swap <=1 GiB、zero OOM、full <=7,500 秒且仍於 19:15 前完成。每個 writer attempt 都會納入觀察；malformed/future/inverted timestamps、失敗、殘留 running、OOM、資源／磁碟／鎖異常會重置對應交易日或令整體 invalid，不能因 SQL時間篩選而消失。`kline-backfill` 與 `mainforce-backfill` 也各須在候選連續窗口內至少成功一次。尚未啟動第一個 market-close shadow 交易日前維持 `collecting`，不會讓首次可還原 backup 被誤報成五日失敗。
+保持 `TWN_STOCK_PUBLISH=shadow` 至少五個官方交易日，且 `TWN_STOCK_SHADOW_REQUIRED_SESSIONS` 不可設為 5 以下。`scripts/ops/oci_shadow_acceptance.py` 由 23:05 verify 與次日 01:30 restore-tested backup 自動 collect；它用 TWSE official calendar 防止整日未跑被略過，並把上一官方年度合併留在 cache，避免一月跨年窗口把未知休市日當 weekday。它驗四個 stage 時限／target／promotion、local+remote manifest hash、HTTP+Chromium、full freshness/fallback/strategy/timing、cgroup memory/swap/OOM、lock wait、磁碟與逐日備份。1 OCPU／6 GB 的硬門檻是 peak <=90%、swap <=1 GiB、zero OOM、full <=7,500 秒且仍於 20:35 前完成。每個 writer attempt 都會納入觀察；malformed/future/inverted timestamps、失敗、殘留 running、OOM、資源／磁碟／鎖異常會重置對應交易日或令整體 invalid，不能因 SQL時間篩選而消失。`kline-backfill` 與 `mainforce-backfill` 也各須在候選連續窗口內至少成功一次。尚未啟動第一個 market-close shadow 交易日前維持 `collecting`，不會讓首次可還原 backup 被誤報成五日失敗。
 
 ```bash
 sudo -u twnstock /usr/local/sbin/twn-stock-run-stage acceptance collect

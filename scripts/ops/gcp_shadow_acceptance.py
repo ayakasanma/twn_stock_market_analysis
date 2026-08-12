@@ -30,13 +30,23 @@ from scripts.ops.gcp_backup import (
     EVIDENCE_PREFIX,
     LATEST_EVIDENCE_KEY,
 )
+from scripts.ops.gcp_dispatcher import (
+    EVENTS as DISPATCH_EVENTS,
+    SCHEDULE_POLICY,
+    SCHEDULE_POLICY_EFFECTIVE_OFFICIAL_SESSION,
+    SCHEDULE_POLICY_VERSION,
+)
 from scripts.ops.gcp_pipeline import (
     POINTER_KEY,
+    PIPELINE_IMAGE_RE,
     AuthorityError,
     GCSObjectStore,
     GenerationConflict,
     ObjectStore,
     WRITER_ATTEMPT_PREFIX,
+    WRITER_SCHEDULE_POLICY,
+    WRITER_SCHEDULE_POLICY_EFFECTIVE_OFFICIAL_SESSION,
+    WRITER_SCHEDULE_POLICY_VERSION,
     canonical_json,
     materialize_authority,
     sha256_file,
@@ -62,15 +72,83 @@ from scripts.ops.oci_shadow_acceptance import (
 CALENDAR_KEY = "evidence/calendar/twse-holiday-calendar.json"
 CURRENT_REPORT_KEY = "evidence/acceptance/current.json"
 HISTORY_PREFIX = "evidence/acceptance/history"
+DISPATCH_TERMINAL_PREFIX = "evidence/dispatch-terminals"
 SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
+CANONICAL_UTC_RE = re.compile(
+    r"^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}"
+    r"(?:\.[0-9]{6})?Z$"
+)
 LEGACY_WHOLE_SECOND_UTC_RE = re.compile(
     r"^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z$"
 )
 STAGE_POLICY = {
     "market-close": {"deadline": time(14, 30), "site": True, "memory_gb": 4},
-    "mainforce": {"deadline": time(17, 5), "site": False, "memory_gb": 4},
-    "full": {"deadline": time(19, 15), "site": True, "memory_gb": 8},
+    "mainforce": {"deadline": time(18, 20), "site": False, "memory_gb": 4},
+    "full": {"deadline": time(20, 35), "site": True, "memory_gb": 8},
     "etf": {"deadline": time(23, 5), "site": True, "memory_gb": 4},
+}
+CURRENT_DISPATCH_EVENT_REGISTRY = {
+    event.event_id: {
+        "stage": event.stage,
+        "at": event.at,
+        "weekdays": event.weekdays,
+        "lro_max_attempts": event.lro_max_attempts,
+    }
+    for event in DISPATCH_EVENTS
+}
+# These immutable rows can already exist in the append-only namespace.  Keep
+# their shape readable forever, but never let a superseded slot satisfy the
+# forward-only acceptance contract.
+LEGACY_DISPATCH_EVENT_REGISTRY = {
+    "full-1710": {
+        "stage": "full",
+        "at": time(17, 10),
+        "weekdays": frozenset(range(5)),
+        "lro_max_attempts": 3,
+    },
+}
+DISPATCH_EVENT_REGISTRY = {
+    **LEGACY_DISPATCH_EVENT_REGISTRY,
+    **CURRENT_DISPATCH_EVENT_REGISTRY,
+}
+KNOWN_DISPATCH_EVENTS = {
+    event_id: str(policy["stage"])
+    for event_id, policy in DISPATCH_EVENT_REGISTRY.items()
+}
+REQUIRED_DISPATCH_EVENTS = {
+    event_id: KNOWN_DISPATCH_EVENTS[event_id]
+    for event_id in (
+        "market-close-1345",
+        "mainforce-1620",
+        "full-1825",
+        "etf-2040",
+        "etf-2240",
+    )
+}
+REQUIRED_DISPATCH_EVENT_TIMES = {
+    "market-close-1345": time(13, 45),
+    "mainforce-1620": time(16, 20),
+    "full-1825": time(18, 25),
+    "etf-2040": time(20, 40),
+    "etf-2240": time(22, 40),
+}
+DISPATCH_EFFECTIVE_SESSION = date.fromisoformat(
+    SCHEDULE_POLICY_EFFECTIVE_OFFICIAL_SESSION
+)
+WRITER_EVENT_TARGET_MODE = {
+    "market-close-1345": "same-day",
+    "mainforce-1620": "same-day",
+    "full-1825": "same-day",
+    "etf-2040": "same-day",
+    "etf-2240": "same-day",
+    "mainforce-backfill-2330": "same-day",
+    "kline-backfill-0230": "previous-official",
+    "kline-backfill-sat-1100": "previous-official",
+    "mainforce-backfill-sun-0220": "previous-official",
+    "full-sat-0930": "previous-official",
+    # Retained only so historical evidence is parseable.  It is never
+    # creditable, even if its scheduled date is after the policy epoch.
+    "full-1710": "same-day",
 }
 SITE_WRITER_STAGES = frozenset(
     stage for stage, policy in STAGE_POLICY.items() if policy["site"]
@@ -79,6 +157,22 @@ WRITER_STAGES = frozenset(
     {"market-close", "mainforce", "full", "etf", "kline-backfill", "mainforce-backfill"}
 )
 MAINTENANCE_STAGES = frozenset({"kline-backfill", "mainforce-backfill"})
+
+
+def _canonical_utc_datetime(value: object, *, label: str) -> datetime:
+    if not isinstance(value, str) or not CANONICAL_UTC_RE.fullmatch(value):
+        raise AuthorityError(f"{label} is not a canonical aware UTC timestamp")
+    try:
+        parsed = datetime.fromisoformat(value[:-1] + "+00:00")
+    except ValueError as exc:
+        raise AuthorityError(
+            f"{label} is not a canonical aware UTC timestamp"
+        ) from exc
+    timespec = "microseconds" if parsed.microsecond else "seconds"
+    canonical = parsed.isoformat(timespec=timespec).replace("+00:00", "Z")
+    if value != canonical:
+        raise AuthorityError(f"{label} is not a canonical aware UTC timestamp")
+    return parsed
 
 
 def _normalize_attempt_report(report: dict[str, Any]) -> dict[str, Any]:
@@ -92,6 +186,7 @@ def _normalize_attempt_report(report: dict[str, Any]) -> dict[str, Any]:
         "site_promoted": bool(report.get("site_promoted")),
         "publish_target": str(report.get("publish_target") or ""),
         "report": report,
+        "cloud_run_execution": str(report.get("cloud_run_execution") or ""),
         "malformed": None,
         "column_mismatches": [],
     }
@@ -109,21 +204,225 @@ def _normalize_attempt_report(report: dict[str, Any]) -> dict[str, Any]:
 
 def _load_writer_attempts(store: ObjectStore) -> list[dict[str, Any]]:
     attempts: list[dict[str, Any]] = []
-    for key, _generation in store.list_objects(f"{WRITER_ATTEMPT_PREFIX}/"):
+    for key, listed_generation in store.list_objects(f"{WRITER_ATTEMPT_PREFIX}/"):
         if not re.fullmatch(
             rf"{re.escape(WRITER_ATTEMPT_PREFIX)}/[A-Za-z0-9._-]{{1,200}}\.json",
             key,
         ):
             raise AuthorityError(f"unexpected object in writer-attempt namespace: {key}")
-        payload, _ = store.read_json(key)
+        payload, generation = store.read_json(key)
         report = payload.get("record") if isinstance(payload, dict) else None
-        if payload.get("schema_version") != 1 or not isinstance(report, dict):
+        if (
+            not isinstance(payload, dict)
+            or type(payload.get("schema_version")) is not int
+            or payload.get("schema_version") != 1
+            or not isinstance(report, dict)
+            or generation != listed_generation
+        ):
             raise AuthorityError(f"writer-attempt evidence is malformed: {key}")
         normalized = _normalize_attempt_report(report)
-        if not normalized["run_id"] or not key.endswith(f"/{normalized['run_id']}.json"):
+        normalized["cloud_run_execution"] = str(
+            payload.get("cloud_run_execution") or ""
+        )
+        # This is the journal linearization timestamp.  It must survive the
+        # ops.db merge so the global LRO/journal audit can prove that the
+        # writer record was durable before Cloud Run declared completion.
+        normalized["recorded_at"] = payload.get("recorded_at")
+        normalized["schedule_policy"] = payload.get("schedule_policy")
+        normalized["schedule_policy_version"] = payload.get(
+            "schedule_policy_version"
+        )
+        normalized["schedule_policy_effective_official_session"] = payload.get(
+            "schedule_policy_effective_official_session"
+        )
+        normalized["pipeline_image"] = payload.get("pipeline_image")
+        normalized["_journal_key"] = key
+        normalized["_journal_generation"] = generation
+        if (
+            not re.fullmatch(r"[A-Za-z0-9._-]{1,200}", normalized["run_id"])
+            or not key.endswith(f"/{normalized['run_id']}.json")
+            or normalized["stage"] not in WRITER_STAGES
+        ):
             raise AuthorityError(f"writer-attempt key does not match its run ID: {key}")
+        _canonical_utc_datetime(
+            normalized["recorded_at"], label=f"{key} recorded_at"
+        )
+        if not re.fullmatch(
+            r"[A-Za-z0-9._-]{1,200}", normalized["cloud_run_execution"]
+        ):
+            raise AuthorityError(
+                f"writer-attempt Cloud Run execution is malformed: {key}"
+            )
         attempts.append(normalized)
     return attempts
+
+
+def _load_dispatch_terminals(
+    store: ObjectStore,
+    *,
+    now: datetime | None = None,
+) -> list[dict[str, Any]]:
+    terminals: list[dict[str, Any]] = []
+    observed_operations: dict[str, str] = {}
+    observed_executions: dict[str, str] = {}
+    current_time = now or datetime.now(timezone.utc)
+    if current_time.tzinfo is None:
+        raise AuthorityError("dispatch-terminal loader clock must be timezone-aware")
+    current_time = current_time.astimezone(timezone.utc)
+    pattern = re.compile(
+        rf"{re.escape(DISPATCH_TERMINAL_PREFIX)}/"
+        r"([0-9]{4}-[0-9]{2}-[0-9]{2})/"
+        r"([a-z0-9-]{1,100})/([1-9][0-9]*)\.json"
+    )
+    for key, listed_generation in store.list_objects(f"{DISPATCH_TERMINAL_PREFIX}/"):
+        match = pattern.fullmatch(key)
+        if not match:
+            raise AuthorityError(f"unexpected object in dispatch-terminal namespace: {key}")
+        payload, generation = store.read_json(key)
+        scheduled_date, event_id, raw_attempt = match.groups()
+        attempt = int(raw_attempt)
+        if generation != listed_generation:
+            raise AuthorityError(f"dispatch-terminal generation changed while reading: {key}")
+        policy = DISPATCH_EVENT_REGISTRY.get(event_id)
+        payload_attempt = payload.get("attempt") if isinstance(payload, dict) else None
+        if (
+            not isinstance(payload, dict)
+            or type(payload.get("schema_version")) is not int
+            or payload.get("schema_version") != 1
+            or payload.get("event_id") != event_id
+            or type(payload_attempt) is not int
+            or payload_attempt != attempt
+            or policy is None
+            or payload.get("stage") != policy["stage"]
+            or attempt > int(policy["lro_max_attempts"])
+        ):
+            raise AuthorityError(f"dispatch-terminal evidence is malformed: {key}")
+
+        status = payload.get("status")
+        error = payload.get("error")
+        if (
+            status not in {"success", "failed"}
+            or (status == "success" and error is not None)
+            or (
+                status == "failed"
+                and (not isinstance(error, str) or not error.strip() or len(error) > 1000)
+            )
+        ):
+            raise AuthorityError(f"dispatch-terminal status/error is malformed: {key}")
+
+        operation = payload.get("operation")
+        execution = payload.get("execution")
+        if not isinstance(operation, str) or not re.fullmatch(r"\S{1,1000}", operation):
+            raise AuthorityError(f"dispatch-terminal operation is malformed: {key}")
+        if execution is not None and (
+            not isinstance(execution, str)
+            or not re.fullmatch(r"[A-Za-z0-9._-]{1,200}", execution)
+        ):
+            raise AuthorityError(f"dispatch-terminal execution is malformed: {key}")
+
+        scheduled = _canonical_utc_datetime(
+            payload.get("scheduled_at"), label=f"{key} scheduled_at"
+        )
+        observed = _canonical_utc_datetime(
+            payload.get("observed_at"), label=f"{key} observed_at"
+        )
+        lifecycle: dict[str, datetime | None] = {}
+        for field in ("create_time", "start_time", "completion_time"):
+            raw_value = payload.get(field)
+            lifecycle[field] = (
+                None
+                if raw_value is None
+                else _canonical_utc_datetime(raw_value, label=f"{key} {field}")
+            )
+        try:
+            scheduled_session = date.fromisoformat(scheduled_date)
+        except ValueError as exc:
+            raise AuthorityError(
+                f"dispatch-terminal scheduled date is malformed: {key}"
+            ) from exc
+        expected_local = datetime.combine(scheduled_session, policy["at"], TAIPEI)
+        if (
+            scheduled.astimezone(TAIPEI) != expected_local
+            or scheduled_session.weekday() not in policy["weekdays"]
+            or scheduled > observed
+            or observed > current_time
+        ):
+            raise AuthorityError(f"dispatch-terminal timestamps are invalid: {key}")
+        lifecycle_values = [
+            lifecycle["create_time"],
+            lifecycle["start_time"],
+            lifecycle["completion_time"],
+        ]
+        intrinsic_errors: list[str] = []
+        if any(value is None for value in lifecycle_values):
+            if any(value is not None for value in lifecycle_values):
+                raise AuthorityError(
+                    f"dispatch-terminal lifecycle timestamps are incomplete: {key}"
+                )
+            if execution is not None:
+                raise AuthorityError(
+                    f"dispatch-terminal lifecycle timestamps are incomplete: {key}"
+                )
+            intrinsic_errors.append("Cloud Run execution identity/timestamps are missing")
+        else:
+            created, started, completed = lifecycle_values
+            assert created is not None and started is not None and completed is not None
+            if not scheduled <= created <= started <= completed <= observed:
+                raise AuthorityError(f"dispatch-terminal timestamps are invalid: {key}")
+            if execution is None:
+                intrinsic_errors.append("Cloud Run execution identity is missing")
+
+        is_current_event = event_id in CURRENT_DISPATCH_EVENT_REGISTRY
+        policy_fields_match = (
+            payload.get("schedule_policy") == SCHEDULE_POLICY
+            and type(payload.get("schedule_policy_version")) is int
+            and payload.get("schedule_policy_version") == SCHEDULE_POLICY_VERSION
+            and payload.get("schedule_policy_effective_official_session")
+            == SCHEDULE_POLICY_EFFECTIVE_OFFICIAL_SESSION
+        )
+        if scheduled_session >= DISPATCH_EFFECTIVE_SESSION and is_current_event:
+            policy_scope = True
+            if not policy_fields_match:
+                intrinsic_errors.append(
+                    "launch-bound schedule policy is missing or stale"
+                )
+            if not isinstance(payload.get("pipeline_image"), str) or not (
+                PIPELINE_IMAGE_RE.fullmatch(str(payload.get("pipeline_image") or ""))
+            ):
+                intrinsic_errors.append(
+                    "launch-bound immutable pipeline image digest is missing or invalid"
+                )
+            creditable = not intrinsic_errors and execution is not None
+        else:
+            # Legacy and pre-epoch objects remain part of the immutable audit
+            # trail, but are explicitly excluded from slot/health credit.
+            policy_scope = False
+            creditable = False
+
+        previous_key = observed_operations.setdefault(operation, key)
+        if previous_key != key:
+            raise AuthorityError(
+                f"dispatch-terminal operation identity is duplicated: {previous_key}, {key}"
+            )
+        if execution is not None:
+            previous_key = observed_executions.setdefault(execution, key)
+            if previous_key != key:
+                raise AuthorityError(
+                    f"dispatch-terminal execution identity is duplicated: {previous_key}, {key}"
+                )
+        terminals.append(
+            {
+                **payload,
+                "key": key,
+                "generation": generation,
+                "scheduled_date": scheduled_date,
+                "attempt": attempt,
+                "policy_scope": policy_scope,
+                "creditable": creditable,
+                "intrinsic_errors": intrinsic_errors,
+            }
+        )
+    return terminals
 
 
 def _merge_writer_runs(
@@ -159,6 +458,64 @@ def _deadline(session: str, stage: str) -> datetime:
     return datetime.combine(date.fromisoformat(session), STAGE_POLICY[stage]["deadline"], TAIPEI)
 
 
+def _dispatch_terminal_errors(
+    terminal: dict[str, Any],
+    *,
+    session: str,
+    now: datetime,
+) -> list[str]:
+    errors: list[str] = []
+    event_id = str(terminal.get("event_id") or "")
+    stage = str(terminal.get("stage") or "")
+    scheduled = parse_datetime(terminal.get("scheduled_at"))
+    created = parse_datetime(terminal.get("create_time"))
+    started = parse_datetime(terminal.get("start_time"))
+    completed = parse_datetime(terminal.get("completion_time"))
+    observed = parse_datetime(terminal.get("observed_at"))
+    expected_stage = REQUIRED_DISPATCH_EVENTS.get(event_id)
+    expected_time = REQUIRED_DISPATCH_EVENT_TIMES.get(event_id)
+    if terminal.get("creditable") is not True:
+        errors.append("dispatch terminal is outside the active schedule policy or incomplete")
+    errors.extend(str(value) for value in terminal.get("intrinsic_errors") or [])
+    if (
+        terminal.get("schedule_policy") != SCHEDULE_POLICY
+        or terminal.get("schedule_policy_version") != SCHEDULE_POLICY_VERSION
+        or terminal.get("schedule_policy_effective_official_session")
+        != SCHEDULE_POLICY_EFFECTIVE_OFFICIAL_SESSION
+    ):
+        errors.append("dispatch terminal schedule policy binding is invalid")
+    if terminal.get("scheduled_date") != session:
+        errors.append("dispatch terminal belongs to another official session")
+    if expected_stage != stage or expected_time is None:
+        errors.append("dispatch terminal event/stage is not a required writer slot")
+    if (
+        scheduled is None
+        or created is None
+        or started is None
+        or completed is None
+        or observed is None
+        or not scheduled <= created <= started <= completed <= observed <= now
+    ):
+        errors.append("dispatch terminal timestamps are missing, inverted, or in the future")
+    elif expected_time is not None and scheduled.astimezone(TAIPEI) != datetime.combine(
+        date.fromisoformat(session), expected_time, TAIPEI
+    ):
+        errors.append("dispatch terminal scheduled time differs from its exact slot")
+    if terminal.get("status") != "success":
+        errors.append("scheduled Cloud Run operation was not terminal-success")
+    if terminal.get("status") == "success" and terminal.get("error") is not None:
+        errors.append("successful dispatch terminal unexpectedly records an error")
+    if terminal.get("status") == "failed" and not str(terminal.get("error") or "").strip():
+        errors.append("failed dispatch terminal has no error")
+    if completed is not None and stage in STAGE_POLICY and completed.astimezone(
+        TAIPEI
+    ) > _deadline(session, stage):
+        errors.append("scheduled Cloud Run operation missed its Taipei completion deadline")
+    if not re.fullmatch(r"[A-Za-z0-9._-]{1,200}", str(terminal.get("execution") or "")):
+        errors.append("dispatch terminal execution name is invalid")
+    return errors
+
+
 def _snapshot_not_before_backup_start(
     *,
     backup_started: datetime,
@@ -177,7 +534,12 @@ def _snapshot_not_before_backup_start(
     ).replace(microsecond=0)
 
 
-def _resource_errors(report: dict[str, Any], *, memory_gb: float) -> list[str]:
+def _resource_errors(
+    report: dict[str, Any],
+    *,
+    memory_gb: float,
+    require_supervisor: bool = False,
+) -> list[str]:
     resource = report.get("resource_usage") or report
     errors: list[str] = []
     if not resource.get("available"):
@@ -211,17 +573,41 @@ def _resource_errors(report: dict[str, Any], *, memory_gb: float) -> list[str]:
         process = resource.get("process") or {}
         self_peak = _finite_number(process.get("self_peak_rss_bytes"))
         child_peak = _finite_number(process.get("child_peak_rss_bytes"))
-        if resource.get("memory_peak_semantics") != (
-            "parent_maxrss_plus_max_waited_child_maxrss_upper_bound"
-        ):
+        supervisor_peak = _finite_number(process.get("supervisor_peak_rss_bytes"))
+        supervisor_pid = process.get("supervisor_pid")
+        expected_semantics = (
+            "supervisor_maxrss_plus_parent_maxrss_plus_"
+            "max_waited_child_maxrss_upper_bound"
+            if require_supervisor
+            else "parent_maxrss_plus_max_waited_child_maxrss_upper_bound"
+        )
+        if resource.get("memory_peak_semantics") != expected_semantics:
             errors.append("Cloud Run maxRSS fallback semantics are missing")
+        expected_peak = (
+            self_peak + child_peak
+            if self_peak is not None and child_peak is not None
+            else None
+        )
+        if require_supervisor:
+            if (
+                supervisor_peak is None
+                or supervisor_peak <= 0
+                or isinstance(supervisor_pid, bool)
+                or not isinstance(supervisor_pid, int)
+                or supervisor_pid <= 1
+            ):
+                errors.append("Cloud Run mainforce supervisor maxRSS is missing")
+                expected_peak = None
+            elif expected_peak is not None:
+                expected_peak += supervisor_peak
         if (
             self_peak is None
             or self_peak <= 0
             or child_peak is None
             or child_peak < 0
             or peak is None
-            or abs((self_peak + child_peak) - peak) > 1
+            or expected_peak is None
+            or abs(expected_peak - peak) > 1
         ):
             errors.append("Cloud Run maxRSS fallback arithmetic is inconsistent")
         if (
@@ -261,6 +647,7 @@ def _run_errors(
     session: str,
     shadow_url: str,
     now: datetime,
+    apply_deadline: bool = True,
 ) -> list[str]:
     stage = str(record.get("stage") or "")
     report = record.get("report") or {}
@@ -296,8 +683,11 @@ def _run_errors(
     finished = parse_datetime(record.get("finished_at"))
     if started is None or finished is None or started > finished or finished > now:
         errors.append("writer timestamps are missing, inverted, or in the future")
-    if stage in STAGE_POLICY and finished is not None and finished.astimezone(TAIPEI) > _deadline(
-        session, stage
+    if (
+        apply_deadline
+        and stage in STAGE_POLICY
+        and finished is not None
+        and finished.astimezone(TAIPEI) > _deadline(session, stage)
     ):
         errors.append("writer missed its Taipei completion deadline")
     lock_wait = _finite_number(report.get("lock_wait_seconds"))
@@ -309,7 +699,16 @@ def _run_errors(
     if stage == "full" and (elapsed is None or elapsed > 7500):
         errors.append("full export exceeded 7,500 seconds")
     expected_memory = 8 if stage == "full" else 4
-    errors.extend(_resource_errors(report, memory_gb=expected_memory))
+    errors.extend(
+        _resource_errors(
+            report,
+            memory_gb=expected_memory,
+            require_supervisor=(
+                stage == "mainforce"
+                and date.fromisoformat(session) >= DISPATCH_EFFECTIVE_SESSION
+            ),
+        )
+    )
     errors.extend(_storage_errors(report))
     if site_stage:
         policy = {"minimum_stock_count": 1800, "shadow_url": shadow_url}
@@ -542,6 +941,9 @@ def _compact_run(record: dict[str, Any]) -> dict[str, Any]:
         "stage": record.get("stage"),
         "started_at": record.get("started_at"),
         "finished_at": record.get("finished_at"),
+        "cloud_run_execution": record.get("cloud_run_execution"),
+        "schedule_policy_version": record.get("schedule_policy_version"),
+        "pipeline_image": record.get("pipeline_image"),
         "elapsed_seconds": report.get("elapsed_seconds"),
         "manifest_sha256": report.get("candidate_manifest_sha256"),
         "memory_peak_ratio": resource.get("memory_peak_ratio"),
@@ -600,34 +1002,420 @@ def _final_site_lineage(
     return max(candidates, key=lambda item: item[0]) if candidates else None
 
 
+def _terminal_token(terminal: dict[str, Any]) -> str:
+    return str(terminal.get("key") or terminal.get("operation") or "<unknown-terminal>")
+
+
+def _mapped_terminal_session(
+    terminal: dict[str, Any],
+    *,
+    official_sessions: list[str],
+) -> str | None:
+    event_id = str(terminal.get("event_id") or "")
+    mode = WRITER_EVENT_TARGET_MODE.get(event_id)
+    scheduled = _strict_date(terminal.get("scheduled_date"))
+    if mode is None or scheduled is None:
+        return None
+    official = sorted(
+        value for value in {_strict_date(item) for item in official_sessions} if value
+    )
+    if mode == "same-day":
+        return scheduled if scheduled in official else None
+    candidates = [value for value in official if value < scheduled]
+    return candidates[-1] if candidates else None
+
+
+def _audit_writer_terminal_health(
+    *,
+    runs: list[dict[str, Any]],
+    dispatch_terminals: list[dict[str, Any]],
+    official_sessions: list[str],
+    shadow_url: str,
+    now: datetime,
+) -> dict[str, Any]:
+    """Bind every in-scope Cloud Run writer journal to exactly one LRO.
+
+    Core slot selection is intentionally separate.  This audit also covers
+    maintenance and weekend writers so a failed/OOM/reset attempt invalidates
+    the official session it targets, while a clean Saturday full can preserve
+    site lineage without replacing Friday's required weekday full slot or
+    inheriting Friday's completion deadline.
+    """
+
+    official = sorted(
+        value for value in {_strict_date(item) for item in official_sessions} if value
+    )
+    lower_bound = max(
+        SCHEDULE_POLICY_EFFECTIVE_OFFICIAL_SESSION,
+        official[0] if official else SCHEDULE_POLICY_EFFECTIVE_OFFICIAL_SESSION,
+    )
+    official_set = set(official)
+    global_errors: list[str] = []
+    session_errors: dict[str, list[str]] = {session: [] for session in official}
+    healthy_run_ids: set[str] = set()
+    terminal_run_ids: dict[str, str] = {}
+    run_contract_errors: dict[str, list[str]] = {}
+
+    def add_error(message: str, *, session: str | None = None) -> None:
+        if session in session_errors:
+            session_errors[session].append(message)
+        else:
+            global_errors.append(message)
+
+    scoped_runs: list[dict[str, Any]] = []
+    for record in runs:
+        if str(record.get("stage") or "") not in WRITER_STAGES:
+            continue
+        target = _strict_date(record.get("target"))
+        if target is not None and target < lower_bound:
+            continue
+        if record.get("malformed") or record.get("column_mismatches"):
+            global_errors.append(
+                f"writer {record.get('run_id')} journal conflicts with its durable pipeline row"
+            )
+            continue
+        if target is None:
+            observed = parse_datetime(record.get("started_at")) or parse_datetime(
+                record.get("finished_at")
+            )
+            if observed is not None and observed.astimezone(TAIPEI).date().isoformat() < lower_bound:
+                continue
+            global_errors.append(
+                f"writer {record.get('run_id')} has a malformed or unmappable target"
+            )
+            continue
+        if target not in official_set:
+            global_errors.append(
+                f"writer {record.get('run_id')} target {target} is not an official session in scope"
+            )
+            continue
+        if record.get("target_malformed"):
+            global_errors.append(
+                f"writer {record.get('run_id')} has a malformed declared target"
+            )
+            continue
+        if not record.get("_journal_key"):
+            add_error(
+                f"writer {record.get('run_id')} has no immutable writer-attempt journal",
+                session=target,
+            )
+            continue
+        journal_policy_ok = (
+            record.get("schedule_policy") == SCHEDULE_POLICY
+            and type(record.get("schedule_policy_version")) is int
+            and record.get("schedule_policy_version") == SCHEDULE_POLICY_VERSION
+            and record.get("schedule_policy_effective_official_session")
+            == SCHEDULE_POLICY_EFFECTIVE_OFFICIAL_SESSION
+            and WRITER_SCHEDULE_POLICY == SCHEDULE_POLICY
+            and WRITER_SCHEDULE_POLICY_VERSION == SCHEDULE_POLICY_VERSION
+            and WRITER_SCHEDULE_POLICY_EFFECTIVE_OFFICIAL_SESSION
+            == SCHEDULE_POLICY_EFFECTIVE_OFFICIAL_SESSION
+        )
+        run_id = str(record.get("run_id") or "")
+        contract_errors: list[str] = []
+        if not journal_policy_ok:
+            contract_errors.append("writer has no current schedule-policy binding")
+        if not isinstance(record.get("pipeline_image"), str) or not (
+            PIPELINE_IMAGE_RE.fullmatch(str(record.get("pipeline_image") or ""))
+        ):
+            contract_errors.append("writer has no immutable pipeline-image binding")
+        if contract_errors:
+            run_contract_errors[run_id] = contract_errors
+            for message in contract_errors:
+                add_error(f"writer {run_id}: {message}", session=target)
+        scoped_runs.append(record)
+
+    scoped_terminals: list[tuple[dict[str, Any], str]] = []
+    for terminal in dispatch_terminals:
+        if str(terminal.get("stage") or "") not in WRITER_STAGES:
+            continue
+        if terminal.get("policy_scope") is not True:
+            continue
+        mapped = _mapped_terminal_session(terminal, official_sessions=official)
+        scheduled_date = _strict_date(terminal.get("scheduled_date"))
+        if mapped is None:
+            if scheduled_date is not None and scheduled_date < lower_bound:
+                continue
+            global_errors.append(
+                f"dispatch {_terminal_token(terminal)} cannot map to an official target session"
+            )
+            continue
+        scoped_terminals.append((terminal, mapped))
+
+    runs_by_execution: dict[str, list[dict[str, Any]]] = {}
+    for record in scoped_runs:
+        execution = str(record.get("cloud_run_execution") or "")
+        if not re.fullmatch(r"[A-Za-z0-9._-]{1,200}", execution):
+            global_errors.append(
+                f"writer {record.get('run_id')} has no valid Cloud Run execution binding"
+            )
+            continue
+        runs_by_execution.setdefault(execution, []).append(record)
+    for execution, matches in runs_by_execution.items():
+        if len(matches) != 1:
+            global_errors.append(
+                f"Cloud Run execution {execution} is bound to multiple writer journals"
+            )
+
+    terminals_by_execution: dict[str, list[tuple[dict[str, Any], str]]] = {}
+    for terminal, mapped in scoped_terminals:
+        execution = terminal.get("execution")
+        if isinstance(execution, str) and execution:
+            terminals_by_execution.setdefault(execution, []).append((terminal, mapped))
+
+    for terminal, mapped in scoped_terminals:
+        token = _terminal_token(terminal)
+        terminal_errors: list[str] = []
+        terminal_errors.extend(str(value) for value in terminal.get("intrinsic_errors") or [])
+        if terminal.get("creditable") is not True:
+            terminal_errors.append("terminal has no creditable Execution lifecycle")
+        if terminal.get("status") != "success":
+            terminal_errors.append("Cloud Run operation was not terminal-success")
+        execution = terminal.get("execution")
+        matches = runs_by_execution.get(str(execution), []) if execution else []
+        if len(matches) != 1:
+            terminal_errors.append("terminal is not bound to exactly one writer journal")
+        else:
+            record = matches[0]
+            run_id = str(record.get("run_id") or "")
+            target = str(record.get("target") or "")
+            terminal_errors.extend(run_contract_errors.get(run_id) or [])
+            if target != mapped:
+                global_errors.append(
+                    f"writer {run_id} target {target} conflicts with {token} mapped session {mapped}"
+                )
+            if record.get("stage") != terminal.get("stage"):
+                global_errors.append(
+                    f"writer {run_id} stage differs from {token} terminal stage"
+                )
+                terminal_errors.append("terminal stage differs from its writer journal")
+            for field in (
+                "schedule_policy",
+                "schedule_policy_version",
+                "schedule_policy_effective_official_session",
+                "pipeline_image",
+            ):
+                if record.get(field) != terminal.get(field):
+                    terminal_errors.append(
+                        f"terminal {field} differs from its writer journal"
+                    )
+            try:
+                scheduled = _canonical_utc_datetime(
+                    terminal.get("scheduled_at"), label=f"dispatch {token} scheduled_at"
+                )
+                created = _canonical_utc_datetime(
+                    terminal.get("create_time"), label=f"dispatch {token} create_time"
+                )
+                started = _canonical_utc_datetime(
+                    terminal.get("start_time"), label=f"dispatch {token} start_time"
+                )
+                writer_started = _canonical_utc_datetime(
+                    record.get("started_at"), label=f"writer {run_id} started_at"
+                )
+                writer_finished = _canonical_utc_datetime(
+                    record.get("finished_at"), label=f"writer {run_id} finished_at"
+                )
+                journal_recorded = _canonical_utc_datetime(
+                    record.get("recorded_at"), label=f"writer {run_id} recorded_at"
+                )
+                completed = _canonical_utc_datetime(
+                    terminal.get("completion_time"),
+                    label=f"dispatch {token} completion_time",
+                )
+                observed = _canonical_utc_datetime(
+                    terminal.get("observed_at"), label=f"dispatch {token} observed_at"
+                )
+            except AuthorityError as exc:
+                terminal_errors.append(str(exc))
+            else:
+                if (
+                    not scheduled
+                    <= created
+                    <= started
+                    <= writer_started
+                    <= writer_finished
+                    <= journal_recorded
+                    <= completed
+                    <= observed
+                    <= now
+                ):
+                    terminal_errors.append(
+                        "scheduled/Execution/writer/journal timestamps are not totally ordered"
+                    )
+            terminal_errors.extend(
+                _run_errors(
+                    record,
+                    session=target,
+                    shadow_url=shadow_url,
+                    now=now,
+                    apply_deadline=str(terminal.get("event_id") or "")
+                    in REQUIRED_DISPATCH_EVENTS,
+                )
+            )
+            if not terminal_errors and target == mapped:
+                healthy_run_ids.add(run_id)
+                terminal_run_ids[token] = run_id
+        for message in terminal_errors:
+            add_error(f"dispatch {token}: {message}", session=mapped)
+
+    for record in scoped_runs:
+        execution = str(record.get("cloud_run_execution") or "")
+        matches = terminals_by_execution.get(execution) or []
+        if len(matches) != 1:
+            add_error(
+                f"writer {record.get('run_id')} is not bound to exactly one dispatch terminal",
+                session=str(record.get("target") or ""),
+            )
+
+    return {
+        "global_errors": sorted(set(global_errors)),
+        "session_errors": {
+            session: sorted(set(values)) for session, values in session_errors.items()
+        },
+        "healthy_run_ids": healthy_run_ids,
+        "terminal_run_ids": terminal_run_ids,
+    }
+
+
 def evaluate_session(
     session: str,
     *,
     runs: list[dict[str, Any]],
+    dispatch_terminals: list[dict[str, Any]] | None = None,
     backups: list[dict[str, Any]],
     coverage: dict[str, int],
     shadow_url: str,
     now: datetime,
+    terminal_health: dict[str, Any] | None = None,
+    official_sessions: list[str] | None = None,
 ) -> dict[str, Any]:
     errors: list[str] = []
     rows = [record for record in runs if record.get("target") == session]
+    enforce_dispatch = dispatch_terminals is not None
+    if enforce_dispatch and terminal_health is None:
+        terminal_health = _audit_writer_terminal_health(
+            runs=runs,
+            dispatch_terminals=dispatch_terminals or [],
+            official_sessions=official_sessions or [session],
+            shadow_url=shadow_url,
+            now=now,
+        )
+    if terminal_health is not None:
+        errors.extend(str(value) for value in terminal_health.get("global_errors") or [])
+        errors.extend(
+            str(value)
+            for value in (terminal_health.get("session_errors") or {}).get(session, [])
+        )
+    session_terminals = [
+        terminal
+        for terminal in dispatch_terminals or []
+        if terminal.get("scheduled_date") == session
+        and terminal.get("event_id") in REQUIRED_DISPATCH_EVENTS
+    ]
+    terminals_by_event: dict[str, list[dict[str, Any]]] = {}
+    for terminal in session_terminals:
+        event_id = str(terminal.get("event_id") or "")
+        terminals_by_event.setdefault(event_id, []).append(terminal)
+        terminal_errors = _dispatch_terminal_errors(
+            terminal,
+            session=session,
+            now=now,
+        )
+        errors.extend(
+            f"dispatch {event_id} attempt {terminal.get('attempt')}: {value}"
+            for value in terminal_errors
+        )
+    if enforce_dispatch:
+        for event_id in REQUIRED_DISPATCH_EVENTS:
+            terminals = terminals_by_event.get(event_id) or []
+            if not terminals:
+                errors.append(f"missing terminal Cloud Run evidence for {event_id}")
+            elif sum(
+                terminal.get("status") == "success"
+                and terminal.get("creditable") is True
+                for terminal in terminals
+            ) != 1:
+                errors.append(f"{event_id} does not have exactly one terminal-success operation")
+
     bad_attempts: list[dict[str, Any]] = []
     selected: dict[str, dict[str, Any]] = {}
-    for record in rows:
-        stage = str(record.get("stage") or "")
-        if stage not in WRITER_STAGES:
-            continue
-        run_errors = _run_errors(record, session=session, shadow_url=shadow_url, now=now)
-        if run_errors:
-            bad_attempts.append({"run_id": record.get("run_id"), "stage": stage, "errors": run_errors})
-            errors.extend(f"{stage} {record.get('run_id')}: {value}" for value in run_errors)
-        elif stage in STAGE_POLICY:
+    if enforce_dispatch:
+        runs_by_execution: dict[str, list[dict[str, Any]]] = {}
+        for record in runs:
+            execution = str(record.get("cloud_run_execution") or "")
+            if execution:
+                runs_by_execution.setdefault(execution, []).append(record)
+        healthy_run_ids = set((terminal_health or {}).get("healthy_run_ids") or set())
+        for terminal in session_terminals:
+            stage = str(terminal.get("stage") or "")
+            execution = str(terminal.get("execution") or "")
+            matching_runs = runs_by_execution.get(execution) or []
+            if len(matching_runs) != 1:
+                errors.append(
+                    f"dispatch {terminal.get('event_id')} terminal is not bound to exactly one writer journal"
+                )
+                continue
+            record = matching_runs[0]
+            run_errors = _run_errors(
+                record,
+                session=session,
+                shadow_url=shadow_url,
+                now=now,
+                apply_deadline=True,
+            )
+            if (
+                terminal.get("stage") != record.get("stage")
+                or terminal.get("status") != "success"
+                or terminal.get("creditable") is not True
+            ):
+                run_errors.append(
+                    "writer does not match a creditable terminal-success core operation"
+                )
+            if str(record.get("run_id") or "") not in healthy_run_ids:
+                run_errors.append("writer failed the global terminal/journal health audit")
+            if run_errors:
+                bad_attempts.append(
+                    {
+                        "run_id": record.get("run_id"),
+                        "stage": stage,
+                        "errors": sorted(set(run_errors)),
+                    }
+                )
+                errors.extend(
+                    f"{stage} {record.get('run_id')}: {value}"
+                    for value in run_errors
+                )
+                continue
             finished = parse_datetime(record.get("finished_at"))
             if finished and (
                 stage not in selected
                 or finished > parse_datetime(selected[stage].get("finished_at"))
             ):
                 selected[stage] = record
+    else:
+        # Diagnostic compatibility for narrowly scoped unit callers.  The
+        # production collector always supplies immutable dispatch evidence.
+        for record in rows:
+            stage = str(record.get("stage") or "")
+            if stage not in WRITER_STAGES:
+                continue
+            run_errors = _run_errors(
+                record, session=session, shadow_url=shadow_url, now=now
+            )
+            if run_errors:
+                bad_attempts.append(
+                    {"run_id": record.get("run_id"), "stage": stage, "errors": run_errors}
+                )
+                errors.extend(
+                    f"{stage} {record.get('run_id')}: {value}" for value in run_errors
+                )
+            elif stage in STAGE_POLICY:
+                finished = parse_datetime(record.get("finished_at"))
+                if finished and (
+                    stage not in selected
+                    or finished > parse_datetime(selected[stage].get("finished_at"))
+                ):
+                    selected[stage] = record
     for stage in STAGE_POLICY:
         if stage not in selected:
             errors.append(f"missing clean {stage} run")
@@ -686,6 +1474,27 @@ def evaluate_session(
         "target_kline_stocks": int(coverage.get(session) or 0),
         "runs": {stage: _compact_run(record) for stage, record in selected.items()},
         "bad_attempts": bad_attempts,
+        "dispatch_terminals": [
+            {
+                "event_id": terminal.get("event_id"),
+                "attempt": terminal.get("attempt"),
+                "operation": terminal.get("operation"),
+                "execution": terminal.get("execution"),
+                "status": terminal.get("status"),
+                "schedule_policy": terminal.get("schedule_policy"),
+                "schedule_policy_version": terminal.get("schedule_policy_version"),
+                "pipeline_image": terminal.get("pipeline_image"),
+                "completion_time": terminal.get("completion_time"),
+                "generation": terminal.get("generation"),
+            }
+            for terminal in sorted(
+                session_terminals,
+                key=lambda row: (
+                    str(row.get("scheduled_at") or ""),
+                    int(row.get("attempt") or 0),
+                ),
+            )
+        ],
         "backup": {
             "backup_release": backup.get("backup_release"),
             "verified_at": backup.get("verified_at"),
@@ -768,6 +1577,7 @@ def collect(
                 load_pipeline_runs(root / "state" / "ops.db", since=now - timedelta(days=120)),
                 _load_writer_attempts(store),
             )
+            dispatch_terminals = _load_dispatch_terminals(store, now=now)
             backups = _load_backups(store)
             try:
                 latest_raw, latest_generation = store.read_bytes(LATEST_EVIDENCE_KEY)
@@ -777,14 +1587,24 @@ def collect(
             coverage = load_authority_session_counts(
                 root / "db" / "current" / "chip_strategy.db", sessions
             )
+            terminal_health = _audit_writer_terminal_health(
+                runs=runs,
+                dispatch_terminals=dispatch_terminals,
+                official_sessions=sessions,
+                shadow_url=args.shadow_url,
+                now=now,
+            )
             results = [
                 evaluate_session(
                     session,
                     runs=runs,
+                    dispatch_terminals=dispatch_terminals,
                     backups=backups,
                     coverage=coverage,
                     shadow_url=args.shadow_url,
                     now=now,
+                    terminal_health=terminal_health,
+                    official_sessions=sessions,
                 )
                 for session in sessions
             ]
@@ -801,6 +1621,7 @@ def collect(
                     for record in runs
                     if record.get("stage") == stage
                     and record.get("target") in {row["session"] for row in prospective}
+                    and record.get("run_id") in terminal_health["healthy_run_ids"]
                     and not _run_errors(
                         record,
                         session=str(record.get("target")),
@@ -810,7 +1631,7 @@ def collect(
                 ]
                 for stage in MAINTENANCE_STAGES
             }
-            errors: list[str] = []
+            errors: list[str] = list(terminal_health["global_errors"])
             if len(valid_suffix) >= args.required_sessions:
                 for stage, rows in maintenance.items():
                     if not rows:

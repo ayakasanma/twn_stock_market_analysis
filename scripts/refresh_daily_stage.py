@@ -17,12 +17,13 @@ from backend.database import SessionLocal, init_database_schema
 from backend.config import get_settings
 from backend.services.data_quality import audit_and_repair_kline_data
 from backend.services.public_data_loader import load_twse_public_data
-from backend.services.refresh_pipeline import catch_up_market_data, refresh_mainforce_latest
+from backend.services.refresh_pipeline import (
+    catch_up_market_data,
+    refresh_mainforce_latest,
+)
 from backend.services.sinotrade_market_loader import load_stock_list_free
-from backend.services.sinotrade_chip_loader import load_sinotrade_daily_chip_history
 from backend.services.scheduled_refresh import (
     TAIPEI_TZ,
-    missing_mainforce_stock_ids,
     resolve_scheduled_target,
     scheduled_data_snapshot,
     validate_mainforce_snapshot,
@@ -125,39 +126,26 @@ def run_stage(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
                             "market prerequisite failed: "
                             + "; ".join(prerequisite_validation["errors"])
                         )
-                    mainforce = refresh_mainforce_latest(db, progress_cb=_progress, as_of=target)
+                    mainforce = refresh_mainforce_latest(
+                        db,
+                        progress_cb=_progress,
+                        as_of=target,
+                    )
                     # The selected IDs are reused by the full pipeline but are noisy
                     # diagnostic output for a scheduled all-market refresh.
                     mainforce.pop("stock_ids", None)
                     attempt_result["mainforce"] = mainforce
 
-                    # A delayed/missed cron should not leave yesterday empty
-                    # until its stock reaches the weekly rotation. Repair only
-                    # the immediately preceding effective market session and
-                    # only stocks with no snapshot at all.
+                    # The persistent live window is reserved for one exact-target,
+                    # all-market refresh. Historical repair belongs to the dedicated
+                    # mainforce-backfill stage so it cannot consume the live cutoff.
                     previous_dates = prerequisite_snapshot.get("baseline_dates") or []
                     if previous_dates:
-                        previous_date = datetime.fromisoformat(str(previous_dates[0])).date()
-                        missing_previous = missing_mainforce_stock_ids(db, previous_date)
-                        if missing_previous:
-                            catch_up = load_sinotrade_daily_chip_history(
-                                db,
-                                missing_previous,
-                                start_date=previous_date,
-                                end_date=previous_date,
-                                weekdays_only=True,
-                            )
-                            items = catch_up.pop("items", [])
-                            catch_up["result_items"] = len(items)
-                            catch_up["failed_items"] = sum(
-                                1 for row in items if row.get("error")
-                            )
-                            catch_up["no_data_items"] = sum(
-                                1 for row in items if row.get("skipped")
-                            )
-                            catch_up["target_date"] = previous_date.isoformat()
-                            catch_up["missing_stocks_before"] = len(missing_previous)
-                            attempt_result["previous_session_catch_up"] = catch_up
+                        attempt_result["previous_session_catch_up"] = {
+                            "status": "deferred_to_mainforce_backfill",
+                            "reason": "mainforce_absolute_window",
+                            "target_date": str(previous_dates[0])[:10],
+                        }
 
                 snapshot = scheduled_data_snapshot(db, target)
                 if args.stage == "market-close":

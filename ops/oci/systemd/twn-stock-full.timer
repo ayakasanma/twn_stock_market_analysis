@@ -2,7 +2,11 @@
 Description=Authoritative full static export and Cloudflare deployment
 
 [Timer]
-OnCalendar=Mon..Fri *-*-* 17:10:00
+# The outer mainforce supervisor is terminal by 18:18 and any abandoned GCP
+# lease is stale by 18:19.  The five-minute gap also keeps this persistent-host
+# full service clear of mainforce finalization while retaining a 7,500-second
+# execution window before the 20:35 fail-closed deadline.
+OnCalendar=Mon..Fri *-*-* 18:25:00
 OnCalendar=Sat *-*-* 09:30:00
 Unit=twn-stock@full.service
 AccuracySec=15s

@@ -27,6 +27,21 @@ from pathlib import Path
 from typing import Any, Callable, Iterator
 from zoneinfo import ZoneInfo
 
+if __package__:
+    from scripts.ops.mainforce_window import (
+        MainforceWindowError,
+        SUPERVISOR_PID_ENV,
+        is_mainforce_window_child,
+        supervise_mainforce,
+    )
+else:
+    from mainforce_window import (  # type: ignore[no-redef]
+        MainforceWindowError,
+        SUPERVISOR_PID_ENV,
+        is_mainforce_window_child,
+        supervise_mainforce,
+    )
+
 
 DEFAULT_ROOT = Path(os.getenv("TWN_STOCK_DATA_ROOT", "/srv/twn-stock"))
 CLOUDFLARE_ENV_KEYS = frozenset({"CLOUDFLARE_API_TOKEN", "CLOUDFLARE_ACCOUNT_ID"})
@@ -100,6 +115,54 @@ def _read_counter_file(path: Path) -> dict[str, int]:
     return counters
 
 
+def _read_supervisor_peak_rss(proc_root: Path) -> tuple[int | None, str | None]:
+    """Read the live outer mainforce supervisor's kernel RSS high-water mark.
+
+    ``RUSAGE_CHILDREN`` in the coordinator cannot include its parent.  The
+    supervisor therefore passes its PID, but that value is accepted only when
+    it is the coordinator's current kernel parent and the matching ``/proc``
+    status contains one bounded, positive ``VmHWM`` value in kB.  A malformed
+    or stale identity is returned as an error so the Cloud Run process-only
+    fallback remains unavailable instead of silently under-counting memory.
+    """
+
+    raw_pid = os.getenv(SUPERVISOR_PID_ENV)
+    if raw_pid is None:
+        return None, None
+    if not re.fullmatch(r"[1-9][0-9]{0,9}", raw_pid):
+        return None, "mainforce supervisor PID is malformed"
+    supervisor_pid = int(raw_pid)
+    if not is_mainforce_window_child():
+        return None, "mainforce supervisor PID is present outside a supervised child"
+    if supervisor_pid != os.getppid():
+        return None, "mainforce supervisor PID does not match the live parent"
+
+    status_path = proc_root / raw_pid / "status"
+    try:
+        with status_path.open("r", encoding="utf-8") as handle:
+            raw_status = handle.read(64 * 1024 + 1)
+    except OSError as exc:
+        return None, f"cannot read mainforce supervisor status: {exc}"
+    if len(raw_status) > 64 * 1024:
+        return None, "mainforce supervisor status exceeds the bounded size"
+
+    observed_pids: list[int] = []
+    observed_peaks: list[int] = []
+    for line in raw_status.splitlines():
+        pid_match = re.fullmatch(r"Pid:\s+([0-9]+)", line.strip())
+        if pid_match:
+            observed_pids.append(int(pid_match.group(1)))
+            continue
+        peak_match = re.fullmatch(r"VmHWM:\s+([0-9]+)\s+kB", line.strip())
+        if peak_match:
+            observed_peaks.append(int(peak_match.group(1)) * 1024)
+    if observed_pids != [supervisor_pid]:
+        return None, "mainforce supervisor status PID is missing or inconsistent"
+    if len(observed_peaks) != 1 or observed_peaks[0] <= 0:
+        return None, "mainforce supervisor VmHWM is missing or invalid"
+    return observed_peaks[0], None
+
+
 def capture_resource_usage(
     *,
     proc_root: Path = Path("/proc"),
@@ -115,9 +178,10 @@ def capture_resource_usage(
     evidence before approving the 6 GB acquisition fallback for production.
     Cloud Run does not expose ``memory.peak`` at the container cgroup root, so
     terminal-success jobs may instead record a deliberately conservative
-    parent-plus-waited-child maxRSS upper bound.  That fallback is unavailable
-    outside an authenticated Cloud Run runtime environment and when host swap
-    is nonzero.
+    parent-plus-waited-child maxRSS upper bound.  A supervised mainforce child
+    also adds its identity-checked live parent's kernel VmHWM.  That fallback
+    is unavailable outside an authenticated Cloud Run runtime environment,
+    when host swap is nonzero, or when required supervisor evidence is invalid.
     """
     report: dict[str, Any] = {
         "checked_at": utc_now(),
@@ -157,6 +221,13 @@ def capture_resource_usage(
     except (ImportError, OSError, ValueError):  # pragma: no cover - platform fallback
         report["process"] = {"available": False}
 
+    supervisor_peak, supervisor_error = _read_supervisor_peak_rss(proc_root)
+    if supervisor_peak is not None:
+        report["process"]["supervisor_peak_rss_bytes"] = supervisor_peak
+        report["process"]["supervisor_pid"] = int(os.environ[SUPERVISOR_PID_ENV])
+    elif supervisor_error is not None:
+        report["process"]["supervisor_error"] = supervisor_error
+
     def unavailable_or_cloud_run_fallback(error: str) -> dict[str, Any]:
         report["error"] = error[:500]
         is_cloud_run = bool(
@@ -167,6 +238,8 @@ def capture_resource_usage(
         process = report.get("process") or {}
         self_peak = process.get("self_peak_rss_bytes")
         child_peak = process.get("child_peak_rss_bytes")
+        supervisor_pid_present = os.getenv(SUPERVISOR_PID_ENV) is not None
+        supervisor_peak_rss = process.get("supervisor_peak_rss_bytes")
         host_swap = report.get("host_swap_bytes")
         if (
             not is_cloud_run
@@ -178,16 +251,29 @@ def capture_resource_usage(
             or self_peak <= 0
             or not isinstance(child_peak, int)
             or child_peak < 0
+            or (
+                supervisor_pid_present
+                and (
+                    supervisor_error is not None
+                    or not isinstance(supervisor_peak_rss, int)
+                    or supervisor_peak_rss <= 0
+                )
+            )
         ):
             return report
         memory_peak = self_peak + child_peak
+        memory_semantics = "parent_maxrss_plus_max_waited_child_maxrss_upper_bound"
+        if supervisor_pid_present:
+            memory_peak += supervisor_peak_rss
+            memory_semantics = (
+                "supervisor_maxrss_plus_parent_maxrss_plus_"
+                "max_waited_child_maxrss_upper_bound"
+            )
         report.update(
             {
                 "available": True,
                 "scope": "process-tree-rusage-upper-bound",
-                "memory_peak_semantics": (
-                    "parent_maxrss_plus_max_waited_child_maxrss_upper_bound"
-                ),
+                "memory_peak_semantics": memory_semantics,
                 "memory_peak_bytes": memory_peak,
                 "memory_limit_bytes": host_memory_bytes,
                 "effective_memory_bytes": host_memory_bytes,
@@ -1255,8 +1341,8 @@ def stage_command(stage: str, python: str, run_dir: Path) -> tuple[list[str], Pa
             python,
             "scripts/refresh_daily_stage.py",
             "--stage", "mainforce",
-            "--attempts", "2",
-            "--retry-seconds", "600",
+            "--attempts", "1",
+            "--retry-seconds", "0",
             "--output", str(report),
         ], report
     if stage == "etf":
@@ -1924,8 +2010,25 @@ def require_shadow_cutover_acceptance(args: argparse.Namespace) -> None:
 
 
 def main(argv: list[str] | None = None) -> int:
-    args = parse_args(argv)
+    raw_argv = list(sys.argv[1:] if argv is None else argv)
+    args = parse_args(raw_argv)
     root = args.root.resolve()
+    if (
+        args.command == "run"
+        and getattr(args, "stage", None) == "mainforce"
+        and not is_mainforce_window_child()
+    ):
+        try:
+            # Fail fast on an unmounted or identity-mismatched authority volume,
+            # but do not take pipeline.lock during the publication wait. The
+            # supervised child repeats this validation immediately before lock.
+            validate_data_root(root)
+            return supervise_mainforce(
+                [sys.executable, str(Path(__file__).resolve()), *raw_argv]
+            )
+        except MainforceWindowError as exc:
+            print(f"ERROR: {exc}", file=sys.stderr)
+            return 1
     # Validate the mount before exclusive_lock creates/opens anything below it;
     # otherwise an unmounted /srv path could receive state on the boot disk.
     storage = validate_data_root(root)

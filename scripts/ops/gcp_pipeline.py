@@ -33,6 +33,12 @@ from pathlib import Path
 from typing import Any, Iterator, Protocol
 
 from scripts.ops import audit_full_history_migration, oci_pipeline, reconcile_history
+from scripts.ops.mainforce_window import (
+    MainforceWindowError,
+    is_mainforce_window_child,
+    mainforce_lease_expiry_utc,
+    supervise_mainforce,
+)
 from scripts.ops.restore_authority_bundle import (
     BundleError,
     MAX_DATABASE_BYTES,
@@ -55,6 +61,10 @@ LEASE_KEY = "authority/writer-lease.json"
 PRODUCTION_CUTOVER_KEY = "evidence/cutover/production.json"
 FULL_HISTORY_EVIDENCE_PREFIX = "evidence/migration/full-history-v2/"
 WRITER_ATTEMPT_PREFIX = "evidence/writer-attempts"
+PIPELINE_IMAGE_RE = re.compile(r"^\S+@sha256:[0-9a-f]{64}$")
+WRITER_SCHEDULE_POLICY = "gcp-shadow-writer-slots"
+WRITER_SCHEDULE_POLICY_VERSION = 2
+WRITER_SCHEDULE_POLICY_EFFECTIVE_OFFICIAL_SESSION = "2026-08-12"
 PRELOADED_PREFIX = "bootstrap/preloaded"
 HOSTED_CHECKPOINT_PREFIX_RE = re.compile(
     r"^bootstrap/hosted-checkpoints/[0-9]+-[1-9][0-9]*$"
@@ -587,15 +597,52 @@ def write_writer_attempt(store: ObjectStore, record: dict[str, Any]) -> str:
         "cacheable_partial",
     }:
         raise AuthorityError("pipeline attempt has an invalid stage or terminal status")
+    pipeline_image = str(os.getenv("TWN_STOCK_PIPELINE_IMAGE") or "").strip()
+    if not PIPELINE_IMAGE_RE.fullmatch(pipeline_image):
+        raise AuthorityError(
+            "writer attempt requires the immutable pipeline image digest"
+        )
     key = f"{WRITER_ATTEMPT_PREFIX}/{run_id}.json"
     payload = {
         "schema_version": 1,
         "recorded_at": utc_now(),
         "cloud_run_execution": os.getenv("CLOUD_RUN_EXECUTION", "local")[:200],
+        "schedule_policy": WRITER_SCHEDULE_POLICY,
+        "schedule_policy_version": WRITER_SCHEDULE_POLICY_VERSION,
+        "schedule_policy_effective_official_session": (
+            WRITER_SCHEDULE_POLICY_EFFECTIVE_OFFICIAL_SESSION
+        ),
+        "pipeline_image": pipeline_image,
         "record": record,
     }
     store.write_json(key, payload, if_generation_match=0)
     return key
+
+
+def _refresh_mainforce_resource_usage(record: dict[str, Any]) -> None:
+    """Linearize mainforce RSS evidence immediately before its journal write.
+
+    ``oci_pipeline.run_pipeline`` records an initial sample before GCP release
+    packaging and pointer work.  The mainforce supervisor is still alive while
+    those steps run, so resample at the append-only writer-attempt boundary to
+    include the coordinator's later self high-water mark and the supervisor's
+    then-current kernel VmHWM.  Failure to resample is evidence-unavailable and
+    must never hide the writer's underlying outcome.
+    """
+
+    if record.get("stage") != "mainforce":
+        return
+    try:
+        record["resource_usage"] = oci_pipeline.capture_resource_usage(
+            terminal_success=record.get("status") == "success"
+        )
+    except Exception as exc:
+        record["resource_usage"] = {
+            "checked_at": utc_now(),
+            "available": False,
+            "scope": "unavailable",
+            "error": str(exc)[:1000],
+        }
 
 
 def package_release(
@@ -713,10 +760,27 @@ def prune_release_objects(
 
 
 @contextlib.contextmanager
-def writer_lease(store: ObjectStore, *, owner: str, ttl_seconds: int) -> Iterator[int]:
-    if ttl_seconds < 3600 or ttl_seconds > 21600:
-        raise AuthorityError("writer lease TTL must be between one and six hours")
-    deadline = datetime.now(timezone.utc) + timedelta(seconds=ttl_seconds)
+def writer_lease(
+    store: ObjectStore,
+    *,
+    owner: str,
+    ttl_seconds: int,
+    expires_at: datetime | None = None,
+) -> Iterator[int]:
+    now = datetime.now(timezone.utc)
+    if expires_at is None:
+        if ttl_seconds < 3600 or ttl_seconds > 21600:
+            raise AuthorityError("writer lease TTL must be between one and six hours")
+        deadline = now + timedelta(seconds=ttl_seconds)
+    else:
+        if expires_at.tzinfo is None or expires_at.utcoffset() is None:
+            raise AuthorityError("explicit writer lease expiry must be timezone-aware")
+        deadline = expires_at.astimezone(timezone.utc)
+        remaining = (deadline - now).total_seconds()
+        if remaining <= 0 or remaining > 21600:
+            raise AuthorityError(
+                "explicit writer lease expiry must be in the future and within six hours"
+            )
     payload = {
         "schema_version": 1,
         "owner": owner,
@@ -951,7 +1015,13 @@ def run_cloud_job(args: argparse.Namespace, store: ObjectStore) -> int:
     require_production_cutover(args, store)
     owner = os.getenv("CLOUD_RUN_EXECUTION", "local") + ":" + uuid.uuid4().hex
     lease_started = time.monotonic()
-    with writer_lease(store, owner=owner, ttl_seconds=args.lease_ttl_seconds):
+    lease_expiry = mainforce_lease_expiry_utc() if args.stage == "mainforce" else None
+    with writer_lease(
+        store,
+        owner=owner,
+        ttl_seconds=args.lease_ttl_seconds,
+        expires_at=lease_expiry,
+    ):
         args._lease_wait_seconds = time.monotonic() - lease_started
         previous, pointer_generation = store.read_json(POINTER_KEY)
         validate_pointer(previous)
@@ -981,6 +1051,7 @@ def run_cloud_job(args: argparse.Namespace, store: ObjectStore) -> int:
             record = _latest_pipeline_record(root)
             if code or record.get("status") not in {"success", "cacheable_partial"}:
                 record["authority_commit_status"] = "rejected"
+                _refresh_mainforce_resource_usage(record)
                 write_writer_attempt(store, record)
                 attempt_written = True
                 raise AuthorityError(f"local candidate pipeline failed: {record.get('error') or code}")
@@ -996,6 +1067,7 @@ def run_cloud_job(args: argparse.Namespace, store: ObjectStore) -> int:
             record["authority_release_id"] = release_id
             record["authority_pointer_generation_before"] = pointer_generation
             record["authority_manifest_sha256"] = new_pointer["manifest_sha256"]
+            _refresh_mainforce_resource_usage(record)
             write_writer_attempt(store, record)
             attempt_written = True
             try:
@@ -1019,6 +1091,7 @@ def run_cloud_job(args: argparse.Namespace, store: ObjectStore) -> int:
                 failed_record["status"] = "failed"
                 failed_record["authority_commit_status"] = "rejected"
                 failed_record["authority_commit_error"] = str(exc)[:2000]
+                _refresh_mainforce_resource_usage(failed_record)
                 write_writer_attempt(store, failed_record)
             raise
         finally:
@@ -1643,7 +1716,20 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
 
 
 def main(argv: list[str] | None = None) -> int:
-    args = parse_args(argv)
+    raw_argv = list(sys.argv[1:] if argv is None else argv)
+    args = parse_args(raw_argv)
+    if (
+        args.command == "run"
+        and getattr(args, "stage", None) == "mainforce"
+        and not is_mainforce_window_child()
+    ):
+        try:
+            return supervise_mainforce(
+                [sys.executable, "-m", "scripts.ops.gcp_pipeline", *raw_argv]
+            )
+        except MainforceWindowError as exc:
+            print(f"ERROR: {exc}", file=sys.stderr)
+            return 1
     store = GCSObjectStore(args.bucket)
     try:
         if args.command == "seed":
@@ -1661,6 +1747,7 @@ def main(argv: list[str] | None = None) -> int:
         AuthorityError,
         BundleError,
         GenerationConflict,
+        MainforceWindowError,
         OSError,
         reconcile_history.ReconciliationError,
         subprocess.CalledProcessError,
