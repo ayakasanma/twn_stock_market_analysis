@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import copy
 import unittest
 from datetime import date
 from unittest.mock import patch
@@ -16,6 +17,65 @@ from backend.services.key_branch_analyzer import scan_watchlist_build_candidates
 
 
 class IntegratedDecisionTests(unittest.TestCase):
+    @staticmethod
+    def _canonical_right_side_fields(*, trigger=105.0, cap=107.0, stop=96.3):
+        return {
+            "strategy_id": "signed_volume_right_side",
+            "family": "signed_volume_continuation",
+            "as_of": "2026-08-04",
+            "signal_date": "2026-08-04",
+            "regime": "bear_high_vol",
+            "entry": {"range": [trigger, cap], "valid_bars": 1},
+            "exit": {"stop": stop, "targets": [], "time_stop_days": 20},
+            "right_side": {
+                "status": "actionable",
+                "entry_policy": "next_session_stop_limit",
+                "trigger_price": trigger,
+                "chase_cap": cap,
+                "stop": stop,
+                "stop_pct": 10.0,
+                "criteria": [
+                    {"id": key, "state": "pass"}
+                    for key in (
+                        "fixed_rule_temporal_validation",
+                        "current_regime_evidence",
+                        "market_view",
+                        "trend_alignment",
+                        "relative_strength",
+                        "breakout_location",
+                        "orderly_volume",
+                        "controlled_day_move",
+                    )
+                ],
+                "regime_evidence": {
+                    "regime": "bear_high_vol",
+                    "sample_count": 100,
+                    "avg_return_pct": 0.1,
+                    "profit_factor": 1.01,
+                },
+                "market_regime_multiplier": 0.5,
+                "chip_position_multiplier": 1.0,
+                "max_position_pct": 3.0,
+                "effective_position_multiplier": 0.5,
+                "effective_max_position_pct": 1.5,
+                "starter_pct_of_planned_position": 25,
+                "suggested_initial_position_pct": 0.375,
+            },
+            "evidence_gate": {
+                "status": "pass",
+                "actionable": True,
+                "direction": "long",
+                "scope": "fixed_rule_temporal_validation",
+                "evidence_class": "retrospective_temporal_validation_not_untouched_prospective_oos",
+                "entry_policy": "next_session_stop_limit",
+                "sample_count": 30,
+                "avg_return_pct": 0.1,
+                "profit_factor": 1.01,
+            },
+            "chip_confirmation": {"status": "pass"},
+            "exit_alert": {"triggered": False, "status": "available"},
+        }
+
     @staticmethod
     def _entry_signal_engine():
         engine = create_engine("sqlite://")
@@ -54,6 +114,48 @@ class IntegratedDecisionTests(unittest.TestCase):
                 )
             )
         return engine
+
+    def _assert_right_side_execution_cleared(self, merged, *, integrated):
+        self.assertEqual(merged["chase"], "do_not_chase")
+        self.assertEqual(merged["execution_lane"], "confirmation")
+        self.assertEqual(merged["entry"]["range"], [])
+        self.assertEqual(merged["entry"]["valid_bars"], 0)
+        for key in ("trigger", "order_type", "trigger_price", "chase_cap"):
+            self.assertIsNone(merged["entry"][key])
+        for key in ("stop", "time_stop_days", "trailing_stop_pct", "policy"):
+            self.assertIsNone(merged["exit"][key])
+        self.assertEqual(merged["exit"]["targets"], [])
+        self.assertIsNone(merged["risk_reward"])
+        right_side = merged["right_side"]
+        self.assertEqual(right_side["status"], "watch")
+        for key in (
+            "trigger_price",
+            "chase_cap",
+            "stop",
+            "stop_pct",
+            "entry_policy",
+            "market_regime_multiplier",
+            "chip_position_multiplier",
+            "effective_position_multiplier",
+            "max_position_pct",
+            "effective_max_position_pct",
+            "starter_pct_of_planned_position",
+            "suggested_initial_position_pct",
+        ):
+            self.assertIsNone(right_side[key], key)
+        if integrated:
+            self.assertEqual(merged["integrated"]["execution_lane"], "confirmation")
+            self.assertEqual(merged["integrated"]["right_side"], right_side)
+            self.assertEqual(merged["integrated"]["action"], "等待綜合條件確認")
+            self.assertEqual(merged["integrated"]["chase"], "do_not_chase")
+            for key in (
+                "effective_position_multiplier",
+                "effective_max_position_pct",
+                "suggested_initial_position_pct",
+            ):
+                self.assertIsNone(merged["integrated"][key], key)
+        else:
+            self.assertNotIn("integrated", merged)
 
     def test_evidence_veto_clears_generic_entry_and_exit_prices(self):
         plan, exit_plan = _apply_evidence_veto_to_plan(
@@ -125,7 +227,8 @@ class IntegratedDecisionTests(unittest.TestCase):
         merged = integrate_strategy_decision(decision, entry)
 
         self.assertEqual(merged["final_decision"], "wait_integrated_confirmation")
-        self.assertEqual(merged["integrated"]["chase"], "pullback_only")
+        self.assertEqual(merged["chase"], "do_not_chase")
+        self.assertEqual(merged["integrated"]["chase"], "do_not_chase")
 
     def test_negative_backtest_evidence_remains_a_final_wait_veto(self):
         decision = {
@@ -177,32 +280,18 @@ class IntegratedDecisionTests(unittest.TestCase):
             conn.execute(text("DELETE FROM institutional_daily"))
             conn.execute(text("DELETE FROM etf_holdings"))
         decision = {
+            **self._canonical_right_side_fields(),
             "stock_id": "2330",
             "decision": "buy_on_confirmation",
             "execution_lane": "right_side",
             "chase": "chase_allowed",
-            "entry": {"range": [105.0, 107.0], "valid_bars": 1},
             "exit": {
-                "stop": 94.0,
+                "stop": 96.3,
                 "targets": [],
                 "time_stop_days": 20,
                 "trailing_stop_pct": None,
                 "policy": "time_or_emergency_stop",
             },
-            "right_side": {
-                "status": "actionable",
-                "entry_policy": "next_session_stop_limit",
-                "trigger_price": 105.0,
-                "chase_cap": 107.0,
-                "stop": 94.0,
-                "max_position_pct": 3.0,
-                "effective_position_multiplier": 0.5,
-                "effective_max_position_pct": 1.5,
-                "starter_pct_of_planned_position": 25,
-                "suggested_initial_position_pct": 0.375,
-            },
-            "evidence_gate": {"actionable": True, "scope": "fixed_rule_temporal_validation"},
-            "exit_alert": {"triggered": False, "status": "available"},
         }
         with Session(engine) as db, patch(
             "backend.services.entry_signal.key_branch_stocks",
@@ -230,26 +319,11 @@ class IntegratedDecisionTests(unittest.TestCase):
 
     def test_malformed_right_side_price_or_position_contract_fails_closed(self):
         base = {
+            **self._canonical_right_side_fields(),
             "stock_id": "2330",
             "decision": "buy_on_confirmation",
             "execution_lane": "right_side",
             "chase": "chase_allowed",
-            "entry": {"range": [105.0, 107.0], "valid_bars": 1},
-            "exit": {"stop": 94.0, "targets": [], "time_stop_days": 20},
-            "right_side": {
-                "status": "actionable",
-                "entry_policy": "next_session_stop_limit",
-                "trigger_price": 105.0,
-                "chase_cap": 107.0,
-                "stop": 94.0,
-                "max_position_pct": 3.0,
-                "effective_position_multiplier": 0.5,
-                "effective_max_position_pct": 1.5,
-                "starter_pct_of_planned_position": 25,
-                "suggested_initial_position_pct": 0.375,
-            },
-            "evidence_gate": {"actionable": True},
-            "exit_alert": {"triggered": False, "status": "available"},
         }
         entry = {
             "action": "確認後分批建倉",
@@ -267,6 +341,64 @@ class IntegratedDecisionTests(unittest.TestCase):
             self.assertEqual(merged["final_decision"], "wait_integrated_confirmation")
             self.assertEqual(merged["entry"]["range"], [])
             self.assertIsNone(merged["integrated"]["effective_max_position_pct"])
+
+    def test_missing_entry_signal_clears_every_right_side_execution_surface(self):
+        decision = {
+            **self._canonical_right_side_fields(),
+            "stock_id": "2330",
+            "decision": "buy_on_confirmation",
+            "execution_lane": "right_side",
+            "chase": "chase_allowed",
+            "risk_reward": 2.5,
+            "integrated": {
+                "execution_lane": "right_side",
+                "right_side": {"trigger_price": 105.0, "chase_cap": 107.0, "stop": 96.3},
+            },
+        }
+
+        merged = integrate_strategy_decision(decision, None)
+
+        self.assertEqual(merged["final_decision"], "wait_integrated_confirmation")
+        self._assert_right_side_execution_cleared(merged, integrated=False)
+
+    def test_entry_signal_rejects_stale_off_tick_arbitrary_stop_and_unproven_evidence(self):
+        canonical = {
+            **self._canonical_right_side_fields(),
+            "stock_id": "2330",
+            "decision": "buy_on_confirmation",
+            "execution_lane": "right_side",
+            "chase": "chase_allowed",
+            "risk_reward": 2.5,
+        }
+        entry = {
+            "as_of": "2026-08-04",
+            "action": "確認後分批建倉",
+            "chase": "chase_allowed",
+            "setup_score": 56,
+            "valuation_tier": "合理",
+        }
+
+        def stale_date(item):
+            item["as_of"] = item["signal_date"] = "2026-08-03"
+
+        def off_tick(item):
+            item["entry"]["range"][0] = 105.1
+            item["right_side"]["trigger_price"] = 105.1
+
+        def arbitrary_stop(item):
+            item["right_side"]["stop"] = 96.0
+            item["exit"]["stop"] = 96.0
+
+        def unproven_evidence(item):
+            item["evidence_gate"] = {"actionable": True}
+
+        for mutate in (stale_date, off_tick, arbitrary_stop, unproven_evidence):
+            with self.subTest(mutation=mutate.__name__):
+                decision = copy.deepcopy(canonical)
+                mutate(decision)
+                merged = integrate_strategy_decision(decision, entry)
+                self.assertEqual(merged["final_decision"], "wait_integrated_confirmation")
+                self._assert_right_side_execution_cleared(merged, integrated=True)
 
     def test_non_right_side_and_hard_evidence_gates_still_clear_execution_prices(self):
         engine = self._entry_signal_engine()

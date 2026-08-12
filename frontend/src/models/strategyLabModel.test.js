@@ -6,6 +6,7 @@ import {
   blockerLabels,
   buildStrategyLanes,
   hasExecutablePlan,
+  hasWatchlistExecutablePlan,
   isExperimentalPilot,
   marketDiagnostics,
   passedCriterionLabels,
@@ -34,6 +35,8 @@ function signal(overrides = {}) {
       chase_cap: 102,
       stop: 90,
       max_position_pct: 5,
+      market_regime_multiplier: 1,
+      chip_position_multiplier: 0.5,
       effective_position_multiplier: 0.5,
       effective_max_position_pct: 2.5,
       starter_pct_of_planned_position: 35,
@@ -121,6 +124,21 @@ test("malformed price and stop contracts stay out of executable lanes", () => {
   }
 });
 
+test("right-side duplicated prices reject a single 0.01 market tick mismatch", () => {
+  const cases = [
+    signal({ entry: { range: [100.01, 102] } }),
+    signal({ entry: { range: [100, 102.01] } }),
+    signal({ right_side: { trigger_price: 100.01 } }),
+    signal({ right_side: { chase_cap: 102.01 } }),
+    signal({ exit: { stop: 90.01 } }),
+    signal({ right_side: { stop: 90.01 } }),
+  ];
+  for (const item of cases) {
+    assert.equal(hasExecutablePlan(item), false);
+    assert.equal(signalLane(item), "confirmation");
+  }
+});
+
 test("generic breakout or chase flags cannot impersonate the exact right-side contract", () => {
   for (const item of [
     signal({ execution_lane: "breakout", right_side: null }),
@@ -129,10 +147,42 @@ test("generic breakout or chase flags cannot impersonate the exact right-side co
     assert.equal(signalLane(item), "confirmation");
     assert.equal(buildStrategyLanes({ current_signals: [item] }).right_side.length, 0);
   }
+
+  const genericPilot = signal({
+    strategy_id: "breakout_base",
+    family: "breakout",
+    execution_lane: "breakout",
+    entry: { valid_bars: 3 },
+  });
+  genericPilot.right_side = {
+    status: "experimental_pilot",
+    effective_max_position_pct: 0.5,
+    suggested_initial_position_pct: 0.25,
+  };
+  assert.equal(hasExecutablePlan(genericPilot), true, "the generic breakout remains a generic price plan");
+  assert.equal(isExperimentalPilot(genericPilot), false);
+  assert.equal(signalLane(genericPilot), "confirmation");
+  assert.equal(buildStrategyLanes({ current_signals: [genericPilot] }).experimental.length, 0);
+});
+
+test("right-side execution requires an explicit chase-allowed final contract", () => {
+  for (const item of [
+    signal({ chase: "do_not_chase" }),
+    signal({ integrated: { chase: "do_not_chase" } }),
+  ]) {
+    assert.equal(hasExecutablePlan(item), false);
+    assert.equal(signalLane(item), "confirmation");
+  }
 });
 
 test("all right-side lanes require a bounded internally consistent position contract", () => {
   const cases = [
+    signal({ right_side: { market_regime_multiplier: null } }),
+    signal({ right_side: { market_regime_multiplier: 0 } }),
+    signal({ right_side: { market_regime_multiplier: 1.01 } }),
+    signal({ right_side: { chip_position_multiplier: null } }),
+    signal({ right_side: { chip_position_multiplier: 0 } }),
+    signal({ right_side: { chip_position_multiplier: Number.POSITIVE_INFINITY } }),
     signal({ right_side: { effective_position_multiplier: 2 } }),
     signal({ right_side: { effective_max_position_pct: 6 } }),
     signal({ right_side: { suggested_initial_position_pct: 3 } }),
@@ -143,6 +193,58 @@ test("all right-side lanes require a bounded internally consistent position cont
     assert.equal(hasExecutablePlan(item), false);
     assert.equal(signalLane(item), "confirmation");
   }
+});
+
+test("all right-side statuses bind effective size to market times chip multipliers", () => {
+  for (const status of ["actionable", "conditional", "experimental_pilot"]) {
+    const position = status === "experimental_pilot"
+      ? {
+        max_position_pct: 1,
+        effective_max_position_pct: 0.5,
+        starter_pct_of_planned_position: 50,
+        suggested_initial_position_pct: 0.25,
+      }
+      : {};
+    const mismatched = signal({ right_side: {
+      status,
+      market_regime_multiplier: 1,
+      chip_position_multiplier: 1,
+      effective_position_multiplier: 0.5,
+      ...position,
+    } });
+    assert.equal(hasExecutablePlan(mismatched), false, `${status}: 1 x 1 cannot equal 0.5`);
+    assert.equal(signalLane(mismatched), "confirmation");
+
+    const boundary = signal({ right_side: {
+      status,
+      market_regime_multiplier: 1,
+      chip_position_multiplier: 1,
+      effective_position_multiplier: 1,
+      max_position_pct: status === "experimental_pilot" ? 0.5 : 5,
+      effective_max_position_pct: status === "experimental_pilot" ? 0.5 : 5,
+      starter_pct_of_planned_position: status === "experimental_pilot" ? 50 : 100,
+      suggested_initial_position_pct: status === "experimental_pilot" ? 0.25 : 5,
+    } });
+    assert.equal(hasExecutablePlan(boundary), true, `${status}: 1 x 1 boundary must remain valid`);
+    assert.equal(
+      signalLane(boundary),
+      status === "experimental_pilot" ? "experimental" : "right_side",
+    );
+  }
+});
+
+test("position arithmetic allows three-decimal rounding but rejects larger drift", () => {
+  const rounded = signal({ right_side: {
+    market_regime_multiplier: 0.5,
+    chip_position_multiplier: 0.35,
+    effective_position_multiplier: 0.175,
+    max_position_pct: 3,
+    effective_max_position_pct: 0.525,
+    starter_pct_of_planned_position: 25,
+    suggested_initial_position_pct: 0.131,
+  } });
+  assert.equal(hasExecutablePlan(rounded), true);
+  assert.equal(hasExecutablePlan(signal({ right_side: { effective_max_position_pct: 2.502 } })), false);
 });
 
 test("pullback lane also requires a complete executable plan", () => {
@@ -189,6 +291,8 @@ test("one stock appears in only its highest-priority safe lane", () => {
     right_side: {
       status: "experimental_pilot",
       max_position_pct: 2,
+      market_regime_multiplier: 0.5,
+      chip_position_multiplier: 0.5,
       effective_position_multiplier: 0.25,
       effective_max_position_pct: 0.5,
       starter_pct_of_planned_position: 50,
@@ -257,6 +361,8 @@ test("market diagnostics prefer backend summary and safely fall back to decision
 
 test("position plan applies market and chip multiplier to the disclosed cap", () => {
   const plan = positionPlan(signal({ right_side: {
+    market_regime_multiplier: 0.5,
+    chip_position_multiplier: 0.35,
     effective_position_multiplier: 0.175,
     starter_pct_of_planned_position: 25,
     max_position_pct: 3,
@@ -294,6 +400,131 @@ test("integrated valuation reduction takes priority in the displayed position pl
   assert.equal(plan.initial_pct, 0.244);
   assert.equal(plan.is_integrated, true);
   assert.equal(plan.valuation_multiplier_pct, 65);
+  assert.equal(plan.is_valid, true);
+});
+
+test("partial or inconsistent integrated positions invalidate the final execution plan", () => {
+  const cases = [
+    { valuation_position_multiplier: 0.65, effective_max_position_pct: 1.625 },
+    { valuation_position_multiplier: 0.65, effective_position_multiplier: 0.325, effective_max_position_pct: 100, suggested_initial_position_pct: 50 },
+    { valuation_position_multiplier: 0.65, effective_position_multiplier: 0.4, effective_max_position_pct: 1.625, suggested_initial_position_pct: 0.569 },
+  ];
+  for (const integrated of cases) {
+    const item = signal({ integrated });
+    assert.equal(hasExecutablePlan(item), false);
+    assert.equal(signalLane(item), "confirmation");
+    assert.deepEqual(positionPlan(item), {
+      multiplier_pct: null,
+      starter_pct: null,
+      base_max_pct: null,
+      adjusted_max_pct: null,
+      initial_pct: null,
+      is_integrated: false,
+      valuation_multiplier_pct: null,
+      is_valid: false,
+    });
+  }
+});
+
+function watchlistRow(overrides = {}) {
+  const validation = signal();
+  const base = {
+    strategy_validation: validation,
+    valuation_tier: "合理",
+    chase: "chase_allowed",
+    suggest_buy_range: [100, 102],
+    suggest_stop_loss: 90,
+    entry_plan: {
+      buy_range: [100, 102],
+      risk_stop: 90,
+      tranches: [],
+      order_type: "next_session_stop_limit",
+      trigger_price: 100,
+      chase_cap: 102,
+      valid_bars: 1,
+    },
+    exit_plan: { stop: 90, targets: [], time_stop_days: 20 },
+    position_plan: {
+      base_max_position_pct: 5,
+      canonical_position_multiplier: 0.5,
+      valuation_position_multiplier: 1,
+      effective_position_multiplier: 0.5,
+      effective_max_position_pct: 2.5,
+      suggested_initial_position_pct: 0.875,
+    },
+  };
+  return { ...base, ...overrides };
+}
+
+test("watchlist execution requires every duplicated price, stop, and position contract to agree", () => {
+  assert.equal(hasWatchlistExecutablePlan(watchlistRow()), true);
+  const cases = [
+    watchlistRow({ entry_plan: { ...watchlistRow().entry_plan, buy_range: [99, 102] } }),
+    watchlistRow({ entry_plan: { ...watchlistRow().entry_plan, risk_stop: 91 } }),
+    watchlistRow({ exit_plan: { ...watchlistRow().exit_plan, stop: 91 } }),
+    watchlistRow({ chase: "do_not_chase" }),
+    watchlistRow({ position_plan: { ...watchlistRow().position_plan, effective_max_position_pct: 100 } }),
+    watchlistRow({ position_plan: { ...watchlistRow().position_plan, canonical_position_multiplier: null } }),
+  ];
+  for (const row of cases) assert.equal(hasWatchlistExecutablePlan(row), false);
+});
+
+test("watchlist rejects a single 0.01 tick mismatch on every duplicated price surface", () => {
+  const base = watchlistRow();
+  const cases = [
+    watchlistRow({ suggest_buy_range: [100.01, 102] }),
+    watchlistRow({ suggest_buy_range: [100, 102.01] }),
+    watchlistRow({ suggest_stop_loss: 90.01 }),
+    watchlistRow({ entry_plan: { ...base.entry_plan, buy_range: [100.01, 102] } }),
+    watchlistRow({ entry_plan: { ...base.entry_plan, buy_range: [100, 102.01] } }),
+    watchlistRow({ entry_plan: { ...base.entry_plan, risk_stop: 90.01 } }),
+    watchlistRow({ entry_plan: { ...base.entry_plan, trigger_price: 100.01 } }),
+    watchlistRow({ entry_plan: { ...base.entry_plan, chase_cap: 102.01 } }),
+    watchlistRow({ exit_plan: { ...base.exit_plan, stop: 90.01 } }),
+  ];
+  for (const row of cases) assert.equal(hasWatchlistExecutablePlan(row), false);
+});
+
+test("watchlist valuation-adjusted position contract remains executable only when arithmetic is exact", () => {
+  const valid = watchlistRow({
+    valuation_tier: "昂貴",
+    position_plan: {
+      base_max_position_pct: 5,
+      canonical_position_multiplier: 0.5,
+      valuation_position_multiplier: 0.65,
+      effective_position_multiplier: 0.325,
+      effective_max_position_pct: 1.625,
+      suggested_initial_position_pct: 0.569,
+    },
+  });
+  assert.equal(hasWatchlistExecutablePlan(valid), true);
+  assert.equal(hasWatchlistExecutablePlan({ ...valid, valuation_tier: "合理" }), false);
+});
+
+test("watchlist keeps a valid pullback plan executable without a right-side position payload", () => {
+  const validation = signal({
+    decision: "wait_pullback",
+    execution_lane: "pullback",
+    chase: "pullback_only",
+    right_side: null,
+    entry: { range: [96, 98], valid_bars: 3 },
+    exit: { stop: 92 },
+  });
+  const row = {
+    strategy_validation: validation,
+    valuation_tier: "合理",
+    chase: "pullback_only",
+    suggest_buy_range: [96, 98],
+    suggest_stop_loss: 92,
+    entry_plan: {
+      buy_range: [96, 98],
+      risk_stop: 92,
+      tranches: [{ label: "第一筆", weight_pct: 30, limit_price: 98 }],
+    },
+    exit_plan: { stop: 92, targets: [110], time_stop_days: 10 },
+    position_plan: null,
+  };
+  assert.equal(hasWatchlistExecutablePlan(row), true);
 });
 
 test("counter-regime pilot remains executable only with explicit risk data and tiny canonical cap", () => {
@@ -303,6 +534,8 @@ test("counter-regime pilot remains executable only with explicit risk data and t
       status: "experimental_pilot",
       risk_class: "counter_regime_experimental",
       max_position_pct: 2,
+      market_regime_multiplier: 0.5,
+      chip_position_multiplier: 0.5,
       effective_position_multiplier: 0.25,
       effective_max_position_pct: 0.5,
       starter_pct_of_planned_position: 50,
@@ -321,6 +554,8 @@ test("counter-regime pilot remains executable only with explicit risk data and t
     right_side: {
       status: "experimental_pilot",
       max_position_pct: 2,
+      market_regime_multiplier: 0.75,
+      chip_position_multiplier: 0.5,
       effective_position_multiplier: 0.375,
       effective_max_position_pct: 0.75,
       starter_pct_of_planned_position: 33.333,

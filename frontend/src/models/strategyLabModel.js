@@ -84,6 +84,118 @@ export function finiteNumber(value) {
   return value != null && Number.isFinite(number) ? number : null;
 }
 
+// Prices are duplicated across the canonical strategy, entry-signal and
+// Watchlist payloads.  Only tolerate JSON/IEEE-754 noise: one Taiwan market
+// tick (0.01 at the lowest price bands) must never compare equal.  Position
+// values are deliberately rounded to three decimals by the backend, so their
+// arithmetic uses the backend's separate 0.0015 tolerance.
+const PRICE_TOLERANCE = 1e-6;
+const POSITION_TOLERANCE = 0.0015;
+
+function samePrice(left, right) {
+  return left != null && right != null && Math.abs(left - right) <= PRICE_TOLERANCE;
+}
+
+function samePosition(left, right) {
+  return left != null && right != null && Math.abs(left - right) <= POSITION_TOLERANCE;
+}
+
+function rightSidePositionContract(item) {
+  const plan = item?.right_side || {};
+  const baseMax = finiteNumber(plan.max_position_pct);
+  const marketMultiplier = finiteNumber(plan.market_regime_multiplier);
+  const chipMultiplier = finiteNumber(plan.chip_position_multiplier);
+  const canonicalMultiplier = finiteNumber(plan.effective_position_multiplier);
+  const canonicalMax = finiteNumber(plan.effective_max_position_pct);
+  const canonicalInitial = finiteNumber(plan.suggested_initial_position_pct);
+  const starterPct = finiteNumber(plan.starter_pct_of_planned_position);
+  const canonicalPass = Boolean(
+    baseMax != null
+    && baseMax > 0
+    && baseMax <= 5
+    && marketMultiplier != null
+    && marketMultiplier > 0
+    && marketMultiplier <= 1
+    && chipMultiplier != null
+    && chipMultiplier > 0
+    && chipMultiplier <= 1
+    && canonicalMultiplier != null
+    && canonicalMultiplier > 0
+    && canonicalMultiplier <= 1
+    && canonicalMax != null
+    && canonicalMax > 0
+    && canonicalMax <= baseMax
+    && canonicalInitial != null
+    && canonicalInitial > 0
+    && canonicalInitial <= canonicalMax
+    && starterPct != null
+    && starterPct > 0
+    && starterPct <= 100
+    && samePosition(canonicalMultiplier, marketMultiplier * chipMultiplier)
+    && samePosition(canonicalMax, baseMax * canonicalMultiplier)
+    && samePosition(canonicalInitial, canonicalMax * starterPct / 100)
+  );
+
+  const integrated = item?.integrated || {};
+  const integratedFields = [
+    integrated.valuation_position_multiplier,
+    integrated.effective_position_multiplier,
+    integrated.effective_max_position_pct,
+    integrated.suggested_initial_position_pct,
+  ];
+  const integratedDeclared = integratedFields.some((value) => value != null);
+  const valuationMultiplier = finiteNumber(integrated.valuation_position_multiplier);
+  const declaredIntegratedMultiplier = finiteNumber(integrated.effective_position_multiplier);
+  const integratedMultiplier = declaredIntegratedMultiplier
+    ?? (canonicalMultiplier != null && valuationMultiplier != null
+      ? canonicalMultiplier * valuationMultiplier
+      : null);
+  const integratedMax = finiteNumber(integrated.effective_max_position_pct);
+  const integratedInitial = finiteNumber(integrated.suggested_initial_position_pct);
+  const declaredBase = finiteNumber(integrated.base_max_position_pct);
+  const declaredCanonicalMultiplier = finiteNumber(integrated.canonical_position_multiplier);
+  const integratedPass = !integratedDeclared || Boolean(
+    canonicalPass
+    && valuationMultiplier != null
+    && valuationMultiplier > 0
+    && valuationMultiplier <= 1
+    && integratedMultiplier != null
+    && integratedMultiplier > 0
+    && integratedMultiplier <= canonicalMultiplier
+    && integratedMax != null
+    && integratedMax > 0
+    && integratedMax <= canonicalMax
+    && integratedInitial != null
+    && integratedInitial > 0
+    && integratedInitial <= integratedMax
+    && samePosition(integratedMultiplier, canonicalMultiplier * valuationMultiplier)
+    && (integrated.effective_position_multiplier == null || declaredIntegratedMultiplier != null)
+    && samePosition(integratedMax, canonicalMax * valuationMultiplier)
+    && samePosition(integratedInitial, canonicalInitial * valuationMultiplier)
+    && samePosition(integratedInitial, integratedMax * starterPct / 100)
+    && (integrated.base_max_position_pct == null || samePosition(declaredBase, baseMax))
+    && (integrated.canonical_position_multiplier == null || samePosition(declaredCanonicalMultiplier, canonicalMultiplier))
+  );
+
+  return {
+    pass: canonicalPass && integratedPass,
+    canonicalPass,
+    integratedPass,
+    integratedDeclared,
+    baseMax,
+    marketMultiplier,
+    chipMultiplier,
+    canonicalMultiplier,
+    canonicalMax,
+    canonicalInitial,
+    starterPct,
+    valuationMultiplier,
+    integratedMultiplier,
+    integratedMax,
+    integratedInitial,
+  };
+}
+
 export function decisionLabel(value) {
   return DECISION_LABELS[value] || value || "策略觀察";
 }
@@ -138,30 +250,7 @@ export function hasExecutablePlan(item) {
   const rangeHigh = finiteNumber(range?.[1]);
   const exitStop = finiteNumber(item?.exit?.stop);
   const rightStatus = String(item?.right_side?.status || "");
-  const baseMax = finiteNumber(item?.right_side?.max_position_pct);
-  const effectiveMultiplier = finiteNumber(item?.right_side?.effective_position_multiplier);
-  const effectiveMax = finiteNumber(item?.right_side?.effective_max_position_pct);
-  const suggestedInitial = finiteNumber(item?.right_side?.suggested_initial_position_pct);
-  const starterPct = finiteNumber(item?.right_side?.starter_pct_of_planned_position);
-  const positionContractPass = Boolean(
-    baseMax != null
-    && baseMax > 0
-    && baseMax <= 5
-    && effectiveMultiplier != null
-    && effectiveMultiplier > 0
-    && effectiveMultiplier <= 1
-    && effectiveMax != null
-    && effectiveMax > 0
-    && effectiveMax <= baseMax
-    && suggestedInitial != null
-    && suggestedInitial > 0
-    && suggestedInitial <= effectiveMax
-    && starterPct != null
-    && starterPct > 0
-    && starterPct <= 100
-    && Math.abs(effectiveMax - baseMax * effectiveMultiplier) <= 0.011
-    && Math.abs(suggestedInitial - effectiveMax * starterPct / 100) <= 0.011
-  );
+  const positionContract = rightSidePositionContract(item);
   const pilotEffectiveMax = finiteNumber(item?.right_side?.effective_max_position_pct);
   const pilotInitial = finiteNumber(item?.right_side?.suggested_initial_position_pct);
   const pilotSizePass = rightStatus !== "experimental_pilot" || (
@@ -177,7 +266,11 @@ export function hasExecutablePlan(item) {
   const chaseCap = finiteNumber(rightSide.chase_cap);
   const planStop = finiteNumber(rightSide.stop);
   const rightSideContractPass = item?.execution_lane !== "right_side" || Boolean(
-    ["actionable", "conditional", "experimental_pilot"].includes(rightStatus)
+    item?.decision === "buy_on_confirmation"
+    && decision === "buy_on_confirmation"
+    && item?.chase === "chase_allowed"
+    && (item?.integrated?.chase == null || item.integrated.chase === "chase_allowed")
+    && ["actionable", "conditional", "experimental_pilot"].includes(rightStatus)
     && item?.exit_alert?.status === "available"
     && item?.exit_alert?.triggered !== true
     && rightSide.entry_policy === "next_session_stop_limit"
@@ -189,10 +282,10 @@ export function hasExecutablePlan(item) {
     && chaseCap >= triggerPrice
     && planStop > 0
     && planStop < triggerPrice
-    && Math.abs(rangeLow - triggerPrice) <= 0.011
-    && Math.abs(rangeHigh - chaseCap) <= 0.011
-    && Math.abs(exitStop - planStop) <= 0.011
-    && positionContractPass
+    && samePrice(rangeLow, triggerPrice)
+    && samePrice(rangeHigh, chaseCap)
+    && samePrice(exitStop, planStop)
+    && positionContract.pass
     && pilotSizePass
   );
   return Boolean(
@@ -214,7 +307,11 @@ export function hasExecutablePlan(item) {
 }
 
 export function isExperimentalPilot(item) {
-  if (item?.right_side?.status !== "experimental_pilot" || !hasExecutablePlan(item)) return false;
+  if (
+    item?.execution_lane !== "right_side"
+    || item?.right_side?.status !== "experimental_pilot"
+    || !hasExecutablePlan(item)
+  ) return false;
   const effectiveMax = finiteNumber(item?.right_side?.effective_max_position_pct);
   const suggestedInitial = finiteNumber(item?.right_side?.suggested_initial_position_pct);
   return Boolean(
@@ -224,6 +321,114 @@ export function isExperimentalPilot(item) {
     && suggestedInitial != null
     && suggestedInitial > 0
     && suggestedInitial <= 0.25
+  );
+}
+
+export function hasWatchlistExecutablePlan(row) {
+  const validation = row?.strategy_validation;
+  if (!hasExecutablePlan(validation)) return false;
+
+  const suggestedRange = row?.suggest_buy_range;
+  const canonicalRange = validation?.entry?.range;
+  const entryRange = row?.entry_plan?.buy_range;
+  if (
+    !Array.isArray(suggestedRange)
+    || suggestedRange.length !== 2
+    || !Array.isArray(canonicalRange)
+    || canonicalRange.length !== 2
+    || !Array.isArray(entryRange)
+    || entryRange.length !== 2
+  ) return false;
+
+  const suggestedLow = finiteNumber(suggestedRange[0]);
+  const suggestedHigh = finiteNumber(suggestedRange[1]);
+  const canonicalLow = finiteNumber(canonicalRange[0]);
+  const canonicalHigh = finiteNumber(canonicalRange[1]);
+  const entryLow = finiteNumber(entryRange[0]);
+  const entryHigh = finiteNumber(entryRange[1]);
+  const suggestedStop = finiteNumber(row?.suggest_stop_loss);
+  const canonicalStop = finiteNumber(validation?.exit?.stop);
+  const entryStop = finiteNumber(row?.entry_plan?.risk_stop);
+  const exitStop = finiteNumber(row?.exit_plan?.stop);
+  if (!(
+    suggestedLow != null
+    && suggestedHigh != null
+    && canonicalLow != null
+    && canonicalHigh != null
+    && entryLow != null
+    && entryHigh != null
+    && suggestedStop != null
+    && canonicalStop != null
+    && entryStop != null
+    && exitStop != null
+    && suggestedLow > 0
+    && suggestedHigh >= suggestedLow
+    && suggestedStop > 0
+    && samePrice(suggestedLow, canonicalLow)
+    && samePrice(suggestedHigh, canonicalHigh)
+    && samePrice(entryLow, canonicalLow)
+    && samePrice(entryHigh, canonicalHigh)
+    && samePrice(suggestedStop, canonicalStop)
+    && samePrice(entryStop, canonicalStop)
+    && samePrice(exitStop, canonicalStop)
+  )) return false;
+
+  if (validation?.execution_lane !== "right_side") {
+    const position = row?.position_plan || {};
+    return [
+      position.base_max_position_pct,
+      position.canonical_position_multiplier,
+      position.valuation_position_multiplier,
+      position.effective_position_multiplier,
+      position.effective_max_position_pct,
+      position.suggested_initial_position_pct,
+    ].every((value) => value == null);
+  }
+
+  const rightSide = validation.right_side || {};
+  const entryPlan = row?.entry_plan || {};
+  const triggerPrice = finiteNumber(rightSide.trigger_price);
+  const chaseCap = finiteNumber(rightSide.chase_cap);
+  if (!(
+    row?.chase === "chase_allowed"
+    && entryPlan.order_type === "next_session_stop_limit"
+    && Number(entryPlan.valid_bars) === 1
+    && samePrice(finiteNumber(entryPlan.trigger_price), triggerPrice)
+    && samePrice(finiteNumber(entryPlan.chase_cap), chaseCap)
+    && Array.isArray(entryPlan.tranches)
+    && entryPlan.tranches.length === 0
+  )) return false;
+
+  const canonical = rightSidePositionContract(validation);
+  const position = row?.position_plan || {};
+  const baseMax = finiteNumber(position.base_max_position_pct);
+  const canonicalMultiplier = finiteNumber(position.canonical_position_multiplier);
+  const valuationMultiplier = finiteNumber(position.valuation_position_multiplier);
+  const effectiveMultiplier = finiteNumber(position.effective_position_multiplier);
+  const effectiveMax = finiteNumber(position.effective_max_position_pct);
+  const initial = finiteNumber(position.suggested_initial_position_pct);
+  const expectedValuationMultiplier = ["昂貴", "瘋狂"].includes(String(row?.valuation_tier || "")) ? 0.65 : 1;
+  return Boolean(
+    canonical.pass
+    && baseMax != null
+    && canonicalMultiplier != null
+    && valuationMultiplier != null
+    && effectiveMultiplier != null
+    && effectiveMax != null
+    && initial != null
+    && valuationMultiplier > 0
+    && valuationMultiplier <= 1
+    && effectiveMax > 0
+    && effectiveMax <= canonical.canonicalMax
+    && initial > 0
+    && initial <= effectiveMax
+    && samePosition(baseMax, canonical.baseMax)
+    && samePosition(canonicalMultiplier, canonical.canonicalMultiplier)
+    && samePosition(valuationMultiplier, expectedValuationMultiplier)
+    && samePosition(effectiveMultiplier, canonical.canonicalMultiplier * valuationMultiplier)
+    && samePosition(effectiveMax, canonical.canonicalMax * valuationMultiplier)
+    && samePosition(initial, canonical.canonicalInitial * valuationMultiplier)
+    && samePosition(initial, effectiveMax * canonical.starterPct / 100)
   );
 }
 
@@ -378,33 +583,37 @@ export function passedCriterionLabels(item, limit = 3) {
 }
 
 export function positionPlan(item) {
-  const plan = item?.right_side || {};
-  const integrated = item?.integrated || {};
-  const integratedMax = finiteNumber(integrated.effective_max_position_pct);
-  const integratedInitial = finiteNumber(integrated.suggested_initial_position_pct);
-  const canonicalMultiplier = finiteNumber(plan.effective_position_multiplier) ?? finiteNumber(plan.position_multiplier);
-  const valuationMultiplier = finiteNumber(integrated.valuation_position_multiplier);
-  const multiplier = finiteNumber(integrated.effective_position_multiplier)
-    ?? (canonicalMultiplier != null && valuationMultiplier != null
-      ? canonicalMultiplier * valuationMultiplier
-      : canonicalMultiplier);
-  const baseMax = finiteNumber(plan.max_position_pct);
-  const adjustedMax = integratedMax
-    ?? finiteNumber(plan.effective_max_position_pct)
-    ?? (baseMax != null && multiplier != null ? baseMax * multiplier : baseMax);
-  const initial = integratedInitial
-    ?? finiteNumber(plan.suggested_initial_position_pct)
-    ?? (adjustedMax != null && finiteNumber(plan.starter_pct_of_planned_position) != null
-      ? adjustedMax * finiteNumber(plan.starter_pct_of_planned_position) / 100
-      : null);
+  const contract = rightSidePositionContract(item);
+  if (!contract.pass) {
+    return {
+      multiplier_pct: null,
+      starter_pct: null,
+      base_max_pct: null,
+      adjusted_max_pct: null,
+      initial_pct: null,
+      is_integrated: false,
+      valuation_multiplier_pct: null,
+      is_valid: false,
+    };
+  }
+  const multiplier = contract.integratedDeclared
+    ? contract.integratedMultiplier
+    : contract.canonicalMultiplier;
+  const adjustedMax = contract.integratedDeclared
+    ? contract.integratedMax
+    : contract.canonicalMax;
+  const initial = contract.integratedDeclared
+    ? contract.integratedInitial
+    : contract.canonicalInitial;
   return {
     multiplier_pct: multiplier == null ? null : multiplier * 100,
-    starter_pct: finiteNumber(plan.starter_pct_of_planned_position),
-    base_max_pct: baseMax,
+    starter_pct: contract.starterPct,
+    base_max_pct: contract.baseMax,
     adjusted_max_pct: adjustedMax,
     initial_pct: initial,
-    is_integrated: integratedMax != null && integratedInitial != null,
-    valuation_multiplier_pct: valuationMultiplier == null ? null : valuationMultiplier * 100,
+    is_integrated: contract.integratedDeclared,
+    valuation_multiplier_pct: contract.valuationMultiplier == null ? null : contract.valuationMultiplier * 100,
+    is_valid: true,
   };
 }
 

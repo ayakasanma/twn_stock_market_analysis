@@ -153,7 +153,7 @@ import { cachedFetch, fetchJson, isStaticApiMode } from "../stores/apiCache";
 import StockSearch from "../components/StockSearch.vue";
 import {
   chaseLabel as sharedStrategyChaseLabel,
-  hasExecutablePlan as hasStrategyExecutablePlan,
+  hasWatchlistExecutablePlan as hasExecutablePlan,
   isExperimentalPilot as isStrategyExperimentalPilot,
 } from "../models/strategyLabModel";
 
@@ -435,32 +435,6 @@ function pct(value) {
 function metricClass(value) {
   const n = Number(value);
   return value == null || !Number.isFinite(n) ? "muted" : n > 0 ? "positive" : n < 0 ? "negative" : "";
-}
-
-function hasExecutablePlan(row) {
-  const validation = row?.strategy_validation;
-  const range = row?.suggest_buy_range;
-  const canonicalRange = validation?.entry?.range;
-  const stop = Number(row?.suggest_stop_loss);
-  const canonicalStop = Number(validation?.exit?.stop);
-  const low = Number(range?.[0]);
-  const high = Number(range?.[1]);
-  const canonicalLow = Number(canonicalRange?.[0]);
-  const canonicalHigh = Number(canonicalRange?.[1]);
-  return Boolean(
-    hasStrategyExecutablePlan(validation)
-    && Array.isArray(range)
-    && range.length === 2
-    && Array.isArray(canonicalRange)
-    && canonicalRange.length === 2
-    && [low, high, canonicalLow, canonicalHigh, stop, canonicalStop].every(Number.isFinite)
-    && low > 0
-    && high >= low
-    && stop > 0
-    && Math.abs(low - canonicalLow) <= 0.011
-    && Math.abs(high - canonicalHigh) <= 0.011
-    && Math.abs(stop - canonicalStop) <= 0.011
-  );
 }
 
 function executionBlockReason(row) {

@@ -1,3 +1,4 @@
+import copy
 import unittest
 import time
 from unittest.mock import patch
@@ -21,7 +22,210 @@ from scripts.export_static_api import (
 )
 
 
+def canonical_right_side_variant(
+    *,
+    regime_avg=0.1,
+    regime_profit_factor=1.01,
+    recent_avg=0.1,
+    recent_profit_factor=1.01,
+):
+    return {
+        "id": "signed_volume_right_side",
+        "family": "signed_volume_continuation",
+        "direction": "long",
+        "entry_policy": "next_session_stop_limit",
+        "stop_pct": 10.0,
+        "metrics": {"status": "ready", "sample_count": 40},
+        "fixed_rule_temporal_validation": {
+            "start_year": 2021,
+            "evidence_class": "retrospective_temporal_validation_not_untouched_prospective_oos",
+            "metrics": {
+                "status": "ready",
+                "sample_count": 30,
+                "avg_return_pct": 0.1,
+                "profit_factor": 1.01,
+            },
+            "by_regime": [
+                {
+                    "regime": "bear_high_vol",
+                    "sample_count": 100,
+                    "avg_return_pct": regime_avg,
+                    "profit_factor": regime_profit_factor,
+                }
+            ],
+        },
+        "recent_12m": {
+            "sample_count": 100,
+            "avg_return_pct": recent_avg,
+            "profit_factor": recent_profit_factor,
+        },
+    }
+
+
+def canonical_right_side_gate():
+    return {
+        "status": "pass",
+        "actionable": True,
+        "direction": "long",
+        "sample_count": 30,
+        "avg_return_pct": 0.1,
+        "profit_factor": 1.01,
+        "minimum_sample_count": 30,
+        "minimum_avg_return_pct_exclusive": 0.0,
+        "minimum_profit_factor_exclusive": 1.0,
+        "reason_codes": [],
+        "scope": "fixed_rule_temporal_validation",
+        "evidence_class": "retrospective_temporal_validation_not_untouched_prospective_oos",
+        "start_year": 2021,
+        "entry_policy": "next_session_stop_limit",
+    }
+
+
+def bind_canonical_right_side(payload, candidate, *, variant=None):
+    variant = variant or canonical_right_side_variant()
+    candidate.update(
+        {
+            "strategy_id": variant["id"],
+            "family": variant["family"],
+            "qualified_count": 1,
+            "confluence_count": 1,
+            "confluence_families": [variant["family"]],
+            "confluence_strategies": [variant["id"]],
+        }
+    )
+    candidate["right_side"]["stop_pct"] = variant["stop_pct"]
+    candidate["evidence_gate"] = canonical_right_side_gate()
+    payload["variants"].append(variant)
+    payload["current_signals"] = [candidate]
+    payload["evidence_policy"]["right_side_variant_gates"] = {
+        variant["id"]: candidate["evidence_gate"]
+    }
+
+
+def canonical_static_right_side_payload():
+    decisions = [
+        {
+            "stock_id": f"{1000 + index:04d}",
+            "market_view": {"stance": "bullish", "score": 20.0, "coverage_ratio": 0.6},
+        }
+        for index in range(95)
+    ]
+    candidate = {
+        "stock_id": "1000",
+        "as_of": "2026-08-04",
+        "signal_date": "2026-08-04",
+        "regime": "bear_high_vol",
+        "decision": "buy_on_confirmation",
+        "chase": "chase_allowed",
+        "execution_lane": "right_side",
+        "entry": {"range": [100.0, 102.0], "valid_bars": 1},
+        "exit": {"stop": 91.8, "targets": []},
+        "right_side": {
+            "status": "actionable",
+            "trigger_price": 100.0,
+            "chase_cap": 102.0,
+            "stop": 91.8,
+            "entry_policy": "next_session_stop_limit",
+            "market_regime_multiplier": 0.35,
+            "chip_position_multiplier": 1.0,
+            "effective_position_multiplier": 0.35,
+            "max_position_pct": 3.0,
+            "effective_max_position_pct": 1.05,
+            "starter_pct_of_planned_position": 25,
+            "suggested_initial_position_pct": 0.263,
+            "regime_evidence": {
+                "regime": "bear_high_vol",
+                "sample_count": 100,
+                "avg_return_pct": 0.1,
+                "profit_factor": 1.01,
+            },
+            "criteria": [
+                {"id": key, "state": "pass"}
+                for key in (
+                    "fixed_rule_temporal_validation",
+                    "current_regime_evidence",
+                    "market_view",
+                    "trend_alignment",
+                    "relative_strength",
+                    "breakout_location",
+                    "orderly_volume",
+                    "controlled_day_move",
+                )
+            ],
+        },
+        "chip_confirmation": {"status": "pass"},
+        "exit_alert": {"triggered": False, "status": "available"},
+    }
+    payload = {
+        "status": "ready",
+        "model_version": "warrant-brother-open-data-v8",
+        "as_of": "2026-08-04",
+        "regime": {"regime": "bear_high_vol"},
+        "families": [
+            {"family": family, "metrics": {"status": "ready", "sample_count": 40}}
+            for family in sorted(EXPECTED_STRATEGY_FAMILIES)
+        ],
+        "variants": [
+            {"family": family, "metrics": {"sample_count": 40}}
+            for family in sorted(EXPECTED_STRATEGY_FAMILIES)
+        ],
+        "evidence_policy": {"actionable_long_family_count": 2},
+        "stock_decisions": decisions,
+        "right_side_candidates": [candidate],
+        "right_side_summary": {
+            "candidate_count": 1,
+            "actionable_count": 1,
+            "conditional_count": 0,
+            "status_counts": {"actionable": 1},
+        },
+    }
+    bind_canonical_right_side(payload, candidate)
+    payload["current_signals"] = [copy.deepcopy(candidate)]
+    return payload, candidate
+
+
 class StaticExportQualityTests(unittest.TestCase):
+    def test_v8_static_contract_binds_date_tick_stop_evidence_and_confluence(self):
+        payload, candidate = canonical_static_right_side_payload()
+        validate_strategy_lab_payload(payload, 100, expected_as_of="2026-08-04")
+
+        mutations = (
+            lambda: payload.update(as_of="2026-08-03"),
+            lambda: candidate["right_side"].update(trigger_price=100.1),
+            lambda: candidate["entry"].update(range=[100.1, 102.0]),
+            lambda: (
+                candidate["right_side"].update(stop=90.0),
+                candidate["exit"].update(stop=90.0),
+            ),
+            lambda: candidate["evidence_gate"].update(avg_return_pct=99.0),
+            lambda: candidate.update(confluence_count=999),
+        )
+        for mutate in mutations:
+            with self.subTest(mutation=mutate):
+                mutated, mutated_candidate = canonical_static_right_side_payload()
+                payload.clear()
+                payload.update(mutated)
+                candidate = mutated_candidate
+                mutate()
+                with self.assertRaisesRegex(RuntimeError, "invalid_right_side"):
+                    validate_strategy_lab_payload(payload, 100, expected_as_of="2026-08-04")
+
+    def test_v8_static_contract_rejects_same_id_different_legal_price_band(self):
+        payload, candidate = canonical_static_right_side_payload()
+        candidate["entry"]["range"] = [100.5, 102.0]
+        candidate["right_side"]["trigger_price"] = 100.5
+
+        with self.assertRaisesRegex(RuntimeError, "invalid_right_side"):
+            validate_strategy_lab_payload(payload, 100, expected_as_of="2026-08-04")
+
+    def test_v8_static_contract_recomputes_regime_and_recent_variant_evidence(self):
+        payload, candidate = canonical_static_right_side_payload()
+        variant = next(item for item in payload["variants"] if item.get("id"))
+        variant["fixed_rule_temporal_validation"]["by_regime"][0]["avg_return_pct"] = -1.0
+
+        with self.assertRaisesRegex(RuntimeError, "invalid_right_side"):
+            validate_strategy_lab_payload(payload, 100, expected_as_of="2026-08-04")
+
     def test_stable_chart_anchors_do_not_depend_on_mutable_rankings(self):
         engine = create_engine("sqlite://")
         with engine.begin() as conn:
@@ -270,12 +474,12 @@ class StaticExportQualityTests(unittest.TestCase):
                 "valid_bars": 1,
                 "trigger": "next-session stop-limit band",
             },
-            "exit": {"stop": 90.0, "targets": []},
+            "exit": {"stop": 91.8, "targets": []},
             "right_side": {
                 "status": "actionable",
                 "trigger_price": 100.0,
                 "chase_cap": 102.0,
-                "stop": 90.0,
+                "stop": 91.8,
                 "entry_policy": "next_session_stop_limit",
                 "market_regime_multiplier": 0.35,
                 "chip_position_multiplier": 1.0,
@@ -336,6 +540,10 @@ class StaticExportQualityTests(unittest.TestCase):
                 "status_counts": {"actionable": 1},
             },
         }
+        bind_canonical_right_side(payload, candidate)
+        canonical_candidate = copy.deepcopy(candidate)
+        canonical_signals = copy.deepcopy(payload["current_signals"])
+        canonical_gate = copy.deepcopy(candidate["evidence_gate"])
 
         validation = validate_strategy_lab_payload(payload, 1000)
 
@@ -349,6 +557,13 @@ class StaticExportQualityTests(unittest.TestCase):
         }
         with self.assertRaisesRegex(RuntimeError, "invalid_right_side"):
             validate_strategy_lab_payload(payload, 1000)
+
+        candidate.clear()
+        candidate.update(copy.deepcopy(canonical_candidate))
+        payload["current_signals"] = copy.deepcopy(canonical_signals)
+        payload["evidence_policy"]["right_side_variant_gates"][candidate["strategy_id"]] = copy.deepcopy(
+            canonical_gate
+        )
 
         candidate["evidence_gate"] = {
             "actionable": True,
@@ -396,8 +611,8 @@ class StaticExportQualityTests(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, "invalid_right_side"):
             validate_strategy_lab_payload(payload, 1000)
 
-        candidate["right_side"]["stop"] = 90.0
-        candidate["exit"]["stop"] = 90.0
+        candidate["right_side"]["stop"] = 91.8
+        candidate["exit"]["stop"] = 91.8
         inconsistent_position_fields = (
             ("effective_position_multiplier", 0.40),
             ("effective_max_position_pct", 1.20),
@@ -415,8 +630,8 @@ class StaticExportQualityTests(unittest.TestCase):
         candidate["exit"]["stop"] = -1.0
         with self.assertRaisesRegex(RuntimeError, "invalid_right_side"):
             validate_strategy_lab_payload(payload, 1000)
-        candidate["right_side"]["stop"] = 90.0
-        candidate["exit"]["stop"] = 90.0
+        candidate["right_side"]["stop"] = 91.8
+        candidate["exit"]["stop"] = 91.8
 
         raw_evidence_tampering = (
             (candidate["evidence_gate"], "sample_count", 29),
@@ -457,12 +672,12 @@ class StaticExportQualityTests(unittest.TestCase):
                 "valid_bars": 1,
                 "trigger": "next-session stop-limit band",
             },
-            "exit": {"stop": 90.0, "targets": []},
+            "exit": {"stop": 91.8, "targets": []},
             "right_side": {
                 "status": "conditional",
                 "trigger_price": 100.0,
                 "chase_cap": 102.0,
-                "stop": 90.0,
+                "stop": 91.8,
                 "entry_policy": "next_session_stop_limit",
                 "market_regime_multiplier": 0.35,
                 "chip_position_multiplier": 0.5,
@@ -547,13 +762,13 @@ class StaticExportQualityTests(unittest.TestCase):
                 "valid_bars": 1,
                 "trigger": "next-session stop-limit band",
             },
-            "exit": {"stop": 90.0, "targets": []},
+            "exit": {"stop": 91.8, "targets": []},
             "right_side": {
                 "status": "experimental_pilot",
                 "risk_class": "counter_regime_experimental",
                 "trigger_price": 100.0,
                 "chase_cap": 102.0,
-                "stop": 90.0,
+                "stop": 91.8,
                 "entry_policy": "next_session_stop_limit",
                 "market_regime_multiplier": 0.25,
                 "chip_position_multiplier": 1.0,
@@ -627,9 +842,27 @@ class StaticExportQualityTests(unittest.TestCase):
                 "status_counts": {"experimental_pilot": 1},
             },
         }
+        bind_canonical_right_side(
+            payload,
+            candidate,
+            variant=canonical_right_side_variant(
+                regime_avg=-0.499,
+                regime_profit_factor=0.9,
+                recent_avg=0.001,
+                recent_profit_factor=1.001,
+            ),
+        )
 
         validation = validate_strategy_lab_payload(payload, 1000)
         self.assertEqual(validation["strategy_lab_right_side_experimental_pilot_count"], 1)
+
+        raw_variant = next(item for item in payload["variants"] if item.get("id"))
+        raw_recent = raw_variant["recent_12m"]
+        original_recent_avg = raw_recent["avg_return_pct"]
+        raw_recent["avg_return_pct"] = -1.0
+        with self.assertRaisesRegex(RuntimeError, "invalid_right_side"):
+            validate_strategy_lab_payload(payload, 1000)
+        raw_recent["avg_return_pct"] = original_recent_avg
 
         invalid_values = (
             (payload["regime"], "regime", "bull_high_vol"),

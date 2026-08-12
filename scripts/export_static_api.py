@@ -50,7 +50,11 @@ from backend.services.screening_engine import (
 )
 from backend.services.stock_theme import get_stock_theme, list_stock_themes
 from backend.services.entry_signal import build_entry_signals, integrate_strategy_decision
-from backend.services.strategy_lab import get_strategy_lab_snapshot
+from backend.services.strategy_lab import (
+    get_strategy_lab_snapshot,
+    right_side_canonical_fingerprint,
+    right_side_execution_contract_valid,
+)
 from backend.services.stock_analysis import stock_analysis_payload
 from backend.services.supply_chain_intelligence import prepare_supply_chain_export_cache
 from backend.services.industry_taxonomy import listed_global_leader_symbols, stock_search_index, supply_chain_map_payload
@@ -767,6 +771,7 @@ def validate_strategy_lab_payload(
     payload: Any,
     stock_count: int,
     expected_stock_ids: list[str] | None = None,
+    expected_as_of: date | str | None = None,
 ) -> dict[str, Any]:
     """Do not publish a large market with a missing or empty validation snapshot."""
     if stock_count < 100:
@@ -845,7 +850,17 @@ def validate_strategy_lab_payload(
     right_side_experimental_pilot = 0
     right_side_status_counts: dict[str, int] = {}
     payload_as_of = str((payload or {}).get("as_of") or "").strip()
+    expected_payload_as_of = str(expected_as_of or payload_as_of).strip()
     payload_regime = str(((payload or {}).get("regime") or {}).get("regime") or "")
+    variants_by_id = {
+        str(item.get("id") or ""): item
+        for item in variants
+        if isinstance(item, dict) and item.get("id")
+    }
+    current_signals = list((payload or {}).get("current_signals") or [])
+    variant_gates = dict(
+        ((payload or {}).get("evidence_policy") or {}).get("right_side_variant_gates") or {}
+    )
     allowed_right_side_statuses = {
         "actionable",
         "conditional",
@@ -866,6 +881,7 @@ def validate_strategy_lab_payload(
         right_side_status_counts[plan_status] = right_side_status_counts.get(plan_status, 0) + 1
         candidate_exact_date = bool(
             payload_as_of
+            and payload_as_of == expected_payload_as_of
             and str(item.get("as_of") or "").strip() == payload_as_of
             and str(item.get("signal_date") or "").strip() == payload_as_of
         )
@@ -881,6 +897,8 @@ def validate_strategy_lab_payload(
             entry_range = list(entry.get("range") or [])
             chip_status = str((item.get("chip_confirmation") or {}).get("status") or "")
             evidence_gate = item.get("evidence_gate") or {}
+            strategy_id = str(item.get("strategy_id") or "")
+            variant_payload = variants_by_id.get(strategy_id)
             criteria = {
                 str(criterion.get("id") or ""): str(criterion.get("state") or "")
                 for criterion in (plan.get("criteria") or [])
@@ -1094,7 +1112,68 @@ def validate_strategy_lab_payload(
                 or (plan_status == "actionable" and chip_status != "pass")
                 or (plan_status == "conditional" and chip_status != "conditional_pass")
                 or (plan_status == "experimental_pilot" and chip_status != "pass")
+                or variant_payload is None
+                or not right_side_execution_contract_valid(
+                    item,
+                    expected_as_of=expected_payload_as_of,
+                    variant_payload=variant_payload,
+                )
+                or variant_gates.get(strategy_id) != evidence_gate
             ):
+                right_side_invalid.append(stock_id)
+
+            qualified_items: list[dict[str, Any]] = []
+            for signal in current_signals:
+                if (
+                    str(signal.get("stock_id") or "").strip().upper() != stock_id
+                    or str((signal.get("right_side") or {}).get("status") or "") != plan_status
+                ):
+                    continue
+                signal_variant = variants_by_id.get(str(signal.get("strategy_id") or ""))
+                if signal_variant is not None and right_side_execution_contract_valid(
+                    signal,
+                    expected_as_of=expected_payload_as_of,
+                    variant_payload=signal_variant,
+                ):
+                    qualified_items.append(signal)
+            matching_source = next(
+                (
+                    signal
+                    for signal in qualified_items
+                    if str(signal.get("strategy_id") or "") == strategy_id
+                    and right_side_canonical_fingerprint(signal)
+                    == right_side_canonical_fingerprint(item)
+                ),
+                None,
+            )
+            qualified_strategies = sorted(
+                {
+                    str(signal.get("strategy_id") or "")
+                    for signal in qualified_items
+                    if signal.get("strategy_id")
+                }
+            )
+            qualified_families = sorted(
+                {
+                    str(signal.get("family") or "")
+                    for signal in qualified_items
+                    if signal.get("family")
+                }
+            )
+            try:
+                confluence_valid = (
+                    int(item.get("qualified_count")) == len(qualified_strategies)
+                    and int(item.get("confluence_count")) == len(qualified_strategies)
+                    and sorted(str(value) for value in (item.get("confluence_strategies") or []))
+                    == qualified_strategies
+                    and sorted(str(value) for value in (item.get("confluence_families") or []))
+                    == qualified_families
+                    and strategy_id in qualified_strategies
+                    and matching_source is not None
+                )
+            except (TypeError, ValueError):
+                confluence_valid = False
+            if not confluence_valid:
                 right_side_invalid.append(stock_id)
             if plan_status == "actionable":
                 right_side_actionable += 1
@@ -1892,6 +1971,7 @@ def export_static_api(
             strategy_lab,
             len(market_stock_ids),
             market_stock_ids,
+            as_of,
         )
         elapsed_total = time.perf_counter() - export_started
         print(

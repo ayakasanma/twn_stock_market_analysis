@@ -1640,6 +1640,331 @@ def _variant_evidence_gate(
     }
 
 
+_RIGHT_SIDE_EVIDENCE_CLASS = (
+    "retrospective_temporal_validation_not_untouched_prospective_oos"
+)
+_RIGHT_SIDE_CRITERIA = {
+    "fixed_rule_temporal_validation",
+    "current_regime_evidence",
+    "market_view",
+    "trend_alignment",
+    "relative_strength",
+    "breakout_location",
+    "orderly_volume",
+    "controlled_day_move",
+}
+
+
+def tw_stock_price_is_valid_tick(price: Any) -> bool:
+    """Return whether a positive order price is exactly on a TWSE/TPEx tick."""
+    tick = _tw_stock_tick_size(price)
+    if tick is None:
+        return False
+    try:
+        value = Decimal(str(price))
+    except (InvalidOperation, TypeError, ValueError):
+        return False
+    return value.is_finite() and value > 0 and value % tick == 0
+
+
+def _same_finite_number(left: Any, right: Any, *, tolerance: float = 1e-6) -> bool:
+    try:
+        left_value = float(left)
+        right_value = float(right)
+    except (TypeError, ValueError):
+        return False
+    return (
+        math.isfinite(left_value)
+        and math.isfinite(right_value)
+        and math.isclose(left_value, right_value, rel_tol=0.0, abs_tol=tolerance)
+    )
+
+
+def right_side_canonical_fingerprint(decision: dict[str, Any]) -> str:
+    """Hash the canonical execution/evidence bytes, excluding radar annotations."""
+    canonical = {
+        key: decision.get(key)
+        for key in (
+            "stock_id",
+            "strategy_id",
+            "family",
+            "as_of",
+            "signal_date",
+            "regime",
+            "decision",
+            "chase",
+            "execution_lane",
+            "entry",
+            "exit",
+            "right_side",
+            "evidence_gate",
+            "chip_confirmation",
+            "exit_alert",
+        )
+    }
+    encoded = json.dumps(canonical, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+    return hashlib.sha256(encoded.encode("utf-8")).hexdigest()
+
+
+def right_side_execution_contract_valid(
+    decision: dict[str, Any] | None,
+    *,
+    expected_as_of: date | str | None = None,
+    variant_payload: dict[str, Any] | None = None,
+) -> bool:
+    """Validate one executable right-side decision against canonical evidence.
+
+    ``variant_payload`` is required by the static-export boundary, where the
+    candidate must be bound back to the exact fixed-rule evidence object.  The
+    entry-signal boundary may not have the whole snapshot, so it still requires
+    the complete copied evidence, date, tick, stop, criteria, chip and sizing
+    contract rather than trusting a lone ``actionable`` boolean.
+    """
+    if not isinstance(decision, dict):
+        return False
+    plan = decision.get("right_side") or {}
+    status = str(plan.get("status") or "")
+    if (
+        decision.get("decision") != "buy_on_confirmation"
+        or decision.get("chase") != "chase_allowed"
+        or decision.get("execution_lane") != "right_side"
+        or status not in {"actionable", "conditional", "experimental_pilot"}
+    ):
+        return False
+
+    as_of = str(decision.get("as_of") or "").strip()
+    signal_date = str(decision.get("signal_date") or "").strip()
+    expected_date = str(expected_as_of or "").strip()
+    if not as_of or signal_date != as_of or (expected_date and as_of != expected_date):
+        return False
+
+    evidence = decision.get("evidence_gate") or {}
+    try:
+        sample_count = float(evidence.get("sample_count"))
+        avg_return = float(evidence.get("avg_return_pct"))
+        profit_factor = float(evidence.get("profit_factor"))
+    except (TypeError, ValueError):
+        return False
+    if not (
+        evidence.get("actionable") is True
+        and evidence.get("status") == "pass"
+        and evidence.get("scope") == "fixed_rule_temporal_validation"
+        and evidence.get("evidence_class") == _RIGHT_SIDE_EVIDENCE_CLASS
+        and evidence.get("entry_policy") == "next_session_stop_limit"
+        and all(math.isfinite(value) for value in (sample_count, avg_return, profit_factor))
+        and sample_count >= 30
+        and avg_return > 0
+        and profit_factor > 1
+    ):
+        return False
+
+    if variant_payload is not None:
+        if (
+            str(decision.get("strategy_id") or "") != str(variant_payload.get("id") or "")
+            or str(decision.get("family") or "") != str(variant_payload.get("family") or "")
+            or variant_payload.get("entry_policy") != "next_session_stop_limit"
+        ):
+            return False
+        expected_gate = _variant_evidence_gate(
+            variant_payload,
+            str(variant_payload.get("direction") or "long"),
+        )
+        for key in (
+            "status",
+            "actionable",
+            "direction",
+            "sample_count",
+            "avg_return_pct",
+            "profit_factor",
+            "minimum_sample_count",
+            "minimum_avg_return_pct_exclusive",
+            "minimum_profit_factor_exclusive",
+            "scope",
+            "evidence_class",
+            "start_year",
+            "entry_policy",
+        ):
+            expected_value = expected_gate.get(key)
+            observed_value = evidence.get(key)
+            if isinstance(expected_value, (int, float)) and not isinstance(expected_value, bool):
+                if not _same_finite_number(observed_value, expected_value):
+                    return False
+            elif observed_value != expected_value:
+                return False
+        if list(evidence.get("reason_codes") or []) != list(expected_gate.get("reason_codes") or []):
+            return False
+
+    entry = decision.get("entry") or {}
+    exit_plan = decision.get("exit") or {}
+    price_range = entry.get("range") or []
+    try:
+        trigger = float(plan.get("trigger_price"))
+        chase_cap = float(plan.get("chase_cap"))
+        stop = float(plan.get("stop"))
+        exit_stop = float(exit_plan.get("stop"))
+        stop_pct = float(
+            (variant_payload or {}).get("stop_pct")
+            if variant_payload is not None
+            else plan.get("stop_pct")
+        )
+        low, high = (float(price_range[0]), float(price_range[1]))
+    except (TypeError, ValueError, IndexError):
+        return False
+    canonical_stop = _round_tw_stock_price(
+        chase_cap * (1.0 - stop_pct / 100.0),
+        direction="down",
+    )
+    if not (
+        isinstance(price_range, list)
+        and len(price_range) == 2
+        and int(entry.get("valid_bars") or 0) == 1
+        and plan.get("entry_policy") == "next_session_stop_limit"
+        and all(
+            math.isfinite(value)
+            for value in (trigger, chase_cap, stop, exit_stop, stop_pct, low, high)
+        )
+        and stop_pct > 0
+        and 0 < stop < trigger <= chase_cap
+        and all(tw_stock_price_is_valid_tick(value) for value in (trigger, chase_cap, stop, exit_stop, low, high))
+        and _same_finite_number(low, trigger)
+        and _same_finite_number(high, chase_cap)
+        and _same_finite_number(exit_stop, stop)
+        and canonical_stop is not None
+        and _same_finite_number(stop, canonical_stop)
+    ):
+        return False
+
+    criteria_items = plan.get("criteria") or []
+    if not isinstance(criteria_items, list):
+        return False
+    criteria = {
+        str(item.get("id") or ""): str(item.get("state") or "")
+        for item in criteria_items
+        if isinstance(item, dict)
+    }
+    if set(criteria) != _RIGHT_SIDE_CRITERIA or any(
+        state
+        != (
+            "fail"
+            if status == "experimental_pilot" and criterion == "current_regime_evidence"
+            else "pass"
+        )
+        for criterion, state in criteria.items()
+    ):
+        return False
+
+    try:
+        base_max = float(plan.get("max_position_pct"))
+        market_multiplier = float(plan.get("market_regime_multiplier"))
+        chip_multiplier = float(plan.get("chip_position_multiplier"))
+        multiplier = float(plan.get("effective_position_multiplier"))
+        effective_max = float(plan.get("effective_max_position_pct"))
+        starter_pct = float(plan.get("starter_pct_of_planned_position"))
+        initial = float(plan.get("suggested_initial_position_pct"))
+    except (TypeError, ValueError):
+        return False
+    if not (
+        all(
+            math.isfinite(value)
+            for value in (
+                base_max,
+                market_multiplier,
+                chip_multiplier,
+                multiplier,
+                effective_max,
+                starter_pct,
+                initial,
+            )
+        )
+        and 0 < initial <= effective_max <= base_max <= 5
+        and 0 < market_multiplier <= 1
+        and 0 < chip_multiplier <= 1
+        and 0 < multiplier <= 1
+        and 0 < starter_pct <= 100
+        and _same_finite_number(multiplier, market_multiplier * chip_multiplier, tolerance=0.0015)
+        and _same_finite_number(effective_max, base_max * multiplier, tolerance=0.0015)
+        and _same_finite_number(initial, effective_max * starter_pct / 100.0, tolerance=0.0015)
+    ):
+        return False
+
+    chip_status = str((decision.get("chip_confirmation") or {}).get("status") or "")
+    if (
+        (status == "actionable" and chip_status != "pass")
+        or (status == "conditional" and chip_status != "conditional_pass")
+        or (status == "experimental_pilot" and chip_status != "pass")
+    ):
+        return False
+    exit_alert = decision.get("exit_alert") or {}
+    if exit_alert.get("status") != "available" or bool(exit_alert.get("triggered")):
+        return False
+
+    regime_metric = plan.get("regime_evidence") or {}
+    try:
+        regime_sample = float(regime_metric.get("sample_count"))
+        regime_avg = float(regime_metric.get("avg_return_pct"))
+        regime_pf = float(regime_metric.get("profit_factor"))
+    except (TypeError, ValueError):
+        return False
+    regime = str(decision.get("regime") or "")
+    if (
+        not regime
+        or str(regime_metric.get("regime") or "") != regime
+        or not all(math.isfinite(value) for value in (regime_sample, regime_avg, regime_pf))
+        or regime_sample < 100
+    ):
+        return False
+    if variant_payload is not None:
+        expected_regime_metric = next(
+            (
+                item
+                for item in (
+                    ((variant_payload.get("fixed_rule_temporal_validation") or {}).get("by_regime"))
+                    or []
+                )
+                if str(item.get("regime") or "") == regime
+            ),
+            None,
+        )
+        if expected_regime_metric is None:
+            return False
+        for key in ("sample_count", "avg_return_pct", "profit_factor"):
+            if not _same_finite_number(regime_metric.get(key), expected_regime_metric.get(key)):
+                return False
+    if status != "experimental_pilot":
+        return regime_avg > 0 and regime_pf > 1
+
+    pilot = plan.get("pilot_safety") or {}
+    recent = pilot.get("recent_12m") or {}
+    try:
+        recent_sample = float(recent.get("sample_count"))
+        recent_avg = float(recent.get("avg_return_pct"))
+        recent_pf = float(recent.get("profit_factor"))
+    except (TypeError, ValueError):
+        return False
+    if variant_payload is not None:
+        expected_recent = variant_payload.get("recent_12m") or {}
+        for key in ("sample_count", "avg_return_pct", "profit_factor"):
+            if not _same_finite_number(recent.get(key), expected_recent.get(key)):
+                return False
+    return bool(
+        regime.startswith("bear_")
+        and plan.get("risk_class") == "counter_regime_experimental"
+        and regime_avg > -0.5
+        and regime_pf >= 0.9
+        and pilot.get("regime_not_catastrophic") is True
+        and pilot.get("recent_12m_pass") is True
+        and _same_finite_number(pilot.get("regime_avg_return_floor_exclusive_pct"), -0.5)
+        and _same_finite_number(pilot.get("regime_profit_factor_floor_inclusive"), 0.9)
+        and _same_finite_number(pilot.get("recent_minimum_sample_count"), 100)
+        and all(math.isfinite(value) for value in (recent_sample, recent_avg, recent_pf))
+        and recent_sample >= 100
+        and recent_avg > 0
+        and recent_pf > 1
+        and effective_max <= 0.5
+        and initial <= 0.25
+    )
+
+
 def _right_side_execution_plan(
     row: pd.Series,
     definition: StrategyDefinition,
@@ -1830,6 +2155,7 @@ def _right_side_execution_plan(
         "trigger_price": _finite(trigger, 2),
         "chase_cap": _finite(chase_cap, 2),
         "stop": _finite(stop, 2),
+        "stop_pct": definition.stop_pct,
         "stop_rule": "fixed_from_chase_cap; never wider than the tested actual-fill stop percentage",
         "backtest_stop_rule": "actual_fill_price_times_one_minus_stop_pct",
         "entry_policy": definition.entry_policy,
