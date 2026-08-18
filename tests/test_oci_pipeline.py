@@ -393,7 +393,9 @@ class OciPipelineTests(unittest.TestCase):
             root = Path(directory)
             proc = root / "proc"
             cgroup = root / "cgroup"
-            supervisor_pid = 321
+            # In Cloud Run the Python window supervisor can be the container's
+            # real PID 1; the child must still prove getppid/status identity.
+            supervisor_pid = 1
             (proc / "self").mkdir(parents=True)
             (proc / str(supervisor_pid)).mkdir(parents=True)
             cgroup.mkdir()
@@ -403,7 +405,7 @@ class OciPipelineTests(unittest.TestCase):
             )
             (proc / "self" / "cgroup").write_text("0::/\n", encoding="utf-8")
             (proc / str(supervisor_pid) / "status").write_text(
-                "Name:\tpython\nPid:\t321\nVmHWM:\t262144 kB\n",
+                "Name:\tpython\nPid:\t1\nVmHWM:\t262144 kB\n",
                 encoding="utf-8",
             )
             fake_resource = SimpleNamespace(

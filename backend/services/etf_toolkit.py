@@ -34,6 +34,8 @@ PRICE_CURRENT_RATIO = 0.90
 DIVIDEND_SOURCE_MIN_ROWS = 500
 DIVIDEND_SOURCE_MIN_ETFS = 50
 DIVIDEND_SOURCE_MIN_RETAIN_RATIO = 0.80
+DIVIDEND_FETCH_MAX_ATTEMPTS = 4
+DIVIDEND_FETCH_RETRY_BACKOFF_SECONDS = 30.0
 
 _HEADERS = {
     "User-Agent": (
@@ -180,6 +182,73 @@ def parse_twse_etf_dividend_html(page: str) -> list[dict[str, Any]]:
     return rows
 
 
+def _fetch_twse_etf_dividend_rows(
+    *,
+    params: dict[str, str],
+    timeout: int,
+    max_attempts: int,
+    retry_backoff_seconds: float,
+) -> tuple[list[dict[str, Any]], dict[str, Any]]:
+    """Fetch and parse the first-party dividend page with a bounded retry.
+
+    TWSE e添富 occasionally returns a transient 5xx or an empty HTML body.  A
+    single request would make both the 18:25 full export and the first 20:40 ETF
+    writer permanently fail acceptance even when the same official response is
+    healthy minutes later.  Retrying only this one market-wide request keeps the
+    existing source-size, universe, and per-ETF coverage gates unchanged.
+    """
+    attempts = int(max_attempts)
+    backoff = float(retry_backoff_seconds)
+    if attempts < 1 or attempts > DIVIDEND_FETCH_MAX_ATTEMPTS:
+        raise ValueError(
+            "ETF dividend fetch max_attempts must be between 1 and "
+            f"{DIVIDEND_FETCH_MAX_ATTEMPTS}"
+        )
+    if not math.isfinite(backoff) or backoff < 0 or backoff > 300:
+        raise ValueError("ETF dividend fetch retry_backoff_seconds must be between 0 and 300")
+
+    retry_errors: list[dict[str, Any]] = []
+    last_error: Exception | None = None
+    for attempt in range(1, attempts + 1):
+        try:
+            response = requests.get(
+                TWSE_ETF_DIVIDEND_URL,
+                params=params,
+                headers=_HEADERS,
+                timeout=timeout,
+            )
+            response.raise_for_status()
+            response.encoding = "utf-8"
+            parsed = parse_twse_etf_dividend_html(response.text)
+            if not parsed:
+                raise ValueError("TWSE ETF dividend page returned no parseable rows")
+            return parsed, {
+                "attempts_completed": attempt,
+                "retry_count": attempt - 1,
+                "retry_errors": retry_errors,
+            }
+        except (requests.RequestException, ValueError) as exc:
+            last_error = exc
+            retry_errors.append(
+                {
+                    "attempt": attempt,
+                    "error_type": type(exc).__name__,
+                    "error": str(exc)[:300],
+                }
+            )
+            if attempt < attempts and backoff:
+                time.sleep(backoff * (2 ** (attempt - 1)))
+
+    assert last_error is not None
+    detail = (
+        "TWSE ETF dividend page remained unavailable or empty after "
+        f"{attempts} attempts; existing cache preserved; last error: {last_error}"
+    )
+    if isinstance(last_error, ValueError):
+        raise ValueError(detail) from last_error
+    raise RuntimeError(detail) from last_error
+
+
 def _resolve_dividend_duplicate(
     previous: dict[str, Any],
     candidate: dict[str, Any],
@@ -239,6 +308,8 @@ def load_etf_dividend_calendar(
     timeout: int = 45,
     min_source_rows: int = DIVIDEND_SOURCE_MIN_ROWS,
     min_source_etfs: int = DIVIDEND_SOURCE_MIN_ETFS,
+    max_fetch_attempts: int = DIVIDEND_FETCH_MAX_ATTEMPTS,
+    retry_backoff_seconds: float = DIVIDEND_FETCH_RETRY_BACKOFF_SECONDS,
 ) -> dict[str, Any]:
     """Refresh tracked ETF cash-distribution events from TWSE ETF e添富."""
     target = as_of or date.today()
@@ -288,17 +359,12 @@ def load_etf_dividend_calendar(
     start_year = target.year - max(1, min(int(history_years), 10))
     end_year = target.year + 1
     params = {"startDate": str(start_year), "endDate": str(end_year)}
-    response = requests.get(
-        TWSE_ETF_DIVIDEND_URL,
+    parsed, fetch_report = _fetch_twse_etf_dividend_rows(
         params=params,
-        headers=_HEADERS,
         timeout=timeout,
+        max_attempts=max_fetch_attempts,
+        retry_backoff_seconds=retry_backoff_seconds,
     )
-    response.raise_for_status()
-    response.encoding = "utf-8"
-    parsed = parse_twse_etf_dividend_html(response.text)
-    if not parsed:
-        raise ValueError("TWSE ETF dividend page returned no parseable rows; existing cache preserved")
     staged_by_key: dict[tuple[str, str], dict[str, Any]] = {}
     for row in parsed:
         key = (str(row["etf_id"]), str(row["ex_date"]))
@@ -418,6 +484,7 @@ def load_etf_dividend_calendar(
         "coverage_ratio": round(len(coverage_batch) / len(ids), 4),
         "source_rows": len(parsed),
         "source_etfs": source_etf_count,
+        "fetch": fetch_report,
         "required_source_rows": required_source_rows,
         "required_source_etfs": required_source_etfs,
         "rows_loaded": len(filtered),

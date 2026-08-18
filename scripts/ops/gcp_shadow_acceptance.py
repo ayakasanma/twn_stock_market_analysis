@@ -141,7 +141,11 @@ WRITER_EVENT_TARGET_MODE = {
     "full-1825": "same-day",
     "etf-2040": "same-day",
     "etf-2240": "same-day",
-    "mainforce-backfill-2330": "same-day",
+    # This weekday maintenance slot can run on an exchange holiday.  It
+    # extends the latest authority available on or before its scheduled day;
+    # future journals pin that exact generation-backed session rather than
+    # inferring a target from a completion date that may cross midnight.
+    "mainforce-backfill-2330": "latest-official-on-or-before",
     "kline-backfill-0230": "previous-official",
     "kline-backfill-sat-1100": "previous-official",
     "mainforce-backfill-sun-0220": "previous-official",
@@ -594,7 +598,11 @@ def _resource_errors(
                 or supervisor_peak <= 0
                 or isinstance(supervisor_pid, bool)
                 or not isinstance(supervisor_pid, int)
-                or supervisor_pid <= 1
+                # PID 1 is legitimate in Cloud Run when the outer Python
+                # window supervisor is the container init.  Capture already
+                # proves that this positive PID equals the live getppid() and
+                # reads the matching /proc/<pid>/status VmHWM.
+                or supervisor_pid < 1
             ):
                 errors.append("Cloud Run mainforce supervisor maxRSS is missing")
                 expected_peak = None
@@ -1021,6 +1029,9 @@ def _mapped_terminal_session(
     )
     if mode == "same-day":
         return scheduled if scheduled in official else None
+    if mode == "latest-official-on-or-before":
+        candidates = [value for value in official if value <= scheduled]
+        return candidates[-1] if candidates else None
     candidates = [value for value in official if value < scheduled]
     return candidates[-1] if candidates else None
 
@@ -1049,7 +1060,6 @@ def _audit_writer_terminal_health(
         SCHEDULE_POLICY_EFFECTIVE_OFFICIAL_SESSION,
         official[0] if official else SCHEDULE_POLICY_EFFECTIVE_OFFICIAL_SESSION,
     )
-    official_set = set(official)
     global_errors: list[str] = []
     session_errors: dict[str, list[str]] = {session: [] for session in official}
     healthy_run_ids: set[str] = set()
@@ -1084,11 +1094,14 @@ def _audit_writer_terminal_health(
                 f"writer {record.get('run_id')} has a malformed or unmappable target"
             )
             continue
-        if target not in official_set:
-            global_errors.append(
-                f"writer {record.get('run_id')} target {target} is not an official session in scope"
-            )
-            continue
+        # Keep a parseable but non-official target until the one-to-one
+        # terminal binding is evaluated below.  Older backfill journals used
+        # their completion day as a fallback, so 02:30 runs could name the
+        # not-yet-closed session and cross-midnight 23:30 runs could name a
+        # weekend.  A matching immutable terminal lets us safely invalidate
+        # the terminal's mapped official session without turning one old
+        # append-only failure into a permanent global error for every future
+        # session.  An unbound record still becomes global below.
         if record.get("target_malformed"):
             global_errors.append(
                 f"writer {record.get('run_id')} has a malformed declared target"
@@ -1181,8 +1194,8 @@ def _audit_writer_terminal_health(
             target = str(record.get("target") or "")
             terminal_errors.extend(run_contract_errors.get(run_id) or [])
             if target != mapped:
-                global_errors.append(
-                    f"writer {run_id} target {target} conflicts with {token} mapped session {mapped}"
+                terminal_errors.append(
+                    f"writer target {target} conflicts with mapped session {mapped}"
                 )
             if record.get("stage") != terminal.get("stage"):
                 global_errors.append(

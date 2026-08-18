@@ -74,16 +74,24 @@ export function peek(key) {
 }
 
 export async function fetchJson(url, init) {
-  const method = String(init?.method || "GET").toUpperCase();
+  const { force = false, ...requestInit } = init || {};
+  const method = String(requestInit.method || "GET").toUpperCase();
   let target = url;
-  let effectiveInit = init;
+  let effectiveInit = requestInit;
 
   if (isStaticApiMode && String(url).startsWith("/api/")) {
     if (method !== "GET" && method !== "HEAD") {
       throw new Error("靜態免費版不支援寫入或即時重算；請等待每日資料排程更新。");
     }
     target = staticApiUrl(url);
-    effectiveInit = { method: "GET", cache: init?.force ? "reload" : "default" };
+    if (force) target = `${target}?refresh=${Date.now()}`;
+    effectiveInit = {
+      ...requestInit,
+      method: "GET",
+      cache: force ? "reload" : (requestInit.cache || "default"),
+    };
+  } else if (force) {
+    effectiveInit = { ...requestInit, cache: "reload" };
   }
 
   const res = await fetch(target, effectiveInit);

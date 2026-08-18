@@ -1049,6 +1049,188 @@ class DispatchTerminalAcceptanceTests(unittest.TestCase):
         self.assertEqual(unbound["global_errors"], [])
         self.assertTrue(unbound["session_errors"][self.SESSION])
 
+    def test_future_maintenance_target_binding_handles_preclose_and_midnight(self) -> None:
+        cases = (
+            (
+                "kline-backfill-0230",
+                "kline-backfill",
+                "2026-08-18T18:30:00Z",
+                "2026-08-18T19:00:00Z",
+                "2026-08-18T18:31:00Z",
+                "2026-08-18T18:59:00Z",
+                "2026-08-18T18:59:30Z",
+                "2026-08-18",
+            ),
+            (
+                "mainforce-backfill-2330",
+                "mainforce-backfill",
+                "2026-08-18T15:30:00Z",
+                "2026-08-18T17:00:00Z",
+                "2026-08-18T15:31:00Z",
+                "2026-08-18T16:59:00Z",
+                "2026-08-18T16:59:30Z",
+                "2026-08-18",
+            ),
+        )
+        official = ["2026-08-18", "2026-08-19"]
+        for (
+            event_id,
+            stage,
+            scheduled_at,
+            completion_time,
+            started_at,
+            finished_at,
+            recorded_at,
+            target,
+        ) in cases:
+            with self.subTest(event_id=event_id):
+                execution = f"exec-{event_id}"
+                terminal = self._terminal(
+                    event_id,
+                    stage,
+                    scheduled_at,
+                    completion_time,
+                    execution=execution,
+                )
+                record = site_writer_record(
+                    event_id,
+                    stage=stage,
+                    started_at=started_at,
+                    finished_at=finished_at,
+                    recorded_at=recorded_at,
+                    manifest_sha256="b" * 64,
+                    site_promoted=False,
+                    target=target,
+                    cloud_run_execution=execution,
+                )
+                with patch(
+                    "scripts.ops.gcp_shadow_acceptance._run_errors", return_value=[]
+                ):
+                    health = _audit_writer_terminal_health(
+                        runs=[record],
+                        dispatch_terminals=[terminal],
+                        official_sessions=official,
+                        shadow_url="https://shadow.example.test",
+                        now=datetime(2026, 8, 19, 20, 0, tzinfo=timezone.utc),
+                    )
+                self.assertEqual(health["global_errors"], [])
+                self.assertEqual(health["session_errors"][target], [])
+                self.assertIn(event_id, health["healthy_run_ids"])
+
+    def test_exchange_holiday_backfill_maps_to_latest_prior_authority(self) -> None:
+        friday = "2026-08-14"
+        terminal = self._terminal(
+            "mainforce-backfill-2330",
+            "mainforce-backfill",
+            "2026-08-17T15:30:00Z",
+            "2026-08-17T16:00:00Z",
+            execution="exec-holiday-backfill",
+        )
+        record = site_writer_record(
+            "holiday-backfill",
+            stage="mainforce-backfill",
+            started_at="2026-08-17T15:31:00Z",
+            finished_at="2026-08-17T15:59:00Z",
+            recorded_at="2026-08-17T15:59:30Z",
+            manifest_sha256="b" * 64,
+            site_promoted=False,
+            target=friday,
+            cloud_run_execution="exec-holiday-backfill",
+        )
+        with patch("scripts.ops.gcp_shadow_acceptance._run_errors", return_value=[]):
+            health = _audit_writer_terminal_health(
+                runs=[record],
+                dispatch_terminals=[terminal],
+                official_sessions=[friday, "2026-08-18"],
+                shadow_url="https://shadow.example.test",
+                now=datetime(2026, 8, 17, 18, 0, tzinfo=timezone.utc),
+            )
+        self.assertEqual(health["global_errors"], [])
+        self.assertEqual(health["session_errors"][friday], [])
+        self.assertIn("holiday-backfill", health["healthy_run_ids"])
+
+    def test_legacy_completion_date_mismatch_stays_invalid_but_not_global(self) -> None:
+        friday = "2026-08-14"
+        later = "2026-08-18"
+        terminal = self._terminal(
+            "mainforce-backfill-2330",
+            "mainforce-backfill",
+            "2026-08-14T15:30:00Z",
+            "2026-08-14T17:00:00Z",
+            execution="exec-legacy-midnight",
+        )
+        # This is the old producer shape: no explicit expected_session caused
+        # normalization to fall back to the Saturday completion date.
+        record = site_writer_record(
+            "legacy-midnight",
+            stage="mainforce-backfill",
+            started_at="2026-08-14T15:31:00Z",
+            finished_at="2026-08-14T16:59:00Z",
+            recorded_at="2026-08-14T16:59:30Z",
+            manifest_sha256="b" * 64,
+            site_promoted=False,
+            target="2026-08-15",
+            cloud_run_execution="exec-legacy-midnight",
+        )
+        with patch("scripts.ops.gcp_shadow_acceptance._run_errors", return_value=[]):
+            health = _audit_writer_terminal_health(
+                runs=[record],
+                dispatch_terminals=[terminal],
+                official_sessions=[friday, later],
+                shadow_url="https://shadow.example.test",
+                now=datetime(2026, 8, 18, 18, 0, tzinfo=timezone.utc),
+            )
+        self.assertEqual(health["global_errors"], [])
+        self.assertTrue(
+            any(
+                "conflicts with mapped session" in value
+                for value in health["session_errors"][friday]
+            )
+        )
+        self.assertEqual(health["session_errors"][later], [])
+        self.assertNotIn("legacy-midnight", health["healthy_run_ids"])
+
+    def test_legacy_preclose_date_mismatch_stays_invalid_but_not_global(self) -> None:
+        monday = "2026-08-17"
+        tuesday = "2026-08-18"
+        terminal = self._terminal(
+            "kline-backfill-0230",
+            "kline-backfill",
+            "2026-08-17T18:30:00Z",
+            "2026-08-17T19:00:00Z",
+            execution="exec-legacy-preclose",
+        )
+        # Old normalization used Tuesday's 02:59 completion date even though
+        # the writer had restored Monday's latest closed authority.
+        record = site_writer_record(
+            "legacy-preclose",
+            stage="kline-backfill",
+            started_at="2026-08-17T18:31:00Z",
+            finished_at="2026-08-17T18:59:00Z",
+            recorded_at="2026-08-17T18:59:30Z",
+            manifest_sha256="b" * 64,
+            site_promoted=False,
+            target=tuesday,
+            cloud_run_execution="exec-legacy-preclose",
+        )
+        with patch("scripts.ops.gcp_shadow_acceptance._run_errors", return_value=[]):
+            health = _audit_writer_terminal_health(
+                runs=[record],
+                dispatch_terminals=[terminal],
+                official_sessions=[monday, tuesday],
+                shadow_url="https://shadow.example.test",
+                now=datetime(2026, 8, 18, 18, 0, tzinfo=timezone.utc),
+            )
+        self.assertEqual(health["global_errors"], [])
+        self.assertTrue(
+            any(
+                "conflicts with mapped session" in value
+                for value in health["session_errors"][monday]
+            )
+        )
+        self.assertEqual(health["session_errors"][tuesday], [])
+        self.assertNotIn("legacy-preclose", health["healthy_run_ids"])
+
 
 class WriterResourcePolicyTests(unittest.TestCase):
     def _deadline_record(self, stage: str, *, finished_at: str) -> dict[str, object]:
@@ -1233,7 +1415,9 @@ class WriterResourcePolicyTests(unittest.TestCase):
                 "self_peak_rss_bytes": int(0.25 * gib),
                 "child_peak_rss_bytes": 2 * gib,
                 "supervisor_peak_rss_bytes": int(0.25 * gib),
-                "supervisor_pid": 321,
+                # Cloud Run may legitimately run the outer Python supervisor
+                # as container PID 1; capture independently proves identity.
+                "supervisor_pid": 1,
             },
             "terminal_success_observed": True,
             "memory_events_available": False,
@@ -1261,6 +1445,18 @@ class WriterResourcePolicyTests(unittest.TestCase):
             require_supervisor=True,
         )
         self.assertIn("Cloud Run mainforce supervisor maxRSS is missing", missing_errors)
+        for invalid_pid in (0, -1, True):
+            with self.subTest(invalid_pid=invalid_pid):
+                invalid = deepcopy(resource)
+                invalid["process"]["supervisor_pid"] = invalid_pid
+                self.assertIn(
+                    "Cloud Run mainforce supervisor maxRSS is missing",
+                    _resource_errors(
+                        {"status": "success", "resource_usage": invalid},
+                        memory_gb=4,
+                        require_supervisor=True,
+                    ),
+                )
         inconsistent = dict(resource, memory_peak_bytes=int(2.4 * gib))
         self.assertIn(
             "Cloud Run maxRSS fallback arithmetic is inconsistent",

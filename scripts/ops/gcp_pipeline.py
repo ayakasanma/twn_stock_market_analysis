@@ -28,7 +28,7 @@ import tempfile
 import time
 import uuid
 from dataclasses import dataclass
-from datetime import datetime, timedelta, timezone
+from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Iterator, Protocol
 
@@ -645,6 +645,38 @@ def _refresh_mainforce_resource_usage(record: dict[str, Any]) -> None:
         }
 
 
+def _bind_maintenance_expected_session(
+    record: dict[str, Any], previous: dict[str, Any]
+) -> None:
+    """Pin a maintenance journal to the authority session it actually opened.
+
+    Backfill CLIs do not emit a stage report because they can touch many
+    historical rows.  Falling back to the writer's wall-clock completion date
+    is unsafe: the 02:30 job runs before that day's close and the 23:30 job may
+    finish after Taipei midnight.  The generation-pinned pointer restored at
+    the start of this transaction is the exact session whose authority the
+    maintenance writer extends, so preserve that date in the immutable writer
+    journal.  Existing append-only journals remain unchanged and therefore
+    cannot be retroactively credited by this producer-side fix.
+    """
+
+    if record.get("stage") not in {"kline-backfill", "mainforce-backfill"}:
+        return
+    expected_session = str(previous.get("expected_session") or "")
+    try:
+        expected_session = date.fromisoformat(expected_session).isoformat()
+    except ValueError as exc:
+        raise AuthorityError(
+            "maintenance writer requires a valid restored authority session"
+        ) from exc
+    declared = record.get("expected_session")
+    if declared is not None and str(declared) != expected_session:
+        raise AuthorityError(
+            "maintenance writer target differs from the restored authority session"
+        )
+    record["expected_session"] = expected_session
+
+
 def package_release(
     store: ObjectStore,
     root: Path,
@@ -1049,6 +1081,7 @@ def run_cloud_job(args: argparse.Namespace, store: ObjectStore) -> int:
             with oci_pipeline.exclusive_lock(root / "locks" / "pipeline.lock"):
                 code = oci_pipeline.run_pipeline(local_args, storage_validator=validate_ephemeral_root)
             record = _latest_pipeline_record(root)
+            _bind_maintenance_expected_session(record, previous)
             if code or record.get("status") not in {"success", "cacheable_partial"}:
                 record["authority_commit_status"] = "rejected"
                 _refresh_mainforce_resource_usage(record)

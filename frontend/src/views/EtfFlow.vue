@@ -68,11 +68,21 @@
       :ranking-days="rankDays"
       :ranking-only-active="onlyActive"
       :top-holdings="topHoldings"
+      :top-holdings-loading="topHoldingsLoading"
+      :top-holdings-error="topHoldingsError"
       :diffs="diffCache"
       :comparison-ids="compareIds"
-      :lookup="lookup"
+      :toolkit-loading="toolkitLoading"
+      :toolkit-error="toolkitError"
+      :stock-lookups="stockLookups"
+      :stock-lookup-errors="stockLookupErrors"
+      :loading-lookup-ids="loadingLookupIds"
       :loading-detail="loadingDetail"
       @lookup-stock="lookupStock"
+      @retry-lookup="retryStockLookup"
+      @retry-toolkit="fetchToolkit(true)"
+      @retry-top-holdings="fetchTopHoldings(true)"
+      @open-stock-lookup="activeTab = 'stock-lookup'"
       @ranking-change="updateRanking"
       @request-diff="showDiff"
     />
@@ -107,7 +117,7 @@
 </template>
 
 <script setup>
-import { computed, markRaw, reactive, ref, onMounted } from "vue";
+import { computed, markRaw, reactive, ref, onMounted, watch } from "vue";
 import {
   CalendarDays,
   ChartNoAxesCombined,
@@ -117,6 +127,7 @@ import {
   LayoutDashboard,
   ListFilter,
   PiggyBank,
+  SearchCheck,
 } from "@lucide/vue";
 import { cachedFetch, fetchJson, invalidatePrefix, isStaticApiMode } from "../stores/apiCache";
 import EtfExplorerWorkbench from "../components/etf/EtfExplorerWorkbench.vue";
@@ -125,6 +136,7 @@ import EtfToolSuite from "../components/etf/EtfToolSuite.vue";
 const tabs = [
   { id: "decision", label: "精選排序", icon: markRaw(ListFilter) },
   { id: "overview", label: "ETF 總覽", icon: markRaw(LayoutDashboard) },
+  { id: "stock-lookup", label: "股票反查", icon: markRaw(SearchCheck) },
   { id: "dividends", label: "配息日曆", icon: markRaw(CalendarDays) },
   { id: "performance", label: "績效比較", icon: markRaw(ChartNoAxesCombined) },
   { id: "similarity", label: "持股相似度", icon: markRaw(GitCompareArrows) },
@@ -137,6 +149,7 @@ const error = ref("");
 const loadingJob = ref(false);
 const loadingHistory = ref(false);
 const pendingDiffIds = reactive(new Set());
+const pendingStockLookupIds = reactive(new Set());
 const jobMessage = ref("");
 const jobError = ref("");
 const overview = ref([]);
@@ -146,15 +159,23 @@ const rankDays = ref(1);
 const onlyActive = ref(false);
 const dailyChanges = ref({ items: [] });
 const topHoldings = ref({ items: [] });
+const topHoldingsLoaded = ref(false);
+const topHoldingsLoading = ref(false);
+const topHoldingsError = ref("");
 const toolkit = ref({ performance: { items: [] }, similarity: { pairs: [] }, dividend_calendar: { items: [] }, retirement_calculator: { items: [] } });
+const toolkitLoaded = ref(false);
+const toolkitLoading = ref(false);
+const toolkitError = ref("");
 const status = ref({ needs_load: false, can_compare: false });
-const lookup = ref(null);
 const selectedDetailId = ref("");
 const compareIds = ref([]);
 const diffCache = reactive({});
+const stockLookups = reactive({});
+const stockLookupErrors = reactive({});
 
 const selectedDiff = computed(() => diffCache[selectedDetailId.value] || null);
 const loadingDetail = computed(() => pendingDiffIds.size > 0);
+const loadingLookupIds = computed(() => [...pendingStockLookupIds]);
 const marketContextTone = computed(() => {
   const score = Number(recommendations.value.market_context?.score);
   if (!Number.isFinite(score)) return "neutral";
@@ -175,47 +196,78 @@ function fmtScore(value) {
   return `${parsed > 0 ? "+" : ""}${parsed.toFixed(1)}`;
 }
 
-async function fetchStatus() {
+async function fetchStatus(force = false) {
   try {
-    status.value = await fetchJson("/api/etf/status");
+    status.value = await fetchJson("/api/etf/status", { force });
   } catch {
     status.value = { needs_load: true, can_compare: false };
   }
 }
 async function fetchRecommendations(force = false) {
-  recommendations.value = await cachedFetch("etf/recommendations", () => fetchJson("/api/etf/recommendations"), { force });
+  recommendations.value = await cachedFetch("etf/recommendations", () => fetchJson("/api/etf/recommendations", { force }), { force });
 }
 async function fetchOverview(force = false) {
-  const data = await cachedFetch("etf/overview", () => fetchJson("/api/etf/overview"), { force });
+  const data = await cachedFetch("etf/overview", () => fetchJson("/api/etf/overview", { force }), { force });
   overview.value = data.items || [];
 }
 async function fetchRanking(force = false) {
   const query = `?days=${rankDays.value}&only_active=${onlyActive.value}`;
-  ranking.value = await cachedFetch(`etf/flow-ranking${query}`, () => fetchJson(`/api/etf/flow-ranking${query}`), { force });
+  ranking.value = await cachedFetch(`etf/flow-ranking${query}`, () => fetchJson(`/api/etf/flow-ranking${query}`, { force }), { force });
 }
 async function fetchTopHoldings(force = false) {
-  topHoldings.value = await cachedFetch("etf/top-holdings", () => fetchJson("/api/etf/top-holdings"), { force });
+  if (topHoldingsLoaded.value && !force) return;
+  topHoldingsLoading.value = true;
+  topHoldingsError.value = "";
+  try {
+    topHoldings.value = await cachedFetch("etf/top-holdings", () => fetchJson("/api/etf/top-holdings", { force }), { force });
+    topHoldingsLoaded.value = true;
+  } catch (exception) {
+    topHoldingsError.value = exception?.message || "ETF 重倉排行載入失敗";
+  } finally {
+    topHoldingsLoading.value = false;
+  }
 }
 async function fetchDailyChanges(force = false) {
   const query = "?only_active=false";
-  dailyChanges.value = await cachedFetch(`etf/daily-changes${query}`, () => fetchJson(`/api/etf/daily-changes${query}`), { force });
+  dailyChanges.value = await cachedFetch(`etf/daily-changes${query}`, () => fetchJson(`/api/etf/daily-changes${query}`, { force }), { force });
 }
 async function fetchToolkit(force = false) {
-  toolkit.value = await cachedFetch("etf/toolkit", () => fetchJson("/api/etf/toolkit"), { force });
+  if (toolkitLoaded.value && !force) return;
+  toolkitLoading.value = true;
+  toolkitError.value = "";
+  try {
+    toolkit.value = await cachedFetch("etf/toolkit", () => fetchJson("/api/etf/toolkit", { force }), { force });
+    toolkitLoaded.value = true;
+  } catch (exception) {
+    toolkitError.value = exception?.message || "ETF 工具資料載入失敗";
+  } finally {
+    toolkitLoading.value = false;
+  }
+}
+async function ensureActiveTabData(tab = activeTab.value, force = false) {
+  const tasks = [];
+  if (["overview", "dividends", "performance", "similarity", "retirement"].includes(tab)) {
+    tasks.push(fetchToolkit(force));
+  }
+  if (["overview", "stock-lookup"].includes(tab)) tasks.push(fetchTopHoldings(force));
+  await Promise.allSettled(tasks);
 }
 async function fetchAll(force = false) {
   loading.value = true;
   error.value = "";
   try {
-    if (force) invalidatePrefix("etf/");
+    if (force) {
+      invalidatePrefix("etf/");
+      toolkitLoaded.value = false;
+      topHoldingsLoaded.value = false;
+    }
     await Promise.all([
       fetchRecommendations(force),
       fetchOverview(force),
       fetchRanking(force),
-      fetchTopHoldings(force),
       fetchDailyChanges(force),
-      fetchToolkit(force),
     ]);
+    await ensureActiveTabData(activeTab.value, force);
   } catch (exception) {
     error.value = exception?.message || "ETF 資料載入失敗";
   } finally {
@@ -236,15 +288,26 @@ async function showDiff(etfId) {
   }
 }
 
-async function lookupStock(stockId) {
+async function lookupStock(stockId, force = false) {
   const id = String(stockId || "").trim();
-  if (!id) return;
+  if (!id || pendingStockLookupIds.has(id) || (stockLookups[id] && !force)) return;
+  pendingStockLookupIds.add(id);
+  delete stockLookupErrors[id];
   try {
-    const payload = await fetchJson(`/api/stocks/${encodeURIComponent(id)}/analysis`);
-    lookup.value = payload?.etf || { stock_id: id, holder_count: 0, items: [] };
+    const payload = await cachedFetch(
+      `etf/stock-lookup/${id}`,
+      () => fetchJson(`/api/stocks/${encodeURIComponent(id)}/analysis`, { force }),
+      { force },
+    );
+    stockLookups[id] = payload?.etf || { stock_id: id, holder_count: 0, items: [] };
   } catch (exception) {
-    error.value = exception?.message || "股票反查失敗";
+    stockLookupErrors[id] = exception?.message || `${id} 股票反查失敗`;
+  } finally {
+    pendingStockLookupIds.delete(id);
   }
+}
+function retryStockLookup(stockId) {
+  lookupStock(stockId, true);
 }
 
 function openCompare(ids) {
@@ -310,6 +373,9 @@ async function loadHoldings() {
 
 onMounted(async () => {
   await Promise.all([fetchStatus(), fetchAll(false)]);
+});
+watch(activeTab, (tab) => {
+  ensureActiveTabData(tab).catch(() => {});
 });
 </script>
 

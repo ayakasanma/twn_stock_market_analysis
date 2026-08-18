@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import {
+  buildStockEtfIntersection,
   canAutoFillRetirementReturn,
   calculateHoldingSimilarity,
   calculateRetirementProjection,
@@ -14,6 +15,46 @@ test("retirement return auto-fill requires at least three years of evidence", ()
   assert.equal(canAutoFillRetirementReturn({ available_history_days: 1095 }), true);
   assert.equal(canAutoFillRetirementReturn({ history_years: 3 }), true);
   assert.equal(canAutoFillRetirementReturn({ auto_fill_return: false, history_years: null }), false);
+  assert.equal(canAutoFillRetirementReturn({ auto_fill_return: false, history_years: 5 }), false);
+  assert.equal(canAutoFillRetirementReturn({ suggestion_auto_fill: false, history_days: 2000 }), false);
+  assert.equal(canAutoFillRetirementReturn({ suggestion_auto_fill: true }), true);
+});
+
+test("stock reverse lookup returns only ETFs holding every selected stock", () => {
+  const rows = buildStockEtfIntersection([
+    {
+      stock_id: "2330",
+      items: [
+        { etf_id: "0050", etf_name: "元大台灣50", weight_pct: 57.2, as_of: "2026-08-18" },
+        { etf_id: "0052", etf_name: "富邦科技", weight_pct: 64.1, as_of: "2026-08-17" },
+      ],
+    },
+    {
+      stock_id: "2454",
+      items: [
+        { etf_id: "0050", etf_name: "元大台灣50", weight_pct: 4.3, as_of: "2026-08-17" },
+        { etf_id: "00881", etf_name: "國泰台灣科技龍頭", weight_pct: 7.8, as_of: "2026-08-18" },
+      ],
+    },
+  ]);
+
+  assert.deepEqual(rows.map((row) => row.etf_id), ["0050"]);
+  assert.equal(rows[0].latest_as_of, "2026-08-18");
+  assert.equal(rows[0].holdings[0].stock_id, "2330");
+  assert.equal(rows[0].holdings[1].stock_id, "2454");
+  assert.equal(rows[0].combined_weight_pct, 61.5);
+});
+
+test("stock reverse lookup keeps the single-stock holder list", () => {
+  const rows = buildStockEtfIntersection([{
+    stock_id: "2330",
+    items: [
+      { etf_id: "0052", weight_pct: 64, as_of: "2026-08-18" },
+      { etf_id: "0050", weight_pct: 57, as_of: "2026-08-18" },
+    ],
+  }]);
+
+  assert.deepEqual(rows.map((row) => row.etf_id), ["0052", "0050"]);
 });
 
 test("similarity pair matching rejects duplicate selectors and accepts reversed order", () => {

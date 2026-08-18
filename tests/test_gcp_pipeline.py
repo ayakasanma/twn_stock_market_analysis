@@ -17,6 +17,7 @@ from scripts.ops.gcp_pipeline import (
     PRODUCTION_CUTOVER_KEY,
     RECONCILIATION_STAGE,
     StoredObject,
+    _bind_maintenance_expected_session,
     canonical_json,
     _existing_hosted_checkpoint_index,
     _refresh_mainforce_resource_usage,
@@ -381,6 +382,34 @@ class LeaseTests(unittest.TestCase):
 
 
 class WriterAttemptTests(unittest.TestCase):
+    def test_maintenance_attempt_pins_the_restored_authority_session(self):
+        previous = {"expected_session": "2026-08-17"}
+        for stage in ("kline-backfill", "mainforce-backfill"):
+            with self.subTest(stage=stage):
+                record = {"stage": stage, "status": "success"}
+                _bind_maintenance_expected_session(record, previous)
+                self.assertEqual(record["expected_session"], "2026-08-17")
+
+        with self.assertRaisesRegex(AuthorityError, "differs from the restored"):
+            _bind_maintenance_expected_session(
+                {
+                    "stage": "kline-backfill",
+                    "expected_session": "2026-08-18",
+                },
+                previous,
+            )
+        with self.assertRaisesRegex(AuthorityError, "valid restored authority"):
+            _bind_maintenance_expected_session(
+                {"stage": "mainforce-backfill"}, {"expected_session": "2026-02-30"}
+            )
+
+    def test_nonmaintenance_attempt_does_not_invent_a_target(self):
+        record = {"stage": "mainforce", "status": "success"}
+        _bind_maintenance_expected_session(
+            record, {"expected_session": "2026-08-17"}
+        )
+        self.assertNotIn("expected_session", record)
+
     def test_mainforce_resource_is_resampled_at_writer_journal_boundary(self):
         record = {"stage": "mainforce", "status": "success"}
         evidence = {"available": True, "memory_peak_bytes": 123}
