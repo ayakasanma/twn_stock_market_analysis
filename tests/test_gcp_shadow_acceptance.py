@@ -700,6 +700,40 @@ class DispatchTerminalAcceptanceTests(unittest.TestCase):
                     any("execution" in error.lower() for error in result["errors"])
                 )
 
+    def test_partial_failed_execution_lifecycle_resets_only_its_session(self) -> None:
+        terminal = self._terminals()[1]
+        terminal.update(
+            status="failed",
+            error="4: Resource readiness deadline exceeded.",
+            start_time=None,
+            completion_time=None,
+        )
+        loaded = self._load_one_terminal(terminal)
+        self.assertTrue(loaded["policy_scope"])
+        self.assertFalse(loaded["creditable"])
+        self.assertIn(
+            "Cloud Run execution lifecycle timestamps are incomplete",
+            loaded["intrinsic_errors"],
+        )
+
+        health = _audit_writer_terminal_health(
+            runs=[],
+            dispatch_terminals=[loaded],
+            official_sessions=[self.SESSION],
+            shadow_url="https://shadow.example.test",
+            now=datetime(2026, 8, 12, 18, 0, tzinfo=timezone.utc),
+        )
+        self.assertEqual(health["global_errors"], [])
+        self.assertTrue(health["session_errors"][self.SESSION])
+
+    def test_nonprefix_execution_lifecycle_remains_malformed(self) -> None:
+        terminal = self._terminals()[1]
+        terminal.update(start_time=None)
+        with self.assertRaisesRegex(
+            AuthorityError, "lifecycle timestamps are inconsistent"
+        ):
+            self._load_one_terminal(terminal)
+
     def test_legacy_full_1710_is_readable_but_never_creditable(self) -> None:
         terminal = self._terminal(
             "full-1710",

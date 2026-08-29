@@ -358,23 +358,34 @@ def _load_dispatch_terminals(
             lifecycle["completion_time"],
         ]
         intrinsic_errors: list[str] = []
-        if any(value is None for value in lifecycle_values):
-            if any(value is not None for value in lifecycle_values):
+        seen_missing_lifecycle = False
+        present_lifecycle: list[datetime] = []
+        for value in lifecycle_values:
+            if value is None:
+                seen_missing_lifecycle = True
+                continue
+            if seen_missing_lifecycle:
                 raise AuthorityError(
-                    f"dispatch-terminal lifecycle timestamps are incomplete: {key}"
+                    f"dispatch-terminal lifecycle timestamps are inconsistent: {key}"
                 )
-            if execution is not None:
-                raise AuthorityError(
-                    f"dispatch-terminal lifecycle timestamps are incomplete: {key}"
+            present_lifecycle.append(value)
+        if present_lifecycle and not (
+            scheduled <= present_lifecycle[0]
+            and all(
+                earlier <= later
+                for earlier, later in zip(
+                    present_lifecycle, present_lifecycle[1:], strict=False
                 )
-            intrinsic_errors.append("Cloud Run execution identity/timestamps are missing")
-        else:
-            created, started, completed = lifecycle_values
-            assert created is not None and started is not None and completed is not None
-            if not scheduled <= created <= started <= completed <= observed:
-                raise AuthorityError(f"dispatch-terminal timestamps are invalid: {key}")
-            if execution is None:
-                intrinsic_errors.append("Cloud Run execution identity is missing")
+            )
+            and present_lifecycle[-1] <= observed
+        ):
+            raise AuthorityError(f"dispatch-terminal timestamps are invalid: {key}")
+        if len(present_lifecycle) != len(lifecycle_values):
+            intrinsic_errors.append(
+                "Cloud Run execution lifecycle timestamps are incomplete"
+            )
+        if execution is None:
+            intrinsic_errors.append("Cloud Run execution identity is missing")
 
         is_current_event = event_id in CURRENT_DISPATCH_EVENT_REGISTRY
         policy_fields_match = (
