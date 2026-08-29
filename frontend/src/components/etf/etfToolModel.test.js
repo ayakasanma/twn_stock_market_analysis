@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import {
   buildStockEtfIntersection,
+  buildStockEtfFlowRows,
   canAutoFillRetirementReturn,
   calculateHoldingSimilarity,
   calculateRetirementProjection,
@@ -55,6 +56,32 @@ test("stock reverse lookup keeps the single-stock holder list", () => {
   }]);
 
   assert.deepEqual(rows.map((row) => row.etf_id), ["0052", "0050"]);
+});
+
+test("stock reverse lookup exposes latest holdings and ETF entry/exit records", () => {
+  const rows = buildStockEtfFlowRows({
+    stock_id: "8358",
+    items: [
+      { etf_id: "00410A", etf_name: "主動永豐科技趨勢", shares: 100_000, change_shares: 0, weight_pct: 2.94, as_of: "2026-08-28" },
+      { etf_id: "00403A", etf_name: "主動統一升級50", shares: 600_000, change_shares: -200_000, weight_pct: 0.19, as_of: "2026-08-28" },
+      { etf_id: "00987A", etf_name: "主動台新優勢成長", shares: 134_000, change_shares: 20_000, weight_pct: 2.76, as_of: "2026-08-28" },
+    ],
+  });
+
+  assert.deepEqual(rows.map((row) => row.etf_id), ["00403A", "00987A", "00410A"]);
+  assert.equal(rows[0].shares, 600_000);
+  assert.equal(rows[0].change_shares, -200_000);
+  assert.equal(rows[1].change_shares, 20_000);
+});
+
+test("multi-stock ETF intersection preserves shares and latest changes", () => {
+  const rows = buildStockEtfIntersection([{
+    stock_id: "8358",
+    items: [{ etf_id: "00403A", shares: 600_000, change_shares: -200_000, weight_pct: 0.19, as_of: "2026-08-28" }],
+  }]);
+
+  assert.equal(rows[0].holdings[0].shares, 600_000);
+  assert.equal(rows[0].holdings[0].change_shares, -200_000);
 });
 
 test("similarity pair matching rejects duplicate selectors and accepts reversed order", () => {

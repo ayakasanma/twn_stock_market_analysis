@@ -41,6 +41,7 @@ export function buildStockEtfIntersection(lookups = []) {
         stock_id: stockId,
         as_of: item?.as_of || null,
         weight_pct: finiteNumber(item?.weight_pct),
+        shares: finiteNumber(item?.shares),
         change_shares: finiteNumber(item?.change_shares),
       });
       byEtf.set(etfId, current);
@@ -60,6 +61,27 @@ export function buildStockEtfIntersection(lookups = []) {
     }))
     .sort((left, right) => (
       right.combined_weight_pct - left.combined_weight_pct
+      || left.etf_id.localeCompare(right.etf_id, "zh-Hant", { numeric: true })
+    ));
+}
+
+export function buildStockEtfFlowRows(lookup = {}) {
+  const rows = Array.isArray(lookup?.items) ? lookup.items : [];
+  return rows
+    .map((item) => ({
+      etf_id: String(item?.etf_id || "").trim(),
+      etf_name: item?.etf_name || "名稱待補",
+      is_active: Boolean(item?.is_active),
+      as_of: item?.as_of || null,
+      weight_pct: finiteNumber(item?.weight_pct),
+      shares: finiteNumber(item?.shares),
+      change_shares: finiteNumber(item?.change_shares),
+    }))
+    .filter((item) => item.etf_id)
+    .sort((left, right) => (
+      Math.abs(right.change_shares || 0) - Math.abs(left.change_shares || 0)
+      || (right.shares || 0) - (left.shares || 0)
+      || (right.weight_pct || 0) - (left.weight_pct || 0)
       || left.etf_id.localeCompare(right.etf_id, "zh-Hant", { numeric: true })
     ));
 }

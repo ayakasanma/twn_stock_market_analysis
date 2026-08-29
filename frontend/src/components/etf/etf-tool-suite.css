@@ -99,11 +99,25 @@
 .etf-stock-selected { display: flex; flex-wrap: wrap; gap: 0.45rem; margin-top: 0.75rem; }
 .etf-stock-chip { display: inline-flex; min-height: 40px; align-items: center; gap: 0.35rem; padding: 0.35rem 0.65rem; border: 1px solid color-mix(in srgb, var(--accent) 35%, var(--border)); color: var(--accent); background: var(--accent-weak); box-shadow: none; }
 .etf-stock-summary-grid { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 0.6rem; margin-top: 0.75rem; }
+.etf-stock-summary-grid--single { grid-template-columns: 1fr; }
 .etf-stock-summary-grid article { min-width: 0; padding: 0.7rem; border: 1px solid var(--border); border-radius: var(--radius-sm); background: var(--panel); }
 .etf-stock-summary-grid span, .etf-stock-summary-grid small { display: flex; align-items: center; gap: 0.3rem; color: var(--muted); font-size: 0.62rem; }
 .etf-stock-summary-grid strong { display: block; margin: 0.18rem 0; font-size: 1rem; }
 .etf-stock-summary-grid button { min-height: 34px; margin-top: 0.45rem; padding: 0.3rem 0.55rem; }
+.etf-stock-summary-head { display: flex; align-items: center; gap: 0.5rem; }
+.etf-stock-summary-head strong { margin: 0; }
+.etf-stock-summary-head small { margin-left: auto; }
+.etf-stock-summary-metrics { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 0.5rem; margin-top: 0.65rem; }
+.etf-stock-summary-metrics > div { min-width: 0; padding: 0.55rem; border: 1px solid var(--border); border-radius: var(--radius-sm); background: var(--card); }
+.etf-stock-summary-metrics b { display: block; margin-top: 0.15rem; overflow: hidden; font-size: 0.78rem; font-style: normal; text-overflow: ellipsis; white-space: nowrap; }
+.etf-stock-summary-metrics em { font-style: normal; }
+.etf-stock-flow-head { display: flex; align-items: baseline; justify-content: space-between; gap: 0.8rem; margin: 1rem 0 0.4rem; }
+.etf-stock-flow-head h3 { margin: 0; font-size: 0.86rem; }
+.etf-stock-flow-head span { color: var(--muted); font-size: 0.62rem; }
+.etf-stock-flow-change { display: inline-flex !important; max-width: none !important; align-items: center; gap: 0.4rem; overflow: visible !important; font-size: 0.7rem !important; text-overflow: clip !important; }
+.etf-stock-flow-change b { padding: 0.16rem 0.38rem; border-radius: 999px; color: currentColor; background: color-mix(in srgb, currentColor 10%, transparent); font-size: 0.58rem; }
 .etf-holding-line { max-width: none !important; overflow: visible !important; text-overflow: clip !important; }
+.etf-holding-line em { font-style: normal; }
 .etf-stock-idea-list { display: grid; gap: 0.45rem; }
 .etf-stock-idea-list > button { display: grid; width: 100%; min-height: 52px; align-content: center; gap: 0.2rem; padding: 0.5rem 0.6rem; border: 1px solid var(--border); color: var(--text); text-align: left; background: var(--panel); box-shadow: none; }
 .etf-stock-idea-list > button:not(:disabled):hover { border-color: var(--accent); background: var(--accent-weak); }
@@ -146,6 +160,8 @@
   .etf-return-track { grid-column: 1 / -1; grid-row: 2; }
   .etf-stock-lookup { align-items: stretch; flex-direction: column; }
   .etf-stock-summary-grid { grid-template-columns: 1fr; }
+  .etf-stock-summary-metrics { grid-template-columns: 1fr 1fr; }
+  .etf-stock-flow-head { align-items: flex-start; flex-direction: column; }
   .etf-data-readiness { align-items: flex-start; flex-wrap: wrap; }
   .etf-data-readiness button { width: 100%; }
 }

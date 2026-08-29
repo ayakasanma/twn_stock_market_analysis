@@ -47,8 +47,11 @@ class EtfFrontendLayoutTests(unittest.TestCase):
         self.assertIn('{ id: "stock-lookup", label: "股票反查"', flow)
         self.assertIn("mode === 'stock-lookup'", suite)
         self.assertIn("buildStockEtfIntersection", suite)
+        self.assertIn("buildStockEtfFlowRows", suite)
         self.assertIn("selectedLookupIds.length >= 3", suite)
         self.assertIn("各股票權重與揭露日", suite)
+        self.assertIn("ETF 進出紀錄", suite)
+        self.assertIn("最新一期相對前一期揭露", suite)
 
     def test_static_retry_uses_a_cache_busting_url(self):
         cache = Path("frontend/src/stores/apiCache.js").read_text(encoding="utf-8")
