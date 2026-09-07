@@ -196,11 +196,11 @@
         <section class="etf-tool-card">
           <div class="etf-card-title"><h3><SearchCheck :size="18" /> 選擇股票</h3><span>{{ selectedLookupIds.length }}/3</span></div>
           <form class="etf-stock-lookup" @submit.prevent="submitLookupInput">
-            <StockSearch v-model="lookupInput" placeholder="輸入股票代號或名稱" @submit="addLookupStock" />
+            <StockSearch ref="lookupSearch" v-model="lookupInput" clear-on-submit placeholder="輸入股票代號或名稱" @submit="addLookupStock" />
             <button type="submit" :disabled="selectedLookupIds.length >= 3">加入</button>
           </form>
           <p v-if="lookupValidation" class="etf-form-error" role="alert">{{ lookupValidation }}</p>
-          <p class="etf-tool-note">每次查詢都使用本站既有的股票分析資料；不會把其他網站當成資料來源。</p>
+          <p class="etf-tool-note">依各 ETF 最新持股揭露反查，並非即時成交紀錄。跨 ETF 權重加總可超過 100%，不代表單一基金或全市場持股占比。</p>
           <div v-if="selectedLookupIds.length" class="etf-stock-selected" aria-label="已選股票">
             <button v-for="stockId in selectedLookupIds" :key="stockId" type="button" class="etf-stock-chip" :aria-label="`移除股票 ${stockId}`" @click="removeLookupStock(stockId)">{{ stockId }} <X :size="14" aria-hidden="true" /></button>
           </div>
@@ -211,7 +211,7 @@
               <small v-else-if="item.error" class="negative">查詢失敗</small>
               <div v-else class="etf-stock-summary-metrics">
                 <div><span>目前持有</span><b>{{ item.holder_count }} 檔 ETF</b></div>
-                <div><span>合計權重</span><b>{{ unsignedPercent(item.total_weight_pct) }}</b></div>
+                <div><span>跨 ETF 權重加總</span><b>{{ unsignedPercent(item.total_weight_pct) }}</b></div>
                 <div><span>本次淨增減</span><b :class="metricTone(item.net_change_shares)">{{ formatShareChange(item.net_change_shares) }}</b></div>
                 <div><span>有動作</span><b><em class="positive">{{ item.buying_etf_count }} 買</em>／<em class="negative">{{ item.selling_etf_count }} 賣</em></b></div>
               </div>
@@ -366,6 +366,7 @@ const performanceSelections = reactive(["", "", "", "", ""]);
 const similarityLeft = ref("");
 const similarityRight = ref("");
 const lookupInput = ref("");
+const lookupSearch = ref(null);
 const lookupValidation = ref("");
 const selectedLookupIds = ref([]);
 const retirementEtfId = ref("");
@@ -740,11 +741,10 @@ function addLookupStock(value) {
   emit("lookup-stock", stockId);
 }
 function submitLookupInput() {
-  if (!String(lookupInput.value || "").trim() && selectedLookupIds.value.length) {
-    lookupValidation.value = "";
-    return;
+  lookupValidation.value = "";
+  if (lookupSearch.value?.submit() === false) {
+    lookupValidation.value = "請輸入完整代號或名稱，或從搜尋結果選擇股票。";
   }
-  addLookupStock(lookupInput.value);
 }
 function removeLookupStock(stockId) {
   lookupValidation.value = "";

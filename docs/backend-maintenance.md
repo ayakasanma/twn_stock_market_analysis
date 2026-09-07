@@ -12,6 +12,18 @@
 
 ## 正式資料流
 
+### 2026-09-07 工作台覆核與尚未完成的切換
+
+本輪修正尚未部署：股票反查共用搜尋元件支援名稱按「加入」、提交後清空、編輯時清除前一個有效代號及可存取名稱；API cache 只容許目前 in-flight promise 寫回，避免舊回應覆蓋強制更新或重新填入已失效快取。跨 ETF 權重加總明示可超過 100%，不是單一基金／市場持股比例。前端 50 tests、股票清單／ETF layout／toolkit 30 tests 通過，另以本機瀏覽器搭配 shadow 靜態資料驗證名稱加入、無效文字不誤加股票、8358 Enter 提交後清空。
+
+TWSE／TPEx 公司清單各自最多三次請求、每次 timeout 45 秒、間隔 1／2 秒；HTTP、空／非列表／無四位數代號回應不得視為成功。任一交易所最終失敗不 upsert 半套 stock_basic，而回傳 source_errors；既有 1,800 檔門檻不變。此修正不是官方端點可用性保證，未冒稱 live recovery。
+
+9/7 15:17:08Z 自動 acceptance 仍 collecting 0/5，expected session 9/7、authority target 9/4，且 current 缺 exact isolated backup。當日 full exporter 被 `ETF dividend coverage gate failed: 0/52` 擋下；修復股票搜尋不會修復這個來源故障。未執行 cutover、production marker、PR merge、production IAM 或 writer target 變更。切換前仍須恢復最新資料、精確備份及既定 full-history／五 session 證據，不可用手動部署掩蓋。
+
+費用覆核：先前讀到的 9/1–9/7 GCP 帳務顯示使用費 74.91 被優惠抵銷，應付零；這是試用抵免，不能宣稱 Cloud Run 全年永久免費。Cloudflare Pages 靜態請求免費不涵蓋背景 Cloud Run Jobs、GCS、建置與網路費。現有 budget 僅告警，未證實為硬上限。需要永久零雲端費用時必須先選定並驗證免費額度內的運算方案，或使用自有常開主機；不能靠抵免／預算告警作保證。本輪沒有再啟動雲端 image build。
+
+官方費率參照：<https://cloud.google.com/run/pricing>、<https://developers.cloudflare.com/pages/functions/pricing/>、<https://docs.cloud.google.com/billing/docs/how-to/budgets>。
+
 ### GCP Cloud Run 容量獨立候選
 
 2026-08-18 的自動 full execution `twn-stock-full-s2wkn` 在 18:25 之後完成資料刷新，卻於 exporter 被既有 ETF 配息 `0/52` gate 正確攔下；同日第一輪 20:40 ETF execution `twn-stock-etf-jw6qb` 的 target price 已是 51/52（98.08%，高於原 90% 門檻），歷史 backfill 23/52 partial 也依契約只是 best-effort，真正的 `persistence_class=reject` 是同一個 e添富配息請求回 HTTP 502。後續 ETF execution 成功不會抹除 append-only failed attempt，因此 8/18 永久 invalid。修正只對這個單一第一方市場請求加入下述有限重試；若來源持續失敗仍保留 cache、拒絕 full／ETF 發布，且只允許修正上線後的未來官方 session 累積 gate。

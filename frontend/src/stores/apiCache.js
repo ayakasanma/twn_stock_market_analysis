@@ -4,8 +4,8 @@
 // - 使用者按「重新載入」時傳 force: true 重新抓
 const cache = new Map(); // key -> { data, ts, promise }
 const DEFAULT_TTL = 10 * 60 * 1000; // 10 分鐘
-export const isStaticApiMode = import.meta.env.VITE_STATIC_API === "true";
-const STATIC_API_BASE = import.meta.env.VITE_STATIC_API_BASE || "/static-api";
+export const isStaticApiMode = import.meta.env?.VITE_STATIC_API === "true";
+const STATIC_API_BASE = import.meta.env?.VITE_STATIC_API_BASE || "/static-api";
 
 export function staticApiSlug(url) {
   const raw = String(url || "").replace(/^https?:\/\/[^/]+/i, "");
@@ -44,7 +44,10 @@ export async function cachedFetch(key, fetcherOrOptions, options = {}) {
   const p = Promise.resolve()
     .then(() => fetcher())
     .then((data) => {
-      cache.set(key, { data, ts: Date.now(), promise: null });
+      // An older response must not undo a refresh or repopulate invalidated data.
+      if (cache.get(key)?.promise === p) {
+        cache.set(key, { data, ts: Date.now(), promise: null });
+      }
       return data;
     })
     .catch((err) => {

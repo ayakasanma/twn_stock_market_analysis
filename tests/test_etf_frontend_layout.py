@@ -53,7 +53,15 @@ class EtfFrontendLayoutTests(unittest.TestCase):
         self.assertIn("ETF 進出紀錄", suite)
         self.assertIn("最新一期相對前一期揭露", suite)
         self.assertIn('@submit.prevent="submitLookupInput"', suite)
-        self.assertIn('if (!String(lookupInput.value || "").trim() && selectedLookupIds.value.length)', suite)
+        self.assertIn('lookupSearch.value?.submit()', suite)
+        self.assertIn('clear-on-submit', suite)
+
+    def test_stock_search_invalidates_previous_selection_and_has_a_label(self):
+        source = Path("frontend/src/components/StockSearch.vue").read_text(encoding="utf-8")
+        self.assertIn(':aria-label="placeholder"', source)
+        self.assertIn('query.value.trim() : ""', source)
+        self.assertIn('defineExpose({ submit: resolveAndSubmit })', source)
+        self.assertIn('if (props.clearOnSubmit)', source)
 
     def test_static_retry_uses_a_cache_busting_url(self):
         cache = Path("frontend/src/stores/apiCache.js").read_text(encoding="utf-8")
