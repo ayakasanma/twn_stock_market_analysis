@@ -52,6 +52,8 @@ class EtfFrontendLayoutTests(unittest.TestCase):
         self.assertIn("各股票權重與揭露日", suite)
         self.assertIn("ETF 進出紀錄", suite)
         self.assertIn("最新一期相對前一期揭露", suite)
+        self.assertIn('@submit.prevent="submitLookupInput"', suite)
+        self.assertIn('if (!String(lookupInput.value || "").trim() && selectedLookupIds.value.length)', suite)
 
     def test_static_retry_uses_a_cache_busting_url(self):
         cache = Path("frontend/src/stores/apiCache.js").read_text(encoding="utf-8")

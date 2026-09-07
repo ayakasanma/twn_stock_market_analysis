@@ -195,7 +195,7 @@
       <div class="etf-stock-lookup-layout">
         <section class="etf-tool-card">
           <div class="etf-card-title"><h3><SearchCheck :size="18" /> 選擇股票</h3><span>{{ selectedLookupIds.length }}/3</span></div>
-          <form class="etf-stock-lookup" @submit.prevent="addLookupStock(lookupInput)">
+          <form class="etf-stock-lookup" @submit.prevent="submitLookupInput">
             <StockSearch v-model="lookupInput" placeholder="輸入股票代號或名稱" @submit="addLookupStock" />
             <button type="submit" :disabled="selectedLookupIds.length >= 3">加入</button>
           </form>
@@ -738,6 +738,13 @@ function addLookupStock(value) {
   selectedLookupIds.value = [...selectedLookupIds.value, stockId];
   lookupInput.value = "";
   emit("lookup-stock", stockId);
+}
+function submitLookupInput() {
+  if (!String(lookupInput.value || "").trim() && selectedLookupIds.value.length) {
+    lookupValidation.value = "";
+    return;
+  }
+  addLookupStock(lookupInput.value);
 }
 function removeLookupStock(stockId) {
   lookupValidation.value = "";
