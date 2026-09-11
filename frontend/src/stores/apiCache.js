@@ -4,6 +4,18 @@
 // - 使用者按「重新載入」時傳 force: true 重新抓
 const cache = new Map(); // key -> { data, ts, promise }
 const DEFAULT_TTL = 10 * 60 * 1000; // 10 分鐘
+export const MAX_CACHE_ENTRIES = 64;
+function touch(key, entry) {
+  cache.delete(key);
+  cache.set(key, entry);
+}
+function trimCache() {
+  for (const [key, entry] of cache) {
+    if (cache.size <= MAX_CACHE_ENTRIES) break;
+    // Keep in-flight requests shared; trim again as each request settles.
+    if (!entry.promise) cache.delete(key);
+  }
+}
 export const isStaticApiMode = import.meta.env?.VITE_STATIC_API === "true";
 const STATIC_API_BASE = import.meta.env?.VITE_STATIC_API_BASE || "/static-api";
 
@@ -33,6 +45,7 @@ export async function cachedFetch(key, fetcherOrOptions, options = {}) {
   if (!force && entry) {
     // 有回傳完成的資料且尚未過期
     if (entry.data !== undefined && now - entry.ts < ttlMs) {
+      touch(key, entry);
       return entry.data;
     }
     // 正在抓取中（共享 promise）
@@ -46,18 +59,23 @@ export async function cachedFetch(key, fetcherOrOptions, options = {}) {
     .then((data) => {
       // An older response must not undo a refresh or repopulate invalidated data.
       if (cache.get(key)?.promise === p) {
-        cache.set(key, { data, ts: Date.now(), promise: null });
+        touch(key, { data, ts: Date.now(), promise: null });
+        trimCache();
       }
       return data;
     })
     .catch((err) => {
       // 失敗不寫入快取，下一次會重試
       const cur = cache.get(key);
-      if (cur && cur.promise === p) cache.set(key, { ...cur, promise: null });
+      if (cur && cur.promise === p) {
+        cache.set(key, { ...cur, promise: null });
+        trimCache();
+      }
       throw err;
     });
 
   cache.set(key, { data: entry?.data, ts: entry?.ts || 0, promise: p });
+  trimCache();
   return p;
 }
 
