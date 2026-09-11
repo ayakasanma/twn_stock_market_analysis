@@ -14,6 +14,12 @@
 
 ### 2026-09-07 工作台覆核與尚未完成的切換
 
+2026-09-11 停更修復：live full 仍使用 c9fa873f 舊映像，9/7 的 Terraform plan 曾因 PowerShell 未引用 `-out=...` 參數而失敗，當時沒有 runtime apply。這次以完整引號參數重建 fresh plan，驗明 0 add／10 in-place／0 destroy 後 apply；九個 Jobs 與 dispatcher 現使用 723ed65 的 digest `sha256:0f09dca6f04afdcdc5a67f0f277163828b9dba5ab5eeba6c2fca9bcf2bb2d398`，post-plan no-change，六 writers 仍 shadow。dispatcher ready revision `twn-stock-dispatcher-00028-2d6`。這是部署修复，不是已完成全市場資料更新。
+
+本輪實讀兩站 `/static-api/_manifest.json`：production target 2026-09-10、market/mainforce gates true、1,941 target K-lines／1,866 mainforce stocks；GitHub run 34483507335 export/build/Pages deploy 全 success，故「正式站一直因 billing 停更」已不是最新事實。shadow full target 9/4，incremental K-line/ETF 到 9/9。9/10 market-close 的 1,088/1,800 partial stock list 與 full 的 dividend 0/52 造成後續 ETF 因 8358 K-line 過期被擋；22:40 ETF 部分 attempts 仍有官方 RemoteDisconnected。13:25 Taipei 尚未收盤，不應啟動可能占鎖 80 分鐘的 corrective full 搶占 13:45 正常收盤 writer。下一步驗新映像的 13:45 automatic market-close，再處理 full/ETF；未驗 terminal-success／pointer／remote date 前不得宣稱修復完成。
+
+使用者後續明確授權繼續使用 GCP 試用抵免額度，不再以永久零雲端費用作為本次部署前提，也未選擇改用自有電腦。已建立每日試用額度預警：剩餘低於 20%、14 天內到期／預測耗盡或首次未抵免費用時提醒；這是定期監測，不是費用硬上限。9/7 主力／full dispatcher 分別於 08:20:03Z／10:25:03Z 準時啟動；22:40 ETF 則留下四次重試後官方站 RemoteDisconnected 證據，所以不能將所有失敗歸為漏排。稍後本機唯讀探測兩交易所各回傳 1,094／890 原始列，配息官方頁一次回傳 1,301 列／117 ETF；這只證明探測當時的來源可用，不等於 GCP 更新或正式部署成功。
+
 本輪修正尚未部署：股票反查共用搜尋元件支援名稱按「加入」、提交後清空、編輯時清除前一個有效代號及可存取名稱；API cache 只容許目前 in-flight promise 寫回，避免舊回應覆蓋強制更新或重新填入已失效快取。跨 ETF 權重加總明示可超過 100%，不是單一基金／市場持股比例。前端 50 tests、股票清單／ETF layout／toolkit 30 tests 通過，另以本機瀏覽器搭配 shadow 靜態資料驗證名稱加入、無效文字不誤加股票、8358 Enter 提交後清空。
 
 TWSE／TPEx 公司清單各自最多三次請求、每次 timeout 45 秒、間隔 1／2 秒；HTTP、空／非列表／無四位數代號回應不得視為成功。任一交易所最終失敗不 upsert 半套 stock_basic，而回傳 source_errors；既有 1,800 檔門檻不變。此修正不是官方端點可用性保證，未冒稱 live recovery。
