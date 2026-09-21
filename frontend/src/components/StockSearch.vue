@@ -7,6 +7,7 @@
       autocomplete="off"
       role="combobox"
       aria-autocomplete="list"
+      :aria-label="placeholder"
       :aria-expanded="open ? 'true' : 'false'"
       :aria-controls="listId"
       :aria-activedescendant="activeIndex >= 0 ? `${listId}-${activeIndex}` : undefined"
@@ -46,6 +47,7 @@ const props = defineProps({
   modelValue: { type: String, default: "" },
   placeholder: { type: String, default: "輸入股票代號或名稱" },
   inputId: { type: String, default: "" },
+  clearOnSubmit: { type: Boolean, default: false },
 });
 const emit = defineEmits(["update:modelValue", "select", "submit"]);
 
@@ -80,7 +82,13 @@ function choose(item, submit = false) {
   emit("select", item);
   open.value = false;
   activeIndex.value = -1;
-  if (submit) emit("submit", item);
+  if (submit) {
+    emit("submit", item);
+    if (props.clearOnSubmit) {
+      query.value = "";
+      emit("update:modelValue", "");
+    }
+  }
 }
 
 function resolveAndSubmit() {
@@ -95,12 +103,14 @@ function resolveAndSubmit() {
   }
   open.value = true;
   activeIndex.value = matches.value.length ? 0 : -1;
+  return false;
 }
 
 function onInput() {
   open.value = true;
   activeIndex.value = -1;
-  if (/^\d{4}$/.test(query.value.trim())) emit("update:modelValue", query.value.trim());
+  // Never leave a previous stock ID selected after the user edits the query.
+  emit("update:modelValue", /^\d{4}$/.test(query.value.trim()) ? query.value.trim() : "");
 }
 
 function onKeydown(event) {
@@ -140,6 +150,7 @@ function clear() {
 }
 
 watch(() => props.modelValue, syncFromValue);
+defineExpose({ submit: resolveAndSubmit });
 
 onMounted(async () => {
   try {

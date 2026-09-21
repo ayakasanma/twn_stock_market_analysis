@@ -4,6 +4,7 @@ import unittest
 from datetime import date, timedelta
 from unittest.mock import Mock, patch
 
+import requests
 from sqlalchemy import create_engine, text
 from sqlalchemy.orm import Session
 
@@ -338,6 +339,7 @@ class EtfToolkitTests(unittest.TestCase):
                 as_of=date(2026, 7, 19),
                 min_source_rows=1,
                 min_source_etfs=1,
+                max_fetch_attempts=1,
             )
         preserved = self.db.execute(text("SELECT COUNT(*) FROM etf_dividend_calendar")).scalar_one()
         self.assertEqual(preserved, 1)
@@ -364,6 +366,94 @@ class EtfToolkitTests(unittest.TestCase):
             )
         preserved = self.db.execute(text("SELECT COUNT(*) FROM etf_dividend_calendar")).scalar_one()
         self.assertEqual(preserved, 1)
+
+    def test_dividend_fetch_retries_transient_http_failure_before_writing_authority(self):
+        self.db.execute(
+            text(
+                """
+                INSERT INTO etf_basic(
+                  etf_id,name,fund_type,is_active,is_domestic,listed_date,units_outstanding
+                ) VALUES('00999A','主動測試','國內成分證券指數股票型基金（主動式）',1,1,'2025-01-01',1)
+                """
+            )
+        )
+        self.db.commit()
+        transient = Mock()
+        transient.raise_for_status.side_effect = requests.HTTPError("502 Server Error")
+        recovered = Mock()
+        recovered.text = DIVIDEND_HTML
+        recovered.raise_for_status.return_value = None
+
+        with patch(
+            "backend.services.etf_toolkit.requests.get",
+            side_effect=[transient, recovered],
+        ) as get_mock, patch("backend.services.etf_toolkit.time.sleep") as sleep_mock:
+            report = load_etf_dividend_calendar(
+                self.db,
+                etf_ids=["00999A"],
+                as_of=date(2026, 7, 19),
+                min_source_rows=1,
+                min_source_etfs=1,
+                retry_backoff_seconds=0.25,
+            )
+
+        self.assertEqual(get_mock.call_count, 2)
+        sleep_mock.assert_called_once_with(0.25)
+        self.assertEqual(report["fetch"]["attempts_completed"], 2)
+        self.assertEqual(report["fetch"]["retry_count"], 1)
+        self.assertEqual(report["fetch"]["retry_errors"][0]["error_type"], "HTTPError")
+        self.assertIn("502", report["fetch"]["retry_errors"][0]["error"])
+        self.assertEqual(
+            self.db.execute(text("SELECT COUNT(*) FROM etf_dividend_coverage")).scalar_one(),
+            1,
+        )
+
+    def test_dividend_fetch_exhaustion_remains_fail_closed_and_preserves_cache(self):
+        self.db.execute(
+            text(
+                """
+                INSERT INTO etf_basic(
+                  etf_id,name,fund_type,is_active,is_domestic,listed_date,units_outstanding
+                ) VALUES('00999A','主動測試','國內成分證券指數股票型基金（主動式）',1,1,'2025-01-01',1)
+                """
+            )
+        )
+        self.db.execute(
+            text(
+                """
+                INSERT INTO etf_dividend_calendar(
+                  ex_date,etf_id,etf_name,cash_distribution,source_url,updated_at
+                ) VALUES('2025-01-10','00999A','主動測試',0.2,'https://twse.test','2025-01-01')
+                """
+            )
+        )
+        self.db.commit()
+        unavailable = Mock()
+        unavailable.raise_for_status.side_effect = requests.HTTPError("502 Server Error")
+
+        with patch(
+            "backend.services.etf_toolkit.requests.get",
+            return_value=unavailable,
+        ) as get_mock, self.assertRaisesRegex(RuntimeError, "after 2 attempts"):
+            load_etf_dividend_calendar(
+                self.db,
+                etf_ids=["00999A"],
+                as_of=date(2026, 7, 19),
+                min_source_rows=1,
+                min_source_etfs=1,
+                max_fetch_attempts=2,
+                retry_backoff_seconds=0,
+            )
+
+        self.assertEqual(get_mock.call_count, 2)
+        self.assertEqual(
+            self.db.execute(text("SELECT COUNT(*) FROM etf_dividend_calendar")).scalar_one(),
+            1,
+        )
+        self.assertEqual(
+            self.db.execute(text("SELECT COUNT(*) FROM etf_dividend_coverage")).scalar_one(),
+            0,
+        )
 
     def test_first_dividend_sync_rejects_partial_source_before_writing_authority(self):
         self.db.execute(
@@ -642,6 +732,61 @@ class EtfToolkitTests(unittest.TestCase):
         self.assertEqual(report["history_backfill"]["status"], "success")
         self.assertEqual(report["history_backfill"]["loaded"], 2)
         self.assertEqual(report["rows_upserted"], 4)
+
+    def test_price_refresh_history_failures_do_not_erase_valid_target_candles(self):
+        self.db.execute(
+            text(
+                """
+                INSERT INTO etf_basic(
+                  etf_id,name,fund_type,is_active,is_domestic,listed_date,units_outstanding
+                ) VALUES
+                  ('00999A','主動測試','國內成分證券指數股票型基金（主動式）',1,1,'2025-01-01',1),
+                  ('0056','被動測試','國內成分證券指數股票型基金',0,1,'2007-01-01',1)
+                """
+            )
+        )
+        self.db.commit()
+        target = date(2026, 7, 17)
+
+        def fetch(etf_id, start, end):
+            if start == target and end == target:
+                return [
+                    {
+                        "date": target,
+                        "stock_id": etf_id,
+                        "open": 10,
+                        "high": 11,
+                        "low": 9,
+                        "close": 10.5,
+                        "volume": 100,
+                    }
+                ]
+            raise RuntimeError("transient history response was empty")
+
+        with patch("backend.services.public_data_loader._fetch_twse_stock_day", side_effect=fetch), patch(
+            "backend.services.public_data_loader._recompute_kline_indicators", return_value=2
+        ):
+            report = refresh_etf_price_history(
+                self.db,
+                etf_ids=["00999A", "0056"],
+                as_of=target,
+                max_workers=1,
+                retry_backoff_seconds=0,
+            )
+
+        self.assertEqual(report["status"], "success")
+        self.assertTrue(report["coverage_ok"])
+        self.assertEqual(report["target_fetch"]["rows_upserted"], 2)
+        self.assertEqual(report["history_backfill"]["status"], "partial")
+        self.assertEqual(report["history_backfill"]["loaded"], 0)
+        self.assertEqual(len(report["history_backfill"]["failed"]), 2)
+        self.assertEqual(
+            self.db.execute(
+                text("SELECT COUNT(*) FROM kline_technical WHERE date=:target"),
+                {"target": target.isoformat()},
+            ).scalar_one(),
+            2,
+        )
 
     def test_price_refresh_keeps_gate_and_skips_history_when_target_retry_exhausted(self):
         self.db.execute(

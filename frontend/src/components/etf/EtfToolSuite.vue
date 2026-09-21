@@ -1,5 +1,17 @@
 <template>
   <section class="etf-tool-suite">
+    <div
+      v-if="modeNeedsToolkit"
+      class="etf-data-readiness"
+      :class="`is-${toolkitReadiness.tone}`"
+      :aria-busy="toolkitLoading"
+      :role="toolkitError ? 'alert' : 'status'"
+    >
+      <LoaderCircle v-if="toolkitLoading" :size="17" class="is-spinning" aria-hidden="true" />
+      <Database v-else :size="17" aria-hidden="true" />
+      <span><strong>{{ toolkitReadiness.label }}</strong>{{ toolkitReadiness.detail }}</span>
+      <button v-if="toolkitError" type="button" @click="emit('retry-toolkit')">重新載入</button>
+    </div>
     <template v-if="mode === 'overview'">
       <header class="etf-tool-head">
         <div><p>ETF OVERVIEW</p><h2>市場總覽</h2><span>把 ETF 規模代理、揭露狀態與經理人持股調整集中在一頁。</span></div>
@@ -58,7 +70,9 @@
         </section>
         <section class="etf-tool-card">
           <div class="etf-card-title"><h3><Layers3 :size="18" /> ETF 重倉持有排行</h3><span>被最多追蹤 ETF 持有</span></div>
-          <div class="etf-table-wrap"><table><thead><tr><th>#</th><th>股票</th><th>ETF 檔數</th><th>合計權重</th><th>平均權重</th></tr></thead><tbody><tr v-for="(item, index) in topHoldings?.items?.slice(0, 12) || []" :key="item.stock_id"><td>{{ index + 1 }}</td><td><strong>{{ item.stock_id }}</strong><span>{{ item.stock_name }}</span></td><td>{{ item.etf_count }}</td><td>{{ unsignedPercent(item.total_weight_pct) }}</td><td>{{ unsignedPercent(item.avg_weight_pct) }}</td></tr></tbody></table></div>
+          <div v-if="topHoldingsLoading" class="etf-inline-state"><LoaderCircle :size="20" class="is-spinning" aria-hidden="true" /> 正在載入重倉排行…</div>
+          <div v-else-if="topHoldingsError" class="etf-inline-alert" role="alert"><span>重倉排行暫時無法載入。</span><button type="button" @click="emit('retry-top-holdings')">重試</button></div>
+          <div v-else class="etf-table-wrap"><table><thead><tr><th scope="col">#</th><th scope="col">股票</th><th scope="col">ETF 檔數</th><th scope="col">合計權重</th><th scope="col">平均權重</th></tr></thead><tbody><tr v-for="(item, index) in topHoldings?.items?.slice(0, 12) || []" :key="item.stock_id"><td>{{ index + 1 }}</td><td><button type="button" class="etf-link-button" :aria-label="`將 ${item.stock_id} ${item.stock_name || ''} 加入股票反查`" @click="openTopHoldingLookup(item)"><strong>{{ item.stock_id }}</strong><span>{{ item.stock_name }}</span></button></td><td>{{ item.etf_count }}</td><td>{{ unsignedPercent(item.total_weight_pct) }}</td><td>{{ unsignedPercent(item.avg_weight_pct) }}</td></tr></tbody></table></div>
         </section>
       </div>
     </template>
@@ -144,7 +158,7 @@
 
     <template v-else-if="mode === 'similarity'">
       <header class="etf-tool-head">
-        <div><p>HOLDING OVERLAP</p><h2>持股相似度與股票反查</h2><span>避免表面上買了多檔 ETF，實際上仍重複集中在同一批股票。</span></div>
+        <div><p>HOLDING OVERLAP</p><h2>持股相似度</h2><span>避免表面上買了多檔 ETF，實際上仍重複集中在同一批股票。</span></div>
       </header>
       <div class="etf-similarity-layout">
         <section class="etf-tool-card">
@@ -170,15 +184,82 @@
             </div>
           </template>
         </section>
+      </div>
+    </template>
+
+    <template v-else-if="mode === 'stock-lookup'">
+      <header class="etf-tool-head">
+        <div><p>STOCK REVERSE LOOKUP</p><h2>股票反查 ETF 進出</h2><span>查 1 檔可看各 ETF 的持有股數與最新加減碼；加入 2–3 檔則找出共同持有的 ETF。</span></div>
+        <span class="etf-tool-date"><SearchCheck :size="15" /> 最多 3 檔股票</span>
+      </header>
+      <div class="etf-stock-lookup-layout">
         <section class="etf-tool-card">
-          <div class="etf-card-title"><h3><SearchCheck :size="18" /> 用個股反查 ETF</h3><span>找出持有這檔股票的 ETF</span></div>
-          <form class="etf-stock-lookup" @submit.prevent="submitLookup"><StockSearch v-model="lookupInput" placeholder="輸入股票代號或名稱" @submit="submitLookup" /><button type="submit">查詢</button></form>
-          <div v-if="lookup?.stock_id" class="etf-lookup-result">
-            <p><strong>{{ lookup.stock_id }}</strong> 被 {{ lookup.holder_count || 0 }} 檔 ETF 持有</p>
-            <div class="etf-table-wrap"><table><thead><tr><th>ETF</th><th>類型</th><th>持股日</th><th>權重</th><th>最近增減</th></tr></thead><tbody><tr v-for="item in lookup.items || []" :key="item.etf_id"><td><strong>{{ item.etf_id }}</strong><span>{{ item.etf_name }}</span></td><td>{{ item.is_active ? "主動" : "被動" }}</td><td>{{ item.as_of || "—" }}</td><td>{{ unsignedPercent(item.weight_pct) }}</td><td :class="metricTone(item.change_shares)">{{ formatShareChange(item.change_shares) }}</td></tr></tbody></table></div>
+          <div class="etf-card-title"><h3><SearchCheck :size="18" /> 選擇股票</h3><span>{{ selectedLookupIds.length }}/3</span></div>
+          <form class="etf-stock-lookup" @submit.prevent="submitLookupInput">
+            <StockSearch ref="lookupSearch" v-model="lookupInput" clear-on-submit placeholder="輸入股票代號或名稱" @submit="addLookupStock" />
+            <button type="submit" :disabled="selectedLookupIds.length >= 3">加入</button>
+          </form>
+          <p v-if="lookupValidation" class="etf-form-error" role="alert">{{ lookupValidation }}</p>
+          <p class="etf-tool-note">依各 ETF 最新持股揭露反查，並非即時成交紀錄。跨 ETF 權重加總可超過 100%，不代表單一基金或全市場持股占比。</p>
+          <div v-if="selectedLookupIds.length" class="etf-stock-selected" aria-label="已選股票">
+            <button v-for="stockId in selectedLookupIds" :key="stockId" type="button" class="etf-stock-chip" :aria-label="`移除股票 ${stockId}`" @click="removeLookupStock(stockId)">{{ stockId }} <X :size="14" aria-hidden="true" /></button>
           </div>
-          <div v-else class="etf-empty-state etf-empty-state--compact"><SearchCheck :size="26" /><strong>輸入股票開始反查</strong><span>例如：2330 台積電</span></div>
+          <div v-if="stockLookupSummaries.length" class="etf-stock-summary-grid" :class="{ 'etf-stock-summary-grid--single': stockLookupSummaries.length === 1 }">
+            <article v-for="item in stockLookupSummaries" :key="item.stock_id">
+              <div class="etf-stock-summary-head"><span>股票</span><strong>{{ item.stock_id }}</strong><small v-if="!item.loading && !item.error">最新揭露 {{ item.latest_as_of || "待補" }}</small></div>
+              <small v-if="item.loading"><LoaderCircle :size="14" class="is-spinning" aria-hidden="true" /> 正在查詢…</small>
+              <small v-else-if="item.error" class="negative">查詢失敗</small>
+              <div v-else class="etf-stock-summary-metrics">
+                <div><span>目前持有</span><b>{{ item.holder_count }} 檔 ETF</b></div>
+                <div><span>跨 ETF 權重加總</span><b>{{ unsignedPercent(item.total_weight_pct) }}</b></div>
+                <div><span>本次淨增減</span><b :class="metricTone(item.net_change_shares)">{{ formatShareChange(item.net_change_shares) }}</b></div>
+                <div><span>有動作</span><b><em class="positive">{{ item.buying_etf_count }} 買</em>／<em class="negative">{{ item.selling_etf_count }} 賣</em></b></div>
+              </div>
+              <button v-if="item.error" type="button" @click="emit('retry-lookup', item.stock_id)">重試</button>
+            </article>
+          </div>
+          <div v-if="!selectedLookupIds.length" class="etf-empty-state etf-empty-state--compact"><SearchCheck :size="28" /><strong>加入股票開始反查</strong><span>選 1 檔可看 ETF 持有人；選 2–3 檔可找共同持有的 ETF。</span></div>
+          <div v-else-if="stockLookupPending" class="etf-inline-state" role="status"><LoaderCircle :size="20" class="is-spinning" aria-hidden="true" /> 正在整理 ETF 交集…</div>
+          <div v-else-if="stockLookupHasErrors" class="etf-inline-alert" role="alert"><span>部分股票查詢失敗，修復後才會計算交集。</span></div>
+          <div v-else-if="!stockLookupRows.length" class="etf-empty-state etf-empty-state--compact"><Layers3 :size="28" /><strong>沒有共同持有的 ETF</strong><span>目前沒有 ETF 同時持有全部所選股票；各股票仍可在上方看到持有人數與最新揭露日。</span></div>
+          <div v-else-if="selectedLookupIds.length === 1" class="etf-table-wrap etf-stock-flow-table">
+            <div class="etf-stock-flow-head"><h3>ETF 進出紀錄</h3><span>最新一期相對前一期揭露；先列出有加減碼的 ETF</span></div>
+            <table>
+              <thead><tr><th scope="col">ETF</th><th scope="col">類型</th><th scope="col">目前持有</th><th scope="col">最新進出</th><th scope="col">權重</th><th scope="col">揭露日</th></tr></thead>
+              <tbody><tr v-for="item in singleStockFlowRows" :key="item.etf_id">
+                <td><strong>{{ item.etf_id }}</strong><span>{{ item.etf_name }}</span></td>
+                <td>{{ item.is_active ? "主動" : "被動" }}</td>
+                <td>{{ formatShareCount(item.shares) }} 股</td>
+                <td><span class="etf-stock-flow-change" :class="metricTone(item.change_shares)"><b>{{ flowLabel(item.change_shares) }}</b>{{ formatShareChange(item.change_shares) }}</span></td>
+                <td>{{ unsignedPercent(item.weight_pct) }}</td>
+                <td>{{ item.as_of || "—" }}</td>
+              </tr></tbody>
+            </table>
+          </div>
+          <div v-else class="etf-table-wrap">
+            <table>
+              <thead><tr><th scope="col">ETF</th><th scope="col">類型</th><th scope="col">各股票權重與揭露日</th><th scope="col">合計權重</th><th scope="col">ETF 最新揭露</th></tr></thead>
+              <tbody><tr v-for="item in stockLookupRows" :key="item.etf_id">
+                <td><strong>{{ item.etf_id }}</strong><span>{{ item.etf_name }}</span></td>
+                <td>{{ item.is_active ? "主動" : "被動" }}</td>
+                <td><span v-for="holding in item.holdings" :key="`${item.etf_id}-${holding.stock_id}`" class="etf-holding-line"><strong>{{ holding.stock_id }}</strong> {{ unsignedPercent(holding.weight_pct) }} · {{ formatShareCount(holding.shares) }} 股 · <em :class="metricTone(holding.change_shares)">{{ formatShareChange(holding.change_shares) }}</em> · {{ holding.as_of || "日期待補" }}</span></td>
+                <td>{{ unsignedPercent(item.combined_weight_pct) }}</td>
+                <td>{{ item.latest_as_of || "—" }}</td>
+              </tr></tbody>
+            </table>
+          </div>
+          <p v-if="stockLookupRows.length && selectedLookupIds.length === 1" class="etf-tool-note">進出股數是各 ETF 最新一期相對前一期的持股揭露差；持平代表兩期揭露股數相同，不代表當天完全沒有交易。</p>
+          <p v-else-if="stockLookupRows.length" class="etf-tool-note">同一列內的日期可能不同，代表各 ETF 對各股票各自的最新揭露；這不是共同歷史快照。</p>
         </section>
+        <aside class="etf-tool-card etf-stock-ideas">
+          <div class="etf-card-title"><h3><Layers3 :size="18" /> 熱門重倉股票</h3><span>點一下加入</span></div>
+          <div v-if="topHoldingsLoading" class="etf-inline-state"><LoaderCircle :size="20" class="is-spinning" aria-hidden="true" /> 正在載入…</div>
+          <div v-else-if="topHoldingsError" class="etf-inline-alert" role="alert"><span>重倉排行暫時無法載入。</span><button type="button" @click="emit('retry-top-holdings')">重試</button></div>
+          <div v-else-if="!topHoldingIdeas.length" class="etf-empty-state etf-empty-state--compact"><Layers3 :size="26" /><strong>排行資料待補</strong></div>
+          <div v-else class="etf-stock-idea-list">
+            <button v-for="item in topHoldingIdeas" :key="item.stock_id" type="button" :disabled="selectedLookupIds.includes(String(item.stock_id)) || selectedLookupIds.length >= 3" @click="addLookupStock(item.stock_id)"><span><strong>{{ item.stock_id }}</strong>{{ item.stock_name }}</span><small>{{ item.etf_count }} 檔 ETF · 合計 {{ unsignedPercent(item.total_weight_pct) }}</small></button>
+          </div>
+        </aside>
       </div>
     </template>
 
@@ -211,7 +292,7 @@
             <article><span>試算月提領</span><strong>{{ formatMoney(retirementResult.monthlyWithdrawal, { compact: true }) }}</strong></article>
           </div>
           <div class="etf-projection-chart" aria-label="退休資產逐年試算">
-            <span v-for="point in retirementChartPoints" :key="point.year" :title="`第 ${point.year} 年：${formatMoney(point.balance)} 元`"><i :style="{ height: `${projectionHeight(point.balance)}%` }"></i><small>{{ point.year }}</small></span>
+            <span v-for="point in retirementChartPoints" :key="point.year" role="img" :aria-label="`第 ${point.year} 年，預估資產 ${formatMoney(point.balance)} 元`"><i :style="{ height: `${projectionHeight(point.balance)}%` }"></i><small>{{ point.year }}</small></span>
           </div>
           <p class="etf-warning-note"><TriangleAlert :size="16" /> 這是情境試算，不是保證收益或個人化投資建議；報酬、費用與通膨都可能改變。</p>
         </section>
@@ -237,10 +318,13 @@ import {
   ShieldCheck,
   SlidersHorizontal,
   TriangleAlert,
+  X,
 } from "@lucide/vue";
 import StockSearch from "../StockSearch.vue";
 import {
   canAutoFillRetirementReturn,
+  buildStockEtfIntersection,
+  buildStockEtfFlowRows,
   calculateHoldingSimilarity,
   calculateRetirementProjection,
   defaultPerformanceSelectionIds,
@@ -260,13 +344,19 @@ const props = defineProps({
   rankingDays: { type: Number, default: 1 },
   rankingOnlyActive: { type: Boolean, default: false },
   topHoldings: { type: Object, default: () => ({ items: [] }) },
+  topHoldingsLoading: { type: Boolean, default: false },
+  topHoldingsError: { type: String, default: "" },
   diffs: { type: Object, default: () => ({}) },
   comparisonIds: { type: Array, default: () => [] },
-  lookup: { type: Object, default: null },
+  toolkitLoading: { type: Boolean, default: false },
+  toolkitError: { type: String, default: "" },
+  stockLookups: { type: Object, default: () => ({}) },
+  stockLookupErrors: { type: Object, default: () => ({}) },
+  loadingLookupIds: { type: Array, default: () => [] },
   loadingDetail: { type: Boolean, default: false },
 });
 
-const emit = defineEmits(["lookup-stock", "ranking-change", "request-diff"]);
+const emit = defineEmits(["lookup-stock", "open-stock-lookup", "ranking-change", "request-diff", "retry-lookup", "retry-toolkit", "retry-top-holdings"]);
 const overviewQuery = ref("");
 const dividendQuery = ref("");
 const dividendRange = ref("upcoming");
@@ -276,6 +366,9 @@ const performanceSelections = reactive(["", "", "", "", ""]);
 const similarityLeft = ref("");
 const similarityRight = ref("");
 const lookupInput = ref("");
+const lookupSearch = ref(null);
+const lookupValidation = ref("");
+const selectedLookupIds = ref([]);
 const retirementEtfId = ref("");
 const rankingDaysLocal = ref(props.rankingDays);
 const rankingOnlyActiveLocal = ref(props.rankingOnlyActive);
@@ -330,6 +423,60 @@ const dividendSource = computed(() => {
   return sources.find((source) => String(source?.name || "").includes("e添富"))?.url
     || dividendItems.value.find((item) => item?.source_url)?.source_url;
 });
+const modeNeedsToolkit = computed(() => ["overview", "dividends", "performance", "similarity", "retirement"].includes(props.mode));
+const toolkitReadiness = computed(() => {
+  if (props.toolkitLoading) return { label: "正在載入功能資料", detail: "請稍候。", tone: "loading" };
+  if (props.toolkitError) return { label: "功能資料載入失敗", detail: "目前保留已載入內容；可重新載入。", tone: "error" };
+  const availability = props.toolkit?.availability || {};
+  const statusLabels = { ready: "資料就緒", limited: "資料有限", partial: "部分就緒", stale: "資料落後", unavailable: "資料待補" };
+  const statusTones = { ready: "ready", limited: "warning", partial: "warning", stale: "warning", unavailable: "warning" };
+  if (!props.toolkit?.as_of) return { label: "功能資料待載入", detail: "切換到這個工具時才會下載。", tone: "loading" };
+  if (props.mode === "dividends") {
+    const status = availability.dividend_calendar || "unavailable";
+    return { label: statusLabels[status] || "資料狀態待確認", detail: `已涵蓋 ${availability.dividend_covered_etf_count ?? 0}/${availability.dividend_tracked_etf_count ?? 0} 檔 ETF；資料日 ${props.toolkit.as_of}。`, tone: statusTones[status] || "warning" };
+  }
+  if (props.mode === "performance") {
+    const status = availability.performance || "unavailable";
+    const current = availability.performance_current_etf_count ?? 0;
+    const eligible = availability.performance_eligible_etf_count ?? 0;
+    return { label: statusLabels[status] || "資料狀態待確認", detail: `價格資料 ${current}/${eligible} 檔符合預期日 ${availability.performance_expected_date || props.toolkit.as_of}。`, tone: statusTones[status] || "warning" };
+  }
+  if (props.mode === "similarity") {
+    const status = availability.similarity || "unavailable";
+    return { label: statusLabels[status] || "資料狀態待確認", detail: `可用配對 ${availability.similarity_ready_pair_count ?? 0} 組；每組仍需同日且持股覆蓋達門檻。`, tone: statusTones[status] || "warning" };
+  }
+  if (props.mode === "retirement") {
+    const status = availability.retirement_calculator || "unavailable";
+    return { label: statusLabels[status] || "資料狀態待確認", detail: `${availability.retirement_auto_fill_etf_count ?? 0} 檔符合歷史報酬自動帶入條件；其餘保留使用者輸入。`, tone: statusTones[status] || "warning" };
+  }
+  return { label: "ETF 工具資料已載入", detail: `資料日 ${props.toolkit.as_of}；各 ETF 揭露日可能不同。`, tone: "ready" };
+});
+const topHoldingIdeas = computed(() => (props.topHoldings?.items || []).slice(0, 16));
+const stockLookupSummaries = computed(() => selectedLookupIds.value.map((stockId) => {
+  const payload = props.stockLookups?.[stockId];
+  const items = Array.isArray(payload?.items) ? payload.items : [];
+  const comparable = items.filter((item) => item?.change_shares !== null && item?.change_shares !== undefined && item?.change_shares !== "");
+  return {
+    stock_id: stockId,
+    holder_count: Number(payload?.holder_count ?? items.length) || 0,
+    total_weight_pct: Number(payload?.total_weight_pct ?? items.reduce((sum, item) => sum + (Number(item?.weight_pct) || 0), 0)) || 0,
+    net_change_shares: comparable.length ? Number(payload?.net_change_shares ?? comparable.reduce((sum, item) => sum + (Number(item?.change_shares) || 0), 0)) : null,
+    buying_etf_count: Number(payload?.buying_etf_count ?? comparable.filter((item) => Number(item?.change_shares) > 0).length) || 0,
+    selling_etf_count: Number(payload?.selling_etf_count ?? comparable.filter((item) => Number(item?.change_shares) < 0).length) || 0,
+    latest_as_of: items.map((item) => String(item?.as_of || "")).filter(Boolean).sort().slice(-1)[0] || null,
+    loading: props.loadingLookupIds.includes(stockId),
+    error: props.stockLookupErrors?.[stockId] || "",
+  };
+}));
+const selectedLookupPayloads = computed(() => selectedLookupIds.value.map((stockId) => props.stockLookups?.[stockId]).filter(Boolean));
+const stockLookupPending = computed(() => selectedLookupIds.value.some((stockId) => props.loadingLookupIds.includes(stockId) || !props.stockLookups?.[stockId] && !props.stockLookupErrors?.[stockId]));
+const stockLookupHasErrors = computed(() => selectedLookupIds.value.some((stockId) => Boolean(props.stockLookupErrors?.[stockId])));
+const stockLookupRows = computed(() => selectedLookupPayloads.value.length === selectedLookupIds.value.length && !stockLookupHasErrors.value
+  ? buildStockEtfIntersection(selectedLookupPayloads.value)
+  : []);
+const singleStockFlowRows = computed(() => selectedLookupIds.value.length === 1
+  ? buildStockEtfFlowRows(props.stockLookups?.[selectedLookupIds.value[0]])
+  : []);
 const filteredOverview = computed(() => {
   const query = overviewQuery.value.toLocaleLowerCase("zh-Hant");
   return props.overview.filter((item) => !query || [item.etf_id, item.name].some((value) => String(value || "").toLocaleLowerCase("zh-Hant").includes(query)));
@@ -552,18 +699,63 @@ function projectionHeight(value) {
   const max = Math.max(1, ...retirementChartPoints.value.map((point) => point.balance));
   return Math.max(3, Number(value) / max * 100);
 }
-function submitLookup() {
-  const value = String(lookupInput.value || "").trim();
-  if (value) emit("lookup-stock", value);
+function normalizeLookupStock(value) {
+  return String(value?.stock_id || value || "").trim().match(/^\d{4}$/)?.[0] || "";
+}
+function formatShareCount(value) {
+  if (value === null || value === undefined || value === "") return "—";
+  const parsed = Number(value);
+  return Number.isFinite(parsed) ? Math.round(parsed).toLocaleString("zh-TW") : "—";
+}
+function formatShareChange(value) {
+  if (value === null || value === undefined || value === "") return "歷史待補";
+  const parsed = Number(value);
+  if (!Number.isFinite(parsed)) return "歷史待補";
+  return `${parsed > 0 ? "+" : ""}${Math.round(parsed).toLocaleString("zh-TW")} 股`;
+}
+function flowLabel(value) {
+  if (value === null || value === undefined || value === "" || !Number.isFinite(Number(value))) return "待比較";
+  if (Number(value) > 0) return "加碼";
+  if (Number(value) < 0) return "減碼";
+  return "持平";
+}
+function addLookupStock(value) {
+  const stockId = normalizeLookupStock(value);
+  if (!stockId) {
+    lookupValidation.value = "請輸入四位數股票代號，或從搜尋結果選擇股票。";
+    return;
+  }
+  if (selectedLookupIds.value.includes(stockId)) {
+    lookupValidation.value = `${stockId} 已在反查清單中。`;
+    lookupInput.value = "";
+    return;
+  }
+  if (selectedLookupIds.value.length >= 3) {
+    lookupValidation.value = "最多可同時反查 3 檔股票。";
+    lookupInput.value = "";
+    return;
+  }
+  lookupValidation.value = "";
+  selectedLookupIds.value = [...selectedLookupIds.value, stockId];
+  lookupInput.value = "";
+  emit("lookup-stock", stockId);
+}
+function submitLookupInput() {
+  lookupValidation.value = "";
+  if (lookupSearch.value?.submit() === false) {
+    lookupValidation.value = "請輸入完整代號或名稱，或從搜尋結果選擇股票。";
+  }
+}
+function removeLookupStock(stockId) {
+  lookupValidation.value = "";
+  selectedLookupIds.value = selectedLookupIds.value.filter((item) => item !== stockId);
+}
+function openTopHoldingLookup(item) {
+  addLookupStock(item?.stock_id);
+  emit("open-stock-lookup");
 }
 function applyRankingFilters() {
   emit("ranking-change", { days: rankingDaysLocal.value, onlyActive: rankingOnlyActiveLocal.value });
-}
-function formatShareChange(value) {
-  if (value === null || value === undefined || value === "") return "—";
-  const parsed = Number(value);
-  if (!Number.isFinite(parsed)) return "—";
-  return `${parsed > 0 ? "+" : ""}${(parsed / 1000).toLocaleString("zh-TW", { maximumFractionDigits: 1 })} 張`;
 }
 </script>
 

@@ -5,6 +5,7 @@
         type="button"
         class="etf-compare__toggle"
         :aria-expanded="!collapsed"
+        aria-controls="etf-compare-content"
         @click="collapsed = !collapsed"
       >
         <GitCompareArrows :size="17" aria-hidden="true" />
@@ -22,7 +23,7 @@
       </button>
     </header>
 
-    <div v-show="!collapsed" class="etf-compare__content">
+    <div id="etf-compare-content" v-show="!collapsed" class="etf-compare__content">
       <div class="etf-compare__items" aria-live="polite">
         <article v-for="item in items" :key="item.etfId" class="etf-compare-card">
           <button

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import re
+import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import date, datetime
 from typing import Any, Callable
@@ -68,16 +69,34 @@ def _to_float(v: Any) -> float | None:
 # 1) 股票清單：TWSE / TPEx OpenAPI（免 FinMind）
 # ---------------------------------------------------------------------------
 
+def _fetch_stock_list_rows(url: str) -> list[dict[str, Any]]:
+    """Bound transient exchange failures; never accept an empty universe."""
+    for attempt in range(3):
+        try:
+            response = requests.get(url, timeout=45, verify=False, headers=_HEADERS)
+            response.raise_for_status()
+            rows = response.json()
+            if not isinstance(rows, list) or not rows or not all(isinstance(r, dict) for r in rows):
+                raise ValueError("empty or malformed exchange stock list")
+            if not any(re.fullmatch(r"[0-9]{4}", str(r.get("公司代號") or r.get("SecuritiesCompanyCode") or "").strip()) for r in rows):
+                raise ValueError("exchange stock list contains no four-digit stocks")
+            return rows
+        except (requests.RequestException, ValueError):
+            if attempt == 2:
+                raise
+            time.sleep(attempt + 1)
+
+
 def load_stock_list_free(db: Session) -> dict[str, Any]:
     """從 TWSE / TPEx OpenAPI 載入上市+上櫃公司清單到 stock_basic。"""
     rows: list[dict[str, Any]] = []
     now_s = datetime.now().isoformat(timespec="seconds")
+    errors: dict[str, str] = {}
 
     try:
-        arr = requests.get(
+        arr = _fetch_stock_list_rows(
             "https://openapi.twse.com.tw/v1/opendata/t187ap03_L",
-            timeout=45, verify=False, headers=_HEADERS,
-        ).json()
+        )
         for r in arr if isinstance(arr, list) else []:
             sid = str(r.get("公司代號") or "").strip()
             if not (sid.isdigit() and len(sid) == 4):
@@ -89,14 +108,13 @@ def load_stock_list_free(db: Session) -> dict[str, Any]:
                 "type": "twse",
                 "updated_at": now_s,
             })
-    except Exception:
-        pass
+    except (requests.RequestException, ValueError) as exc:
+        errors["twse"] = type(exc).__name__
 
     try:
-        arr = requests.get(
+        arr = _fetch_stock_list_rows(
             "https://www.tpex.org.tw/openapi/v1/mopsfin_t187ap03_O",
-            timeout=45, verify=False, headers=_HEADERS,
-        ).json()
+        )
         for r in arr if isinstance(arr, list) else []:
             sid = str(r.get("SecuritiesCompanyCode") or r.get("公司代號") or "").strip()
             if not (sid.isdigit() and len(sid) == 4):
@@ -108,8 +126,11 @@ def load_stock_list_free(db: Session) -> dict[str, Any]:
                 "type": "tpex",
                 "updated_at": now_s,
             })
-    except Exception:
-        pass
+    except (requests.RequestException, ValueError) as exc:
+        errors["tpex"] = type(exc).__name__
+
+    if errors:
+        return {"loaded": 0, "error": "incomplete official exchange stock lists", "source_errors": errors}
 
     if not rows:
         return {"loaded": 0, "error": "OpenAPI 無回應"}
@@ -358,6 +379,7 @@ def bootstrap_free_data(
 
     _report("補抓三大法人（TWSE 公開）", 56)
     inst_res: dict[str, Any] = {"skipped": True}
+    latest_d = None
     latest_row = db.execute(text("SELECT MAX(date) FROM kline_technical")).fetchone()
     if latest_row and latest_row[0]:
         from datetime import date as _date, timedelta as _td
@@ -384,7 +406,11 @@ def bootstrap_free_data(
 
     try:
         from backend.services.screen_cache import invalidate_as_of
-        invalidate_as_of(db)
+        # Screening rows are dated, derived history.  A market refresh only
+        # invalidates the newest snapshot that it can change; deleting the
+        # whole table would silently discard previously published sessions.
+        if latest_d is not None:
+            invalidate_as_of(db, as_of=latest_d)
     except Exception:
         pass
 
