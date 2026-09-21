@@ -12,6 +12,21 @@
 
 ## 正式資料流
 
+### 2026-09-22 正式站最小修復（與 GCP cutover 分離）
+
+9/21 正式站收盤 K 線已到當日，但完整分析／ETF 仍停在 9/17。
+Hosted full run `35621897760` 的行情／法人／分點已通過，失敗在配息 coverage 0/52；
+ETF run `35646588952` 的持股 52/52 已通過，官方配息 HTTP 連線被中斷。
+這不是 billing zero-step。GitHub cron 還有獨立的數小時建立延遲，調整 exporter 無法承諾解決平台排程準點性。
+
+把遷移分支中已測試的配息有限重試、公司清單完整性檢查與 ETF 工作台修正獨立發布到 hosted 正式路徑。
+配息同一官方請求最多四次、30/60/120 秒退避；仍須通過 500 events／50 ETFs、80% 保留比例與逐檔完整性。
+不改來源、不用舊資料冒充當日、不降低品質 gate、不切換 GCP writers，也不移除七個 hosted schedule。
+ETF 增量匯出現在會同步更新現有個股 analysis 的 `etf` 區段（包括清空已退出持有），
+保留 analysis 日期、策略、估值及 fallback provenance；不新增 per-stock ETF URL，也不重算全市場策略。
+Manifest `incremental_updates.etf.stock_exposure_count` 記錄更新數，避免晚間 ETF 已更新但股票反查仍需等下次 full。
+前端保留請求合併、舊回應失效防護，已完成的 API 快取最多 64 筆；ETF 搜尋支援名稱／代號並避免誤用先前代號。
+
 ### Oracle A1 目標資料流與切換狀態
 
 Oracle 路徑由 `scripts/ops/oci_pipeline.py` 統一協調，IaC 與 systemd 在 `ops/oci/`。主機為 Ubuntu 24.04 ARM64、A1 Flex 正式目標 2 OCPU／12 GB、50 GB boot 加 50 GB data volume；若 home region 無 2 OCPU host capacity，先只能將 shadow bootstrap 降為 1 OCPU／12 GB。當 AUTO 與三個 fault domain 仍持續只回覆 `Out of host capacity`，可再用 1 OCPU／6 GB 取得容量，但 6 GB 僅是 acquisition/shadow 事故降級組態：完整 exporter、備份還原、Chromium 與盤後時限未通過前不得切 production，不通過就原地擴回 12 GB。Python 固定 3.11.15、Node 22.23.1、Wrangler 4.112.0，Python production pins 在 `requirements-production.txt`。FastAPI 內建 APScheduler 在主機仍固定 `SCHEDULER_ENABLED=false`，唯一排程 authority 是 systemd timers，避免重複 writer。
