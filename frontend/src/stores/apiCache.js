@@ -4,8 +4,20 @@
 // - 使用者按「重新載入」時傳 force: true 重新抓
 const cache = new Map(); // key -> { data, ts, promise }
 const DEFAULT_TTL = 10 * 60 * 1000; // 10 分鐘
-export const isStaticApiMode = import.meta.env.VITE_STATIC_API === "true";
-const STATIC_API_BASE = import.meta.env.VITE_STATIC_API_BASE || "/static-api";
+export const MAX_CACHE_ENTRIES = 64;
+function touch(key, entry) {
+  cache.delete(key);
+  cache.set(key, entry);
+}
+function trimCache() {
+  for (const [key, entry] of cache) {
+    if (cache.size <= MAX_CACHE_ENTRIES) break;
+    // Keep in-flight requests shared; trim again as each request settles.
+    if (!entry.promise) cache.delete(key);
+  }
+}
+export const isStaticApiMode = import.meta.env?.VITE_STATIC_API === "true";
+const STATIC_API_BASE = import.meta.env?.VITE_STATIC_API_BASE || "/static-api";
 
 export function staticApiSlug(url) {
   const raw = String(url || "").replace(/^https?:\/\/[^/]+/i, "");
@@ -33,6 +45,7 @@ export async function cachedFetch(key, fetcherOrOptions, options = {}) {
   if (!force && entry) {
     // 有回傳完成的資料且尚未過期
     if (entry.data !== undefined && now - entry.ts < ttlMs) {
+      touch(key, entry);
       return entry.data;
     }
     // 正在抓取中（共享 promise）
@@ -44,17 +57,25 @@ export async function cachedFetch(key, fetcherOrOptions, options = {}) {
   const p = Promise.resolve()
     .then(() => fetcher())
     .then((data) => {
-      cache.set(key, { data, ts: Date.now(), promise: null });
+      // An older response must not undo a refresh or repopulate invalidated data.
+      if (cache.get(key)?.promise === p) {
+        touch(key, { data, ts: Date.now(), promise: null });
+        trimCache();
+      }
       return data;
     })
     .catch((err) => {
       // 失敗不寫入快取，下一次會重試
       const cur = cache.get(key);
-      if (cur && cur.promise === p) cache.set(key, { ...cur, promise: null });
+      if (cur && cur.promise === p) {
+        cache.set(key, { ...cur, promise: null });
+        trimCache();
+      }
       throw err;
     });
 
   cache.set(key, { data: entry?.data, ts: entry?.ts || 0, promise: p });
+  trimCache();
   return p;
 }
 
@@ -74,16 +95,24 @@ export function peek(key) {
 }
 
 export async function fetchJson(url, init) {
-  const method = String(init?.method || "GET").toUpperCase();
+  const { force = false, ...requestInit } = init || {};
+  const method = String(requestInit.method || "GET").toUpperCase();
   let target = url;
-  let effectiveInit = init;
+  let effectiveInit = requestInit;
 
   if (isStaticApiMode && String(url).startsWith("/api/")) {
     if (method !== "GET" && method !== "HEAD") {
       throw new Error("靜態免費版不支援寫入或即時重算；請等待每日資料排程更新。");
     }
     target = staticApiUrl(url);
-    effectiveInit = { method: "GET", cache: init?.force ? "reload" : "default" };
+    if (force) target = `${target}?refresh=${Date.now()}`;
+    effectiveInit = {
+      ...requestInit,
+      method: "GET",
+      cache: force ? "reload" : (requestInit.cache || "default"),
+    };
+  } else if (force) {
+    effectiveInit = { ...requestInit, cache: "reload" };
   }
 
   const res = await fetch(target, effectiveInit);

@@ -7,12 +7,83 @@ const finiteNumber = (value, fallback = null) => {
 const clamp = (value, minimum, maximum) => Math.min(maximum, Math.max(minimum, value));
 
 export function canAutoFillRetirementReturn(item = {}) {
+  if (typeof item.auto_fill_return === "boolean") return item.auto_fill_return;
+  if (typeof item.suggestion_auto_fill === "boolean") return item.suggestion_auto_fill;
   const historyYears = finiteNumber(item.history_years ?? item.available_history_years);
   const historyDays = finiteNumber(item.history_days ?? item.available_history_days);
-  return item.auto_fill_return === true
-    || item.suggestion_auto_fill === true
-    || (historyYears !== null && historyYears >= 3)
+  return (historyYears !== null && historyYears >= 3)
     || (historyDays !== null && historyDays >= 1095);
+}
+
+export function buildStockEtfIntersection(lookups = []) {
+  const normalized = (Array.isArray(lookups) ? lookups : [])
+    .filter((lookup) => String(lookup?.stock_id || "").trim() && Array.isArray(lookup?.items));
+  if (!normalized.length) return [];
+
+  const stockOrder = normalized.map((lookup) => String(lookup.stock_id).trim());
+  const byEtf = new Map();
+  for (const [lookupIndex, lookup] of normalized.entries()) {
+    const stockId = stockOrder[lookupIndex];
+    const seen = new Set();
+    for (const item of lookup.items) {
+      const etfId = String(item?.etf_id || "").trim();
+      if (!etfId || seen.has(etfId)) continue;
+      seen.add(etfId);
+      const current = byEtf.get(etfId) || {
+        etf_id: etfId,
+        etf_name: item?.etf_name || "名稱待補",
+        is_active: Boolean(item?.is_active),
+        holdings: [],
+      };
+      current.etf_name = item?.etf_name || current.etf_name;
+      current.is_active = Boolean(item?.is_active ?? current.is_active);
+      current.holdings.push({
+        stock_id: stockId,
+        as_of: item?.as_of || null,
+        weight_pct: finiteNumber(item?.weight_pct),
+        shares: finiteNumber(item?.shares),
+        change_shares: finiteNumber(item?.change_shares),
+      });
+      byEtf.set(etfId, current);
+    }
+  }
+
+  return [...byEtf.values()]
+    .filter((row) => row.holdings.length === normalized.length)
+    .map((row) => ({
+      ...row,
+      holdings: stockOrder.map((stockId) => row.holdings.find((item) => item.stock_id === stockId)),
+      latest_as_of: row.holdings.map((item) => String(item?.as_of || "")).sort().slice(-1)[0] || null,
+      combined_weight_pct: row.holdings.reduce(
+        (sum, item) => sum + (finiteNumber(item?.weight_pct, 0) || 0),
+        0,
+      ),
+    }))
+    .sort((left, right) => (
+      right.combined_weight_pct - left.combined_weight_pct
+      || left.etf_id.localeCompare(right.etf_id, "zh-Hant", { numeric: true })
+    ));
+}
+
+export function buildStockEtfFlowRows(lookup = {}) {
+  const rows = Array.isArray(lookup?.items) ? lookup.items : [];
+  return rows
+    .map((item) => ({
+      etf_id: String(item?.etf_id || "").trim(),
+      etf_name: item?.etf_name || "名稱待補",
+      is_active: Boolean(item?.is_active),
+      as_of: item?.as_of || null,
+      weight_pct: finiteNumber(item?.weight_pct),
+      shares: finiteNumber(item?.shares),
+      change_shares: finiteNumber(item?.change_shares),
+    }))
+    .filter((item) => item.etf_id)
+    .sort((left, right) => (
+      Math.abs(right.change_shares || 0) - Math.abs(left.change_shares || 0)
+      || (right.shares || 0) - (left.shares || 0)
+      || (right.weight_pct || 0) - (left.weight_pct || 0)
+      || left.etf_id.localeCompare(right.etf_id, "zh-Hant", { numeric: true })
+    ));
 }
 
 export function isSameEtfPair(pair = {}, selectedLeft, selectedRight) {

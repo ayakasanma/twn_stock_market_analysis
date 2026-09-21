@@ -2,13 +2,14 @@
 """Patch a validated Pages snapshot without rebuilding the full static site.
 
 The market-close path updates only Taiwan D/W/M K-line JSON.  The ETF path
-updates the one market-wide ETF contract and per-ETF diff files.  All other
-assets remain byte-for-byte from the last successful full production export.
+updates ETF market/diff files and only the ETF section of existing stock
+analysis assets. Non-ETF analysis fields keep their original data dates.
 """
 from __future__ import annotations
 
 import argparse
 import json
+import re
 import sys
 from datetime import datetime, timezone
 from pathlib import Path
@@ -20,6 +21,7 @@ if str(PROJECT_ROOT) not in sys.path:
 
 from backend.database import SessionLocal, init_database_schema
 from backend.services.kline_read import get_kline_series
+from backend.services.etf_holdings_loader import stock_etf_exposure
 from backend.services.scheduled_refresh import (
     resolve_scheduled_target,
     scheduled_data_snapshot,
@@ -195,6 +197,45 @@ def export_kline_patch(
     return details
 
 
+def patch_stock_etf_exposure(db, static_dir: Path, manifest: dict[str, Any]) -> int:
+    """Refresh reverse lookup without recomputing strategy, charts or valuations.
+
+    Reuse existing filenames and source/fallback provenance. Never promote a
+    fallback analysis to computed merely because its ETF section was refreshed.
+    """
+    count = 0
+    seen: set[str] = set()
+    for entry in manifest.get("urls") or []:
+        url = str(entry.get("url") or "")
+        match = re.fullmatch(r"/api/stocks/([0-9A-Za-z]+)/analysis", url)
+        if not match:
+            continue
+        if url in seen:
+            raise RuntimeError(f"duplicate stock analysis URL: {url}")
+        seen.add(url)
+        name = f"{api_slug_strict(url)}.json"
+        if entry.get("file") != name:
+            raise RuntimeError(f"noncanonical stock analysis filename: {url}")
+        path = static_dir / name
+        if path.is_symlink():
+            raise RuntimeError(f"unsafe stock analysis file: {url}")
+        payload = _read_json(path)
+        stock_id = match.group(1)
+        if str(payload.get("stock_id") or "") != stock_id:
+            raise RuntimeError(f"stock analysis identity mismatch: {url}")
+        if entry.get("source") == "fallback":
+            continue
+        exposure = stock_etf_exposure(db, stock_id)
+        if str(exposure.get("stock_id") or "") != stock_id:
+            raise RuntimeError(f"ETF exposure identity mismatch: {url}")
+        payload["etf"] = exposure
+        write_json(path, payload)
+        count += 1
+    if not seen:
+        raise RuntimeError("ETF patch requires existing stock analysis assets")
+    return count
+
+
 def export_etf_patch(db, static_dir: Path, manifest: dict[str, Any]) -> dict[str, Any]:
     strategy_path = static_dir / f"{api_slug_strict('/api/market/strategy-lab')}.json"
     strategy = _read_json(strategy_path) if strategy_path.exists() else {}
@@ -223,7 +264,9 @@ def export_etf_patch(db, static_dir: Path, manifest: dict[str, Any]) -> dict[str
         raise RuntimeError(
             f"ETF recommendation coverage too small: total={len(items)}, passive={passive_count}"
         )
+    exposure_count = patch_stock_etf_exposure(db, static_dir, manifest)
     details = {
+        "stock_exposure_count": exposure_count,
         "as_of": recommendations.get("as_of"),
         "holdings_latest_date": recommendations.get("holdings_latest_date"),
         "recommendation_count": len(items),

@@ -1,5 +1,7 @@
 # AGENTS.md
 
+ETF incremental publication updates the `etf` section of existing per-stock analysis JSON as well as market ETF assets. Preserve every non-ETF field, original analysis date and manifest source/fallback status; no new per-stock ETF URLs. Validate canonical filename and stock identity, and refresh empty exposure too so exited positions do not remain stale. See `tests/test_incremental_etf_exposure.py`.
+
 Backup durability addendum: optional R2 copy/purge operations are hard-bounded to 20/5 minutes so the two-hour unit can still finalize local evidence. Seven-/30-day retention may run only after the byte-identical latest/historical JSON pair and its independent final-guard commit marker are durable; this prevents a long-offline host from pruning its last usable local backup before a failed finalizer.
 
 ## Cursor Cloud specific instructions
