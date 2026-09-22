@@ -10,6 +10,7 @@ on:
       - "scripts/export_static_api.py"
       - "scripts/export_strategy_research.py"
       - "tests/test_strategy_lab.py"
+      - "tests/test_strategy_research_extensions.py"
       - "tests/test_static_export_quality.py"
       - "tests/test_strategy_research_export.py"
       - ".github/workflows/validate-strategy-research.yml"
@@ -97,6 +98,7 @@ jobs:
         run: |
           python -m unittest \
             tests.test_strategy_lab \
+            tests.test_strategy_research_extensions \
             tests.test_static_export_quality \
             tests.test_strategy_research_export -v
 

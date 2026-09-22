@@ -205,8 +205,8 @@ class OciBootstrapContractTests(unittest.TestCase):
             validate_site.call_args_list,
             [
                 call(site, expected_session=None, deployment_kind="rollback"),
-                call(site, expected_session="2026-07-24", deployment_kind="kline"),
-                call(site, expected_session="2026-07-24", deployment_kind="etf"),
+                call(site, expected_session="2026-07-24", deployment_kind="kline", allow_legacy_strategy_families=True),
+                call(site, expected_session="2026-07-24", deployment_kind="etf", allow_legacy_strategy_families=True),
             ],
         )
 

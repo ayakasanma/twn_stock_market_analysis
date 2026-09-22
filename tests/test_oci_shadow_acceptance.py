@@ -12,6 +12,7 @@ from unittest.mock import patch
 
 from scripts.ops.oci_shadow_acceptance import (
     GIB,
+    _full_manifest_errors,
     _latest_backup_errors,
     build_report,
     evaluate_session,
@@ -22,6 +23,7 @@ from scripts.ops.oci_shadow_acceptance import (
     main as acceptance_main,
     sqlite_readonly,
 )
+from scripts.ops.oci_pipeline import EXPECTED_STRATEGY_FAMILY_IDS
 
 
 TARGET = "2026-07-21"
@@ -131,6 +133,7 @@ def run_record(stage, target, start_utc, finish_utc, *, manifest_sha=SHA):
                 "global_kline_affected_stock_count": 0,
                 "global_kline_affected_stock_allowed": 1,
                 "strategy_lab_family_count": 7,
+                "strategy_lab_family_ids": list(EXPECTED_STRATEGY_FAMILY_IDS),
                 "strategy_lab_ready_variants": 4,
                 "strategy_lab_actionable_long_family_count": 1,
             },
@@ -417,6 +420,22 @@ def window_fixture(root, *, now, session_count=5):
 
 
 class ShadowAcceptanceTests(unittest.TestCase):
+    def test_full_manifest_evidence_rejects_missing_or_extra_family_ids(self):
+        report = run_record("full", TARGET, f"{TARGET}T09:10:00Z", f"{TARGET}T10:30:00Z")["report"]
+        self.assertEqual(_full_manifest_errors(report, TARGET), [])
+        quality = report["manifest_evidence"]["quality"]
+        for family_ids in (
+            None,
+            list(EXPECTED_STRATEGY_FAMILY_IDS[:-1]),
+            [*EXPECTED_STRATEGY_FAMILY_IDS, "unexpected"],
+        ):
+            with self.subTest(family_ids=family_ids):
+                quality["strategy_lab_family_ids"] = family_ids
+                self.assertIn(
+                    "full manifest strategy family IDs are incomplete",
+                    _full_manifest_errors(report, TARGET),
+                )
+
     def test_required_sessions_cannot_weaken_five_session_gate(self):
         with tempfile.TemporaryDirectory() as directory:
             with redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()):
