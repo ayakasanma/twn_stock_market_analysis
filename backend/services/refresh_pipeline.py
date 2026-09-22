@@ -42,7 +42,12 @@ from backend.services.sinotrade_chip_loader import (
     minimum_snapshot_rows_for_volume,
     purge_low_density_daily_chip_snapshots,
 )
-from backend.services.sinotrade_market_loader import bootstrap_free_data, load_sinotrade_kline, load_stock_list_free
+from backend.services.sinotrade_market_loader import (
+    PRODUCTION_MIN_STOCK_COUNT,
+    bootstrap_free_data,
+    load_sinotrade_kline,
+    load_stock_list_free,
+)
 from backend.services.sinotrade_market_loader import load_real_eps_sinotrade
 from backend.services.scheduled_refresh import production_freshness_report
 from backend.services.sql_compat import FOUR_DIGIT_STOCK_SQL
@@ -80,6 +85,19 @@ def _table_count(db: Session, table_name: str) -> int:
         return int(db.execute(text(f"SELECT COUNT(*) FROM {table_name}")).scalar() or 0)
     except Exception:
         return 0
+
+
+def _require_complete_stock_list(result: dict[str, Any]) -> None:
+    """Fail closed before later stages can use a partial stock universe."""
+    if not isinstance(result, dict) or result.get("error"):
+        raise RuntimeError(
+            str((result or {}).get("error") or "official stock list refresh failed")
+        )
+    total = int(result.get("twse_tpex_total") or 0)
+    if total < PRODUCTION_MIN_STOCK_COUNT:
+        raise RuntimeError(
+            f"official stock list returned {total} < {PRODUCTION_MIN_STOCK_COUNT}"
+        )
 
 
 def _to_date(value: Any) -> date | None:
@@ -182,6 +200,7 @@ def ensure_base_dataset(
     if stock_count == 0 and allow_bootstrap:
         _report(progress_cb, "載入股票清單", 5)
         result["stock_list"] = load_stock_list_free(db)
+        _require_complete_stock_list(result["stock_list"])
         stock_count = _table_count(db, "stock_basic")
 
     if kline_count == 0 and allow_bootstrap:
@@ -791,6 +810,7 @@ def run_refresh_pipeline(
     if mode in {"daily", "full", "bootstrap"}:
         _report(progress_cb, "更新上市上櫃股票主檔", 63)
         result["stock_list_refresh"] = load_stock_list_free(db)
+        _require_complete_stock_list(result["stock_list_refresh"])
 
     if mode in {"daily", "full", "bootstrap"}:
         result["market"] = catch_up_market_data(db, progress_cb=progress_cb)
