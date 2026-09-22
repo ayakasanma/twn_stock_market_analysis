@@ -489,7 +489,9 @@ def api_load_sinotrade_kline_job(
         try:
             update_job(job_id, message="準備股票清單", progress=3)
             if session.execute(text("SELECT COUNT(*) FROM stock_basic")).fetchone()[0] == 0:
-                load_stock_list_free(session)
+                stock_list_result = load_stock_list_free(session)
+                if stock_list_result.get("error"):
+                    raise RuntimeError(str(stock_list_result["error"]))
 
             if stock_ids:
                 ids = [s.strip() for s in stock_ids.split(",") if s.strip()]

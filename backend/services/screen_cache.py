@@ -92,6 +92,21 @@ def invalidate_from_date(db: Session, start: date) -> int:
     return int(r or 0)
 
 
+def invalidate_range(db: Session, start: date, end: date) -> int:
+    """Delete derived screen results touched by an inclusive refresh window."""
+    if end < start:
+        return 0
+    r = db.execute(
+        text(
+            "DELETE FROM screen_result_cache "
+            "WHERE as_of >= :start AND as_of <= :end"
+        ),
+        {"start": str(start), "end": str(end)},
+    ).rowcount
+    db.commit()
+    return int(r or 0)
+
+
 def has_institutional_on_date(db: Session, as_of: date) -> bool:
     row = db.execute(
         text("SELECT 1 FROM institutional_daily WHERE date = :d LIMIT 1"),
