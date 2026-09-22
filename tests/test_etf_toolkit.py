@@ -409,6 +409,12 @@ class EtfToolkitTests(unittest.TestCase):
             self.db.execute(text("SELECT DISTINCT source_url FROM etf_dividend_coverage")).scalar_one(),
             report["source_url"],
         )
+        payload = etf_toolkit_payload(self.db, as_of=date(2026, 7, 19))
+        self.assertEqual(payload["dividend_calendar"]["source_url"], report["source_url"])
+        self.assertEqual(
+            next(source["url"] for source in payload["sources"] if source["name"] == "TWSE ETF e添富"),
+            report["source_url"],
+        )
         self.assertEqual(report["fetch"]["retry_errors"][0]["error_type"], "HTTPError")
         self.assertIn("502", report["fetch"]["retry_errors"][0]["error"])
         self.assertEqual(

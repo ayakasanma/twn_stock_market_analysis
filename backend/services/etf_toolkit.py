@@ -1238,6 +1238,12 @@ def etf_toolkit_payload(db: Session, *, as_of: date | None = None, max_years: in
     coverage_start = _iso_date(state_row[0]) if state_row else None
     coverage_end = _iso_date(state_row[1]) if state_row else None
     dividend_updated_at = str(state_row[8]) if state_row else None
+    persisted_dividend_source = str(state_row[7]) if state_row and state_row[7] else None
+    dividend_source_url = (
+        persisted_dividend_source
+        if persisted_dividend_source in {TWSE_ETF_DIVIDEND_URL, TWSE_ETF_DIVIDEND_ALTERNATE_URL}
+        else None
+    )
     try:
         state_universe = {
             str(value)
@@ -1595,6 +1601,7 @@ def etf_toolkit_payload(db: Session, *, as_of: date | None = None, max_years: in
         },
         "dividend_calendar": {
             "status": calendar_status,
+            "source_url": dividend_source_url,
             "coverage_start": coverage_start,
             "coverage_end": coverage_end,
             "updated_at": dividend_updated_at,
@@ -1623,7 +1630,7 @@ def etf_toolkit_payload(db: Session, *, as_of: date | None = None, max_years: in
             },
             {
                 "name": "TWSE ETF e添富",
-                "url": TWSE_ETF_DIVIDEND_URL,
+                "url": dividend_source_url or TWSE_ETF_DIVIDEND_URL,
                 "covers": ["ex-dividend date", "record date", "payment date", "cash distribution per unit"],
             },
             {
