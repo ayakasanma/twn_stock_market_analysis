@@ -27,6 +27,9 @@ from backend.services.etf_holdings_loader import select_tracked_etf_ids
 
 
 TWSE_ETF_DIVIDEND_URL = "https://wwwc.twse.com.tw/zh/ETFortune-institute/dividendList"
+# The exchange serves the same institutional table through its main domain.
+# GitHub-hosted runners can lose the wwwc connection while www stays reachable.
+TWSE_ETF_DIVIDEND_ALTERNATE_URL = "https://www.twse.com.tw/zh/ETFortune-institute/dividendList"
 TWSE_STOCK_DAY_URL = "https://www.twse.com.tw/rwd/zh/afterTrading/STOCK_DAY"
 DIVIDEND_SOURCE_KEY = "twse_etfortune_dividend"
 TOOLKIT_VERSION = 1
@@ -210,9 +213,12 @@ def _fetch_twse_etf_dividend_rows(
     retry_errors: list[dict[str, Any]] = []
     last_error: Exception | None = None
     for attempt in range(1, attempts + 1):
+        source_url = (
+            TWSE_ETF_DIVIDEND_URL if attempt % 2 else TWSE_ETF_DIVIDEND_ALTERNATE_URL
+        )
         try:
             response = requests.get(
-                TWSE_ETF_DIVIDEND_URL,
+                source_url,
                 params=params,
                 headers=_HEADERS,
                 timeout=timeout,
@@ -226,12 +232,14 @@ def _fetch_twse_etf_dividend_rows(
                 "attempts_completed": attempt,
                 "retry_count": attempt - 1,
                 "retry_errors": retry_errors,
+                "source_url": source_url,
             }
         except (requests.RequestException, ValueError) as exc:
             last_error = exc
             retry_errors.append(
                 {
                     "attempt": attempt,
+                    "source_url": source_url,
                     "error_type": type(exc).__name__,
                     "error": str(exc)[:300],
                 }
@@ -375,6 +383,7 @@ def load_etf_dividend_calendar(
             else row
         )
     parsed = list(staged_by_key.values())
+    source_url = str(fetch_report["source_url"])
     filtered = [row for row in parsed if row["etf_id"] in ids]
     source_etf_count = len({str(row["etf_id"]) for row in parsed})
     required_source_rows = max(
@@ -417,7 +426,7 @@ def load_etf_dividend_calendar(
     batch = [
         {
             **row,
-            "source_url": TWSE_ETF_DIVIDEND_URL,
+            "source_url": source_url,
             "updated_at": now_s,
         }
         for row in filtered
@@ -431,7 +440,7 @@ def load_etf_dividend_calendar(
             "coverage_start": coverage_start,
             "coverage_end": coverage_end,
             "event_count": event_counts.get(etf_id, 0),
-            "source_url": TWSE_ETF_DIVIDEND_URL,
+            "source_url": source_url,
             "updated_at": now_s,
         }
         for etf_id in sorted(ids)
@@ -465,7 +474,7 @@ def load_etf_dividend_calendar(
                 "tracked_etf_count": len(ids),
                 "covered_etf_count": len(coverage_batch),
                 "tracked_etf_ids_json": json.dumps(sorted(ids), ensure_ascii=False),
-                "source_url": TWSE_ETF_DIVIDEND_URL,
+                "source_url": source_url,
                 "updated_at": now_s,
             },
         )
@@ -476,7 +485,7 @@ def load_etf_dividend_calendar(
     return {
         "status": "success",
         "source": "TWSE ETF e添富",
-        "source_url": TWSE_ETF_DIVIDEND_URL,
+        "source_url": source_url,
         "coverage_start": coverage_start,
         "coverage_end": coverage_end,
         "tracked_etfs": len(ids),
@@ -1229,6 +1238,12 @@ def etf_toolkit_payload(db: Session, *, as_of: date | None = None, max_years: in
     coverage_start = _iso_date(state_row[0]) if state_row else None
     coverage_end = _iso_date(state_row[1]) if state_row else None
     dividend_updated_at = str(state_row[8]) if state_row else None
+    persisted_dividend_source = str(state_row[7]) if state_row and state_row[7] else None
+    dividend_source_url = (
+        persisted_dividend_source
+        if persisted_dividend_source in {TWSE_ETF_DIVIDEND_URL, TWSE_ETF_DIVIDEND_ALTERNATE_URL}
+        else None
+    )
     try:
         state_universe = {
             str(value)
@@ -1586,6 +1601,7 @@ def etf_toolkit_payload(db: Session, *, as_of: date | None = None, max_years: in
         },
         "dividend_calendar": {
             "status": calendar_status,
+            "source_url": dividend_source_url,
             "coverage_start": coverage_start,
             "coverage_end": coverage_end,
             "updated_at": dividend_updated_at,
@@ -1614,7 +1630,7 @@ def etf_toolkit_payload(db: Session, *, as_of: date | None = None, max_years: in
             },
             {
                 "name": "TWSE ETF e添富",
-                "url": TWSE_ETF_DIVIDEND_URL,
+                "url": dividend_source_url or TWSE_ETF_DIVIDEND_URL,
                 "covers": ["ex-dividend date", "record date", "payment date", "cash distribution per unit"],
             },
             {
