@@ -398,9 +398,17 @@ class EtfToolkitTests(unittest.TestCase):
             )
 
         self.assertEqual(get_mock.call_count, 2)
+        self.assertEqual(get_mock.call_args_list[0].args[0], "https://wwwc.twse.com.tw/zh/ETFortune-institute/dividendList")
+        self.assertEqual(get_mock.call_args_list[1].args[0], "https://www.twse.com.tw/zh/ETFortune-institute/dividendList")
         sleep_mock.assert_called_once_with(0.25)
         self.assertEqual(report["fetch"]["attempts_completed"], 2)
         self.assertEqual(report["fetch"]["retry_count"], 1)
+        self.assertEqual(report["fetch"]["source_url"], get_mock.call_args_list[1].args[0])
+        self.assertEqual(report["source_url"], get_mock.call_args_list[1].args[0])
+        self.assertEqual(
+            self.db.execute(text("SELECT DISTINCT source_url FROM etf_dividend_coverage")).scalar_one(),
+            report["source_url"],
+        )
         self.assertEqual(report["fetch"]["retry_errors"][0]["error_type"], "HTTPError")
         self.assertIn("502", report["fetch"]["retry_errors"][0]["error"])
         self.assertEqual(
@@ -446,6 +454,7 @@ class EtfToolkitTests(unittest.TestCase):
             )
 
         self.assertEqual(get_mock.call_count, 2)
+        self.assertNotEqual(get_mock.call_args_list[0].args[0], get_mock.call_args_list[1].args[0])
         self.assertEqual(
             self.db.execute(text("SELECT COUNT(*) FROM etf_dividend_calendar")).scalar_one(),
             1,
