@@ -468,6 +468,7 @@ def load_twse_public_data(db: Session, start: date, end: date, max_workers: int 
     kline_upsert = 0
     inst_upsert = 0
     touched: set[str] = set()
+    touched_dates: set[date] = set()
     days = list(_daterange(start, end))
 
     # 並行抓取每日資料，再在主執行緒序列化寫入 DB
@@ -482,6 +483,8 @@ def load_twse_public_data(db: Session, start: date, end: date, max_workers: int 
 
     bundles.sort(key=lambda t: t[0])
     for d, ohlcv, inst in bundles:
+        if ohlcv or inst:
+            touched_dates.add(d)
         for x in ohlcv:
             touched.add(x["stock_id"])
             db.merge(
@@ -506,6 +509,8 @@ def load_twse_public_data(db: Session, start: date, end: date, max_workers: int 
     tpex_ohlcv = _fetch_tpex_daily_ohlcv_range(start, end)
     tpex_upsert = 0
     for x in tpex_ohlcv:
+        if isinstance(x.get("date"), date):
+            touched_dates.add(x["date"])
         touched.add(x["stock_id"])
         db.merge(
             KLineTechnical(
@@ -522,15 +527,18 @@ def load_twse_public_data(db: Session, start: date, end: date, max_workers: int 
     db.commit()
     ind_updated = _recompute_kline_indicators(db, sorted(touched))
     if inst_upsert > 0 or kline_upsert > 0 or tpex_upsert > 0:
-        try:
-            from backend.services.screen_cache import invalidate_range
+        from backend.services.screen_cache import invalidate_dates, invalidate_range
 
-            # Only invalidate the dates covered by this refresh.  The overlap
-            # is inclusive, and older/future historical snapshots remain
-            # untouched while every refreshed as_of can be recomputed.
-            invalidate_range(db, start, end)
-        except Exception:
-            pass
+        # The requested overlap is inclusive. A TPEx source outage can also
+        # return its most recent prior session as a deliberate fallback; that
+        # date is outside the requested range but was still written and must
+        # have its derived cache invalidated too. Let failures propagate so a
+        # refresh cannot report success with stale screen results.
+        invalidate_range(db, start, end)
+        out_of_range_dates = {
+            d for d in touched_dates if d < start or d > end
+        }
+        invalidate_dates(db, out_of_range_dates)
     return {
         "kline_upserted": kline_upsert,
         "kline_tpex_upserted": tpex_upsert,

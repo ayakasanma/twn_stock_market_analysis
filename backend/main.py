@@ -85,6 +85,7 @@ from backend.services.financial_loader import (
 )
 from backend.services.eps_loader import load_real_eps
 from backend.services.sinotrade_market_loader import (
+    PRODUCTION_MIN_STOCK_COUNT,
     load_stock_list_free,
     load_sinotrade_kline,
     load_real_eps_sinotrade,
@@ -450,6 +451,35 @@ def api_load_stock_list_free(db: Session = Depends(get_db)):
     return load_stock_list_free(db)
 
 
+def _validated_default_stock_ids(db: Session) -> list[str]:
+    """Refresh and validate the official universe before selecting default IDs.
+
+    Both synchronous and background K-line endpoints use this selector.  This
+    prevents a previously truncated ``stock_basic`` table from becoming an
+    implicit source of truth when callers omit ``stock_ids``.
+    """
+    result = load_stock_list_free(
+        db,
+        minimum_stock_count=PRODUCTION_MIN_STOCK_COUNT,
+    )
+    if result.get("error"):
+        raise RuntimeError(str(result["error"]))
+
+    rows = db.execute(
+        text(
+            f"SELECT stock_id FROM stock_basic "
+            f"WHERE {FOUR_DIGIT_STOCK_SQL} ORDER BY stock_id"
+        )
+    ).fetchall()
+    ids = [str(row[0]) for row in rows if row and row[0]]
+    if len(ids) < PRODUCTION_MIN_STOCK_COUNT:
+        raise RuntimeError(
+            "validated stock_basic universe is incomplete "
+            f"({len(ids)} < {PRODUCTION_MIN_STOCK_COUNT})"
+        )
+    return ids
+
+
 @app.post("/api/data/load-sinotrade-kline")
 def api_load_sinotrade_kline(
     stock_ids: str | None = Query(None, description="逗號分隔；空=全部 stock_basic"),
@@ -461,10 +491,7 @@ def api_load_sinotrade_kline(
     if stock_ids:
         ids = [s.strip() for s in stock_ids.split(",") if s.strip()]
     else:
-        rows = db.execute(
-            text(f"SELECT stock_id FROM stock_basic WHERE {FOUR_DIGIT_STOCK_SQL}")
-        ).fetchall()
-        ids = [str(r[0]) for r in rows]
+        ids = _validated_default_stock_ids(db)
     return load_sinotrade_kline(db, ids, bars=bars, max_workers=max_workers)
 
 
@@ -488,18 +515,10 @@ def api_load_sinotrade_kline_job(
         session = SessionLocal()
         try:
             update_job(job_id, message="準備股票清單", progress=3)
-            if session.execute(text("SELECT COUNT(*) FROM stock_basic")).fetchone()[0] == 0:
-                stock_list_result = load_stock_list_free(session)
-                if stock_list_result.get("error"):
-                    raise RuntimeError(str(stock_list_result["error"]))
-
             if stock_ids:
                 ids = [s.strip() for s in stock_ids.split(",") if s.strip()]
             else:
-                rows = session.execute(
-                    text(f"SELECT stock_id FROM stock_basic WHERE {FOUR_DIGIT_STOCK_SQL} ORDER BY stock_id")
-                ).fetchall()
-                ids = [str(r[0]) for r in rows]
+                ids = _validated_default_stock_ids(session)
 
             if only_missing_or_partial:
                 counts = {

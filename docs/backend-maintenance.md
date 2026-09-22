@@ -31,7 +31,7 @@ Manifest `incremental_updates.etf.stock_exposure_count` 記錄更新數，避免
 
 正式刷新在任何 `stock_basic` upsert 前，必須先取得 TWSE 與 TPEx 的完整合併四碼股票 universe，且數量至少 1,800 檔。任一交易所請求失敗、回傳空／格式錯誤、或合併後低於門檻，都會回傳可診斷的錯誤並保留既有主檔；不可把部分 HTTP 200 回應寫入資料庫，再由後面的數量檢查補救。`run_refresh_pipeline()`、首次 bootstrap 與背景 K 線載入工作都會傳播這個失敗並停止後續刷新。只有明確傳入較小 `minimum_stock_count` 的單元測試／小型 fixture 才可使用低於正式門檻的 universe。
 
-行情重疊刷新會涵蓋 `latest_date - 35` 日至 `latest_date`（含首尾）的日期。只要該窗口有行情、法人或 TPEx 行情列被更新，就必須以 `invalidate_range()` 清除窗口內每個 `screen_result_cache.as_of`；不可只刪最新日期，也不可讓 TPEx-only 更新略過失效。窗口外的歷史快取保留，之後由該日期的第一次查詢重新計算。
+行情重疊刷新會涵蓋 `latest_date - 35` 日至 `latest_date`（含首尾）的日期。只要該窗口有行情、法人或 TPEx 行情列被更新，就必須以 `invalidate_range()` 清除窗口內每個 `screen_result_cache.as_of`；不可只刪最新日期，也不可讓 TPEx-only 更新略過失效。窗口外的歷史快取保留，之後由該日期的第一次查詢重新計算。若 TPEx 公開資料在請求區間無列而依契約回退寫入最近可得交易日，實際寫入日期也會以 `invalidate_dates()` 額外失效；任何失效操作錯誤都會讓刷新失敗並留下可診斷錯誤，不可靜默忽略。背景 K 線載入器在選取預設全市場 ID 前會重新驗證官方股票清單，因此舊的殘缺 `stock_basic` 不會繞過 1,800 檔閘門。
 
 ### Oracle A1 目標資料流與切換狀態
 

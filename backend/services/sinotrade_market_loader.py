@@ -426,16 +426,6 @@ def bootstrap_free_data(
     _report("重建估值快照", 93)
     snap_res = rebuild_valuation_snapshot(db)
 
-    try:
-        from backend.services.screen_cache import invalidate_range
-        # load_twse_public_data refreshes an overlap window, so every derived
-        # screen snapshot in that window must be recomputed.  Invalidating only
-        # latest_d leaves stale historical dates queryable by as_of.
-        if latest_d is not None:
-            invalidate_range(db, latest_d - _td(days=35), latest_d)
-    except Exception:
-        pass
-
     _report("完成", 100)
     return {
         "stock_list": stock_list_res,

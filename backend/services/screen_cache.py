@@ -4,7 +4,7 @@ from __future__ import annotations
 import hashlib
 import json
 from datetime import date, datetime
-from typing import Any, Callable
+from typing import Any, Callable, Iterable
 
 from sqlalchemy import text
 from sqlalchemy.orm import Session
@@ -102,6 +102,21 @@ def invalidate_range(db: Session, start: date, end: date) -> int:
             "WHERE as_of >= :start AND as_of <= :end"
         ),
         {"start": str(start), "end": str(end)},
+    ).rowcount
+    db.commit()
+    return int(r or 0)
+
+
+def invalidate_dates(db: Session, dates: Iterable[date]) -> int:
+    """Delete derived screen results for the exact dates that were written."""
+    values = sorted({value for value in dates if isinstance(value, date)})
+    if not values:
+        return 0
+    placeholders = ", ".join(f":d{index}" for index in range(len(values)))
+    params = {f"d{index}": str(value) for index, value in enumerate(values)}
+    r = db.execute(
+        text(f"DELETE FROM screen_result_cache WHERE as_of IN ({placeholders})"),
+        params,
     ).rowcount
     db.commit()
     return int(r or 0)
