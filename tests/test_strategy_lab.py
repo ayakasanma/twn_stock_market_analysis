@@ -932,6 +932,30 @@ class StrategyStatisticsTests(unittest.TestCase):
         self.assertEqual(selections[2023]["selected_strategy_id"], "breakout_hold20")
         self.assertEqual(result["horizons"]["20d"]["sample_count"], 80)
         self.assertEqual(result["horizons"]["20d"]["avg_return_pct"], 5.0)
+        # Robustness must exclude the 2021 training trades and the much more
+        # attractive unselected 2022 variant. Stress is an additional 0.20
+        # percentage-point haircut on each selected test trade.
+        robustness = result["robustness"]
+        self.assertEqual(robustness["scope"], "selected_walk_forward_test_trades")
+        self.assertEqual(robustness["distinct_stocks"], 40)
+        self.assertEqual(robustness["test_years"], 2)
+        self.assertEqual(robustness["positive_test_years"], 1)
+        self.assertEqual(robustness["worst_test_year_return_pct"], -10.0)
+        self.assertEqual(robustness["additional_round_trip_cost_pct"], 0.20)
+        self.assertEqual(robustness["stressed_avg_return_pct"], -4.2)
+        self.assertEqual(robustness["stressed_profit_factor"], 0.176)
+        self.assertEqual(robustness["stressed_win_rate_pct"], 50.0)
+
+    def test_avoidance_robustness_does_not_invent_short_trade_costs(self):
+        rows = _trade_rows("avoid_weakness", "avoidance", 2026, [1.0, -1.0])
+        from backend.services.strategy_lab import _walk_forward_robustness
+
+        robustness = _walk_forward_robustness(pd.DataFrame(rows), "avoid")
+        self.assertEqual(robustness["stress_method"], "not_a_short_trade")
+        self.assertIsNone(robustness["additional_round_trip_cost_pct"])
+        self.assertIsNone(robustness["stressed_avg_return_pct"])
+        self.assertIsNone(robustness["stressed_profit_factor"])
+        self.assertIsNone(robustness["stressed_win_rate_pct"])
 
     def test_horizon_drawdown_uses_horizon_date_not_managed_exit_date(self):
         trades = pd.DataFrame(

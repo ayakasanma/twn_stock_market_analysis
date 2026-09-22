@@ -900,7 +900,7 @@ function fmtNumber(v, digits = 2) {
 }
 
 function strategyDecisionLabel(value) {
-  return ({ buy_on_confirmation: "確認後分批買進", wait_pullback: "等待回檔條件", wait_chip_confirmation: "等待籌碼確認", wait_backtest_evidence: "等待樣本外證據", wait_integrated_confirmation: "等待綜合條件確認", avoid_or_reduce: "避開／減碼", wait_for_signal: "等待策略觸發" })[value] || "策略觀察";
+  return ({ buy_on_confirmation: "確認後分批買進", wait_entry_open: "等待隔日開盤確認", wait_pullback: "等待回檔條件", wait_chip_confirmation: "等待籌碼確認", wait_backtest_evidence: "等待樣本外證據", wait_integrated_confirmation: "等待綜合條件確認", avoid_or_reduce: "避開／減碼", wait_for_signal: "等待策略觸發" })[value] || "策略觀察";
 }
 
 function strategyChaseLabel(value) {
@@ -981,6 +981,7 @@ function strategyWatchCondition(decision) {
   return ({
     wait_chip_confirmation: "等待近期分點買超與集保集中條件同時確認。",
     wait_backtest_evidence: "等待同策略的樣本外淨期望與獲利因子通過執行門檻。",
+    wait_entry_open: "收盤訊號成立；隔日開盤成交價尚未知，先確認籌碼與流動性，不使用未回測的月線掛單。",
     wait_integrated_confirmation: "等待價格、估值與籌碼的綜合條件改善。",
     avoid_or_reduce: "等待出貨警示解除，再重新檢查趨勢與籌碼。",
     wait_for_signal: "等待所選策略的價格與成交量條件成立。",
@@ -1011,7 +1012,7 @@ function strategyQualitySummary(view) {
 }
 
 function strategyFamilyLabel(value) {
-  return ({ breakout: "量價突破", boll_squeeze: "布林收斂突破", ma20_pullback: "月線回檔", floor_reversal: "地板反轉", distribution_warning: "出貨警示", persistent_momentum: "報酬持續性動能", signed_volume_continuation: "Signed-volume 量價延續" })[value] || value || "策略";
+  return ({ breakout: "量價突破", boll_squeeze: "布林收斂突破", ma20_pullback: "月線回檔", floor_reversal: "地板反轉", distribution_warning: "出貨警示", persistent_momentum: "報酬持續性動能", signed_volume_continuation: "Signed-volume 量價延續", trend_filtered_reversion: "上升趨勢短線超跌", annual_high_proximity: "年度高點附近趨勢" })[value] || value || "策略";
 }
 
 function strategyRegimeLabel(value) {
@@ -1027,7 +1028,7 @@ function strategyTargets(values) {
 }
 
 function strategyDecisionClass(value) {
-  return ({ buy_on_confirmation: "decision-buy", wait_pullback: "decision-wait", wait_chip_confirmation: "decision-wait", wait_backtest_evidence: "decision-wait", wait_integrated_confirmation: "decision-wait", avoid_or_reduce: "decision-avoid", wait_for_signal: "decision-wait" })[value] || "";
+  return ({ buy_on_confirmation: "decision-buy", wait_entry_open: "decision-wait", wait_pullback: "decision-wait", wait_chip_confirmation: "decision-wait", wait_backtest_evidence: "decision-wait", wait_integrated_confirmation: "decision-wait", avoid_or_reduce: "decision-avoid", wait_for_signal: "decision-wait" })[value] || "";
 }
 
 function profileSourceLabel(value) {

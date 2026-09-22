@@ -26,13 +26,15 @@ from backend.services.screening_bulk import (
 )
 
 
-MODEL_VERSION = "warrant-brother-open-data-v7"
+MODEL_VERSION = "open-data-strategy-research-v9"
 HORIZONS = (1, 3, 5, 10, 20)
 BUY_COMMISSION_PCT = 0.1425
 SELL_COMMISSION_PCT = 0.1425
 SELL_TAX_PCT = 0.3
 SLIPPAGE_BPS_PER_SIDE = 10.0
 ROUND_TRIP_COST_PCT = BUY_COMMISSION_PCT + SELL_COMMISSION_PCT + SELL_TAX_PCT
+ADDITIONAL_STRESS_COST_PCT = 0.20
+NEXT_OPEN_RESEARCH_FAMILIES = {"trend_filtered_reversion", "annual_high_proximity"}
 
 _MARKET_VIEW_WEIGHTS = {
     "trend": 0.35,
@@ -83,6 +85,8 @@ SOURCES = {
     "finlab_momentum": "https://finlab.finance/blog/momentum-strategy",
     "finlab_exit_timing": "https://www.finlab.tw/edge-ratio-follow-application/",
     "short_term_reversal_research": "https://onlinelibrary.wiley.com/doi/10.1111/j.1540-6261.1990.tb05110.x",
+    "liquidity_reversal_research": "https://www.nber.org/papers/w30917",
+    "annual_high_research": "https://www.bauer.uh.edu/tgeorge/papers/gh4-paper.pdf",
 }
 
 COST_SOURCES = {
@@ -92,6 +96,7 @@ COST_SOURCES = {
 
 VALIDATION_SOURCES = {
     "backtest_overfitting": "https://escholarship.org/uc/item/4hn4t174",
+    "anomaly_trading_costs": "https://www.nber.org/papers/w20721",
 }
 
 
@@ -191,6 +196,26 @@ STRATEGIES: tuple[StrategyDefinition, ...] = (
         "方向成交量延續後以 20 日時間出場觀察量價持續性，只保留 20% 災難停損且不設固定停利或移動停利。",
         (SOURCES["signed_volume_research"],),
         "time_or_emergency_stop",
+    ),
+    StrategyDefinition(
+        "trend_filtered_reversion_base", "trend_filtered_reversion", "上升趨勢短線超跌基線", "long", False, 10, 8.0, 0.0, 10,
+        "半年線向上且股價與季線仍在半年線上，五日跌幅介於 3%～10%；20 日成交值中位數至少 2,000 萬元。隔日開盤評估，持有 10 日或 8% 停損。",
+        (SOURCES["liquidity_reversal_research"],), "time_or_emergency_stop",
+    ),
+    StrategyDefinition(
+        "trend_filtered_reversion_deep", "trend_filtered_reversion", "上升趨勢＋較深超跌", "long", True, 10, 8.0, 0.0, 10,
+        "相同長趨勢、流動性與出場規則，僅將五日跌幅固定為 5%～10%；不以事後績效重新搜尋門檻。",
+        (SOURCES["liquidity_reversal_research"],), "time_or_emergency_stop",
+    ),
+    StrategyDefinition(
+        "annual_high_proximity_base", "annual_high_proximity", "年度高點附近趨勢基線", "long", False, 20, 12.0, 0.0, 20,
+        "至少 252 根連續有效日 K，收盤距期間最高價不超過 5%，股價在季線上且季線高於半年線，20 日成交值中位數至少 2,000 萬元；隔日開盤，持有 20 日或 12% 停損。",
+        (SOURCES["annual_high_research"],), "time_or_emergency_stop",
+    ),
+    StrategyDefinition(
+        "annual_high_proximity_tight", "annual_high_proximity", "年度高點＋近高 2%", "long", True, 20, 12.0, 0.0, 20,
+        "相同長趨勢、流動性與出場規則，僅將距 252 根最高價固定為 2%；不要求當日突破或爆量，與既有突破訊號分開檢驗。",
+        (SOURCES["annual_high_research"],), "time_or_emergency_stop",
     ),
 )
 
@@ -637,6 +662,10 @@ def build_kline_features(
     df["ma20"] = _rolling(grouped, "close", 20)
     df["ma60"] = _rolling(grouped, "close", 60)
     df["ma120"] = _rolling(grouped, "close", 120)
+    df["ma120_20d_ago"] = grouped["ma120"].shift(20).astype("float32")
+    # The current bar is known at the signal close; require a full uninterrupted
+    # 252-observation anchor, never a short-history/new-listing approximation.
+    df["annual_high252"] = _rolling(grouped, "high", 252, op="max").astype("float32")
     previous_ma20 = grouped["ma20"].shift(1)
     df["ma20_slope_pct"] = (df["ma20"] / previous_ma20 - 1.0) * 100.0
     df["ma20_gap_pct"] = (df["close"] / df["ma20"] - 1.0) * 100.0
@@ -783,6 +812,21 @@ def strategy_masks(features: pd.DataFrame) -> dict[str, pd.Series]:
         & (features["close"] > features["ma20"])
         & (features["ma20"] > features["ma60"])
     )
+    research_liquid = liquid & (features["median20_traded_value_million"] >= 20.0)
+    trend_reversion = (
+        research_liquid
+        & (features["close"] > features["ma120"])
+        & (features["ma60"] > features["ma120"])
+        & (features["ma120"] > features["ma120_20d_ago"])
+        & features["ret5_pct"].between(-10.0, -3.0)
+    )
+    annual_proximity = features["close"] / features["annual_high252"].replace(0, np.nan)
+    annual_high = (
+        research_liquid
+        & (features["close"] > features["ma60"])
+        & (features["ma60"] > features["ma120"])
+        & annual_proximity.between(0.95, 1.0)
+    )
     return {
         "breakout_base": breakout,
         "breakout_no_chase": breakout
@@ -824,6 +868,10 @@ def strategy_masks(features: pd.DataFrame) -> dict[str, pd.Series]:
         & features["day_return_pct"].between(-3.0, 5.0)
         & features["volume_ratio"].between(0.60, 3.0),
         "signed_volume_hold20": signed_volume_continuation,
+        "trend_filtered_reversion_base": trend_reversion,
+        "trend_filtered_reversion_deep": trend_reversion & (features["ret5_pct"] <= -5.0),
+        "annual_high_proximity_base": annual_high,
+        "annual_high_proximity_tight": annual_high & (annual_proximity >= 0.98),
     }
 
 
@@ -1099,6 +1147,35 @@ def _robust_selection_score(metric: dict[str, Any]) -> float:
     return avg_return + (profit_factor - 1.0) * 0.5 + (win_rate - 50.0) * 0.03 - drawdown * 0.01
 
 
+def _walk_forward_robustness(trades: pd.DataFrame, direction: str) -> dict[str, Any]:
+    """Diagnostics on selected test folds only; never an extra selection pass.
+
+    The stress is an explicit per-trade return haircut on top of all standard
+    costs, not a claim that observed live slippage is known. Avoidance is not a
+    short trade, so it must not receive fabricated trading costs.
+    """
+    values = pd.to_numeric(trades.get("return_pct", pd.Series(dtype=float)), errors="coerce")
+    values = values.replace([np.inf, -np.inf], np.nan).dropna()
+    yearly = (
+        values.groupby(trades.loc[values.index, "year"]).mean()
+        if not values.empty else pd.Series(dtype=float)
+    )
+    stressed = values - ADDITIONAL_STRESS_COST_PCT if direction == "long" else pd.Series(dtype=float)
+    loss = abs(float(stressed[stressed < 0].sum()))
+    return {
+        "scope": "selected_walk_forward_test_trades",
+        "distinct_stocks": int(trades.loc[values.index, "stock_id"].nunique()) if len(values) else 0,
+        "test_years": int(len(yearly)),
+        "positive_test_years": int((yearly > 0).sum()),
+        "worst_test_year_return_pct": _finite(yearly.min() if len(yearly) else None, 3),
+        "additional_round_trip_cost_pct": ADDITIONAL_STRESS_COST_PCT if direction == "long" else None,
+        "stress_method": "additional_net_return_haircut" if direction == "long" else "not_a_short_trade",
+        "stressed_avg_return_pct": _finite(stressed.mean() if len(stressed) else None, 3),
+        "stressed_profit_factor": _finite(float(stressed[stressed > 0].sum()) / loss if loss > 0 else None, 3),
+        "stressed_win_rate_pct": _finite(float((stressed > 0).mean()) * 100 if len(stressed) else None, 2),
+    }
+
+
 def walk_forward_family(trades: pd.DataFrame, family: str) -> dict[str, Any]:
     family_trades = trades[trades["family"] == family]
     if family_trades.empty:
@@ -1110,6 +1187,7 @@ def walk_forward_family(trades: pd.DataFrame, family: str) -> dict[str, Any]:
             "status": "insufficient",
             "selections": [],
             "metrics": empty_metric,
+            "robustness": _walk_forward_robustness(pd.DataFrame(), direction),
             "horizons": {f"{horizon}d": dict(empty_metric) for horizon in HORIZONS},
         }
     direction = str(family_trades.iloc[0].get("direction") or "long")
@@ -1153,6 +1231,7 @@ def walk_forward_family(trades: pd.DataFrame, family: str) -> dict[str, Any]:
         "selection_rule": "expanding_window_select_then_test_next_calendar_year",
         "selections": selections,
         "metrics": metric,
+        "robustness": _walk_forward_robustness(combined, direction),
         "horizons": {
             f"{horizon}d": _compact_metric(
                 summarize_trades(combined, f"return_{horizon}d_pct")
@@ -1313,6 +1392,15 @@ def _current_signal_rows(
                 stop = None
                 targets: list[float] = []
                 risk_reward = None
+            elif definition.family in NEXT_OPEN_RESEARCH_FAMILIES:
+                # The tested entry is tomorrow's open, which is not known now.
+                # Do not substitute an untested MA20 pullback or fabricate a fill.
+                decision = "wait_entry_open"
+                chase = "do_not_chase"
+                entry_range = []
+                stop = None
+                targets = []
+                risk_reward = None
             else:
                 if definition.family in {"breakout", "boll_squeeze"} and age <= 3 and (gap is None or gap <= 8.0) and float(row.get("day_return_pct") or 0) <= 5.0:
                     decision = "buy_on_confirmation"
@@ -1372,8 +1460,18 @@ def _current_signal_rows(
                     "chase": chase,
                     "entry": {
                         "range": [_finite(value, 2) for value in entry_range],
-                        "valid_bars": 3 if evidence_gate["actionable"] else 0,
+                        "valid_bars": 3 if entry_range else 0,
+                        "trigger": (
+                            "收盤條件成立；回測使用下一交易日開盤。尚無真實成交價，不提供月線掛單價或保證成交；先確認近期籌碼與開盤流動性。"
+                            if definition.family in NEXT_OPEN_RESEARCH_FAMILIES else None
+                        ),
                     },
+                    "research_execution": {
+                        "entry_timing": "next_trading_day_open",
+                        "holding_sessions": definition.primary_horizon,
+                        "stop_pct": definition.stop_pct,
+                        "live_fill_verified": False,
+                    } if definition.family in NEXT_OPEN_RESEARCH_FAMILIES else None,
                     "exit": {
                         "stop": _finite(stop, 2),
                         "targets": [_finite(value, 2) for value in targets],
@@ -1621,7 +1719,7 @@ def _apply_current_chip_confirmations(
             ],
             "trust_holding_over_15pct": "unavailable_no_authoritative_holding_series",
         }
-        if item.get("decision") in {"buy_on_confirmation", "wait_pullback"} and not (available == 3 and passed == 3):
+        if item.get("decision") in {"buy_on_confirmation", "wait_pullback", "wait_entry_open"} and not (available == 3 and passed == 3):
             item["decision"] = "wait_chip_confirmation"
             item["chase"] = "do_not_chase"
             item["entry"] = {
@@ -1826,6 +1924,13 @@ def build_strategy_lab_payload(db: Session, as_of: date | None = None) -> dict[s
                 "avoidance_horizon": "measure the avoided forward decline at a fixed horizon; no short entry, stop, target, or trailing stop",
             },
             "selection": "source_rule_and_predeclared_variant; expanding-window selection then next-year test",
+            "research_extensions": {
+                "families": sorted(NEXT_OPEN_RESEARCH_FAMILIES),
+                "variants_per_family": 2,
+                "evidence_class": "retrospective_walk_forward_not_prospective_live_validation",
+                "reference_scope": "independent_Taiwan_OHLCV_hypotheses_not_replications_of_paper_returns",
+                "cost_stress": "selected_OOS_trades_only; additional_0.20_percentage_point_return_haircut; no_reselection",
+            },
             "win_rate_interval": "Wilson 95%",
             "max_drawdown": "equal-weight exit-date cohort curve; overlapping signals are not a deployable portfolio",
             "price_basis": "stored OHLC; returns are price returns and may not include cash dividends",
@@ -1906,6 +2011,8 @@ def build_strategy_lab_payload(db: Session, as_of: date | None = None) -> dict[s
             for key, url in VALIDATION_SOURCES.items()
         ],
         "limitations": [
+            "上升趨勢短線超跌與年度高點策略是台股 OHLCV 研究假說；海外論文績效不能直接移植，逐年時間切分也不等於新增策略之後的前瞻實盤驗證。",
+            "成本壓力測試在既有完整成本後每筆再扣 0.20 個百分點，不重選版本；不是已觀測的真實成交成本。",
             "公開文章的成功案例不是可稽核的總勝率；本頁數字全由專案資料獨立計算。",
             "回測最多使用十年且只包含能以 K 線還原的技術基線；尚未完成十年回補的股票按實際可得期間計算，分點／TDCC／法人完整策略只能在各自實際歷史覆蓋內驗證。",
             "受除權息、漲跌停、停牌與未還原價格影響的交易需再以逐筆或還原資料複核。",

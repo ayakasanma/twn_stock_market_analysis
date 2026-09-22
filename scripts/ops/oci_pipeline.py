@@ -34,6 +34,23 @@ KLINE_URL_PATTERN = re.compile(
     r"^/api/stocks/(?P<symbol>[^/?]+)/kline\?limit=(?P<limit>360|200|120)&tf=(?P<tf>D|W|M)$"
 )
 ANALYSIS_URL_PATTERN = re.compile(r"^/api/stocks/(?P<symbol>[^/?]+)/analysis$")
+EXPECTED_STRATEGY_FAMILY_IDS = (
+    "annual_high_proximity",
+    "boll_squeeze",
+    "breakout",
+    "distribution_warning",
+    "floor_reversal",
+    "ma20_pullback",
+    "persistent_momentum",
+    "signed_volume_continuation",
+    "trend_filtered_reversion",
+)
+LEGACY_STRATEGY_FAMILY_IDS = tuple(
+    family for family in EXPECTED_STRATEGY_FAMILY_IDS
+    if family not in {"annual_high_proximity", "trend_filtered_reversion"}
+)
+LEGACY_STRATEGY_MODEL_VERSION = "warrant-brother-open-data-v7"
+EXPECTED_STRATEGY_MODEL_VERSION = "open-data-strategy-research-v9"
 CUTOVER_QUIESCENT_TIMERS = (
     "twn-stock-market-close.timer",
     "twn-stock-mainforce.timer",
@@ -766,6 +783,7 @@ def _validate_site_contract(
     expected_session: str | None,
     deployment_kind: str,
     required_stock_id: str,
+    allow_legacy_strategy_families: bool = False,
 ) -> dict[str, Any]:
     urls = list(manifest.get("urls") or [])
     if int(manifest.get("count") or 0) != len(urls):
@@ -834,6 +852,7 @@ def _validate_site_contract(
     if deployment_kind == "full" and expected_session and str(analysis.get("as_of") or "")[:10] != expected_session:
         raise RuntimeError("required analysis is not current after a full export")
 
+    strategy_payload: dict[str, Any] | None = None
     for url in (
         "/api/health",
         "/api/dashboard",
@@ -849,9 +868,36 @@ def _validate_site_contract(
             raise RuntimeError(f"market-wide deployed asset is not a JSON object: {url}")
         if payload.get("_static_export_error"):
             raise RuntimeError(f"market-wide deployed asset is a fallback payload: {url}")
+        if url == "/api/market/strategy-lab":
+            strategy_payload = payload
 
     if int(manifest.get("strategy_lab_family_count") or 0) < 7:
         raise RuntimeError("strategy lab family gate failed")
+    # A pre-v9 site can still receive an incremental patch before the first
+    # v9 full export, or be validated as the sealed bootstrap source. This is
+    # a precise legacy signature, never a general override of the new gate.
+    families = (strategy_payload or {}).get("families")
+    asset_ids = (
+        sorted(str(item.get("family") or "") for item in families if isinstance(item, dict))
+        if isinstance(families, list) else []
+    )
+    legacy_signature = (
+        "strategy_lab_family_ids" not in manifest
+        and (strategy_payload or {}).get("model_version") == LEGACY_STRATEGY_MODEL_VERSION
+        and isinstance(families, list)
+        and len(families) == len(LEGACY_STRATEGY_FAMILY_IDS)
+        and asset_ids == list(LEGACY_STRATEGY_FAMILY_IDS)
+    )
+    legacy_source_allowed = allow_legacy_strategy_families and legacy_signature
+    transitional_incremental = deployment_kind in {"kline", "etf"} and legacy_signature
+    if deployment_kind != "rollback" and not (legacy_source_allowed or transitional_incremental):
+        expected_ids = list(EXPECTED_STRATEGY_FAMILY_IDS)
+        if manifest.get("strategy_lab_family_ids") != expected_ids:
+            raise RuntimeError("strategy lab exact family IDs gate failed")
+        if (strategy_payload or {}).get("model_version") != EXPECTED_STRATEGY_MODEL_VERSION:
+            raise RuntimeError("strategy lab model version gate failed")
+        if not isinstance(families, list) or len(families) != len(expected_ids) or asset_ids != expected_ids:
+            raise RuntimeError("strategy lab asset family IDs gate failed")
     if int(manifest.get("strategy_lab_ready_variants") or 0) < 4:
         raise RuntimeError("strategy lab ready-variant gate failed")
     if int(manifest.get("strategy_lab_actionable_long_family_count") or 0) < 1:
@@ -910,6 +956,7 @@ def validate_site_directory(
     expected_session: str | None,
     deployment_kind: str,
     required_stock_id: str = "8358",
+    allow_legacy_strategy_families: bool = False,
 ) -> dict[str, Any]:
     try:
         site_root = site_dir.resolve(strict=True)
@@ -944,6 +991,7 @@ def validate_site_directory(
         expected_session=expected_session,
         deployment_kind=deployment_kind,
         required_stock_id=required_stock_id,
+        allow_legacy_strategy_families=allow_legacy_strategy_families,
     )
     result["local_asset_file_count"] = local_asset_file_count
     return result
@@ -1291,6 +1339,7 @@ def run_pipeline(args: argparse.Namespace) -> int:
                         "global_kline_affected_stock_count",
                         "global_kline_affected_stock_allowed",
                         "strategy_lab_family_count",
+                        "strategy_lab_family_ids",
                         "strategy_lab_ready_variants",
                         "strategy_lab_actionable_long_family_count",
                     )

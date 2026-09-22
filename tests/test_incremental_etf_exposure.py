@@ -4,11 +4,20 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-from scripts.export_incremental_static import patch_stock_etf_exposure
+from scripts.export_incremental_static import merge_manifest, patch_stock_etf_exposure
 from scripts.export_static_api import api_slug_strict, write_json
 
 
 class IncrementalEtfExposureTests(unittest.TestCase):
+    def test_incremental_manifest_keeps_full_strategy_family_evidence(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            family_ids = ["annual_high_proximity", "breakout", "trend_filtered_reversion"]
+            original = {"urls": [], "count": 0, "strategy_lab_family_ids": family_ids}
+            merge_manifest(root, original, [], kind="etf", details={"as_of": "2026-09-22"})
+            updated = json.loads((root / "_manifest.json").read_text(encoding="utf-8"))
+            self.assertEqual(updated["strategy_lab_family_ids"], family_ids)
+
     def test_refreshes_only_etf_preserves_analysis_date_and_manifest(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
