@@ -298,6 +298,8 @@ ETF 持倉由 `stock_etf_exposure()` 加入個股 `/analysis` payload，包含�
 
 ETF 獨立排程使用 `scripts/refresh_etf_stage.py`：每次先同步 TWSE 清單，再抓全部國內主動式及規模前 30 的國內被動式 ETF；只有 cache 少於兩個快照日時才匯入公開 GitHub 主動式歷史。持股完成後，`refresh_etf_price_history()` 用 TWSE `STOCK_DAY` 補非四碼主動 ETF（cold cache 從上市日、最多五年；既有 cache 重疊 65 日；不足的被動 ETF 只先補 400 日），成交股數仍換算成張並只保存完整正 OHLCV；fetch 有寫入不代表成功，必須另通過 exact target date/90% universe gate。`load_etf_dividend_calendar()` 一次抓取 ETF e添富年度清單並只保存追蹤 universe，寫入 `etf_dividend_calendar`、逐檔 `etf_dividend_coverage` 與 `etf_dividend_sync_state`；不得改抓 xiaoyu、CMoney 或用 ETF 名稱推估配息日，也不得用全域 coverage 讓未包含在本次 universe 的新 ETF 自動變成 covered。`load_etf_holdings()` 收到顯式 `etf_ids` 後不得再次依 active flag 縮小清單。驗證以本輪 requested/loaded、三日內揭露率與 active/passive 分布為準；MoneyDJ 某檔延遲應標成近期或 stale 並降分，不可把舊日期覆寫成 target。完整 `daily` 也使用同一個 active + passive 30 universe，並由 production exporter 對 price/dividend 證據再 fail closed，避免 17:10 又把 ETF 範圍退回只有主動式或發布舊價。
 
+2026-09-22 官方 ETF 配息來源故障排查：GitHub-hosted runner 對 `wwwc.twse.com.tw` 可能回 `RemoteDisconnected`，使刷新報告顯示 `ETF dividend coverage gate failed: 0/52`，即使股價與持股已成功。配息抓取最多四次，依序嘗試證交所 `wwwc.twse.com.tw` 與 `www.twse.com.tw` 上完全相同的機構投資人配息清單，成功報告及逐檔 authority 要記錄實際網域。兩個網域都失敗、版型不可解析，或來源筆數／ETF 數／既有資料保留率不足時，仍保留舊快取並讓正式匯出失敗；不得以舊快取冒充本次新鮮成功。官方頁面兩個網域都經實際 HTTP 200 與同一 parser 驗證為 1,309 筆、117 檔（2021–2027 查詢窗）；部署仍須在 runner 上重新證明完整 gate。
+
 ## 技術型態母快取
 
 正式站沒有動態 FastAPI，所以 `/api/screen/pattern-rankings` 採一次全市場運算、資料庫保存、瀏覽器即時篩選：
