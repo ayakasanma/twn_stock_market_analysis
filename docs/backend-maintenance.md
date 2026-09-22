@@ -27,6 +27,12 @@ ETF 增量匯出現在會同步更新現有個股 analysis 的 `etf` 區段（�
 Manifest `incremental_updates.etf.stock_exposure_count` 記錄更新數，避免晚間 ETF 已更新但股票反查仍需等下次 full。
 前端保留請求合併、舊回應失效防護，已完成的 API 快取最多 64 筆；ETF 搜尋支援名稱／代號並避免誤用先前代號。
 
+### 2026-09-22 Copilot follow-up：股票 universe 與重疊快取閘門
+
+正式刷新在任何 `stock_basic` upsert 前，必須先取得 TWSE 與 TPEx 的完整合併四碼股票 universe，且數量至少 1,800 檔。任一交易所請求失敗、回傳空／格式錯誤、或合併後低於門檻，都會回傳可診斷的錯誤並保留既有主檔；不可把部分 HTTP 200 回應寫入資料庫，再由後面的數量檢查補救。`run_refresh_pipeline()`、首次 bootstrap 與背景 K 線載入工作都會傳播這個失敗並停止後續刷新。只有明確傳入較小 `minimum_stock_count` 的單元測試／小型 fixture 才可使用低於正式門檻的 universe。
+
+行情重疊刷新會涵蓋 `latest_date - 35` 日至 `latest_date`（含首尾）的日期。只要該窗口有行情、法人或 TPEx 行情列被更新，就必須以 `invalidate_range()` 清除窗口內每個 `screen_result_cache.as_of`；不可只刪最新日期，也不可讓 TPEx-only 更新略過失效。窗口外的歷史快取保留，之後由該日期的第一次查詢重新計算。
+
 ### Oracle A1 目標資料流與切換狀態
 
 Oracle 路徑由 `scripts/ops/oci_pipeline.py` 統一協調，IaC 與 systemd 在 `ops/oci/`。主機為 Ubuntu 24.04 ARM64、A1 Flex 正式目標 2 OCPU／12 GB、50 GB boot 加 50 GB data volume；若 home region 無 2 OCPU host capacity，先只能將 shadow bootstrap 降為 1 OCPU／12 GB。當 AUTO 與三個 fault domain 仍持續只回覆 `Out of host capacity`，可再用 1 OCPU／6 GB 取得容量，但 6 GB 僅是 acquisition/shadow 事故降級組態：完整 exporter、備份還原、Chromium 與盤後時限未通過前不得切 production，不通過就原地擴回 12 GB。Python 固定 3.11.15、Node 22.23.1、Wrangler 4.112.0，Python production pins 在 `requirements-production.txt`。FastAPI 內建 APScheduler 在主機仍固定 `SCHEDULER_ENABLED=false`，唯一排程 authority 是 systemd timers，避免重複 writer。

@@ -39,5 +39,14 @@ class StockListResilienceTests(unittest.TestCase):
     @patch("backend.services.sinotrade_market_loader._fetch_stock_list_rows")
     def test_both_exchanges_are_written_together(self, fetch, upsert):
         fetch.side_effect = [[{"公司代號": "2330"}], [{"SecuritiesCompanyCode": "8358"}]]
-        self.assertEqual(load_stock_list_free(Mock())["loaded"], 2)
+        self.assertEqual(load_stock_list_free(Mock(), minimum_stock_count=1)["loaded"], 2)
         self.assertEqual({r["type"] for r in upsert.call_args.args[2]}, {"twse", "tpex"})
+
+    @patch("backend.services.sinotrade_market_loader.upsert_many")
+    @patch("backend.services.sinotrade_market_loader._fetch_stock_list_rows")
+    def test_combined_truncated_universe_is_rejected_before_write(self, fetch, upsert):
+        fetch.side_effect = [[{"公司代號": "2330"}], [{"SecuritiesCompanyCode": "8358"}]]
+        result = load_stock_list_free(Mock(), minimum_stock_count=3)
+        self.assertEqual(result["error"], "official stock universe is incomplete")
+        self.assertEqual(result["twse_tpex_total"], 2)
+        upsert.assert_not_called()

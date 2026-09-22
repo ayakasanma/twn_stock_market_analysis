@@ -521,11 +521,14 @@ def load_twse_public_data(db: Session, start: date, end: date, max_workers: int 
         tpex_upsert += 1
     db.commit()
     ind_updated = _recompute_kline_indicators(db, sorted(touched))
-    if inst_upsert > 0 or kline_upsert > 0:
+    if inst_upsert > 0 or kline_upsert > 0 or tpex_upsert > 0:
         try:
-            from backend.services.screen_cache import invalidate_from_date
+            from backend.services.screen_cache import invalidate_range
 
-            invalidate_from_date(db, start)
+            # Only invalidate the dates covered by this refresh.  The overlap
+            # is inclusive, and older/future historical snapshots remain
+            # untouched while every refreshed as_of can be recomputed.
+            invalidate_range(db, start, end)
         except Exception:
             pass
     return {

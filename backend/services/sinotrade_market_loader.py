@@ -25,6 +25,11 @@ _HEADERS = {
 SINO_BCD_KLINE_URL = "https://stockchannelnew.sinotrade.com.tw/z/BCD/czkc1.djbcd?a={stock_id}&b=D&c={bars}"
 SINO_ZCD_EPS_URL = "https://stockchannelnew.sinotrade.com.tw/z/zc/zcd/zcd_{stock_id}.djhtm"
 
+# The production refresh must never replace a complete stock universe with a
+# truncated HTTP-200 response.  Tests and small local fixtures can explicitly
+# lower this value when they intentionally use a tiny universe.
+PRODUCTION_MIN_STOCK_COUNT = 1800
+
 _KLINE_UPSERT_SQL = """
 INSERT INTO kline_technical(date, stock_id, open, high, low, close, volume)
 VALUES(:date, :stock_id, :open, :high, :low, :close, :volume)
@@ -87,7 +92,11 @@ def _fetch_stock_list_rows(url: str) -> list[dict[str, Any]]:
             time.sleep(attempt + 1)
 
 
-def load_stock_list_free(db: Session) -> dict[str, Any]:
+def load_stock_list_free(
+    db: Session,
+    *,
+    minimum_stock_count: int = PRODUCTION_MIN_STOCK_COUNT,
+) -> dict[str, Any]:
     """從 TWSE / TPEx OpenAPI 載入上市+上櫃公司清單到 stock_basic。"""
     rows: list[dict[str, Any]] = []
     now_s = datetime.now().isoformat(timespec="seconds")
@@ -138,6 +147,17 @@ def load_stock_list_free(db: Session) -> dict[str, Any]:
     dedup: dict[str, dict[str, Any]] = {}
     for r in rows:
         dedup[r["stock_id"]] = r
+
+    required = max(0, int(minimum_stock_count))
+    if len(dedup) < required:
+        # Do this check before the first write.  Keeping the previous complete
+        # table is safer than mixing a partial new exchange response into it.
+        return {
+            "loaded": 0,
+            "error": "official stock universe is incomplete",
+            "twse_tpex_total": len(dedup),
+            "required_stock_count": required,
+        }
 
     sql = """
     INSERT INTO stock_basic(stock_id, name, industry, type, updated_at)
@@ -357,6 +377,8 @@ def bootstrap_free_data(
 
     _report("載入股票清單", 5)
     stock_list_res = load_stock_list_free(db)
+    if stock_list_res.get("error"):
+        raise RuntimeError(str(stock_list_res["error"]))
 
     rows = db.execute(
         text(
@@ -405,12 +427,12 @@ def bootstrap_free_data(
     snap_res = rebuild_valuation_snapshot(db)
 
     try:
-        from backend.services.screen_cache import invalidate_as_of
-        # Screening rows are dated, derived history.  A market refresh only
-        # invalidates the newest snapshot that it can change; deleting the
-        # whole table would silently discard previously published sessions.
+        from backend.services.screen_cache import invalidate_range
+        # load_twse_public_data refreshes an overlap window, so every derived
+        # screen snapshot in that window must be recomputed.  Invalidating only
+        # latest_d leaves stale historical dates queryable by as_of.
         if latest_d is not None:
-            invalidate_as_of(db, as_of=latest_d)
+            invalidate_range(db, latest_d - _td(days=35), latest_d)
     except Exception:
         pass
 
