@@ -35,6 +35,7 @@ from backend.services.scheduled_refresh import (  # noqa: E402
     market_session_from_calendar_rows,
 )
 from scripts.ops.oci_pipeline import (  # noqa: E402
+    EXPECTED_STRATEGY_FAMILY_IDS,
     exclusive_lock,
     smoke_pages,
     validate_data_root,
@@ -844,6 +845,8 @@ def _full_manifest_errors(report: dict[str, Any], target: str) -> list[str]:
             errors.append(f"full manifest quality gate failed: {count_key}")
     if int(quality.get("strategy_lab_family_count") or 0) < 7:
         errors.append("full manifest strategy family evidence is incomplete")
+    if quality.get("strategy_lab_family_ids") != list(EXPECTED_STRATEGY_FAMILY_IDS):
+        errors.append("full manifest strategy family IDs are incomplete")
     if int(quality.get("strategy_lab_ready_variants") or 0) < 4:
         errors.append("full manifest strategy ready-variant evidence is incomplete")
     if int(quality.get("strategy_lab_actionable_long_family_count") or 0) < 1:
