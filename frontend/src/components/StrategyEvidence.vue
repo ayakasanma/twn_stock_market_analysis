@@ -109,6 +109,8 @@ const familyNames = {
   distribution_warning: "出貨警示",
   persistent_momentum: "報酬持續性動能",
   signed_volume_continuation: "Signed-volume 量價延續",
+  trend_filtered_reversion: "上升趨勢短線超跌",
+  annual_high_proximity: "年度高點附近趨勢",
 };
 
 function familyLabel(value) {

@@ -202,8 +202,8 @@ class StaticExportQualityTests(unittest.TestCase):
             validate_strategy_lab_payload(payload, 1000),
             {
                 "strategy_lab_status": "ready",
-                "strategy_lab_ready_variants": 7,
-                "strategy_lab_family_count": 7,
+                "strategy_lab_ready_variants": len(EXPECTED_STRATEGY_FAMILIES),
+                "strategy_lab_family_count": len(EXPECTED_STRATEGY_FAMILIES),
                 "strategy_lab_current_count": 17,
                 "strategy_lab_actionable_long_family_count": 2,
                 "strategy_lab_decision_count": 995,

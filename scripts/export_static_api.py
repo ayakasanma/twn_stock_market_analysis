@@ -68,6 +68,8 @@ EXPECTED_STRATEGY_FAMILIES = {
     "distribution_warning",
     "persistent_momentum",
     "signed_volume_continuation",
+    "trend_filtered_reversion",
+    "annual_high_proximity",
 }
 
 
