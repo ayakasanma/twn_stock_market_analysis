@@ -1,0 +1,5 @@
+{
+  "version": 1,
+  "include": ["/intraday/tpex-board"],
+  "exclude": []
+}

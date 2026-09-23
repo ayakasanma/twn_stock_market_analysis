@@ -58,6 +58,7 @@
       <p v-else-if="metaLine" class="muted">{{ metaLine }}</p>
       <p v-if="isGlobal && bars.length" class="data-note">海外產業領先股僅提供每日更新的價格與成交量 K 線；台股法人、分點、集保與本地估值欄位不適用。</p>
       <p v-if="!isGlobal && analysisError" class="data-note error">{{ analysisError }}；K 線仍可正常查看，其他分析等待下次資料更新。</p>
+      <p v-if="!isGlobal && /^\d{4}$/.test(stockId)" class="intraday-link"><router-link :to="`/intraday?stock_id=${encodeURIComponent(stockId)}`">查看 {{ stockId }} 的盤中看盤入口 ↗</router-link><span>報價與下方盤後分析分開顯示</span></p>
       <div v-if="themeInfo" class="theme-box">
         <p class="muted small">
           精細族群：<b>{{ themeInfo.precise_group || themeInfo.industry || "—" }}</b>
@@ -71,7 +72,7 @@
 
     <section v-if="bars.length" class="analysis-strip">
       <div>
-        <span>最新股價</span>
+        <span>最新盤後收盤價</span>
         <strong>{{ fmtNumber(latestBar?.close, 2) }}</strong>
         <em :class="metricTone(priceChangePct, true)">{{ fmtPct(priceChangePct) }}</em>
       </div>
@@ -2801,6 +2802,9 @@ onUnmounted(() => {
 .company-profile-sources a:hover { text-decoration: underline; }
 .source-badge { padding: 0.15rem 0.42rem; border-radius: 5px; background: var(--positive-weak); color: var(--positive); font-size: 0.7rem; font-weight: 700; }
 .data-note { margin: 0.65rem 0 0; padding: 0.48rem 0.6rem; border-left: 3px solid var(--warn); background: var(--warn-weak); color: var(--text-2); font-size: 0.74rem; line-height: 1.45; }
+.intraday-link { display: flex; flex-wrap: wrap; gap: 0.35rem 0.65rem; align-items: baseline; margin: 0.65rem 0 0; font-size: 0.78rem; }
+.intraday-link a { color: var(--accent); font-weight: 700; }
+.intraday-link span { color: var(--muted); }
 .fundamental-metrics { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); border: 1px solid var(--border); }
 .fundamental-metrics > div { padding: 0.65rem; border-right: 1px solid var(--border); border-bottom: 1px solid var(--border); }
 .fundamental-metrics > div:nth-child(2n) { border-right: 0; }
