@@ -12,6 +12,14 @@
 
 ## 正式資料流
 
+### 盤中速覽：授權、隔離與免費額度
+
+`/intraday` 是**參考看盤**，不是盤後 authority，也不是策略輸入。`frontend/public/_worker.js` 僅在 `/intraday/tpex-board` 被呼叫，讀取櫃買中心 OpenAPI 的上櫃盤中漲幅、跌幅及成交額排行榜（政府資料開放平臺資料集 [17252](https://data.gov.tw/dataset/17252)、[17253](https://data.gov.tw/dataset/17253)、[17251](https://data.gov.tw/dataset/17251)）。只允許固定的三個 URL，必須驗證 JSON 欄位、日期和三榜同日，再依數值排序（上游陣列以代號排序），資料不符或來源失敗時回報不可用，不以昨天資料假冒今日，也不得寫入 SQLite、`static-api`、日 K、估值或策略。成交值 OpenAPI schema 未註明單位，前端只能顯示來源原值並明示單位未知。榜單標示來源資料日、來源 `Last-Modified`（若有）和本站取得時間；取得時間不等於行情發布時間。政府資料集雖命名「盤中」，公告更新頻率為每日，不能承諾分鐘級延遲。依[政府資料開放授權條款](https://data.gov.tw/license)明示來源。
+
+個股上櫃報價採 TradingView 官方 display-only 嵌入元件並保留原始署名，僅透過股票索引明確確認 `market=tpex` 的四碼股票顯示；元件數字不抽取、不進入模型。2026-09-23 實測 `TPEX:8358` 元件可顯示延遲價格，但 `TWSE:2330` 元件明示只能在 TradingView 原站觀看。上市股因此只提供證交所基本市況與 TradingView 原站連結，不能聲稱本站已取得上市股盤中報價。[證交所資訊服務問答](https://www.twse.com.tw/zh/products/information/qa.html)明確區分免費瀏覽與公開再傳輸授權；不可把 MIS `getStockInfo.jsp` 或個人免費 Fugle key 當成本站公眾報價代理。
+
+Cloudflare Pages Advanced Mode `_worker.js` 與 `_routes.json` 必須放在 `frontend/public/`，隨 Vite 拷入 `dist`，才能在 GitHub、OCI/GCP site tar、回滾等全部部署路徑保留。`_routes.json` 只能包含 `/intraday/tpex-board`，其餘靜態路徑不能意外消耗 Functions 免費請求額度。Pages Functions 與 Workers Free 共用每日請求額度；這是免費層上限，不是無限制或保證可用。上限耗盡或來源故障時保持盤後靜態站可用、盤中卡片顯示錯誤，不得降低原有盤後資料品質閘門。驗收時檢查 `/intraday/tpex-board` schema、日期、授權署名與來源時間，並在瀏覽器實際驗 `/intraday?stock_id=8358` 及上市股 2330 的限制說明、首頁/盤後 chart、console error 與水平溢出。
+
 ### 2026-09-22 正式站最小修復（與 GCP cutover 分離）
 
 9/21 正式站收盤 K 線已到當日，但完整分析／ETF 仍停在 9/17。
