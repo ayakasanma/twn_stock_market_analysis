@@ -33,7 +33,7 @@ npm run dev
 
 ## 雲端部署
 
-完全免費且最快的部署路徑是 Cloudflare Pages 靜態前端，加上盤後背景工作產生靜態 JSON cache。使用者開頁時只讀 CDN 靜態檔，不等待後端抓資料。正式站是 <https://twn-stock-market-analysis.pages.dev/>；部署與首次建立 Pages 專案的步驟見 `docs/deployment.md`。
+盤後資料最快且免動態請求額度的部署路徑是 Cloudflare Pages 靜態前端，加上背景工作產生靜態 JSON cache。正式站是 <https://twn-stock-market-analysis.pages.dev/>；部署與首次建立 Pages 專案的步驟見 `docs/deployment.md`。`/intraday` 另外提供上櫃公開排行與上櫃個股延遲報價嵌件；只有其排行 API 使用 Pages Functions 免費層（有每日上限），不參與盤後資料或策略運算。上市個股因公開轉播授權限制，提供來源網站看盤入口，不能在本站假稱即時報價。
 
 背景工作正在從 GitHub-hosted Actions 遷移到 Oracle Cloud Always Free A1。Oracle 以隔離 SQLite candidate 執行每日 K 線、分點、ETF、全站 export 與歷史回補，保留既有 freshness、1,800 檔、8358 與 fallback 閘門，成功後才原子提升資料與網站快照。部署程式、Terraform、systemd 與 cache bootstrap 位於 `ops/oci/`；切換前另以官方 TWSE 日曆機械驗收連續五個 shadow 交易日、四段盤後時限、Cloudflare/Chromium、1 OCPU／6 GB資源峰值及逐日隔離還原備份，未取得 `require-ready` 不會切正式 authority。
 
