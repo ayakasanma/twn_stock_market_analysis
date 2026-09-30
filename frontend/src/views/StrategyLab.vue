@@ -251,6 +251,7 @@
                 <option value="wait_right_side_confirmation">等待右側價格確認</option>
                 <option value="wait_chip_confirmation">等待籌碼確認</option>
                 <option value="wait_backtest_evidence">時間切分證據不支持</option>
+                <option value="wait_entry_open">等待隔日開盤</option>
                 <option value="avoid_or_reduce">避開／減碼</option>
               </select>
             </label>
@@ -331,6 +332,7 @@
             </p>
             <div v-if="!hasStrategyTradePlan(item) && item.decision === 'avoid_or_reduce'" class="avoid-note">短線出貨風險成立，不提供反向做空績效，也不應把空手報酬誤列為獲利。</div>
             <div v-else-if="!hasStrategyTradePlan(item) && item.decision === 'wait_backtest_evidence'" class="avoid-note">此訊號先保留研究紀錄；時間切分證據轉正前不顯示執行價格。</div>
+            <div v-else-if="!hasStrategyTradePlan(item) && item.decision === 'wait_entry_open'" class="avoid-note">研究訊號在收盤後才成立；隔日開盤尚未知，不能用今日收盤價冒充實際進場、停損或目標。</div>
             <div v-else-if="!hasStrategyTradePlan(item)" class="avoid-note">目前保留方向與等待條件，待執行門檻通過後才顯示進場、停損或目標價。</div>
             <div class="validation-strip">
               <span>時間切分 n={{ integer(item.backtest?.walk_forward_market?.sample_count) }}</span>
@@ -345,6 +347,43 @@
       </section>
 
       <section v-else-if="tab === 'validation'" class="validation-panel">
+        <div class="card evidence-shortlist">
+          <div class="table-head">
+            <div>
+              <h3>樣本外研究排序</h3>
+              <p class="muted">僅依逐年樣本外已選版本排序，不用全期最佳績效挑策略；通過家族證據門檻也不等於可立即買進。</p>
+            </div>
+            <div class="evidence-controls">
+              <label><input v-model="evidenceOnly" type="checkbox" /> 只看通過證據門檻</label>
+              <label>排序
+                <select v-model="evidenceSort">
+                  <option value="stress">額外成本後淨平均</option>
+                  <option value="expectancy">原成本後淨平均</option>
+                  <option value="samples">樣本數</option>
+                </select>
+              </label>
+            </div>
+          </div>
+          <p class="muted evidence-context">額外成本為既有完整手續費、交易稅與滑價之外，每筆往返再扣 0.20 個百分點；這只是敏感度，不是未來獲利預測。</p>
+          <div v-if="researchEvidence.long.length" class="evidence-grid">
+            <article v-for="row in researchEvidence.long" :key="row.family" class="evidence-row">
+              <div class="evidence-row-head"><h4>{{ row.label }}</h4><span :class="['status-badge', row.actionable === true ? 'ready' : 'insufficient']">{{ row.actionable === true ? '樣本外門檻通過' : '僅供研究' }}</span></div>
+              <p v-if="row.hypothesis" class="muted">{{ row.hypothesis }}</p>
+              <div class="evidence-numbers">
+                <span>淨平均 <b :class="metricTone(row.metrics.avgReturnPct)">{{ pct(row.metrics.avgReturnPct) }}</b></span>
+                <span>壓力後 <b :class="metricTone(row.stressed?.avgReturnPct)">{{ pct(row.stressed?.avgReturnPct) }}</b></span>
+                <span>樣本 <b>{{ integer(row.metrics.sampleCount) }}</b></span>
+                <span>PF <b>{{ row.metrics.profitFactorLabel }}</b></span>
+                <span>個股 <b>{{ integer(row.distinctStocks) }}</b></span>
+                <span>正收益測試年 <b>{{ row.positiveYears == null || row.testYears == null ? '-' : `${row.positiveYears}/${row.testYears}` }}</b></span>
+                <span>最差測試年 <b :class="metricTone(row.worstTestYearReturnPct)">{{ pct(row.worstTestYearReturnPct) }}</b></span>
+                <span>最近測試年 <b>{{ row.latestTest?.year || '-' }} · n={{ integer(row.latestTest?.sampleCount) }}</b></span>
+              </div>
+            </article>
+          </div>
+          <p v-else class="muted">{{ evidenceOnly ? '目前沒有通過既定樣本外門檻的多方家族；可取消篩選檢視研究假說，但不應因此買進。' : '目前沒有可呈現的多方樣本外資料。' }}</p>
+          <p v-if="researchEvidence.avoid.length" class="muted evidence-context">避跌家族另外檢視：{{ researchEvidence.avoid.map((row) => row.label).join('、') }}；避跌效益不是多單或放空獲利，不能混入上方排序。</p>
+        </div>
         <div class="family-grid">
           <article v-for="family in payload.families || []" :key="family.family" class="card family-card">
             <div class="family-head">
@@ -470,6 +509,7 @@ import {
   signalLane as classifySignalLane,
   sortSignals,
 } from "../models/strategyLabModel";
+import { buildStrategyEvidence, strategyFamilyLabel } from "../models/strategyEvidenceModel.js";
 
 const route = useRoute();
 const loading = ref(false);
@@ -481,6 +521,8 @@ const signalFamily = ref("");
 const signalDecision = ref("");
 const signalQuery = ref("");
 const selectedVariantId = ref("");
+const evidenceOnly = ref(true);
+const evidenceSort = ref("stress");
 
 const tabs = [
   { id: "signals", label: "今日決策" },
@@ -497,6 +539,8 @@ const familyNames = {
   distribution_warning: "出貨警示",
   persistent_momentum: "報酬持續性動能",
   signed_volume_continuation: "Signed-volume 量價延續",
+  trend_filtered_reversion: "上升趨勢短線超跌",
+  annual_high_proximity: "年度高點附近趨勢",
 };
 
 const ready = computed(() => payload.value?.status === "ready");
@@ -512,6 +556,7 @@ const experimentalPilotRadar = computed(() => strategyLanes.value.experimental.s
 const pullbackRadar = computed(() => strategyLanes.value.pullback.slice(0, 5));
 const confirmationRadar = computed(() => strategyLanes.value.confirmation.slice(0, 4));
 const riskRadar = computed(() => strategyLanes.value.risk.slice(0, 4));
+const researchEvidence = computed(() => buildStrategyEvidence(payload.value, { evidenceOnly: evidenceOnly.value, sortBy: evidenceSort.value }));
 const filteredSignals = computed(() => {
   const query = signalQuery.value.toUpperCase();
   const matches = (payload.value?.current_signals || []).filter((item) => {
@@ -566,7 +611,7 @@ function pilotExpectationLabel(item) {
   return "目前盤勢的 Profit Factor 或其他門檻未通過，不是一般推薦";
 }
 function chipStatusLabel(chip) { return ({ pass: "完整通過", conditional_pass: "小倉通過", fail: `通過 ${chip?.pass_count || 0}/${chip?.required_count || 3}`, insufficient: "資料待補" })[chip?.status] || "待確認"; }
-function familyLabel(value) { return familyNames[value] || value || "-"; }
+function familyLabel(value) { return familyNames[value] || strategyFamilyLabel(value); }
 function regimeLabel(value) {
   return ({ bull_normal_vol: "多頭／常態波動", bull_high_vol: "多頭／高波動", range_normal_vol: "區間／常態波動", range_high_vol: "區間／高波動", bear_normal_vol: "空頭／常態波動", bear_high_vol: "空頭／高波動" })[value] || value || "未知";
 }
@@ -623,23 +668,15 @@ function strategyWatchCondition(item) {
     wait_right_side_confirmation: "等待價格進入右側觸發帶，且盤勢、相對強弱與量能條件同時通過。",
     wait_chip_confirmation: "等待近期分點買超與集保集中條件同時確認。",
     wait_backtest_evidence: "等待同策略的時間切分淨期望與獲利因子通過執行門檻。",
+    wait_entry_open: "收盤後訊號已成立，等待隔日實際開盤價，再評估風險；今日沒有可執行價位。",
     avoid_or_reduce: "等待出貨警示解除，再重新檢查趨勢與籌碼。",
     wait_for_signal: "等待所選策略的價格與成交量條件成立。",
   })[item?.decision] || "等待下一個可驗證的策略條件成立。";
 }
-function decisionTone(value) { return ({ buy_on_confirmation: "decision-buy", wait_pullback: "decision-wait", wait_right_side_confirmation: "decision-wait", wait_chip_confirmation: "decision-wait", wait_backtest_evidence: "decision-wait", avoid_or_reduce: "decision-avoid" })[value] || ""; }
+function decisionTone(value) { return ({ buy_on_confirmation: "decision-buy", wait_pullback: "decision-wait", wait_right_side_confirmation: "decision-wait", wait_chip_confirmation: "decision-wait", wait_backtest_evidence: "decision-wait", wait_entry_open: "decision-wait", avoid_or_reduce: "decision-avoid" })[value] || ""; }
 function familyEvidenceActionable(family) {
   const gate = payload.value?.evidence_policy?.family_gates?.[family?.family];
-  if (typeof gate?.actionable === "boolean") return gate.actionable;
-  const avg = finite(family?.metrics?.avg_return_pct);
-  const pf = finite(family?.metrics?.profit_factor);
-  const winRate = finite(family?.metrics?.win_rate_pct);
-  const profitFactorPassed = (pf != null && pf > 1) || (pf == null && winRate != null && winRate >= 100);
-  return (family?.metrics?.status || family?.status) === "ready"
-    && Number(family?.metrics?.sample_count || 0) >= 30
-    && avg != null
-    && avg > 0
-    && profitFactorPassed;
+  return gate?.actionable === true;
 }
 function familyGateTone(family) { return familyEvidenceActionable(family) ? "ready" : family?.status === "ready" ? "research-only" : "insufficient"; }
 function familyGateStatusLabel(family) { return familyEvidenceActionable(family) ? "可執行" : family?.status === "ready" ? "研究可用／未過執行門檻" : "樣本不足"; }
@@ -648,7 +685,8 @@ function profitFactor(metrics) {
   if (pf != null) return pf.toFixed(2);
   return finite(metrics?.win_rate_pct) >= 100 && Number(metrics?.sample_count || 0) > 0 ? "∞（無虧損）" : "-";
 }
-function sourceRole(value) { return ({ pocket: "基礎籌碼條件", main_trust: "主力＋投信", branch: "關鍵分點", system: "多訊號／進出場", bollinger: "布林策略", floor: "地板股", regime: "盤勢方法", persistent_momentum_research: "台股報酬持續性研究", signed_volume_research: "台股方向成交量研究", finlab_momentum: "FinLab 台股動能公開研究", finlab_exit_timing: "FinLab 公開出場研究", short_term_reversal_research: "短期反轉原始研究", commission: "官方手續費依據", transaction_tax: "官方證交稅依據", backtest_overfitting: "回測過度擬合研究" })[value] || value || "方法來源"; }
+function metricStatus(value) { return value === "ready" ? "樣本可用" : "樣本不足"; }
+function sourceRole(value) { return ({ pocket: "基礎籌碼條件", main_trust: "主力＋投信", branch: "關鍵分點", system: "多訊號／進出場", bollinger: "布林策略", floor: "地板股", regime: "盤勢方法", persistent_momentum_research: "台股報酬持續性研究", signed_volume_research: "台股方向成交量研究", finlab_momentum: "FinLab 台股動能公開研究", finlab_exit_timing: "FinLab 公開出場研究", short_term_reversal_research: "短期反轉原始研究", liquidity_reversal_research: "流動性與短期反轉研究", annual_high_research: "年度高點錨定研究", commission: "官方手續費依據", transaction_tax: "官方證交稅依據", backtest_overfitting: "回測過度擬合研究", anomaly_trading_costs: "交易成本與異象研究" })[value] || value || "方法來源"; }
 
 function applyLaneFilter(value) {
   signalLaneFilter.value = value;
@@ -846,6 +884,19 @@ onMounted(() => load(false));
 .family-metrics span { display: block; color: var(--muted); font-size: .66rem; }
 .family-metrics b { font-size: .88rem; }
 .family-card > p { margin: .75rem 0 0; font-size: .72rem; line-height: 1.45; }
+.evidence-shortlist h3 { margin: 0 0 .3rem; font-size: 1rem; }
+.evidence-controls { display: flex; flex-wrap: wrap; align-items: end; gap: .6rem 1rem; }
+.evidence-controls label { display: flex; align-items: center; gap: .35rem; color: var(--muted); font-size: .72rem; }
+.evidence-controls select { max-width: 190px; }
+.evidence-context { margin: .65rem 0; font-size: .72rem; line-height: 1.5; }
+.evidence-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: .7rem; }
+.evidence-row { min-width: 0; padding: .7rem; border: 1px solid var(--border); border-radius: 8px; }
+.evidence-row-head { display: flex; justify-content: space-between; align-items: flex-start; gap: .5rem; }
+.evidence-row h4 { margin: 0; font-size: .85rem; }
+.evidence-row p { font-size: .7rem; line-height: 1.5; }
+.evidence-numbers { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: .4rem; font-size: .69rem; }
+.evidence-numbers span { min-width: 0; overflow-wrap: anywhere; color: var(--muted); }
+.evidence-numbers b { color: var(--text-2); }
 .table-card { overflow: hidden; }
 .table-head p { margin: -.4rem 0 .7rem; font-size: .75rem; }
 .table-wrap { overflow-x: auto; }
@@ -870,7 +921,7 @@ onMounted(() => load(false));
   .hero-kpis { grid-template-columns: repeat(2, minmax(0, 1fr)); }
   .hero-kpis > div:nth-child(2) { border-right: 0; }
   .hero-kpis > div:nth-child(-n+2) { border-bottom: 1px solid var(--border); }
-  .signal-grid, .family-grid, .breakdown-grid { grid-template-columns: 1fr; }
+  .signal-grid, .family-grid, .breakdown-grid, .evidence-grid { grid-template-columns: 1fr; }
   .diagnostic-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
   .diagnostic-grid > div:nth-child(2) { border-right: 0; }
   .diagnostic-grid > div:nth-child(-n+2) { border-bottom: 1px solid var(--border); }

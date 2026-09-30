@@ -35,6 +35,7 @@ from scripts.ops.gcp_dispatcher import (
     SCHEDULE_POLICY,
     SCHEDULE_POLICY_EFFECTIVE_OFFICIAL_SESSION,
     SCHEDULE_POLICY_VERSION,
+    official_market_session,
 )
 from scripts.ops.gcp_pipeline import (
     POINTER_KEY,
@@ -1029,6 +1030,7 @@ def _mapped_terminal_session(
     terminal: dict[str, Any],
     *,
     official_sessions: list[str],
+    calendar_rows: list[dict[str, Any]] | None = None,
 ) -> str | None:
     event_id = str(terminal.get("event_id") or "")
     mode = WRITER_EVENT_TARGET_MODE.get(event_id)
@@ -1039,7 +1041,18 @@ def _mapped_terminal_session(
         value for value in {_strict_date(item) for item in official_sessions} if value
     )
     if mode == "same-day":
-        return scheduled if scheduled in official else None
+        if scheduled in official:
+            return scheduled
+        # A known historical holiday launch is attributable to the preceding
+        # authority, but never earns success credit. The caller invalidates
+        # that session. Missing year/calendar evidence must remain unmappable.
+        if calendar_rows is None:
+            return None
+        status = official_market_session(date.fromisoformat(scheduled), calendar_rows)
+        if status.get("is_trading_day"):
+            return None
+        candidates = [value for value in official if value < scheduled]
+        return candidates[-1] if candidates else None
     if mode == "latest-official-on-or-before":
         candidates = [value for value in official if value <= scheduled]
         return candidates[-1] if candidates else None
@@ -1054,6 +1067,8 @@ def _audit_writer_terminal_health(
     official_sessions: list[str],
     shadow_url: str,
     now: datetime,
+    mapping_official_sessions: list[str] | None = None,
+    calendar_rows: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     """Bind every in-scope Cloud Run writer journal to exactly one LRO.
 
@@ -1155,8 +1170,19 @@ def _audit_writer_terminal_health(
             continue
         if terminal.get("policy_scope") is not True:
             continue
-        mapped = _mapped_terminal_session(terminal, official_sessions=official)
         scheduled_date = _strict_date(terminal.get("scheduled_date"))
+        # Every recognized event maps on or before its scheduled day. Old
+        # terminal objects remain readable, but need no calendar-year probe
+        # once their scheduled day is before the observation window.
+        if scheduled_date is not None and scheduled_date < lower_bound:
+            continue
+        mapped = _mapped_terminal_session(
+            terminal,
+            official_sessions=mapping_official_sessions or official,
+            calendar_rows=calendar_rows,
+        )
+        if mapped is not None and mapped < lower_bound:
+            continue
         if mapped is None:
             if scheduled_date is not None and scheduled_date < lower_bound:
                 continue
@@ -1190,6 +1216,11 @@ def _audit_writer_terminal_health(
     for terminal, mapped in scoped_terminals:
         token = _terminal_token(terminal)
         terminal_errors: list[str] = []
+        if (
+            WRITER_EVENT_TARGET_MODE.get(str(terminal.get("event_id") or "")) == "same-day"
+            and terminal.get("scheduled_date") != mapped
+        ):
+            terminal_errors.append("core market writer was dispatched on an official non-trading day")
         terminal_errors.extend(str(value) for value in terminal.get("intrinsic_errors") or [])
         if terminal.get("creditable") is not True:
             terminal_errors.append("terminal has no creditable Execution lifecycle")
@@ -1594,9 +1625,13 @@ def collect(
             calendar_rows, calendar_evidence = _calendar(
                 store, root / "state" / "twse-holiday-calendar.json", now=now
             )
-            sessions = expected_market_sessions(
-                calendar_rows, now=now, count=max(args.required_sessions + 15, 20)
+            mapping_sessions = expected_market_sessions(
+                calendar_rows, now=now, count=max(args.required_sessions + 15, 20) + 1
             )
+            # The extra predecessor is mapping context, not another credited
+            # observation day. Otherwise the first 02:30 terminal in each
+            # rolling window globally poisons all later sessions forever.
+            sessions = mapping_sessions[1:]
             runs = _merge_writer_runs(
                 load_pipeline_runs(root / "state" / "ops.db", since=now - timedelta(days=120)),
                 _load_writer_attempts(store),
@@ -1617,6 +1652,8 @@ def collect(
                 official_sessions=sessions,
                 shadow_url=args.shadow_url,
                 now=now,
+                mapping_official_sessions=mapping_sessions,
+                calendar_rows=calendar_rows,
             )
             results = [
                 evaluate_session(

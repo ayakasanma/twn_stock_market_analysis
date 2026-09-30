@@ -15,6 +15,7 @@ const routes = [
   { path: "/valuation", name: "Valuation", component: () => import("../views/Valuation.vue") },
   { path: "/etf-flow", name: "EtfFlow", component: () => import("../views/EtfFlow.vue") },
   { path: "/dashboard", name: "Dashboard", component: () => import("../views/Dashboard.vue") },
+  { path: "/intraday", name: "Intraday", component: () => import("../views/Intraday.vue") },
   { path: "/chart", name: "ChartAnalysis", component: () => import("../views/ChartAnalysis.vue") },
   { path: "/industry-map", name: "IndustryMap", component: () => import("../views/IndustryMap.vue") },
 ];

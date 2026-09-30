@@ -483,6 +483,10 @@ def materialize_authority(store: ObjectStore, pointer: dict[str, Any], root: Pat
         site,
         expected_session=pointer.get("expected_session"),
         deployment_kind=str(pointer["site_deployment_kind"]),
+        # This is the generation/hash-pinned prior authority, not a new full
+        # publication. Restore its precise legacy signature so the first v9
+        # full can run; new candidate promotion remains on the strict gate.
+        allow_legacy_strategy_families=True,
     )
     manifest = site / "static-api" / "_manifest.json"
     if sha256_file(manifest) != pointer["manifest_sha256"]:

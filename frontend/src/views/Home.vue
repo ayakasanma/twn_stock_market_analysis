@@ -111,7 +111,7 @@ import { computed, markRaw, onMounted, ref } from "vue";
 import { useRouter } from "vue-router";
 import {
   AlertTriangle, ArrowRight, BookOpenCheck, Bot, BriefcaseBusiness, ChevronRight,
-  CircleDollarSign, Crosshair, Info, Layers3, LineChart, ListFilter, Network, Radar, Search,
+  CircleDollarSign, Crosshair, Info, Layers3, LineChart, ListFilter, Network, Radar, Radio, Search,
   ShieldAlert, Star, UsersRound,
 } from "@lucide/vue";
 import StockSearch from "../components/StockSearch.vue";
@@ -129,6 +129,7 @@ const toolGroups = [
   {
     title: "找出機會", subtitle: "從全市場訊號快速縮小範圍", icon: markRaw(Radar),
     items: [
+      { to: "/intraday", name: "盤中速覽", description: "上櫃盤中排行與延遲行情入口", icon: markRaw(Radio) },
       { to: "/rising", name: "飆風向上股", description: "量價與籌碼同步轉強", icon: markRaw(LineChart) },
       { to: "/pattern-rankings", name: "技術型態排行", description: "日線與週線型態掃描", icon: markRaw(ListFilter) },
       { to: "/seven-factors", name: "七因子模型", description: "多維度交叉驗證", icon: markRaw(BookOpenCheck) },

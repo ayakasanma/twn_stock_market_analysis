@@ -14,6 +14,10 @@ from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
 from scripts.ops.oci_pipeline import (
+    EXPECTED_STRATEGY_FAMILY_IDS,
+    EXPECTED_STRATEGY_MODEL_VERSION,
+    LEGACY_STRATEGY_FAMILY_IDS,
+    LEGACY_STRATEGY_MODEL_VERSION,
     _cutover_report_fingerprint,
     _persistent_publish_mode,
     _validate_data_volume_identity,
@@ -79,7 +83,11 @@ def site_fixture(*, source: str = "computed", date: str = "2026-07-21"):
         for timeframe, limit in (("D", 360), ("W", 200), ("M", 120)):
             add(f"/api/stocks/{stock_id}/kline?limit={limit}&tf={timeframe}")
     for url in market:
-        add(url, payload={"status": "ok"})
+        payload = {"status": "ok"}
+        if url == "/api/market/strategy-lab":
+            payload["model_version"] = EXPECTED_STRATEGY_MODEL_VERSION
+            payload["families"] = [{"family": family} for family in EXPECTED_STRATEGY_FAMILY_IDS]
+        add(url, payload=payload)
     recommendations_url = "/api/etf/recommendations"
     add(
         recommendations_url,
@@ -119,6 +127,7 @@ def site_fixture(*, source: str = "computed", date: str = "2026-07-21"):
         "global_kline_affected_stock_count": 0,
         "global_kline_affected_stock_allowed": 1,
         "strategy_lab_family_count": 7,
+        "strategy_lab_family_ids": list(EXPECTED_STRATEGY_FAMILY_IDS),
         "strategy_lab_ready_variants": 4,
         "strategy_lab_actionable_long_family_count": 1,
         "production_freshness": {"ok": True, "target_date": date},
@@ -595,6 +604,87 @@ class OciPipelineTests(unittest.TestCase):
                 required_stock_id="8358",
             )
 
+    def test_new_candidate_requires_exact_manifest_and_asset_family_ids(self):
+        manifest, payloads = site_fixture()
+
+        def validate():
+            return _validate_site_contract(
+                manifest,
+                payloads.__getitem__,
+                expected_session="2026-07-21",
+                deployment_kind="full",
+                required_stock_id="8358",
+            )
+
+        for family_ids in (
+            list(EXPECTED_STRATEGY_FAMILY_IDS[:-1]),
+            [*EXPECTED_STRATEGY_FAMILY_IDS, "unexpected"],
+            [*EXPECTED_STRATEGY_FAMILY_IDS[:-1], EXPECTED_STRATEGY_FAMILY_IDS[0]],
+        ):
+            with self.subTest(manifest_ids=family_ids):
+                manifest["strategy_lab_family_ids"] = family_ids
+                with self.assertRaisesRegex(RuntimeError, "exact family IDs"):
+                    validate()
+        manifest["strategy_lab_family_ids"] = list(EXPECTED_STRATEGY_FAMILY_IDS)
+        strategy_file = next(
+            row["file"] for row in manifest["urls"] if row["url"] == "/api/market/strategy-lab"
+        )
+        original_families = payloads[strategy_file]["families"]
+        payloads[strategy_file]["families"] = original_families[:-2] + [original_families[0]]
+        with self.assertRaisesRegex(RuntimeError, "asset family IDs"):
+            validate()
+        payloads[strategy_file]["families"] = original_families
+        payloads[strategy_file]["model_version"] = LEGACY_STRATEGY_MODEL_VERSION
+        with self.assertRaisesRegex(RuntimeError, "model version"):
+            validate()
+
+    def test_rollback_accepts_prior_seven_family_site_but_new_candidate_does_not(self):
+        manifest, payloads = site_fixture()
+        manifest.pop("strategy_lab_family_ids")
+        strategy_file = next(
+            row["file"] for row in manifest["urls"] if row["url"] == "/api/market/strategy-lab"
+        )
+        payloads[strategy_file]["families"] = [
+            {"family": family} for family in LEGACY_STRATEGY_FAMILY_IDS
+        ]
+        payloads[strategy_file]["model_version"] = LEGACY_STRATEGY_MODEL_VERSION
+        result = _validate_site_contract(
+            manifest, payloads.__getitem__,
+            expected_session="2026-07-21", deployment_kind="rollback", required_stock_id="8358",
+        )
+        self.assertEqual(result["deployment_kind"], "rollback")
+        with self.assertRaisesRegex(RuntimeError, "exact family IDs"):
+            _validate_site_contract(
+                manifest, payloads.__getitem__,
+                expected_session="2026-07-21", deployment_kind="full", required_stock_id="8358",
+            )
+        sealed_source = _validate_site_contract(
+            manifest, payloads.__getitem__,
+            expected_session="2026-07-21", deployment_kind="full", required_stock_id="8358",
+            allow_legacy_strategy_families=True,
+        )
+        self.assertEqual(sealed_source["deployment_kind"], "full")
+        manifest["incremental_updates"] = {"etf": {"as_of": "2026-07-21"}}
+        incremental = _validate_site_contract(
+            manifest, payloads.__getitem__,
+            expected_session="2026-07-21", deployment_kind="etf", required_stock_id="8358",
+        )
+        self.assertEqual(incremental["deployment_kind"], "etf")
+        manifest["strategy_lab_family_ids"] = None
+        with self.assertRaisesRegex(RuntimeError, "exact family IDs"):
+            _validate_site_contract(
+                manifest, payloads.__getitem__,
+                expected_session="2026-07-21", deployment_kind="full", required_stock_id="8358",
+                allow_legacy_strategy_families=True,
+            )
+        manifest["strategy_lab_family_ids"] = list(EXPECTED_STRATEGY_FAMILY_IDS)
+        with self.assertRaisesRegex(RuntimeError, "model version"):
+            _validate_site_contract(
+                manifest, payloads.__getitem__,
+                expected_session="2026-07-21", deployment_kind="full", required_stock_id="8358",
+                allow_legacy_strategy_families=True,
+            )
+
     def test_full_rejects_incremental_required_kline_sources(self):
         manifest, payloads = site_fixture(source="incremental_kline")
         with self.assertRaisesRegex(RuntimeError, "required deployed asset"):
@@ -605,6 +695,63 @@ class OciPipelineTests(unittest.TestCase):
                 deployment_kind="full",
                 required_stock_id="8358",
             )
+
+    def test_v8_sealed_restore_and_incremental_transition_do_not_authorize_new_full(self):
+        manifest, payloads = site_fixture()
+        manifest.pop("strategy_lab_family_ids")
+        strategy_file = next(
+            row["file"] for row in manifest["urls"] if row["url"] == "/api/market/strategy-lab"
+        )
+        payloads[strategy_file].update(
+            model_version="warrant-brother-open-data-v8",
+            families=[{"family": family} for family in LEGACY_STRATEGY_FAMILY_IDS],
+        )
+        arguments = dict(expected_session="2026-07-21", required_stock_id="8358")
+        with self.assertRaisesRegex(RuntimeError, "exact family IDs"):
+            _validate_site_contract(
+                manifest, payloads.__getitem__, deployment_kind="full", **arguments,
+            )
+        restored = _validate_site_contract(
+            manifest, payloads.__getitem__, deployment_kind="full",
+            allow_legacy_strategy_families=True, **arguments,
+        )
+        self.assertEqual(restored["deployment_kind"], "full")
+        manifest["incremental_updates"] = {"etf": {"as_of": "2026-07-21"}}
+        patched = _validate_site_contract(
+            manifest, payloads.__getitem__, deployment_kind="etf", **arguments,
+        )
+        self.assertEqual(patched["deployment_kind"], "etf")
+
+    def test_v8_legacy_compatibility_requires_absent_ids_exact_model_and_seven_unique_families(self):
+        for invalid in ("declared_ids", "unknown_model", "duplicate_family", "missing_family", "extra_family"):
+            with self.subTest(invalid=invalid):
+                manifest, payloads = site_fixture()
+                manifest.pop("strategy_lab_family_ids")
+                strategy_file = next(
+                    row["file"] for row in manifest["urls"] if row["url"] == "/api/market/strategy-lab"
+                )
+                strategy = payloads[strategy_file]
+                strategy.update(
+                    model_version="warrant-brother-open-data-v8",
+                    families=[{"family": family} for family in LEGACY_STRATEGY_FAMILY_IDS],
+                )
+                if invalid == "declared_ids":
+                    manifest["strategy_lab_family_ids"] = None
+                elif invalid == "unknown_model":
+                    strategy["model_version"] = "warrant-brother-open-data-v80"
+                elif invalid == "duplicate_family":
+                    strategy["families"][-1] = strategy["families"][0]
+                elif invalid == "missing_family":
+                    strategy["families"].pop()
+                else:
+                    strategy["families"].append({"family": "unexpected"})
+                for kind in ("full", "etf"):
+                    with self.subTest(deployment_kind=kind), self.assertRaisesRegex(RuntimeError, "exact family IDs"):
+                        _validate_site_contract(
+                            manifest, payloads.__getitem__, expected_session="2026-07-21",
+                            deployment_kind=kind, required_stock_id="8358",
+                            allow_legacy_strategy_families=True,
+                        )
 
     def test_market_close_accepts_incremental_kline_only_for_current_target(self):
         manifest, payloads = site_fixture(source="incremental_kline")

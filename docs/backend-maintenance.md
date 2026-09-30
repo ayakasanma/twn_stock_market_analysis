@@ -12,6 +12,22 @@
 
 ## 正式資料流
 
+### 2026-09-30 保留原網址的背景更新遷移修復
+
+原網址仍固定為 `https://twn-stock-market-analysis.pages.dev/`；本輪不是新建另一個正式網站，也不是修改 DNS。GitHub full run `36740195166` 的 runner 尚未開始即被帳務／spending-limit 限制拒絕。唯讀核對時正式 full／ETF target 為 9/24，GCP shadow incremental K 線／ETF 已到 9/30，但 full 仍在 9/16，acceptance 為 0/5；不能只看最新 incremental 日期宣稱完整更新或切換成功。
+
+切換分支先合入截至 `ed7ec42` 的 main 功能，保留九個 v9 策略家族、ETF reverse lookup 與隔離的盤中 Worker。9/30 GCP full `twn-stock-full-nx84d` 被 `unsafe_quarantined=['6669']` 擋住：籌碼 material-exit 警示不應將已隔離股票的 `wait_for_signal` 覆蓋成可執行決策。修正保留警示但維持隔離；v9 仍逐筆驗右側 canonical price/position/evidence parity，不移除原發布閘門。
+
+升級相容性只對精確 legacy 簽章開放：model 必須是 `warrant-brother-open-data-v7`／`-v8`，manifest 尚未宣告 family IDs，資產為精確七個不重複家族。Generation/hash-pinned GCS authority 和封存 bootstrap 還原可顯式接受這個簽章；首個 v9 full 前的 K 線／ETF 增量也可過渡。未知版本、null/錯誤 IDs、缺失／多餘家族拒絕。新 full 的 promotion 和五日驗收仍要求精確九家族 v9，不能把來源還原的例外套到新發布。
+
+GCP backups `twn-stock-backup-bwhpn`／`twn-stock-backup-f4g9b` 的平台 `status.conditions[type=Completed]` 明示 `The configured memory limit was reached`，logs 另記 signal 9。隔離還原原先未指定 temporary directory，會把膨脹後的 SQLite／tar／site 放進 Cloud Run 計入 RAM 的預設 `/tmp`；現在明確在 release 的 dedicated ext4 workspace 父目錄建立 scratch。完整性檢查過的壓縮 release 不變，只清除可重建的 `.backup-work` 原始 scratch，給獨立還原留出磁碟空間。四檔 GCS round-trip、精確 target/8358/1,800、resource guard、byte-identical evidence 與 independent commit marker 均不變；測試另驗 scratch 所在檔案系統、成功／失敗 cleanup 和 sealed source bytes 不变。仍須以新 execution 的資源與 terminal 證據驗修復效果。
+
+Dispatcher 的五個當日 core events 現讀取 acceptance 維護的 GCS 官方 TWSE calendar cache：年份必須涵蓋 scheduled date、日期有效、fetched_at 不可未來或逾 370 天，官方休市不啟動新的 core writer，無可用日曆則 fail closed；既有 LRO reconciliation、backup／acceptance／maintenance 不因此停掉。Acceptance 額外解析一個 predecessor 只供最早次晨 terminal 映射，不增加有效日數。已錯派到官方休市的 core terminal 仍映射前一官方 session 並永久 invalid，不得獲成功 credit；缺日曆或未知映射仍全域 fail closed。舊 append-only 證據不改寫。
+
+9/30 mainforce `twn-stock-mainforce-4g97g` 僅取得 1,748/1,964 檔 exact-date 快照，低於 1,866 門檻。Wrong-date／empty／thin 頁面保持 unknown，禁止當成 transport failure 重試湊及格或降低 95% gate。後來來源補齊不修復這一天的 append-only 失敗。新映像需先證明 full、次晨 backup 和連續五個官方交易日乾淨；再做最新 hosted checkpoint、lease-held full-history proof 及 transactional production cutover。未有 production marker/smoke 前仍不合併 PR #45／#44、不停 hosted schedules、不切 recurring writers 到 production。
+
+本文件 8/4 事故段落的「只 invalidate 最新 as_of」是當時措施，已被 9/22 的 inclusive window／actual written dates 契約取代，不可再用來保留失效的重疊快取。永久 source archives 與全歷史 primary-key／temporal proof 仍保留，derived cache 的重建不得充當刪除來源資料的理由。
+
 ### 2026-09-07 工作台覆核與尚未完成的切換
 
 2026-09-11 停更修復：live full 仍使用 c9fa873f 舊映像，9/7 的 Terraform plan 曾因 PowerShell 未引用 `-out=...` 參數而失敗，當時沒有 runtime apply。這次以完整引號參數重建 fresh plan，驗明 0 add／10 in-place／0 destroy 後 apply；九個 Jobs 與 dispatcher 現使用 723ed65 的 digest `sha256:0f09dca6f04afdcdc5a67f0f277163828b9dba5ab5eeba6c2fca9bcf2bb2d398`，post-plan no-change，六 writers 仍 shadow。dispatcher ready revision `twn-stock-dispatcher-00028-2d6`。這是部署修复，不是已完成全市場資料更新。
@@ -105,6 +121,36 @@ GCP service account 必須一服務一身份：builder／pipeline／dispatcher�
 `cutover_enabled=true` 的準備 plan 必須是只新增 cutover job、Scheduler read role/binding 與兩個 production-secret accessor，不改六個 shadow writer template。現行 ignored `terraform.tfvars` 刻意不保存原站兩個 root-controlled 值，所以每個 fresh plan 都要明確傳 `cloudflare_production_project=twn-stock-market-analysis` 與 `cloudflare_production_url=https://twn-stock-market-analysis.pages.dev`；prep 同時傳 `cutover_enabled=true`／`publish_target=shadow`，marker、PR #45 merge 與 queue drain 後的 production plan 則傳 `cutover_enabled=false`／`publish_target=production`。漏值應 fail closed，state 變更後不得重用舊 plan，replacement 或任何清單外資源變更都要停止。Production URL 的 env 只在 `publish_target=production` 時才和 production project、secret pair、writer arg 同批切換，避免收證期多出無意義 revision。
 
 Draft PR #45 預先移除七個 GitHub-hosted cron：`deploy-cloudflare-pages.yml`、`refresh-market-close.yml`、`refresh-mainforce-latest.yml`、`refresh-etf-holdings.yml`、`backfill-kline-history.yml`、`backfill-mainforce.yml` 與 `daily-refresh-watchdog.yml`；七者的 `workflow_dispatch` 都必須保留。`mirror-oci-caches.yml` 的每日 03:30 self-hosted schedule 必須保留作為回復資產。這些刪除在 Draft branch 不影響 default `main`；只有 production cutover marker 與 cutover job 的完整 smoke 成功後，才能在 GCP scheduler 仍暫停時合併 PR #45。合併後再切 production writer templates、恢復 scheduler 與驗自動 tick，不得先恢復 GCP 又留 hosted cron 形成雙 writer。不合併 Oracle PR #44。
+### 盤中速覽：授權、隔離與免費額度
+
+`/intraday` 是**參考看盤**，不是盤後 authority，也不是策略輸入。`frontend/public/_worker.js` 僅在 `/intraday/tpex-board` 被呼叫，讀取櫃買中心 OpenAPI 的上櫃盤中漲幅、跌幅及成交額排行榜（政府資料開放平臺資料集 [17252](https://data.gov.tw/dataset/17252)、[17253](https://data.gov.tw/dataset/17253)、[17251](https://data.gov.tw/dataset/17251)）。只允許固定的三個 URL，必須驗證 JSON 欄位、日期和三榜同日，再依數值排序（上游陣列以代號排序），資料不符或來源失敗時回報不可用，不以昨天資料假冒今日，也不得寫入 SQLite、`static-api`、日 K、估值或策略。成交值 OpenAPI schema 未註明單位，前端只能顯示來源原值並明示單位未知。榜單標示來源資料日、來源 `Last-Modified`（若有）和本站取得時間；取得時間不等於行情發布時間。政府資料集雖命名「盤中」，公告更新頻率為每日，不能承諾分鐘級延遲。依[政府資料開放授權條款](https://data.gov.tw/license)明示來源。
+
+個股上櫃報價採 TradingView 官方 display-only 嵌入元件並保留原始署名，僅透過股票索引明確確認 `market=tpex` 的四碼股票顯示；元件數字不抽取、不進入模型。2026-09-23 實測 `TPEX:8358` 元件可顯示延遲價格，但 `TWSE:2330` 元件明示只能在 TradingView 原站觀看。上市股因此只提供證交所基本市況與 TradingView 原站連結，不能聲稱本站已取得上市股盤中報價。[證交所資訊服務問答](https://www.twse.com.tw/zh/products/information/qa.html)明確區分免費瀏覽與公開再傳輸授權；不可把 MIS `getStockInfo.jsp` 或個人免費 Fugle key 當成本站公眾報價代理。
+
+Cloudflare Pages Advanced Mode `_worker.js` 與 `_routes.json` 必須放在 `frontend/public/`，隨 Vite 拷入 `dist`，才能在 GitHub、OCI/GCP site tar、回滾等全部部署路徑保留。`_routes.json` 只能包含 `/intraday/tpex-board`，其餘靜態路徑不能意外消耗 Functions 免費請求額度。Pages Functions 與 Workers Free 共用每日請求額度；這是免費層上限，不是無限制或保證可用。上限耗盡或來源故障時保持盤後靜態站可用、盤中卡片顯示錯誤，不得降低原有盤後資料品質閘門。驗收時檢查 `/intraday/tpex-board` schema、日期、授權署名與來源時間，並在瀏覽器實際驗 `/intraday?stock_id=8358` 及上市股 2330 的限制說明、首頁/盤後 chart、console error 與水平溢出。
+
+### 2026-09-22 正式站最小修復（與 GCP cutover 分離）
+
+9/21 正式站收盤 K 線已到當日，但完整分析／ETF 仍停在 9/17。
+Hosted full run `35621897760` 的行情／法人／分點已通過，失敗在配息 coverage 0/52；
+ETF run `35646588952` 的持股 52/52 已通過，官方配息 HTTP 連線被中斷。
+這不是 billing zero-step。GitHub cron 還有獨立的數小時建立延遲，調整 exporter 無法承諾解決平台排程準點性。
+
+把遷移分支中已測試的配息有限重試、公司清單完整性檢查與 ETF 工作台修正獨立發布到 hosted 正式路徑。
+配息同一官方請求最多四次、30/60/120 秒退避；仍須通過 500 events／50 ETFs、80% 保留比例與逐檔完整性。
+不改來源、不用舊資料冒充當日、不降低品質 gate、不切換 GCP writers，也不移除七個 hosted schedule。
+ETF 增量匯出現在會同步更新現有個股 analysis 的 `etf` 區段（包括清空已退出持有），
+保留 analysis 日期、策略、估值及 fallback provenance；不新增 per-stock ETF URL，也不重算全市場策略。
+Manifest `incremental_updates.etf.stock_exposure_count` 記錄更新數，避免晚間 ETF 已更新但股票反查仍需等下次 full。
+前端保留請求合併、舊回應失效防護，已完成的 API 快取最多 64 筆；ETF 搜尋支援名稱／代號並避免誤用先前代號。
+
+### 2026-09-22 Copilot follow-up：股票 universe 與重疊快取閘門
+
+正式刷新在任何 `stock_basic` upsert 前，必須先取得 TWSE 與 TPEx 的完整合併四碼股票 universe，且數量至少 1,800 檔。任一交易所請求失敗、回傳空／格式錯誤、或合併後低於門檻，都會回傳可診斷的錯誤並保留既有主檔；不可把部分 HTTP 200 回應寫入資料庫，再由後面的數量檢查補救。`run_refresh_pipeline()`、首次 bootstrap 與背景 K 線載入工作都會傳播這個失敗並停止後續刷新。只有明確傳入較小 `minimum_stock_count` 的單元測試／小型 fixture 才可使用低於正式門檻的 universe。
+
+行情重疊刷新會涵蓋 `latest_date - 35` 日至 `latest_date`（含首尾）的日期。只要該窗口有行情、法人或 TPEx 行情列被更新，就必須以 `invalidate_range()` 清除窗口內每個 `screen_result_cache.as_of`；不可只刪最新日期，也不可讓 TPEx-only 更新略過失效。窗口外的歷史快取保留，之後由該日期的第一次查詢重新計算。
+
+TPEx history fallback 若實際寫入窗口外較早日期，也必須以該 actual date 呼叫 `invalidate_as_of()`；不能只刪 requested start/end。失效要在 technical-indicator 重算之前完成，避免重算失敗後留下舊 screen 結果。`public_data_loader`、逐股 official reconciliation 與 bootstrap 的 invalidation SQL／commit 失敗均傳播，不可 blanket `except: pass` 後宣稱刷新成功。
 
 ### Oracle A1 目標資料流與切換狀態
 
@@ -379,6 +425,8 @@ ETF 持倉由 `stock_etf_exposure()` 加入個股 `/analysis` payload，包含�
 
 ETF 獨立排程使用 `scripts/refresh_etf_stage.py`：每次先同步 TWSE 清單，再抓全部國內主動式及規模前 30 的國內被動式 ETF；只有 cache 少於兩個快照日時才匯入公開 GitHub 主動式歷史。持股完成後，`refresh_etf_price_history()` 用 TWSE `STOCK_DAY` 補非四碼主動 ETF（cold cache 從上市日、最多五年；既有 cache 重疊 65 日；不足的被動 ETF 只先補 400 日），成交股數仍換算成張並只保存完整正 OHLCV；fetch 有寫入不代表成功，必須另通過 exact target date/90% universe gate。`load_etf_dividend_calendar()` 一次抓取 ETF e添富年度清單並只保存追蹤 universe，寫入 `etf_dividend_calendar`、逐檔 `etf_dividend_coverage` 與 `etf_dividend_sync_state`；不得改抓 xiaoyu、CMoney 或用 ETF 名稱推估配息日，也不得用全域 coverage 讓未包含在本次 universe 的新 ETF 自動變成 covered。`load_etf_holdings()` 收到顯式 `etf_ids` 後不得再次依 active flag 縮小清單。驗證以本輪 requested/loaded、三日內揭露率與 active/passive 分布為準；MoneyDJ 某檔延遲應標成近期或 stale 並降分，不可把舊日期覆寫成 target。完整 `daily` 也使用同一個 active + passive 30 universe，並由 production exporter 對 price/dividend 證據再 fail closed，避免 17:10 又把 ETF 範圍退回只有主動式或發布舊價。
 
+2026-09-22 官方 ETF 配息來源故障排查：GitHub-hosted runner 對 `wwwc.twse.com.tw` 可能回 `RemoteDisconnected`，使刷新報告顯示 `ETF dividend coverage gate failed: 0/52`，即使股價與持股已成功。配息抓取最多四次，依序嘗試證交所 `wwwc.twse.com.tw` 與 `www.twse.com.tw` 上完全相同的機構投資人配息清單，成功報告及逐檔 authority 要記錄實際網域。兩個網域都失敗、版型不可解析，或來源筆數／ETF 數／既有資料保留率不足時，仍保留舊快取並讓正式匯出失敗；不得以舊快取冒充本次新鮮成功。官方頁面兩個網域都經實際 HTTP 200 與同一 parser 驗證為 1,309 筆、117 檔（2021–2027 查詢窗）；部署仍須在 runner 上重新證明完整 gate。
+
 ## 技術型態母快取
 
 正式站沒有動態 FastAPI，所以 `/api/screen/pattern-rankings` 採一次全市場運算、資料庫保存、瀏覽器即時篩選：
@@ -393,7 +441,9 @@ ETF 獨立排程使用 `scripts/refresh_etf_stage.py`：每次先同步 TWSE 清
 
 ## 策略實驗室與回測快照
 
-`backend/services/strategy_lab.py` 建立量價突破、布林窄帶、月線拉回、地板反轉、高檔轉弱、報酬持續性動能與 signed-volume 延續七個家族，保留公開規則基線、預先定義的條件過濾與出場版本。Model v8 延續 20 日時間出場＋災難停損版本，另為突破、持續性動能與 signed-volume 各加一個 exact `next_session_stop_limit` 右側版本；trigger、0.5 ATR／2.5% chase cap、未觸發／跳空超價不成交與成交同日停損都在回測與今日計畫共用，不能只改 UI 產生追價推薦。高檔轉弱避跌版本仍只衡量固定觀察期避跌效益，不模擬放空。完整方法、成本與欄位契約見 `docs/strategy-backtest.md`。
+`backend/services/strategy_lab.py` 建立量價突破、布林窄帶、月線拉回、地板反轉、高檔轉弱、報酬持續性動能、signed-volume 延續，以及上升趨勢短線超跌與年度高點附近趨勢九個家族，保留公開規則基線、預先定義的條件過濾與出場版本。Model v9 新增兩個假說的 base/strict 版本、獨立的樣本外成本壓力與年度穩定度診斷；這不是獲利保證。新家族收盤後訊號只給 `wait_entry_open`，不能拿未知的隔日開盤價造 entry/stop/target。20 日時間出場＋災難停損版本沒有固定停利或移動停利，既有多方版本仍用 bracket＋達 5% 浮盈後的 7% peak trailing。高檔轉弱避跌版本明確使用 `avoidance_horizon`：只衡量固定觀察期避跌效益，不模擬放空或輸出 trailing policy。完整方法、成本與欄位契約見 `docs/strategy-backtest.md`。
+
+v9 同時保留突破、持續性動能與 signed-volume 的 exact `next_session_stop_limit` 右側版本；trigger、0.5 ATR／2.5% chase cap、未觸發／跳空超價不成交與成交同日停損都在回測與今日計畫共用，不能只改 UI 產生追價推薦。
 
 規則參考只取自 payload `sources` 所列公開文章，交易成本則以 TWSE 與財政部官方頁為準；這些網頁不是每日自動抓取的市場資料來源。匯出階段會在 valuation/review queue 之後先建立 `/api/market/strategy-lab`，再把 `stock_decisions` 傳給 entry signals 與逐股 analysis，順序不可顛倒。
 
@@ -412,7 +462,9 @@ ETF 獨立排程使用 `scripts/refresh_etf_stage.py`：每次先同步 TWSE 清
 - exact 右側歷史 mask 與今日計畫必須共用 `technical_market_view_score>=20`、趨勢／相對強弱／位置／量價門檻；未成交或跳空超價的 stop-limit 訊號不啟動 cooldown。同一根日 K 觸發後又碰停損時，以成交後停損的保守敏感度計入並輸出 ambiguity count，不能假設盤中順序有利。
 - `strategy_lab_snapshot` 以 `as_of`、`MODEL_VERSION` 與 K 線／分點／法人／TDCC `source_watermark` cache；watermark 包含列數、日期、rowid 及數值／加權總和，原列覆寫也會失效。靜態 exporter 在 refresh 後必須再以 `force=True` 重建一次，不可為省數分鐘移除。
 - canonical API／static URL 是 `/api/market/strategy-lab`。`stock_decisions` 每檔一筆，嵌入 entry signals 與既有 per-stock analysis；`current_signals` 只列當日有效觸發。
-- 發布閘門要求七個指定 family ID 全數存在，且大型市場至少四個 ready variants、四個各自具有至少 30 筆樣本的不同家族，以及至少一個通過 n≥30、扣成本淨期望 >0、PF>1 的多方家族。`stock_decisions` 缺口與無效 `market_view` 缺口各自不得超過 `max(5, ceil(股票數 × 1%))`；重複／insufficient 家族不可湊數。v8 另逐筆 fail-close 驗證右側 scope、exact/current-regime criteria、entry/cap/stop、籌碼狀態、exit veto 及 summary count。2026-07-13 正式 cache 唯讀驗證有三個多方家族通過後，`strategy_lab_actionable_long_family_count` 才從 manifest 監控值升為硬閘門；未來退回零會阻止部署，不可用降低 evidence 門檻修復。
+- 發布閘門要求九個指定 family ID 全數存在，且大型市場至少四個 ready variants、四個各自具有至少 30 筆樣本的不同家族，以及至少一個通過 n≥30、扣成本淨期望 >0、PF>1 的多方家族。`stock_decisions` 缺口與無效 `market_view` 缺口各自不得超過 `max(5, ceil(股票數 × 1%))`；重複／insufficient 家族不可湊數。2026-07-13 正式 cache 唯讀驗證有三個多方家族通過後，`strategy_lab_actionable_long_family_count` 才從 manifest 監控值升為硬閘門；未來退回零會阻止部署，不可用降低 evidence 門檻修復。
+- `strategy_lab_family_ids` 在 full manifest 內保存排序後的九個精確 ID，後續 ETF／K 線增量 patch 必須保留它；Oracle v9 新候選部署同時比對 manifest、model version 與 `/api/market/strategy-lab` 實際資產，五日驗收則檢查 full run 複製的品質證據。`strategy_lab_family_count` 仍是樣本數達標的 ready 家族數，不是總家族數；Oracle 原有 ready≥7 閘門保持不變，不能因新增兩個研究假說而降低。精確 v7/v8 舊站只能在 exact-hash rollback、已封存／generation/hash-pinned 來源還原，或首個 v9 full 成功前的增量 K 線／ETF 過渡期沿用；過渡要求缺少 v9 ID 欄位、原始 v7/v8 model version 及精確七家族資產，不能把任意舊／壞資料偽裝成相容。新 full 與五日驗收都不可沿用舊七家族。
+- v8/v9 右側候選仍逐筆 fail closed 驗證 scope、exact/current-regime criteria、entry/cap/stop、籌碼狀態、exit veto 與 summary count；不可因 model version 升級而跳過 canonical 驗證。
 - 策略變更合併前由 `.github/workflows/validate-strategy-research.yml` 對最新正式 cache 做唯讀全市場重算。workflow 先查 repository default branch 最新 `static-market-db-` exact key，再只用 `actions/cache/restore` 還原，避免誤讀 feature-branch cache；把 DB／WAL／SHM 複製到暫存目錄後執行 `scripts/export_strategy_research.py --min-stock-count 1800`。腳本以 SQLite `mode=ro`＋`query_only` 呼叫 `build_strategy_lab_payload()`，不讀／寫 `strategy_lab_snapshot`，並沿用正式 exporter 的 `validate_strategy_lab_payload()`。輸出 14 日 compact/full JSON artifact；不得加入 `static-market-db-`／SQLite cache save、Cloudflare／市場資料 secrets、Wrangler、外部刷新或 `market-database-writer` concurrency，Python dependency cache 不在此限。失敗時先下載 artifact 比 family evidence、decision／market-view coverage 與 database `unchanged`，不要把這個研究 workflow 改成部署流程。
 
 公開文章只是可重現條件的研究參考。本系統是獨立實作，不得宣稱「權證小哥授權」或沿用文章案例的勝率；正式數字只能來自本機／Actions 回測。
@@ -501,7 +553,7 @@ SCHEDULER_ENABLED=false ./venv/bin/uvicorn backend.main:app --host 0.0.0.0 --por
 | 分點攻防顯示樣本不足 | 查 `recent_battle.coverage_days` 與 `daily_chip` 最近五個交易日；16:20 只保證最新日，平日 22:20 每批 60 檔、週日 02:20 每批 240 檔的獨立 workflow 才漸進補歷史 |
 | 分點歷史排程有任務但全部 `no_data` | `kline_technical.date` / `daily_chip.date` 的 SQLite 文字日期必須先正規化成 Python `date`；loader 只能請求個股有效 K 線交易日，並跳過已有日期 |
 | 型態頁 static GET 404 | 前端必須讀 canonical `top_n=200&min_volume=0`，門檻在瀏覽器套用 |
-| 策略實驗室 unavailable／發布被擋 | 查 `/api/market/strategy-lab`、`strategy_lab_snapshot` 與 manifest 的七個 family IDs、ready variants/families、decision gap 及 valid market-view gap；兩種 gap 都只能在 `max(5, ceil(股票數 × 1%))` 內，不要放寬發布閘門 |
+| 策略實驗室 unavailable／發布被擋 | 查 `/api/market/strategy-lab`、`strategy_lab_snapshot` 與 manifest 的九個 family IDs、ready variants/families、decision gap 及 valid market-view gap；兩種 gap 都只能在 `max(5, ceil(股票數 × 1%))` 內，不要放寬發布閘門 |
 | 個股策略顯示研究資料隔離 | 查 `strategy_decision.research_quality`／`market_view.quality` 的 `reason_codes`、`last_discontinuity.date`、`latest_bar_lag_days` 與界線後根數。先修 K 線長空窗、代號沿用或停更資料；隔離期間不應有進場／停損／目標，也不可用題材加分掩蓋 |
 | 回測勝率異常偏高 | 先確認成交仍為訊號隔日開盤、成本與滑價仍有扣、同棒停損先發生、walk-forward 未讀取測試年；再查 OHLC 是否未還原或成交量單位錯誤 |
 | 海外指標空白 | 檢查 Yahoo chart 與 Google News RSS；失敗不應阻斷正式部署 |

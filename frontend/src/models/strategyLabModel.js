@@ -4,6 +4,7 @@ const DECISION_LABELS = {
   wait_right_side_confirmation: "等待右側價格確認",
   wait_chip_confirmation: "等待籌碼確認",
   wait_backtest_evidence: "等待時間切分證據",
+  wait_entry_open: "等待隔日開盤確認",
   wait_integrated_confirmation: "等待綜合條件確認",
   avoid_or_reduce: "避開／減碼",
   wait_for_signal: "等待策略觸發",

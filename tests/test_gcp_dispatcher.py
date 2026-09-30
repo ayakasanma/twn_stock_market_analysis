@@ -7,6 +7,7 @@ from types import SimpleNamespace
 from scripts.ops.gcp_pipeline import AuthorityError, GenerationConflict, LEASE_KEY
 from scripts.ops.gcp_dispatcher import (
     CloudRunJobs,
+    CALENDAR_KEY,
     EVENTS,
     GLOBAL_LAUNCH_BLOCKER_KEY,
     MAX_ATTEMPTS,
@@ -45,7 +46,14 @@ def dispatch_once(
 
 class MemoryStore:
     def __init__(self) -> None:
-        self.rows: dict[str, tuple[dict[str, object], int]] = {}
+        # A covered official annual calendar is required for market launches.
+        # The production holiday cases below replace this minimal fixture.
+        self.rows: dict[str, tuple[dict[str, object], int]] = {
+            CALENDAR_KEY: ({
+                "fetched_at": "2026-07-01T00:00:00Z",
+                "rows": [{"Date": "1150101", "Description": "依規定放假1日。"}],
+            }, 1),
+        }
 
     def read_json(self, key: str) -> tuple[dict[str, object], int]:
         try:
@@ -154,6 +162,82 @@ class BlockerResolveFailureStore(MemoryStore):
 
 
 class DispatcherScheduleTests(unittest.TestCase):
+    def test_official_holidays_do_not_launch_any_core_market_writer(self) -> None:
+        for day in (25, 28):
+            for hour, minute in ((13, 45), (16, 20), (18, 25), (20, 40), (22, 40)):
+                with self.subTest(day=day, time=(hour, minute)):
+                    store = MemoryStore()
+                    store.rows[CALENDAR_KEY] = ({
+                        "fetched_at": "2026-09-24T15:00:00Z",
+                        "rows": [
+                            {"Date": "1150925", "Description": "依規定放假1日。"},
+                            {"Date": "1150928", "Description": "依規定放假1日。"},
+                        ],
+                    }, 1)
+                    jobs = FailedJobs()
+                    result = dispatch_once(
+                        store, jobs, now=datetime(2026, 9, day, hour, minute, tzinfo=TAIPEI)
+                    )
+                    self.assertEqual(result["status"], "idle")
+                    self.assertEqual(jobs.runs, [])
+                    self.assertEqual(set(store.rows), {CALENDAR_KEY})
+
+    def test_missing_stale_future_or_uncovered_calendar_fails_before_launch(self) -> None:
+        now = datetime(2026, 9, 29, 13, 45, tzinfo=TAIPEI)
+        fixtures = (
+            None,
+            {"fetched_at": "2025-01-01T00:00:00Z", "rows": [{"Date": "1150101"}]},
+            {"fetched_at": "2027-01-01T00:00:00Z", "rows": [{"Date": "1150101"}]},
+            {"fetched_at": "2026-09-24T15:00:00Z", "rows": [{"Date": "1140101"}]},
+            {"fetched_at": "2026-09-24T15:00:00Z", "rows": [{"Date": "1150230"}]},
+            {"fetched_at": "2026-09-24T15:00:00Z", "rows": []},
+        )
+        for payload in fixtures:
+            with self.subTest(payload=payload):
+                store = MemoryStore()
+                if payload is None:
+                    del store.rows[CALENDAR_KEY]
+                else:
+                    store.rows[CALENDAR_KEY] = (payload, 1)
+                jobs = FailedJobs()
+                with self.assertRaises(AuthorityError):
+                    dispatch_once(store, jobs, now=now)
+                self.assertEqual(jobs.runs, [])
+                self.assertNotIn(GLOBAL_LAUNCH_BLOCKER_KEY, store.rows)
+
+    def test_existing_holiday_lro_is_reconciled_without_new_launch(self) -> None:
+        store = MemoryStore()
+        jobs = FailedJobs()
+        now = datetime(2026, 9, 25, 13, 45, tzinfo=TAIPEI)
+        # Reproduce an old weekday-only launch, then discover the official
+        # holiday before the next tick. The old terminal must still be sealed.
+        dispatch_once(store, jobs, now=now)
+        store.rows[CALENDAR_KEY] = ({
+            "fetched_at": "2026-09-24T15:00:00Z",
+            "rows": [{"Date": "1150925", "Description": "依規定放假1日。"}],
+        }, 1)
+        result = dispatch_once(
+            store, jobs, now=datetime(2026, 9, 25, 13, 50, tzinfo=TAIPEI)
+        )
+        self.assertEqual(result["status"], "idle")
+        self.assertEqual(jobs.runs, ["market-close"])
+        self.assertIn(
+            "evidence/dispatch-terminals/2026-09-25/market-close-1345/1.json", store.rows
+        )
+
+    def test_holiday_calendar_does_not_disable_saturday_or_maintenance_slots(self) -> None:
+        cases = ((26, 9, 30, "full"), (25, 23, 30, "mainforce-backfill"))
+        for day, hour, minute, stage in cases:
+            with self.subTest(stage=stage):
+                store = MemoryStore()
+                del store.rows[CALENDAR_KEY]
+                jobs = FailedJobs()
+                result = dispatch_once(
+                    store, jobs, now=datetime(2026, 9, day, hour, minute, tzinfo=TAIPEI)
+                )
+                self.assertEqual(result["status"], "dispatched")
+                self.assertEqual(jobs.runs, [stage])
+
     def test_durable_launch_intent_prevents_duplicate_after_post_run_write_failure(
         self,
     ) -> None:

@@ -134,7 +134,12 @@ def verify_backup_release(release: Path) -> dict[str, Any]:
         raise AuthorityError("backup authority metadata is invalid")
     run_zstd_test(release / "chip_strategy.db.zst")
     run_zstd_test(release / "site.tar.zst")
-    with tempfile.TemporaryDirectory(prefix="gcp-backup-restore-") as temporary:
+    # Cloud Run's default /tmp is charged to container memory.  Keep the
+    # expanded database, tar and isolated site on the release's verified
+    # dedicated ext4 workspace, not on that memory-backed filesystem.
+    with tempfile.TemporaryDirectory(
+        prefix="gcp-backup-restore-", dir=str(release.parent)
+    ) as temporary:
         root = Path(temporary)
         database = root / "chip_strategy.db"
         site_tar = root / "site.tar"
@@ -396,6 +401,11 @@ def run_backup(args: argparse.Namespace, store: ObjectStore, r2: R2Store | None)
             site_tar = root / ".backup-work" / "site.tar"
             _site_tar(source_site, site_tar)
             _zstd(site_tar, release / "site.tar.zst")
+            # Compression has already passed zstd integrity checks.  These
+            # scratch inputs are not recovery artifacts; release disk space
+            # before creating the independently restored copy.
+            logical_database.unlink()
+            site_tar.unlink()
             metadata = {
                 "schema_version": 1,
                 "created_at": authority_snapshot_at,

@@ -5,6 +5,7 @@ import {
   biasBand,
   blockerLabels,
   buildStrategyLanes,
+  decisionLabel,
   hasExecutablePlan,
   hasWatchlistExecutablePlan,
   isExperimentalPilot,
@@ -574,6 +575,20 @@ test("counter-regime pilot remains executable only with explicit risk data and t
   });
   assert.equal(signalLane(missingRiskData), "confirmation");
   assert.equal(hasExecutablePlan(missingRiskData), false);
+});
+
+test("next-open research stays labelled as waiting with no executable plan", () => {
+  const waiting = signal({
+    family: "annual_high_proximity",
+    decision: "wait_entry_open",
+    execution_lane: "confirmation",
+    entry: { range: [], valid_bars: 0 },
+    exit: { stop: null, targets: [], time_stop_days: 20, policy: "time_or_emergency_stop" },
+    right_side: null,
+  });
+  assert.equal(decisionLabel(waiting.decision), "等待隔日開盤確認");
+  assert.equal(signalLane(waiting), "confirmation");
+  assert.equal(hasExecutablePlan(waiting), false);
 });
 
 test("right-side evidence is labelled as retrospective temporal validation", () => {

@@ -21,6 +21,7 @@ from scripts.ops.gcp_shadow_acceptance import (
     _load_dispatch_terminals,
     _load_writer_attempts,
     _merge_writer_runs,
+    _mapped_terminal_session,
     _resource_errors,
     _run_errors,
     evaluate_session,
@@ -426,6 +427,101 @@ class BackupAcceptanceTests(unittest.TestCase):
 
 class DispatchTerminalAcceptanceTests(unittest.TestCase):
     SESSION = "2026-08-12"
+
+    def test_first_window_preclose_terminal_maps_outside_observation_scope(self) -> None:
+        terminal = self._terminal(
+            "kline-backfill-0230", "kline-backfill", "2026-08-31T18:30:00Z",
+            "2026-08-31T18:34:00Z", execution="exec-predecessor",
+        )
+        record = site_writer_record(
+            "predecessor", stage="kline-backfill", started_at="2026-08-31T18:31:00Z",
+            finished_at="2026-08-31T18:33:00Z", manifest_sha256="b" * 64,
+            site_promoted=False, target="2026-08-31", cloud_run_execution="exec-predecessor",
+        )
+        health = _audit_writer_terminal_health(
+            runs=[record], dispatch_terminals=[terminal],
+            official_sessions=["2026-09-01", "2026-09-02"],
+            mapping_official_sessions=["2026-08-31", "2026-09-01", "2026-09-02"],
+            shadow_url="https://shadow.example.test",
+            now=datetime(2026, 9, 2, 20, 0, tzinfo=timezone.utc),
+        )
+        self.assertEqual(health["global_errors"], [])
+        self.assertEqual(health["healthy_run_ids"], set())
+        self.assertTrue(all(not errors for errors in health["session_errors"].values()))
+
+    def test_historical_holiday_core_launch_invalidates_only_prior_session(self) -> None:
+        rows = [{"Date": "1150925", "Description": "依規定放假1日。"}]
+        terminal = self._terminal(
+            "full-1825", "full", "2026-09-25T10:25:00Z",
+            "2026-09-25T11:45:00Z", execution="exec-holiday-full",
+        )
+        record = site_writer_record(
+            "holiday-full", stage="full", started_at="2026-09-25T10:26:00Z",
+            finished_at="2026-09-25T11:44:00Z", manifest_sha256="b" * 64,
+            target="2026-09-25", cloud_run_execution="exec-holiday-full",
+        )
+        with patch("scripts.ops.gcp_shadow_acceptance._run_errors", return_value=[]):
+            health = _audit_writer_terminal_health(
+                runs=[record], dispatch_terminals=[terminal],
+                official_sessions=["2026-09-24", "2026-09-29"], calendar_rows=rows,
+                shadow_url="https://shadow.example.test",
+                now=datetime(2026, 9, 29, 20, 0, tzinfo=timezone.utc),
+            )
+        self.assertEqual(health["global_errors"], [])
+        self.assertEqual(health["session_errors"]["2026-09-29"], [])
+        self.assertTrue(any("official non-trading day" in value for value in health["session_errors"]["2026-09-24"]))
+        self.assertNotIn("holiday-full", health["healthy_run_ids"])
+
+    def test_holiday_launch_cannot_earn_credit_even_with_correct_prior_target(self) -> None:
+        terminal = self._terminal(
+            "etf-2040", "etf", "2026-09-28T12:40:00Z",
+            "2026-09-28T12:50:00Z", execution="exec-holiday-etf",
+        )
+        record = site_writer_record(
+            "holiday-etf", stage="etf", started_at="2026-09-28T12:41:00Z",
+            finished_at="2026-09-28T12:49:00Z", manifest_sha256="b" * 64,
+            target="2026-09-24", cloud_run_execution="exec-holiday-etf",
+        )
+        with patch("scripts.ops.gcp_shadow_acceptance._run_errors", return_value=[]):
+            health = _audit_writer_terminal_health(
+                runs=[record], dispatch_terminals=[terminal],
+                official_sessions=["2026-09-24", "2026-09-29"],
+                calendar_rows=[{"Date": "1150928", "Description": "依規定放假1日。"}],
+                shadow_url="https://shadow.example.test",
+                now=datetime(2026, 9, 29, 20, 0, tzinfo=timezone.utc),
+            )
+        self.assertEqual(health["global_errors"], [])
+        self.assertTrue(health["session_errors"]["2026-09-24"])
+        self.assertNotIn("holiday-etf", health["healthy_run_ids"])
+
+    def test_holiday_mapping_never_infers_missing_calendar_year(self) -> None:
+        terminal = self._terminal(
+            "full-1825", "full", "2026-09-25T10:25:00Z",
+            "2026-09-25T11:45:00Z", execution="exec-holiday-full",
+        )
+        self.assertIsNone(_mapped_terminal_session(
+            terminal, official_sessions=["2026-09-24", "2026-09-29"]
+        ))
+        with self.assertRaises(AuthorityError):
+            _mapped_terminal_session(
+                terminal, official_sessions=["2026-09-24", "2026-09-29"],
+                calendar_rows=[{"Date": "1140101", "Description": "依規定放假1日。"}],
+            )
+
+    def test_old_terminal_outside_window_needs_no_old_calendar_year(self) -> None:
+        terminal = self._terminal(
+            "full-1825", "full", "2026-09-25T10:25:00Z",
+            "2026-09-25T11:45:00Z", execution="exec-old-holiday-full",
+        )
+        health = _audit_writer_terminal_health(
+            runs=[], dispatch_terminals=[terminal],
+            official_sessions=["2027-01-04", "2027-01-05"],
+            calendar_rows=[{"Date": "1160101", "Description": "依規定放假1日。"}],
+            shadow_url="https://shadow.example.test",
+            now=datetime(2027, 1, 5, 20, 0, tzinfo=timezone.utc),
+        )
+        self.assertEqual(health["global_errors"], [])
+        self.assertTrue(all(not errors for errors in health["session_errors"].values()))
 
     def _terminal(
         self,

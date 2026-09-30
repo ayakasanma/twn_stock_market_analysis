@@ -105,6 +105,7 @@ def summarize_strategy_payload(
                     selections[-1].get("selected_strategy_id") if selections else None
                 ),
                 "metrics": family.get("metrics") or {},
+                "robustness": family.get("robustness") or {},
                 "horizons": family.get("horizons") or {},
                 "evidence_gate": family_gates.get(family_id) or {},
             }

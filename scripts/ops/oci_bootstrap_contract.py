@@ -180,6 +180,9 @@ def validate_bootstrap_authority(database: Path, site: Path) -> dict[str, Any]:
             site,
             expected_session=target,
             deployment_kind=kind,
+            # This path validates the sealed historical source snapshot, not
+            # a newly published candidate. Its family set predates model v9.
+            allow_legacy_strategy_families=True,
         )
         for kind in deployment_kinds
     }

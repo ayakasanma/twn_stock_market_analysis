@@ -26,6 +26,7 @@ _VALUATION_SCORE = {
 }
 
 _NON_ACTIONABLE_PRICE_DECISIONS = {
+    "wait_entry_open",
     "avoid_or_reduce",
     "wait_backtest_evidence",
     "wait_chip_confirmation",
@@ -473,6 +474,7 @@ def build_entry_signals(
             action = {
                 "buy_on_confirmation": "確認後分批建倉",
                 "wait_pullback": "等待回檔",
+                "wait_entry_open": "等待隔日開盤確認",
                 "wait_chip_confirmation": "等待籌碼確認",
                 "wait_right_side_confirmation": "等待右側價格確認",
                 "wait_backtest_evidence": "固定規則時間切分證據不支持進場",
@@ -644,6 +646,8 @@ def integrate_strategy_decision(
         final_decision = "wait_right_side_confirmation"
     elif raw_decision == "wait_backtest_evidence":
         final_decision = "wait_backtest_evidence"
+    elif raw_decision == "wait_entry_open":
+        final_decision = "wait_entry_open"
     elif (
         raw_decision == "buy_on_confirmation"
         and action == "確認後分批建倉"

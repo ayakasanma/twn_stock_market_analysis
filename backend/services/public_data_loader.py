@@ -479,6 +479,7 @@ def reconcile_stock_kline_from_official(db: Session, stock_id: str, start: date,
         rows = _fetch_twse_stock_day(sid, start, end)
 
     updated = 0
+    written_dates: set[date] = set()
     for x in rows:
         if x["open"] is None or x["high"] is None or x["low"] is None or x["close"] is None:
             continue
@@ -494,8 +495,10 @@ def reconcile_stock_kline_from_official(db: Session, stock_id: str, start: date,
             )
         )
         updated += 1
+        written_dates.add(x["date"])
     db.commit()
     if updated > 0:
+        _invalidate_refreshed_screens(db, start, end, written_dates)
         _recompute_kline_indicators(db, [sid])
 
     return {
@@ -600,10 +603,26 @@ def _fetch_twse_day_bundle(d: date) -> tuple[date, list[dict], list[dict]]:
     return d, ohlcv, inst_rows
 
 
+def _invalidate_refreshed_screens(
+    db: Session, start: date, end: date, written_dates: Iterable[date]
+) -> None:
+    """Invalidate the inclusive overlap and any actual TPEx fallback dates."""
+    from backend.services.screen_cache import invalidate_as_of, invalidate_range
+
+    invalidate_range(db, start, end)
+    # The history feed may return its latest prior session outside an exact
+    # requested range.  Preserve unrelated historical snapshots, but never
+    # leave a cached screen for an actually rewritten fallback date.
+    for written_date in sorted(set(written_dates)):
+        if written_date < start or written_date > end:
+            invalidate_as_of(db, as_of=written_date)
+
+
 def load_twse_public_data(db: Session, start: date, end: date, max_workers: int = 6) -> dict:
     kline_upsert = 0
     inst_upsert = 0
     touched: set[str] = set()
+    written_dates: set[date] = set()
     days = list(_daterange(start, end))
 
     # 並行抓取每日資料，再在主執行緒序列化寫入 DB
@@ -620,6 +639,7 @@ def load_twse_public_data(db: Session, start: date, end: date, max_workers: int 
     for d, ohlcv, inst in bundles:
         for x in ohlcv:
             touched.add(x["stock_id"])
+            written_dates.add(x["date"])
             db.merge(
                 KLineTechnical(
                     date=x["date"],
@@ -634,6 +654,7 @@ def load_twse_public_data(db: Session, start: date, end: date, max_workers: int 
             kline_upsert += 1
         for row in inst:
             touched.add(row["stock_id"])
+            written_dates.add(row["date"])
             db.merge(InstitutionalDaily(**row))
             inst_upsert += 1
         db.commit()
@@ -651,6 +672,7 @@ def load_twse_public_data(db: Session, start: date, end: date, max_workers: int 
     tpex_upsert = 0
     for x in tpex_by_key.values():
         touched.add(x["stock_id"])
+        written_dates.add(x["date"])
         db.merge(
             KLineTechnical(
                 date=x["date"],
@@ -664,17 +686,11 @@ def load_twse_public_data(db: Session, start: date, end: date, max_workers: int 
         )
         tpex_upsert += 1
     db.commit()
-    ind_updated = _recompute_kline_indicators(db, sorted(touched))
     if inst_upsert > 0 or kline_upsert > 0 or tpex_upsert > 0:
-        try:
-            from backend.services.screen_cache import invalidate_as_of
-
-            # The current screen is rebuilt by the full refresh.  Preserve
-            # earlier dated cache rows as historical evidence instead of
-            # deleting every snapshot in a rolling backfill window.
-            invalidate_as_of(db, as_of=end)
-        except Exception:
-            pass
+        # Invalidate before indicator recomputation can fail.  Cache failures
+        # propagate so a stale derived result cannot be published as success.
+        _invalidate_refreshed_screens(db, start, end, written_dates)
+    ind_updated = _recompute_kline_indicators(db, sorted(touched))
     return {
         "kline_upserted": kline_upsert,
         "kline_tpex_upserted": tpex_upsert,

@@ -467,7 +467,7 @@ function chaseClass(value) {
 }
 
 function strategyFamilyLabel(value) {
-  return ({ breakout: "量價突破", boll_squeeze: "布林收斂突破", ma20_pullback: "月線回檔", floor_reversal: "地板反轉", distribution_warning: "出貨警示", persistent_momentum: "報酬持續性動能", signed_volume_continuation: "Signed-volume 量價延續" })[value] || value || "-";
+  return ({ breakout: "量價突破", boll_squeeze: "布林收斂突破", ma20_pullback: "月線回檔", floor_reversal: "地板反轉", distribution_warning: "出貨警示", persistent_momentum: "報酬持續性動能", signed_volume_continuation: "Signed-volume 量價延續", trend_filtered_reversion: "上升趨勢短線超跌", annual_high_proximity: "年度高點附近趨勢" })[value] || value || "-";
 }
 
 function formatTime(ts) {

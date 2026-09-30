@@ -20,6 +20,9 @@ from scripts.export_static_api import (
     validate_strategy_lab_payload,
     ordered_stock_export_bundles,
 )
+from scripts.ops.oci_pipeline import EXPECTED_STRATEGY_FAMILY_IDS
+from scripts.ops.oci_pipeline import EXPECTED_STRATEGY_MODEL_VERSION
+from backend.services.strategy_lab import MODEL_VERSION
 
 
 def canonical_right_side_variant(
@@ -256,6 +259,19 @@ class StaticExportQualityTests(unittest.TestCase):
         with Session(engine) as db:
             self.assertEqual(available_static_chart_anchor_ids(db), ["0050", "0052", "0056"])
 
+    def test_export_and_site_contracts_require_the_same_family_ids(self):
+        self.assertEqual(tuple(sorted(EXPECTED_STRATEGY_FAMILIES)), EXPECTED_STRATEGY_FAMILY_IDS)
+        self.assertEqual(MODEL_VERSION, EXPECTED_STRATEGY_MODEL_VERSION)
+
+    def test_v9_preserves_exact_right_side_summary_validation(self):
+        payload, _ = canonical_static_right_side_payload()
+        payload["model_version"] = MODEL_VERSION
+        validate_strategy_lab_payload(payload, 100, expected_as_of="2026-08-04")
+        payload["right_side_summary"]["actionable_count"] = 0
+
+        with self.assertRaisesRegex(RuntimeError, "invalid_right_side"):
+            validate_strategy_lab_payload(payload, 100, expected_as_of="2026-08-04")
+
     def test_parallel_stock_bundles_preserve_manifest_order(self):
         def producer(stock_id):
             if stock_id == "1001":
@@ -440,8 +456,9 @@ class StaticExportQualityTests(unittest.TestCase):
             validate_strategy_lab_payload(payload, 1000),
             {
                 "strategy_lab_status": "ready",
-                "strategy_lab_ready_variants": 7,
-                "strategy_lab_family_count": 7,
+                "strategy_lab_ready_variants": len(EXPECTED_STRATEGY_FAMILIES),
+                "strategy_lab_family_count": len(EXPECTED_STRATEGY_FAMILIES),
+                "strategy_lab_family_ids": sorted(EXPECTED_STRATEGY_FAMILIES),
                 "strategy_lab_current_count": 17,
                 "strategy_lab_actionable_long_family_count": 2,
                 "strategy_lab_decision_count": 995,
@@ -449,6 +466,14 @@ class StaticExportQualityTests(unittest.TestCase):
                 "strategy_lab_quarantined_decision_count": 0,
             },
         )
+        payload["families"].append(dict(payload["families"][0]))
+        with self.assertRaisesRegex(RuntimeError, "duplicate_families=True"):
+            validate_strategy_lab_payload(payload, 1000)
+        payload["families"].pop()
+        payload["families"].append({"family": "unexpected", "metrics": {"sample_count": 40}})
+        with self.assertRaisesRegex(RuntimeError, "extra_families=\\['unexpected'\\]"):
+            validate_strategy_lab_payload(payload, 1000)
+        payload["families"].pop()
         payload["evidence_policy"]["actionable_long_family_count"] = 0
         with self.assertRaisesRegex(RuntimeError, "actionable_long_families=0"):
             validate_strategy_lab_payload(payload, 1000)

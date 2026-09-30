@@ -72,6 +72,8 @@ EXPECTED_STRATEGY_FAMILIES = {
     "distribution_warning",
     "persistent_momentum",
     "signed_volume_continuation",
+    "trend_filtered_reversion",
+    "annual_high_proximity",
 }
 
 
@@ -793,6 +795,8 @@ def validate_strategy_lab_payload(
     }
     family_ids = {str(item.get("family") or "") for item in families if item.get("family")}
     missing_families = sorted(EXPECTED_STRATEGY_FAMILIES - family_ids)
+    extra_families = sorted(family_ids - EXPECTED_STRATEGY_FAMILIES)
+    duplicate_families = len(families) != len(family_ids)
     decisions = list((payload or {}).get("stock_decisions") or [])
     expected_ids = {
         str(stock_id).strip().upper()
@@ -1214,7 +1218,7 @@ def validate_strategy_lab_payload(
             )
             if not non_executable or not exit_data_contract or not exit_alert_contract:
                 right_side_invalid.append(stock_id)
-    if str((payload or {}).get("model_version") or "").endswith("-v8"):
+    if str((payload or {}).get("model_version") or "").endswith(("-v8", "-v9")):
         declared_status_counts = dict(right_side_summary.get("status_counts") or {})
         try:
             normalized_declared_status_counts = {
@@ -1249,6 +1253,8 @@ def validate_strategy_lab_payload(
         or len(ready_family_ids) < 4
         or actionable_long_family_count < 1
         or missing_families
+        or extra_families
+        or duplicate_families
         or decision_count < minimum_decisions
         or invalid_market_views > allowed_decision_gaps
         or unsafe_quarantined
@@ -1258,7 +1264,8 @@ def validate_strategy_lab_payload(
             "strategy lab coverage failed: "
             f"status={status or 'missing'}, ready_variants={ready_variants}, ready_families={len(ready_family_ids)}, "
             f"actionable_long_families={actionable_long_family_count}, "
-            f"missing_families={missing_families}, decisions={decision_count}/{stock_count} "
+            f"missing_families={missing_families}, extra_families={extra_families}, "
+            f"duplicate_families={duplicate_families}, decisions={decision_count}/{stock_count} "
             f"(minimum {minimum_decisions}), valid_market_views={valid_market_views}/{decision_count}, "
             f"unsafe_quarantined={unsafe_quarantined[:5]}"
             f", invalid_right_side={right_side_invalid[:5]}"
@@ -1267,13 +1274,14 @@ def validate_strategy_lab_payload(
         "strategy_lab_status": status,
         "strategy_lab_ready_variants": ready_variants,
         "strategy_lab_family_count": len(ready_family_ids),
+        "strategy_lab_family_ids": sorted(family_ids),
         "strategy_lab_current_count": int((payload or {}).get("current_count") or 0),
         "strategy_lab_actionable_long_family_count": actionable_long_family_count,
         "strategy_lab_decision_count": decision_count,
         "strategy_lab_market_view_count": valid_market_views,
         "strategy_lab_quarantined_decision_count": quarantined_decisions,
     }
-    if right_side_summary or str((payload or {}).get("model_version") or "").endswith("-v8"):
+    if right_side_summary or str((payload or {}).get("model_version") or "").endswith(("-v8", "-v9")):
         result.update(
             {
                 "strategy_lab_right_side_actionable_count": right_side_actionable,

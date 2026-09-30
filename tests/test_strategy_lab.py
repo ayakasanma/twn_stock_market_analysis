@@ -733,6 +733,43 @@ class StrategyPointInTimeTests(unittest.TestCase):
         self.assertEqual(result["exit"]["targets"], [])
         self.assertIsNone(result["risk_reward"])
 
+    def test_material_chip_exit_does_not_override_research_quarantine(self):
+        db = MagicMock()
+        db.execute.return_value.fetchall.return_value = [("6669", 10_000.0)]
+        candidate = {
+            "stock_id": "6669",
+            "decision": "wait_for_signal",
+            "chase": "do_not_chase",
+            "is_active_signal": False,
+            "entry": {"range": [], "valid_bars": 0},
+            "exit": {"stop": None, "targets": []},
+            "research_quality": {"status": "quarantined"},
+            "market_view": {
+                "quality_status": "quarantined",
+                "quality": {"status": "quarantined"},
+                "confidence": "low",
+                "stance": "bearish",
+                "score": 0.0,
+                "coverage_ratio": 0.0,
+            },
+        }
+        with patch("backend.services.strategy_lab.bulk_branch_nets", return_value={"6669": {5: -120.0}}), patch(
+            "backend.services.strategy_lab.bulk_custodian_structure", return_value={}
+        ), patch("backend.services.strategy_lab.bulk_custodian_change", return_value={}), patch(
+            "backend.services.strategy_lab.bulk_trust_metrics",
+            return_value={"6669": {"net_2d_lots": -30.0, "ratio_2d_pct": -0.5}},
+        ):
+            result = _apply_current_chip_confirmations(db, date(2026, 7, 10), [candidate])[0]
+
+        self.assertTrue(result["exit_alert"]["triggered"])
+        self.assertEqual(result["decision"], "wait_for_signal")
+        self.assertIs(result["is_active_signal"], False)
+        self.assertEqual(result["market_view"]["confidence"], "low")
+        self.assertEqual(result["research_quality"]["status"], "quarantined")
+        self.assertEqual(result["entry"]["range"], [])
+        self.assertIsNone(result["exit"]["stop"])
+        self.assertEqual(result["exit"]["targets"], [])
+
     def test_tiny_synchronized_selling_does_not_set_material_exit_alert(self):
         db = MagicMock()
         db.execute.return_value.fetchall.return_value = [("2330", 10_000.0)]
@@ -1451,6 +1488,30 @@ class StrategyStatisticsTests(unittest.TestCase):
         self.assertEqual(selections[2023]["selected_strategy_id"], "breakout_hold20")
         self.assertEqual(result["horizons"]["20d"]["sample_count"], 80)
         self.assertEqual(result["horizons"]["20d"]["avg_return_pct"], 5.0)
+        # Robustness must exclude the 2021 training trades and the much more
+        # attractive unselected 2022 variant. Stress is an additional 0.20
+        # percentage-point haircut on each selected test trade.
+        robustness = result["robustness"]
+        self.assertEqual(robustness["scope"], "selected_walk_forward_test_trades")
+        self.assertEqual(robustness["distinct_stocks"], 40)
+        self.assertEqual(robustness["test_years"], 2)
+        self.assertEqual(robustness["positive_test_years"], 1)
+        self.assertEqual(robustness["worst_test_year_return_pct"], -10.0)
+        self.assertEqual(robustness["additional_round_trip_cost_pct"], 0.20)
+        self.assertEqual(robustness["stressed_avg_return_pct"], -4.2)
+        self.assertEqual(robustness["stressed_profit_factor"], 0.176)
+        self.assertEqual(robustness["stressed_win_rate_pct"], 50.0)
+
+    def test_avoidance_robustness_does_not_invent_short_trade_costs(self):
+        rows = _trade_rows("avoid_weakness", "avoidance", 2026, [1.0, -1.0])
+        from backend.services.strategy_lab import _walk_forward_robustness
+
+        robustness = _walk_forward_robustness(pd.DataFrame(rows), "avoid")
+        self.assertEqual(robustness["stress_method"], "not_a_short_trade")
+        self.assertIsNone(robustness["additional_round_trip_cost_pct"])
+        self.assertIsNone(robustness["stressed_avg_return_pct"])
+        self.assertIsNone(robustness["stressed_profit_factor"])
+        self.assertIsNone(robustness["stressed_win_rate_pct"])
 
     def test_horizon_drawdown_uses_horizon_date_not_managed_exit_date(self):
         trades = pd.DataFrame(

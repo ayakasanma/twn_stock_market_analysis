@@ -17,6 +17,8 @@ from datetime import date, datetime, time, timedelta, timezone
 from typing import Any, Callable
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
+from backend.services.scheduled_refresh import market_session_from_calendar_rows
+
 try:
     from fastapi import FastAPI, HTTPException
 except ImportError:  # schedule-contract unit tests do not need the HTTP runtime
@@ -55,6 +57,54 @@ SCHEDULE_POLICY_EFFECTIVE_OFFICIAL_SESSION = (
     WRITER_SCHEDULE_POLICY_EFFECTIVE_OFFICIAL_SESSION
 )
 PIPELINE_IMAGE_ENV = "TWN_STOCK_PIPELINE_IMAGE"
+CALENDAR_KEY = "evidence/calendar/twse-holiday-calendar.json"
+CORE_MARKET_EVENT_IDS = frozenset(
+    {"market-close-1345", "mainforce-1620", "full-1825", "etf-2040", "etf-2240"}
+)
+
+
+def official_market_session(
+    reference: date, rows: Any,
+) -> dict[str, Any]:
+    """Resolve only within a validated, covered official calendar year."""
+
+    if not isinstance(rows, list) or not rows:
+        raise AuthorityError("official TWSE calendar rows are unavailable")
+    years: set[int] = set()
+    for row in rows:
+        if not isinstance(row, dict):
+            raise AuthorityError("official TWSE calendar has a malformed row")
+        raw = row.get("Date")
+        if not isinstance(raw, str) or len(raw) != 7 or not raw.isdigit():
+            raise AuthorityError("official TWSE calendar has a malformed date")
+        try:
+            parsed = date(int(raw[:3]) + 1911, int(raw[3:5]), int(raw[5:]))
+        except ValueError as exc:
+            raise AuthorityError("official TWSE calendar has an invalid date") from exc
+        years.add(parsed.year)
+    if reference.year not in years:
+        raise AuthorityError(
+            f"official TWSE calendar does not cover scheduled year {reference.year}"
+        )
+    return market_session_from_calendar_rows(reference, rows)
+
+
+def _launch_market_session(
+    store: GCSObjectStore, scheduled: datetime, *, now: datetime,
+) -> dict[str, Any]:
+    """Read the acceptance-maintained calendar; never infer a missing year."""
+
+    try:
+        payload, _ = store.read_json(CALENDAR_KEY)
+    except FileNotFoundError as exc:
+        raise AuthorityError("official TWSE calendar cache is unavailable") from exc
+    if not isinstance(payload, dict):
+        raise AuthorityError("official TWSE calendar cache is malformed")
+    fetched = parse_utc(payload.get("fetched_at"), label="official calendar fetched_at")
+    age = now.astimezone(timezone.utc) - fetched
+    if age < timedelta(0) or age > timedelta(days=370):
+        raise AuthorityError("official TWSE calendar cache is future-dated or stale")
+    return official_market_session(scheduled.astimezone(TAIPEI).date(), payload.get("rows"))
 
 
 @dataclass(frozen=True)
@@ -541,7 +591,21 @@ def dispatch_once(
     # another backlog item after the shared authority becomes idle.
     candidates = sorted(set(due + retryable), key=lambda item: item[0])
     due_keys = {(scheduled, event.event_id) for scheduled, event in due}
+    calendar_error: AuthorityError | None = None
     for scheduled, event in candidates:
+        # Reconciliation above remains unconditional, including old LROs that
+        # were accidentally dispatched on holidays. Only new market launches
+        # are filtered; backup, acceptance and maintenance retain their slots.
+        if event.event_id in CORE_MARKET_EVENT_IDS:
+            try:
+                trading = _launch_market_session(store, scheduled, now=now)
+            except AuthorityError as exc:
+                # Do not let a failed market launch block an acceptance slot
+                # that can refresh the calendar, or an independent backup.
+                calendar_error = exc
+                continue
+            if not trading.get("is_trading_day"):
+                continue
         key = marker_key(scheduled.date(), event)
         try:
             marker, generation = store.read_json(key)
@@ -666,6 +730,8 @@ def dispatch_once(
             "attempt": attempts,
             "operation": operation_name,
         }
+    if calendar_error is not None:
+        raise calendar_error
     return {"status": "idle", "checked_at": utc_now(), "reason": "due events already terminal"}
 
 

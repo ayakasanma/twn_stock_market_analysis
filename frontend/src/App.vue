@@ -46,7 +46,7 @@ import { ref, computed, markRaw } from "vue";
 import { useRoute } from "vue-router";
 import {
   BadgeCheck, Bot, BriefcaseBusiness, ChartNoAxesCombined, CircleDollarSign, Database,
-  FlaskConical, Gauge, House, Network, Rocket, Search, ShieldAlert, Star, Tags, Target,
+  FlaskConical, Gauge, House, Network, Radio, Rocket, Search, ShieldAlert, Star, Tags, Target,
 } from "@lucide/vue";
 
 const navOpen = ref(false);
@@ -58,6 +58,7 @@ const groups = [
     items: [
       { to: "/", name: "首頁", icon: markRaw(House) },
       { to: "/dashboard", name: "儀表板", icon: markRaw(Gauge) },
+      { to: "/intraday", name: "盤中速覽", icon: markRaw(Radio) },
       { to: "/data-manager", name: "資料庫", icon: markRaw(Database) },
     ],
   },
