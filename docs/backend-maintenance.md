@@ -28,6 +28,12 @@ Dispatcher 的五個當日 core events 現讀取 acceptance 維護的 GCS 官方
 
 本文件 8/4 事故段落的「只 invalidate 最新 as_of」是當時措施，已被 9/22 的 inclusive window／actual written dates 契約取代，不可再用來保留失效的重疊快取。永久 source archives 與全歷史 primary-key／temporal proof 仍保留，derived cache 的重建不得充當刪除來源資料的理由。
 
+10/1 台北早晨 runtime 交接：code `1d3a7ed1e572` 的 Cloud Build `8263612d-8747-437e-befa-42eb7bda50d2` success；immutable image digest 為 `sha256:344bb12d7a0ac1ae0621dc47b2bb38a99f18ffb0f3079de9b607b845c51431ec`。Fresh `runtime-1d3a7ed.tfplan` 已逐 template 比對只有 image 與 `TWN_STOCK_PIPELINE_IMAGE` 變更，apply 0 add／10 in-place／0 destroy，post-plan no-change；九 Jobs＋dispatcher 全數匹配 digest，六 writer 仍 shadow、full 2 CPU/8 GiB、其餘 writers 1 CPU/4 GiB。Dispatcher revision `twn-stock-dispatcher-00029-9j5` 於 UTC 9/30 23:45:03 接到真正 Google-Cloud-Scheduler OIDC POST /dispatch HTTP 200（2.414s），無 ERROR；Scheduler 的 ENABLED／*/5／Asia/Taipei 與 IAM 不變。
+
+一次手動診斷 backup `twn-stock-backup-dxdmr` 在 7m56s terminal-success，release `20260930T234436Z`、target 9/30、1,964 positive target K-lines、8358 exact target 正值一筆；local／GCS round-trip 和 isolated restore 均過，R2 disabled。Resource 明示 process-tree-rusage-upper-bound 581,476,352 / 4,106,317,824 bytes（14.1605%）、host swap 0、cgroup peak/OOM unavailable 不冒稱為零、ext4 free 5.228 GiB。Latest／historical evidence 均 4,234 bytes 且 GCS MD5 相同，獨立 marker 綁其 SHA `b8dfb27b0cf9e45db61aab4aede01c6ba025a20e3c30638aec64ad12767c69e5`、兩個 generations `1790812276747413`／`1790812276668510`。這證明 OOM 修正可用，不把 manual diagnostic 替代自動 five-session backup，且不修复 9/30 的永久 invalid。
+
+隨後只啟動一個 corrective shadow full `twn-stock-full-8wwc8`，尚待 terminal／pointer／完整 v9 manifest／HTTP／Chromium 證據；不能當成已更新或切站。後續驗收 heartbeat 已改每六小時低頻，僅報重要成功／新失敗／必要決定；獨立每日 GCP 試用額度唯讀預警保留。正式站當時仍由 hosted authority 提供，不提前移除七個 hosted cron 或合併 PR #45。
+
 ### 2026-09-07 工作台覆核與尚未完成的切換
 
 2026-09-11 停更修復：live full 仍使用 c9fa873f 舊映像，9/7 的 Terraform plan 曾因 PowerShell 未引用 `-out=...` 參數而失敗，當時沒有 runtime apply。這次以完整引號參數重建 fresh plan，驗明 0 add／10 in-place／0 destroy 後 apply；九個 Jobs 與 dispatcher 現使用 723ed65 的 digest `sha256:0f09dca6f04afdcdc5a67f0f277163828b9dba5ab5eeba6c2fca9bcf2bb2d398`，post-plan no-change，六 writers 仍 shadow。dispatcher ready revision `twn-stock-dispatcher-00028-2d6`。這是部署修复，不是已完成全市場資料更新。
