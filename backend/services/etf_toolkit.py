@@ -213,8 +213,12 @@ def _fetch_twse_etf_dividend_rows(
     retry_errors: list[dict[str, Any]] = []
     last_error: Exception | None = None
     for attempt in range(1, attempts + 1):
+        # Serve the main domain first: wwwc has been measured at roughly
+        # 30 KB/s from overseas runners, so the ~2.7 MB page arrives truncated
+        # and parses to too few rows for the coverage gate.  www returns the
+        # same first-party table in a few seconds.
         source_url = (
-            TWSE_ETF_DIVIDEND_URL if attempt % 2 else TWSE_ETF_DIVIDEND_ALTERNATE_URL
+            TWSE_ETF_DIVIDEND_ALTERNATE_URL if attempt % 2 else TWSE_ETF_DIVIDEND_URL
         )
         try:
             response = requests.get(

@@ -398,8 +398,8 @@ class EtfToolkitTests(unittest.TestCase):
             )
 
         self.assertEqual(get_mock.call_count, 2)
-        self.assertEqual(get_mock.call_args_list[0].args[0], "https://wwwc.twse.com.tw/zh/ETFortune-institute/dividendList")
-        self.assertEqual(get_mock.call_args_list[1].args[0], "https://www.twse.com.tw/zh/ETFortune-institute/dividendList")
+        self.assertEqual(get_mock.call_args_list[0].args[0], "https://www.twse.com.tw/zh/ETFortune-institute/dividendList")
+        self.assertEqual(get_mock.call_args_list[1].args[0], "https://wwwc.twse.com.tw/zh/ETFortune-institute/dividendList")
         sleep_mock.assert_called_once_with(0.25)
         self.assertEqual(report["fetch"]["attempts_completed"], 2)
         self.assertEqual(report["fetch"]["retry_count"], 1)
