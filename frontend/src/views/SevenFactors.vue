@@ -55,7 +55,7 @@
 </template>
 
 <script setup>
-import { ref, onMounted } from "vue";
+import { ref, shallowRef, onMounted } from "vue";
 import { cachedFetch, fetchJson } from "../stores/apiCache";
 import FactorStateBadges from "../components/FactorStateBadges.vue";
 import StrategyEvidence from "../components/StrategyEvidence.vue";
@@ -63,7 +63,7 @@ import StrategyEvidence from "../components/StrategyEvidence.vue";
 const loading = ref(false);
 const error = ref("");
 const asOf = ref("");
-const items = ref([]);
+const items = shallowRef([]);
 const url = "/api/screen/seven-factors?min_volume=1000&min_bull=1";
 
 function turnLabel(value) {
@@ -92,7 +92,7 @@ async function fetchData(force = false) {
   loading.value = true;
   error.value = "";
   try {
-    const data = await cachedFetch(url, () => fetchJson(url), { force });
+    const data = await cachedFetch(url, () => fetchJson(url, { force }), { force });
     asOf.value = data.as_of;
     items.value = (data.items || []).slice().sort((a, b) => (b.count_bull || 0) - (a.count_bull || 0));
   } catch (e) {

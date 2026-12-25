@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import math
 import statistics
 import uuid
 from datetime import date, datetime, timedelta
@@ -16,17 +17,28 @@ SCALED_PLAUSIBILITY_MIN = 0.10
 SCALED_PLAUSIBILITY_MAX = 10.0
 
 
+def _finite_number(value: Any) -> float | None:
+    if value is None:
+        return None
+    try:
+        out = float(value)
+    except (TypeError, ValueError):
+        return None
+    return out if math.isfinite(out) else None
+
+
 def is_thousand_scale_volume_outlier(volume: int | float | None, neighbors: Iterable[int | float]) -> bool:
     """Return true only for an isolated share-vs-lot (x1000) volume mismatch."""
-    if volume is None or float(volume) < 1000:
+    vol = _finite_number(volume)
+    if vol is None or vol < 1000:
         return False
-    clean = [float(v) for v in neighbors if v is not None and float(v) > 0]
+    clean = [num for v in neighbors if (num := _finite_number(v)) is not None and num > 0]
     if len(clean) < MIN_NEIGHBORS:
         return False
     baseline = float(statistics.median(clean))
-    if baseline <= 0 or float(volume) / baseline < THOUSAND_SCALE_RATIO:
+    if baseline <= 0 or vol / baseline < THOUSAND_SCALE_RATIO:
         return False
-    scaled_ratio = (float(volume) / 1000.0) / baseline
+    scaled_ratio = (vol / 1000.0) / baseline
     return SCALED_PLAUSIBILITY_MIN <= scaled_ratio <= SCALED_PLAUSIBILITY_MAX
 
 
@@ -40,8 +52,9 @@ def normalize_mixed_volume_units(rows: list[dict[str, Any]], radius: int = 12) -
         left = volumes[max(0, idx - radius) : idx]
         right = volumes[idx + 1 : idx + radius + 1]
         item = dict(row)
-        if is_thousand_scale_volume_outlier(item.get("volume"), [*left, *right]):
-            item["volume"] = int(round(float(item["volume"]) / 1000.0))
+        vol = _finite_number(item.get("volume"))
+        if vol is not None and is_thousand_scale_volume_outlier(vol, [*left, *right]):
+            item["volume"] = int(round(vol / 1000.0))
         normalized.append(item)
     return normalized
 
@@ -87,7 +100,18 @@ def audit_and_repair_kline_data(
     lookback_days: int = 45,
 ) -> dict[str, Any]:
     """Audit recent all-market K-line data and repair high-confidence x1000 volumes."""
-    latest_raw = db.execute(text("SELECT MAX(date) FROM kline_technical")).scalar()
+    latest_raw = db.execute(
+        text(
+            """
+            SELECT MAX(date) FROM kline_technical
+            WHERE open IS NOT NULL AND high IS NOT NULL AND low IS NOT NULL AND close IS NOT NULL
+              AND open > 0 AND high > 0 AND low > 0 AND close > 0
+              AND volume IS NOT NULL AND volume > 0
+            """
+        )
+    ).scalar()
+    if latest_raw is None:
+        latest_raw = db.execute(text("SELECT MAX(date) FROM kline_technical")).scalar()
     latest = _as_date(latest_raw)
     run_at = datetime.now().isoformat(timespec="seconds")
     if latest is None:
@@ -115,7 +139,7 @@ def audit_and_repair_kline_data(
             ORDER BY stock_id, date
             """
         ),
-        {"cutoff": cutoff},
+        {"cutoff": cutoff.isoformat()},
     ).yield_per(5000)
 
     volume_suspects: list[dict[str, Any]] = []
@@ -130,7 +154,7 @@ def audit_and_repair_kline_data(
             return
         rows_checked += len(stock_rows)
         stocks_checked += 1
-        volumes = [int(row[6] or 0) for row in stock_rows]
+        volumes = [int(round(num)) if (num := _finite_number(row[6])) is not None else 0 for row in stock_rows]
         for idx, row in enumerate(stock_rows):
             row_date = str(row[1])[:10]
             volume = volumes[idx]
@@ -152,12 +176,13 @@ def audit_and_repair_kline_data(
                     }
                 )
 
-            o, h, lo, c = row[2], row[3], row[4], row[5]
-            values = [o, h, lo, c]
-            if any(v is None or float(v) <= 0 for v in values):
+            ohlc = [_finite_number(row[2]), _finite_number(row[3]), _finite_number(row[4]), _finite_number(row[5])]
+            if any(v is None or v <= 0 for v in ohlc):
                 invalid_ohlc.append({"stock_id": stock_id, "date": row_date, "reason": "missing_or_nonpositive"})
-            elif float(h) < max(float(o), float(c), float(lo)) or float(lo) > min(float(o), float(c), float(h)):
-                invalid_ohlc.append({"stock_id": stock_id, "date": row_date, "reason": "invalid_high_low_range"})
+            else:
+                o, h, lo, c = ohlc  # type: ignore[misc]
+                if h < max(o, c, lo) or lo > min(o, c, h):
+                    invalid_ohlc.append({"stock_id": stock_id, "date": row_date, "reason": "invalid_high_low_range"})
 
     current_stock_id = ""
     current_rows: list[Any] = []
@@ -196,12 +221,15 @@ def audit_and_repair_kline_data(
             """
             SELECT stock_id, MAX(date) AS latest_date
             FROM kline_technical
+            WHERE open IS NOT NULL AND high IS NOT NULL AND low IS NOT NULL AND close IS NOT NULL
+              AND open > 0 AND high > 0 AND low > 0 AND close > 0
+              AND volume IS NOT NULL AND volume > 0
             GROUP BY stock_id
             HAVING MAX(date) < :latest
             ORDER BY latest_date, stock_id
             """
         ),
-        {"latest": latest},
+        {"latest": latest.isoformat()},
     ).fetchall()
     stale_sample = [{"stock_id": str(row[0]), "latest_date": str(row[1])[:10]} for row in stale_rows[:50]]
 

@@ -328,11 +328,13 @@ import {
   calculateHoldingSimilarity,
   calculateRetirementProjection,
   defaultPerformanceSelectionIds,
+  filterAndSortDividends,
   formatMetricPercent,
   formatMoney,
   isSameEtfPair,
   normalizedBarWidth,
   performanceValue,
+  resolveNormalizedHoldingWeight,
 } from "./etfToolModel.js";
 
 const props = defineProps({
@@ -370,6 +372,7 @@ const lookupSearch = ref(null);
 const lookupValidation = ref("");
 const selectedLookupIds = ref([]);
 const retirementEtfId = ref("");
+const lastAutoFilledReturn = ref(null);
 const rankingDaysLocal = ref(props.rankingDays);
 const rankingOnlyActiveLocal = ref(props.rankingOnlyActive);
 const retirementInput = reactive({
@@ -455,14 +458,32 @@ const topHoldingIdeas = computed(() => (props.topHoldings?.items || []).slice(0,
 const stockLookupSummaries = computed(() => selectedLookupIds.value.map((stockId) => {
   const payload = props.stockLookups?.[stockId];
   const items = Array.isArray(payload?.items) ? payload.items : [];
-  const comparable = items.filter((item) => item?.change_shares !== null && item?.change_shares !== undefined && item?.change_shares !== "");
+  const comparable = items.filter((item) => item?.change_shares !== null && item?.change_shares !== undefined && item?.change_shares !== "" && Number.isFinite(Number(item.change_shares)));
+  const rawNetChange = payload?.net_change_shares;
+  const parsedNetChange = rawNetChange !== null && rawNetChange !== undefined && rawNetChange !== "" && Number.isFinite(Number(rawNetChange))
+    ? Number(rawNetChange)
+    : null;
+  const rawWeight = payload?.total_weight_pct;
+  const parsedWeight = rawWeight !== null && rawWeight !== undefined && rawWeight !== "" && Number.isFinite(Number(rawWeight))
+    ? Number(rawWeight)
+    : items.reduce((sum, item) => sum + (item?.weight_pct != null && Number.isFinite(Number(item.weight_pct)) ? Number(item.weight_pct) : 0), 0);
+  const rawHolderCount = payload?.holder_count ?? items.length;
+  const holderCount = Number.isFinite(Number(rawHolderCount)) ? Number(rawHolderCount) : items.length;
+  const buyingCount = payload?.buying_etf_count != null && Number.isFinite(Number(payload.buying_etf_count))
+    ? Number(payload.buying_etf_count)
+    : comparable.filter((item) => Number(item.change_shares) > 0).length;
+  const sellingCount = payload?.selling_etf_count != null && Number.isFinite(Number(payload.selling_etf_count))
+    ? Number(payload.selling_etf_count)
+    : comparable.filter((item) => Number(item.change_shares) < 0).length;
   return {
     stock_id: stockId,
-    holder_count: Number(payload?.holder_count ?? items.length) || 0,
-    total_weight_pct: Number(payload?.total_weight_pct ?? items.reduce((sum, item) => sum + (Number(item?.weight_pct) || 0), 0)) || 0,
-    net_change_shares: comparable.length ? Number(payload?.net_change_shares ?? comparable.reduce((sum, item) => sum + (Number(item?.change_shares) || 0), 0)) : null,
-    buying_etf_count: Number(payload?.buying_etf_count ?? comparable.filter((item) => Number(item?.change_shares) > 0).length) || 0,
-    selling_etf_count: Number(payload?.selling_etf_count ?? comparable.filter((item) => Number(item?.change_shares) < 0).length) || 0,
+    holder_count: holderCount,
+    total_weight_pct: parsedWeight,
+    net_change_shares: comparable.length
+      ? (parsedNetChange ?? comparable.reduce((sum, item) => sum + Number(item.change_shares), 0))
+      : null,
+    buying_etf_count: buyingCount,
+    selling_etf_count: sellingCount,
     latest_as_of: items.map((item) => String(item?.as_of || "")).filter(Boolean).sort().slice(-1)[0] || null,
     loading: props.loadingLookupIds.includes(stockId),
     error: props.stockLookupErrors?.[stockId] || "",
@@ -481,22 +502,10 @@ const filteredOverview = computed(() => {
   const query = overviewQuery.value.toLocaleLowerCase("zh-Hant");
   return props.overview.filter((item) => !query || [item.etf_id, item.name].some((value) => String(value || "").toLocaleLowerCase("zh-Hant").includes(query)));
 });
-const filteredDividends = computed(() => {
-  const now = new Date();
-  now.setHours(0, 0, 0, 0);
-  const recentStart = new Date(now);
-  recentStart.setDate(recentStart.getDate() - 90);
-  const query = dividendQuery.value.toLocaleLowerCase("zh-Hant");
-  return dividendItems.value
-    .filter((item) => !query || [item.etf_id, item.etf_name, item.name].some((value) => String(value || "").toLocaleLowerCase("zh-Hant").includes(query)))
-    .filter((item) => {
-      if (dividendRange.value === "all") return true;
-      const date = new Date(`${item.ex_date}T00:00:00`);
-      if (Number.isNaN(date.getTime())) return false;
-      return dividendRange.value === "upcoming" ? date >= now : date >= recentStart && date < now;
-    })
-    .sort((a, b) => String(a.ex_date).localeCompare(String(b.ex_date)));
-});
+const filteredDividends = computed(() => filterAndSortDividends(dividendItems.value, {
+  query: dividendQuery.value,
+  range: dividendRange.value,
+}));
 const displayedDividends = computed(() => filteredDividends.value.slice(0, 120));
 const selectedPerformanceItems = computed(() => {
   const seen = new Set();
@@ -536,6 +545,7 @@ const similarityPairMeta = computed(() => {
 const similarityPairReady = computed(() => {
   const pair = selectedSimilarityPair.value;
   if (!pair) return false;
+  if (pair.left_weight_coverage_pct == null || pair.right_weight_coverage_pct == null) return false;
   const leftCoverage = Number(pair.left_weight_coverage_pct);
   const rightCoverage = Number(pair.right_weight_coverage_pct);
   return pair.quality === "ready"
@@ -561,8 +571,18 @@ const similarityResult = computed(() => {
     commonHoldingCount: pair.common_holding_count,
     topCommonHoldings: (pair.top_common_holdings || []).map((item) => ({
       ...item,
-      left_weight_pct: normalizedHoldingWeight(item.left_normalized_weight_pct, item.left_weight_pct ?? item.weight_a_pct, pair.left_weight_coverage_pct),
-      right_weight_pct: normalizedHoldingWeight(item.right_normalized_weight_pct, item.right_weight_pct ?? item.weight_b_pct, pair.right_weight_coverage_pct),
+      left_weight_pct: resolveNormalizedHoldingWeight({
+        normalized: item.left_normalized_weight_pct,
+        weight: item.left_weight_pct ?? item.weight_a_pct,
+        raw: item.raw_left_weight_pct,
+        coverage: pair.left_weight_coverage_pct,
+      }),
+      right_weight_pct: resolveNormalizedHoldingWeight({
+        normalized: item.right_normalized_weight_pct,
+        weight: item.right_weight_pct ?? item.weight_b_pct,
+        raw: item.raw_right_weight_pct,
+        coverage: pair.right_weight_coverage_pct,
+      }),
       shared_weight_pct: item.shared_weight_pct ?? item.overlap_weight_pct,
     })),
   };
@@ -602,6 +622,11 @@ watch(similarityOptions, (items) => {
 }, { immediate: true });
 watch(() => props.toolkit?.similarity?.pairs, (pairs) => {
   if ((props.comparisonIds || []).length >= 2 || !Array.isArray(pairs) || !pairs.length) return;
+  const validIds = new Set(similarityOptions.value.map((item) => item.etf_id));
+  const hasValidSelection = similarityLeft.value && similarityRight.value
+    && similarityLeft.value !== similarityRight.value
+    && (!validIds.size || (validIds.has(similarityLeft.value) && validIds.has(similarityRight.value)));
+  if (hasValidSelection) return;
   const pair = pairs[0];
   similarityLeft.value = String(pair.left_etf_id || pair.etf_id_a || pair.etf_a || "");
   similarityRight.value = String(pair.right_etf_id || pair.etf_id_b || pair.etf_b || "");
@@ -629,30 +654,37 @@ watch(() => props.mode, (mode) => {
 }, { immediate: true });
 watch(retirementEtfId, () => {
   const item = retirementSelectedItem.value;
-  if (!item) return;
+  if (!item) {
+    if (lastAutoFilledReturn.value !== null && retirementInput.annualReturnPct === lastAutoFilledReturn.value) {
+      retirementInput.annualReturnPct = 6;
+    }
+    lastAutoFilledReturn.value = null;
+    return;
+  }
   const suggested = item.suggested_annual_return_pct ?? item.recommended_annual_return_pct;
-  if (canAutoFillRetirementReturn(item) && suggested !== null && suggested !== undefined && suggested !== "" && Number.isFinite(Number(suggested))) retirementInput.annualReturnPct = Number(suggested);
+  if (canAutoFillRetirementReturn(item) && suggested !== null && suggested !== undefined && suggested !== "" && Number.isFinite(Number(suggested))) {
+    const nextReturn = Number(suggested);
+    retirementInput.annualReturnPct = nextReturn;
+    lastAutoFilledReturn.value = nextReturn;
+  } else if (lastAutoFilledReturn.value !== null && retirementInput.annualReturnPct === lastAutoFilledReturn.value) {
+    // Switching from an auto-filled >=3y ETF to a <3y ETF restores the editable 6% default.
+    retirementInput.annualReturnPct = 6;
+    lastAutoFilledReturn.value = null;
+  }
   const fee = item.fee_pct ?? item.annual_fee_pct;
   if (fee !== null && fee !== undefined && fee !== "" && Number.isFinite(Number(fee))) retirementInput.annualFeePct = Number(fee);
 });
 
 function metricTone(value) {
+  if (value === null || value === undefined || value === "" || typeof value === "boolean") return "neutral";
   const parsed = Number(value);
   if (!Number.isFinite(parsed) || parsed === 0) return "neutral";
   return parsed > 0 ? "positive" : "negative";
 }
 function unsignedPercent(value, digits = 2) {
-  if (value === null || value === undefined || value === "") return "—";
+  if (value === null || value === undefined || value === "" || typeof value === "boolean") return "—";
   const parsed = Number(value);
   return Number.isFinite(parsed) ? `${parsed.toFixed(digits)}%` : "—";
-}
-function normalizedHoldingWeight(normalized, raw, coverage) {
-  if (normalized !== null && normalized !== undefined && normalized !== "") return Number(normalized);
-  if (raw === null || raw === undefined || raw === "") return null;
-  const rawValue = Number(raw);
-  const coverageValue = Number(coverage);
-  if (!Number.isFinite(rawValue)) return null;
-  return Number.isFinite(coverageValue) && coverageValue > 0 ? rawValue / coverageValue * 100 : rawValue;
 }
 function dividendStatus(item) {
   if (item?.days_until_ex_date === null || item?.days_until_ex_date === undefined || item?.days_until_ex_date === "") {

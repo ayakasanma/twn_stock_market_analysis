@@ -222,21 +222,32 @@ def load_kline(
     df.loc[valid_index, "boll_lower"] = boll_mid - 2 * std20
     df.loc[valid_index, "ma20"] = ma20
     df.loc[valid_index, "ma20_slope_pct"] = ma20_slope_pct
+    def _cell_float(row_obj, *keys: str) -> float:
+        for key in keys:
+            if key in row_obj:
+                raw = row_obj[key]
+                if raw is None or pd.isna(raw):
+                    continue
+                try:
+                    val = float(raw)
+                    if pd.notna(val):
+                        return val
+                except (TypeError, ValueError):
+                    continue
+        return 0.0
+
     count = 0
     for _, row in df.iterrows():
         r = KLineTechnical(
             date=row["date"],
             stock_id=stock_id,
-            open=float(row.get("Open", row.get("open", 0))),
-            high=float(row.get("High", row.get("high", row.get("max", 0)))),
-            low=float(row.get("Low", row.get("low", row.get("min", 0)))),
-            close=float(row.get("Close", row.get("close", 0))),
+            open=_cell_float(row, "Open", "open"),
+            high=_cell_float(row, "High", "high", "max"),
+            low=_cell_float(row, "Low", "low", "min"),
+            close=_cell_float(row, "Close", "close"),
             # FinMind TaiwanStockPrice reports traded shares; kline_technical
             # stores Taiwan volume in board lots everywhere else.
-            volume=int(
-                float(row.get("Volume", row.get("volume", row.get("Trading_Volume", 0))) or 0)
-                / 1000
-            ),
+            volume=int(_cell_float(row, "Volume", "volume", "Trading_Volume") / 1000),
             kd_k=float(row["kd_k"]) if pd.notna(row.get("kd_k")) else None,
             kd_d=float(row["kd_d"]) if pd.notna(row.get("kd_d")) else None,
             boll_upper=float(row["boll_upper"]) if pd.notna(row.get("boll_upper")) else None,
@@ -449,8 +460,13 @@ def load_daily_chip_from_tpex_csv(
                 tid = m.group(1)
                 name = m.group(2).replace("　", " ").strip() or s
                 return tid[:16], name[:64]
-            # fallback：無代碼就用名稱前段作 id
-            tid = s[:16] if len(s) <= 16 else str(abs(hash(s) % 10**8))
+            # fallback：無代碼就用名稱前段作 id（超長則使用跨程序一致的 SHA-1 雜湊）
+            if len(s) <= 16:
+                tid = s
+            else:
+                import hashlib
+
+                tid = hashlib.sha1(s.encode("utf-8")).hexdigest()[:12]
             return tid, s[:64]
 
         div = 1000 if volume_in_shares else 1
@@ -531,8 +547,13 @@ def load_daily_chip_from_tpex_csv(
         name = str(row.get(col_broker, "")).strip()
         if not name or name == "nan":
             continue
-        # 櫃買通常只有券商名稱，沒有代碼；用名稱當 id（截斷）或 hash
-        tid = name[:16] if len(name) <= 16 else str(abs(hash(name) % 10**8))
+        # 櫃買通常只有券商名稱，沒有代碼；用名稱當 id（截斷）或跨程序一致的 SHA-1 雜湊
+        if len(name) <= 16:
+            tid = name
+        else:
+            import hashlib
+
+            tid = hashlib.sha1(name.encode("utf-8")).hexdigest()[:12]
         price = None
         if col_price and pd.notna(row.get(col_price)):
             try:
@@ -565,15 +586,25 @@ def import_tpex_broker_csv_folder(
     trade_date: Optional[date] = None,
     volume_in_shares: bool = True,
     recursive: bool = False,
+    *,
+    allowed_root: Optional[Path] = None,
 ) -> dict:
     """
     批次匯入資料夾內櫃買分點 CSV。
     - 若未指定 trade_date，會嘗試由檔名抓 YYYYMMDD 或 YYYY-MM-DD
     - 無法解析日期的檔案會略過
     """
-    p = Path(folder)
+    p = Path(folder).expanduser().resolve()
+    if allowed_root is not None:
+        root_resolved = Path(allowed_root).expanduser().resolve()
+        if not p.is_relative_to(root_resolved):
+            return {
+                "loaded_total": 0,
+                "files": [],
+                "note": f"資料夾必須位於允許的匯入目錄內: {root_resolved}",
+            }
     if not p.exists() or not p.is_dir():
-        return {"loaded_total": 0, "files": [], "note": f"資料夾不存在: {p}"}
+        return {"loaded_total": 0, "files": [], "note": f"資料夾不存在: {folder}"}
 
     files = sorted(p.rglob("*.csv") if recursive else p.glob("*.csv"))
     detail: list[dict] = []

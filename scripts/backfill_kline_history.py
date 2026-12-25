@@ -20,6 +20,7 @@ from backend.config import get_settings
 from backend.services.data_loader import get_finmind_api, load_kline
 from backend.services.public_data_loader import _recompute_kline_indicators
 from backend.services.refresh_pipeline import latest_kline_date
+from backend.services.scheduled_refresh import taipei_today
 from backend.services.sql_compat import FOUR_DIGIT_STOCK_SQL
 
 
@@ -34,6 +35,7 @@ _MIN_MARKET_SESSION_COVERAGE = 0.80
 _MIN_WEEKDAY_COVERAGE = 0.70
 _MIN_LONG_CALENDAR_DENSITY = 0.60
 _SHORT_CALENDAR_WINDOW_DAYS = 45
+DEFAULT_PARTIAL_RETRY_COOLDOWN_DAYS = 21
 
 
 def ensure_history_audit_table(db) -> None:
@@ -56,7 +58,14 @@ def ensure_history_audit_table(db) -> None:
     db.commit()
 
 
-def select_candidates(db, *, limit: int, target_bars: int) -> list[str]:
+def select_candidates(
+    db,
+    *,
+    limit: int,
+    target_bars: int,
+    partial_retry_cooldown_days: int = 0,
+    reference_date: date | None = None,
+) -> list[str]:
     ensure_history_audit_table(db)
     stock_columns = {
         str(column["name"])
@@ -72,6 +81,22 @@ def select_candidates(db, *, limit: int, target_bars: int) -> list[str]:
         if "list_date" in stock_columns
         else "COALESCE(k.first_date, '9999-12-31')"
     )
+    cooldown_clause = ""
+    params: dict[str, Any] = {"target_bars": target_bars, "limit": max(1, limit)}
+    if partial_retry_cooldown_days > 0:
+        today = reference_date or taipei_today()
+        cooldown_cutoff = (today - timedelta(days=int(partial_retry_cooldown_days))).isoformat()
+        cooldown_clause = (
+            "AND ("
+            "  a.stock_id IS NULL"
+            "  OR NOT ("
+            "    a.status = 'partial_retry'"
+            "    AND a.rows_after <= a.rows_before"
+            "    AND a.attempted_at >= :cooldown_cutoff"
+            "  )"
+            ")"
+        )
+        params["cooldown_cutoff"] = cooldown_cutoff
     rows = db.execute(
         text(
             f"""
@@ -91,6 +116,7 @@ def select_candidates(db, *, limit: int, target_bars: int) -> list[str]:
                 a.stock_id IS NULL
                 OR a.status NOT IN ('complete', 'full_range_complete', 'recent_listing_complete')
               )
+              {cooldown_clause}
             -- Finish the first pass across the market before retrying partial
             -- or failed symbols, otherwise one permanently unavailable symbol
             -- can occupy the same low-id batch every week. Within that first
@@ -102,7 +128,7 @@ def select_candidates(db, *, limit: int, target_bars: int) -> list[str]:
             LIMIT :limit
             """
         ),
-        {"target_bars": target_bars, "limit": max(1, limit)},
+        params,
     ).fetchall()
     return [str(row[0]) for row in rows]
 
@@ -135,7 +161,7 @@ def _valid_rows_between(db, stock_id: str, start_date: date, end_date: date) -> 
                   AND open > 0 AND high > 0 AND low > 0 AND close > 0 AND volume > 0
                 """
             ),
-            {"sid": stock_id, "start": start_date, "end": end_date},
+            {"sid": stock_id, "start": start_date.isoformat(), "end": end_date.isoformat()},
         ).scalar()
         or 0
     )
@@ -180,8 +206,8 @@ def _market_session_dates(db, start_date: date, end_date: date) -> list[date]:
             """
         ),
         {
-            "start": start_date,
-            "end": end_date,
+            "start": start_date.isoformat(),
+            "end": end_date.isoformat(),
             "minimum_breadth": minimum_breadth,
         },
     ).fetchall()
@@ -274,23 +300,40 @@ def _listing_date(db, stock_id: str) -> date | None:
         return None
 
 
-def backfill_batch(db, *, limit: int, target_bars: int, years: int) -> dict[str, Any]:
-    as_of = latest_kline_date(db) or date.today()
+def backfill_batch(
+    db,
+    *,
+    limit: int,
+    target_bars: int,
+    years: int,
+    partial_retry_cooldown_days: int = DEFAULT_PARTIAL_RETRY_COOLDOWN_DAYS,
+) -> dict[str, Any]:
+    today = taipei_today()
+    as_of = latest_kline_date(db) or today
     start = as_of - timedelta(days=max(1, years) * 366)
-    stock_ids = select_candidates(db, limit=limit, target_bars=target_bars)
+    stock_ids = select_candidates(
+        db,
+        limit=limit,
+        target_bars=target_bars,
+        partial_retry_cooldown_days=max(0, int(partial_retry_cooldown_days)),
+        reference_date=today,
+    )
     market_sessions = _market_session_dates(db, start, as_of) if stock_ids else []
     items: list[dict[str, Any]] = []
     successful: list[str] = []
     touched: list[str] = []
-    attempted_at = date.today().isoformat()
-    finmind_api = get_finmind_api()
+    rows_inserted = 0
+    attempted_at = today.isoformat()
+    finmind_api = get_finmind_api() if stock_ids else None
     for stock_id in stock_ids:
         before = _valid_rows(db, stock_id)
         try:
             loaded = int(load_kline(db, stock_id, start, as_of, api=finmind_api) or 0)
-            if loaded > 0:
-                touched.append(stock_id)
             after = _valid_rows(db, stock_id)
+            delta_rows = max(0, after - before)
+            rows_inserted += delta_rows
+            if delta_rows > 0:
+                touched.append(stock_id)
             first_date, last_date = _history_bounds(db, stock_id)
             list_date = _listing_date(db, stock_id)
             history_is_current = last_date is not None and last_date >= as_of - timedelta(days=14)
@@ -341,7 +384,8 @@ def backfill_batch(db, *, limit: int, target_bars: int, years: int) -> dict[str,
                 status = "failed"
             else:
                 # Do not silently label an old, genuinely partial history as a
-                # recent listing. It remains eligible for a later retry.
+                # recent listing. It remains eligible for a later retry after
+                # its cooldown window.
                 status = "partial_retry"
         except Exception as exc:
             db.rollback()
@@ -386,14 +430,25 @@ def backfill_batch(db, *, limit: int, target_bars: int, years: int) -> dict[str,
         )
     if touched:
         _recompute_kline_indicators(db, list(dict.fromkeys(touched)))
-    remaining = len(select_candidates(db, limit=100_000, target_bars=target_bars))
+    remaining = len(
+        select_candidates(
+            db,
+            limit=100_000,
+            target_bars=target_bars,
+            partial_retry_cooldown_days=max(0, int(partial_retry_cooldown_days)),
+            reference_date=today,
+        )
+    )
     return {
         "status": "completed" if stock_ids else "already_ready",
         "as_of": as_of.isoformat(),
         "start": start.isoformat(),
         "target_bars": target_bars,
+        "partial_retry_cooldown_days": max(0, int(partial_retry_cooldown_days)),
         "stocks": len(stock_ids),
         "successful": len(successful),
+        "rows_inserted": rows_inserted,
+        "database_mutated": bool(stock_ids),
         "remaining_candidates": remaining,
         "items": items,
     }
@@ -404,6 +459,12 @@ def main() -> None:
     parser.add_argument("--limit", type=int, default=240)
     parser.add_argument("--target-bars", type=int, default=2520)
     parser.add_argument("--years", type=int, default=10)
+    parser.add_argument(
+        "--retry-cooldown-days",
+        type=int,
+        default=DEFAULT_PARTIAL_RETRY_COOLDOWN_DAYS,
+    )
+    parser.add_argument("--output", type=Path)
     args = parser.parse_args()
 
     init_database_schema()
@@ -416,10 +477,15 @@ def main() -> None:
             limit=effective_limit,
             target_bars=max(1280, args.target_bars),
             years=max(5, args.years),
+            partial_retry_cooldown_days=max(0, int(args.retry_cooldown_days)),
         )
         result["requested_limit"] = requested_limit
         result["effective_limit"] = effective_limit
-        print(json.dumps(result, ensure_ascii=False, indent=2, default=str))
+        serialized = json.dumps(result, ensure_ascii=False, indent=2, default=str)
+        if args.output:
+            args.output.parent.mkdir(parents=True, exist_ok=True)
+            args.output.write_text(serialized, encoding="utf-8")
+        print(serialized)
     finally:
         db.close()
 

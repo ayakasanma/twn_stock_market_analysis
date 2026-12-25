@@ -372,7 +372,7 @@ def detect_candlesticks(bars: list[dict], recent: int = 30) -> list[dict]:
                         "volume_ratio": round(vr3, 2),
                         "volume_confirmed": vol_ok,
                         "entry_price": round(b3["close"], 2),
-                        "target_price": round(b3["close"] - length, 2),
+                        "target_price": round(max(0.01, b3["close"] - length), 2),
                         "stop_loss": round(b1["high"], 2),
                     }
                 )
@@ -411,43 +411,45 @@ def detect_double_top_bottom(bars: list[dict], tol: float = 0.03) -> list[dict]:
             neckline = bars[t_idx]["low"]
             if abs(h1 - h2) / max(h1, 1e-9) <= tol and neckline < min(h1, h2):
                 break_idx = _find_breakout_index(bars, p2, neckline, "down")
-                broken = break_idx > 0
-                vr_p1 = _volume_ratio(bars, p1, 20)
-                vr_p2 = _volume_ratio(bars, p2, 20)
-                vol_pattern_ok = vr_p2 <= vr_p1 * 1.1  # 右頂量能未顯著放大
-                vol_break_ok = _vol_confirm_breakout(bars, break_idx, threshold=1.5) if broken else False
-                height = max(h1, h2) - neckline
-                target = neckline - height
-                base_conf = 0.55
-                if broken:
-                    base_conf += 0.2
-                if vol_break_ok:
-                    base_conf += 0.1
-                if vol_pattern_ok:
-                    base_conf += 0.05
-                out.append(
-                    {
-                        "pattern_id": "double_top",
-                        "confidence": round(min(0.95, base_conf), 2),
-                        "anchors": [
-                            _anchor(bars[p1], h1, "Top1"),
-                            _anchor(bars[t_idx], neckline, "Trough"),
-                            _anchor(bars[p2], h2, "Top2"),
-                        ],
-                        "direction": "bearish",
-                        "neckline": round(neckline, 2),
-                        "entry_price": round(neckline, 2),
-                        "target_price": round(target, 2),
-                        "stop_loss": round(max(h1, h2), 2),
-                        "height": round(height, 2),
-                        "confirmed": broken,
-                        "volume_ratio": round(vr_p2, 2),
-                        "volume_ratio_breakout": round(_volume_ratio(bars, break_idx, 20), 2) if broken else 0,
-                        "volume_confirmed": vol_pattern_ok and vol_break_ok,
-                        "volume_note": ("右頂量縮" if vol_pattern_ok else "右頂量能偏大")
-                        + "；" + ("頸線跌破量增" if vol_break_ok else ("頸線未量增確認" if broken else "尚未跌破頸線")),
-                    }
-                )
+                broken = break_idx > 0 and (len(bars) - 1 - break_idx) <= 30
+                stale_break = break_idx > 0 and not broken
+                if not stale_break:
+                    vr_p1 = _volume_ratio(bars, p1, 20)
+                    vr_p2 = _volume_ratio(bars, p2, 20)
+                    vol_pattern_ok = vr_p2 <= vr_p1 * 1.1  # 右頂量能未顯著放大
+                    vol_break_ok = _vol_confirm_breakout(bars, break_idx, threshold=1.5) if broken else False
+                    height = max(h1, h2) - neckline
+                    target = max(0.01, neckline - height)
+                    base_conf = 0.55
+                    if broken:
+                        base_conf += 0.2
+                    if vol_break_ok:
+                        base_conf += 0.1
+                    if vol_pattern_ok:
+                        base_conf += 0.05
+                    out.append(
+                        {
+                            "pattern_id": "double_top",
+                            "confidence": round(min(0.95, base_conf), 2),
+                            "anchors": [
+                                _anchor(bars[p1], h1, "Top1"),
+                                _anchor(bars[t_idx], neckline, "Trough"),
+                                _anchor(bars[p2], h2, "Top2"),
+                            ],
+                            "direction": "bearish",
+                            "neckline": round(neckline, 2),
+                            "entry_price": round(neckline, 2),
+                            "target_price": round(target, 2),
+                            "stop_loss": round(max(h1, h2), 2),
+                            "height": round(height, 2),
+                            "confirmed": broken,
+                            "volume_ratio": round(vr_p2, 2),
+                            "volume_ratio_breakout": round(_volume_ratio(bars, break_idx, 20), 2) if broken else 0,
+                            "volume_confirmed": vol_pattern_ok and vol_break_ok,
+                            "volume_note": ("右頂量縮" if vol_pattern_ok else "右頂量能偏大")
+                            + "；" + ("頸線跌破量增" if vol_break_ok else ("頸線未量增確認" if broken else "尚未跌破頸線")),
+                        }
+                    )
     # 雙底
     if len(troughs) >= 2 and len(peaks) >= 1:
         t2, t1 = troughs[-1], troughs[-2]
@@ -458,43 +460,45 @@ def detect_double_top_bottom(bars: list[dict], tol: float = 0.03) -> list[dict]:
             neckline = bars[p_idx]["high"]
             if abs(l1 - l2) / max(l1, 1e-9) <= tol and neckline > max(l1, l2):
                 break_idx = _find_breakout_index(bars, t2, neckline, "up")
-                broken = break_idx > 0
-                vr_t1 = _volume_ratio(bars, t1, 20)
-                vr_t2 = _volume_ratio(bars, t2, 20)
-                vol_pattern_ok = vr_t2 <= vr_t1 * 1.1
-                vol_break_ok = _vol_confirm_breakout(bars, break_idx, threshold=1.5) if broken else False
-                height = neckline - min(l1, l2)
-                target = neckline + height
-                base_conf = 0.58
-                if broken:
-                    base_conf += 0.2
-                if vol_break_ok:
-                    base_conf += 0.1
-                if vol_pattern_ok:
-                    base_conf += 0.05
-                out.append(
-                    {
-                        "pattern_id": "double_bottom",
-                        "confidence": round(min(0.95, base_conf), 2),
-                        "anchors": [
-                            _anchor(bars[t1], l1, "Bot1"),
-                            _anchor(bars[p_idx], neckline, "Peak"),
-                            _anchor(bars[t2], l2, "Bot2"),
-                        ],
-                        "direction": "bullish",
-                        "neckline": round(neckline, 2),
-                        "entry_price": round(neckline, 2),
-                        "target_price": round(target, 2),
-                        "stop_loss": round(min(l1, l2), 2),
-                        "height": round(height, 2),
-                        "confirmed": broken,
-                        "volume_ratio": round(vr_t2, 2),
-                        "volume_ratio_breakout": round(_volume_ratio(bars, break_idx, 20), 2) if broken else 0,
-                        "volume_confirmed": vol_pattern_ok and vol_break_ok,
-                        "volume_note": ("右底量縮" if vol_pattern_ok else "右底量能偏大")
-                        + "；" + ("頸線突破量增" if vol_break_ok else ("頸線未量增確認" if broken else "尚未突破頸線")),
-                    }
-                )
+                broken = break_idx > 0 and (len(bars) - 1 - break_idx) <= 30
+                stale_break = break_idx > 0 and not broken
+                if not stale_break:
+                    vr_t1 = _volume_ratio(bars, t1, 20)
+                    vr_t2 = _volume_ratio(bars, t2, 20)
+                    vol_pattern_ok = vr_t2 <= vr_t1 * 1.1
+                    vol_break_ok = _vol_confirm_breakout(bars, break_idx, threshold=1.5) if broken else False
+                    height = neckline - min(l1, l2)
+                    target = neckline + height
+                    base_conf = 0.58
+                    if broken:
+                        base_conf += 0.2
+                    if vol_break_ok:
+                        base_conf += 0.1
+                    if vol_pattern_ok:
+                        base_conf += 0.05
+                    out.append(
+                        {
+                            "pattern_id": "double_bottom",
+                            "confidence": round(min(0.95, base_conf), 2),
+                            "anchors": [
+                                _anchor(bars[t1], l1, "Bot1"),
+                                _anchor(bars[p_idx], neckline, "Peak"),
+                                _anchor(bars[t2], l2, "Bot2"),
+                            ],
+                            "direction": "bullish",
+                            "neckline": round(neckline, 2),
+                            "entry_price": round(neckline, 2),
+                            "target_price": round(target, 2),
+                            "stop_loss": round(min(l1, l2), 2),
+                            "height": round(height, 2),
+                            "confirmed": broken,
+                            "volume_ratio": round(vr_t2, 2),
+                            "volume_ratio_breakout": round(_volume_ratio(bars, break_idx, 20), 2) if broken else 0,
+                            "volume_confirmed": vol_pattern_ok and vol_break_ok,
+                            "volume_note": ("右底量縮" if vol_pattern_ok else "右底量能偏大")
+                            + "；" + ("頸線突破量增" if vol_break_ok else ("頸線未量增確認" if broken else "尚未突破頸線")),
+                        }
+                    )
     return out
 
 
@@ -512,100 +516,110 @@ def detect_head_and_shoulders(bars: list[dict], tol: float = 0.03) -> list[dict]
         h1 = bars[h]["high"]
         ls1 = bars[ls]["high"]
         rs1 = bars[rs]["high"]
-        if h1 > ls1 and h1 > rs1 and abs(ls1 - rs1) / max(ls1, 1e-9) <= 0.05:
-            mid_troughs = [t for t in troughs if ls < t < rs]
-            if len(mid_troughs) >= 2:
-                t1, t2 = mid_troughs[0], mid_troughs[-1]
-                neck = (bars[t1]["low"] + bars[t2]["low"]) / 2
-                break_idx = _find_breakout_index(bars, rs, neck, "down")
-                broken = break_idx > 0
-                v_ls = _volume_ratio(bars, ls, 20)
-                v_h = _volume_ratio(bars, h, 20)
-                v_rs = _volume_ratio(bars, rs, 20)
-                vol_pattern_ok = v_ls >= v_h >= v_rs  # 經典遞減量能
-                vol_break_ok = _vol_confirm_breakout(bars, break_idx, 1.5) if broken else False
-                height = h1 - neck
-                target = neck - height
-                base_conf = 0.6
-                if broken: base_conf += 0.15
-                if vol_break_ok: base_conf += 0.1
-                if vol_pattern_ok: base_conf += 0.08
-                out.append(
-                    {
-                        "pattern_id": "head_and_shoulders_top",
-                        "confidence": round(min(0.95, base_conf), 2),
-                        "anchors": [
-                            _anchor(bars[ls], ls1, "LS"),
-                            _anchor(bars[t1], bars[t1]["low"], "T1"),
-                            _anchor(bars[h], h1, "H"),
-                            _anchor(bars[t2], bars[t2]["low"], "T2"),
-                            _anchor(bars[rs], rs1, "RS"),
-                        ],
-                        "direction": "bearish",
-                        "neckline": round(neck, 2),
-                        "entry_price": round(neck, 2),
-                        "target_price": round(target, 2),
-                        "stop_loss": round(h1, 2),
-                        "height": round(height, 2),
-                        "confirmed": broken,
-                        "volume_ratio": round(v_rs, 2),
-                        "volume_ratio_breakout": round(_volume_ratio(bars, break_idx, 20), 2) if broken else 0,
-                        "volume_confirmed": vol_pattern_ok and vol_break_ok,
-                        "volume_note": f"左肩量{v_ls:.1f}x/頭{v_h:.1f}x/右肩{v_rs:.1f}x"
-                            + ("；符合量能遞減" if vol_pattern_ok else "；未符合量能遞減")
-                            + "；" + ("頸線跌破量增" if vol_break_ok else ("頸線未放量" if broken else "尚未跌破")),
-                    }
-                )
+        if h1 > ls1 and h1 > rs1 and abs(ls1 - rs1) / max(ls1, 1e-9) <= tol:
+            left_troughs = [t for t in troughs if ls < t < h]
+            right_troughs = [t for t in troughs if h < t < rs]
+            if left_troughs and right_troughs:
+                t1 = min(left_troughs, key=lambda idx: bars[idx]["low"])
+                t2 = min(right_troughs, key=lambda idx: bars[idx]["low"])
+                neck = (bars[t1]["low"] + bars[t2]["low"]) / 2.0
+                if neck < min(ls1, rs1):
+                    break_idx = _find_breakout_index(bars, rs, neck, "down")
+                    broken = break_idx > 0 and (len(bars) - 1 - break_idx) <= 30
+                    stale_break = break_idx > 0 and not broken
+                    if not stale_break:
+                        v_ls = _volume_ratio(bars, ls, 20)
+                        v_h = _volume_ratio(bars, h, 20)
+                        v_rs = _volume_ratio(bars, rs, 20)
+                        vol_pattern_ok = v_ls >= v_h >= v_rs  # 經典遞減量能
+                        vol_break_ok = _vol_confirm_breakout(bars, break_idx, 1.5) if broken else False
+                        height = h1 - neck
+                        target = max(0.01, neck - height)
+                        base_conf = 0.6
+                        if broken: base_conf += 0.15
+                        if vol_break_ok: base_conf += 0.1
+                        if vol_pattern_ok: base_conf += 0.08
+                        out.append(
+                            {
+                                "pattern_id": "head_and_shoulders_top",
+                                "confidence": round(min(0.95, base_conf), 2),
+                                "anchors": [
+                                    _anchor(bars[ls], ls1, "LS"),
+                                    _anchor(bars[t1], bars[t1]["low"], "T1"),
+                                    _anchor(bars[h], h1, "H"),
+                                    _anchor(bars[t2], bars[t2]["low"], "T2"),
+                                    _anchor(bars[rs], rs1, "RS"),
+                                ],
+                                "direction": "bearish",
+                                "neckline": round(neck, 2),
+                                "entry_price": round(neck, 2),
+                                "target_price": round(target, 2),
+                                "stop_loss": round(h1, 2),
+                                "height": round(height, 2),
+                                "confirmed": broken,
+                                "volume_ratio": round(v_rs, 2),
+                                "volume_ratio_breakout": round(_volume_ratio(bars, break_idx, 20), 2) if broken else 0,
+                                "volume_confirmed": vol_pattern_ok and vol_break_ok,
+                                "volume_note": f"左肩量{v_ls:.1f}x/頭{v_h:.1f}x/右肩{v_rs:.1f}x"
+                                    + ("；符合量能遞減" if vol_pattern_ok else "；未符合量能遞減")
+                                    + "；" + ("頸線跌破量增" if vol_break_ok else ("頸線未放量" if broken else "尚未跌破")),
+                            }
+                        )
     # 頭肩底
     if len(troughs) >= 3 and len(peaks) >= 2:
         rs, h, ls = troughs[-1], troughs[-2], troughs[-3]
         h1 = bars[h]["low"]
         ls1 = bars[ls]["low"]
         rs1 = bars[rs]["low"]
-        if h1 < ls1 and h1 < rs1 and abs(ls1 - rs1) / max(ls1, 1e-9) <= 0.05:
-            mid_peaks = [p for p in peaks if ls < p < rs]
-            if len(mid_peaks) >= 2:
-                p1, p2 = mid_peaks[0], mid_peaks[-1]
-                neck = (bars[p1]["high"] + bars[p2]["high"]) / 2
-                break_idx = _find_breakout_index(bars, rs, neck, "up")
-                broken = break_idx > 0
-                v_ls = _volume_ratio(bars, ls, 20)
-                v_h = _volume_ratio(bars, h, 20)
-                v_rs = _volume_ratio(bars, rs, 20)
-                vol_pattern_ok = v_rs >= v_h  # 右肩放量才是啟動訊號
-                vol_break_ok = _vol_confirm_breakout(bars, break_idx, 1.5) if broken else False
-                height = neck - h1
-                target = neck + height
-                base_conf = 0.6
-                if broken: base_conf += 0.15
-                if vol_break_ok: base_conf += 0.1
-                if vol_pattern_ok: base_conf += 0.08
-                out.append(
-                    {
-                        "pattern_id": "inverse_head_and_shoulders",
-                        "confidence": round(min(0.95, base_conf), 2),
-                        "anchors": [
-                            _anchor(bars[ls], ls1, "LS"),
-                            _anchor(bars[p1], bars[p1]["high"], "T1"),
-                            _anchor(bars[h], h1, "H"),
-                            _anchor(bars[p2], bars[p2]["high"], "T2"),
-                            _anchor(bars[rs], rs1, "RS"),
-                        ],
-                        "direction": "bullish",
-                        "neckline": round(neck, 2),
-                        "entry_price": round(neck, 2),
-                        "target_price": round(target, 2),
-                        "stop_loss": round(h1, 2),
-                        "height": round(height, 2),
-                        "confirmed": broken,
-                        "volume_ratio": round(v_rs, 2),
-                        "volume_ratio_breakout": round(_volume_ratio(bars, break_idx, 20), 2) if broken else 0,
-                        "volume_confirmed": vol_pattern_ok and vol_break_ok,
-                        "volume_note": f"左肩量{v_ls:.1f}x/頭{v_h:.1f}x/右肩{v_rs:.1f}x"
-                            + ("；右肩放量" if vol_pattern_ok else "；右肩未放量")
-                            + "；" + ("頸線突破量增" if vol_break_ok else ("頸線未放量" if broken else "尚未突破")),
-                    }
-                )
+        if h1 < ls1 and h1 < rs1 and abs(ls1 - rs1) / max(ls1, 1e-9) <= tol:
+            left_peaks = [p for p in peaks if ls < p < h]
+            right_peaks = [p for p in peaks if h < p < rs]
+            if left_peaks and right_peaks:
+                p1 = max(left_peaks, key=lambda idx: bars[idx]["high"])
+                p2 = max(right_peaks, key=lambda idx: bars[idx]["high"])
+                neck = (bars[p1]["high"] + bars[p2]["high"]) / 2.0
+                if neck > max(ls1, rs1):
+                    break_idx = _find_breakout_index(bars, rs, neck, "up")
+                    broken = break_idx > 0 and (len(bars) - 1 - break_idx) <= 30
+                    stale_break = break_idx > 0 and not broken
+                    if not stale_break:
+                        v_ls = _volume_ratio(bars, ls, 20)
+                        v_h = _volume_ratio(bars, h, 20)
+                        v_rs = _volume_ratio(bars, rs, 20)
+                        vol_pattern_ok = v_rs >= v_h  # 右肩放量才是啟動訊號
+                        vol_break_ok = _vol_confirm_breakout(bars, break_idx, 1.5) if broken else False
+                        height = neck - h1
+                        target = neck + height
+                        base_conf = 0.6
+                        if broken: base_conf += 0.15
+                        if vol_break_ok: base_conf += 0.1
+                        if vol_pattern_ok: base_conf += 0.08
+                        out.append(
+                            {
+                                "pattern_id": "inverse_head_and_shoulders",
+                                "confidence": round(min(0.95, base_conf), 2),
+                                "anchors": [
+                                    _anchor(bars[ls], ls1, "LS"),
+                                    _anchor(bars[p1], bars[p1]["high"], "T1"),
+                                    _anchor(bars[h], h1, "H"),
+                                    _anchor(bars[p2], bars[p2]["high"], "T2"),
+                                    _anchor(bars[rs], rs1, "RS"),
+                                ],
+                                "direction": "bullish",
+                                "neckline": round(neck, 2),
+                                "entry_price": round(neck, 2),
+                                "target_price": round(target, 2),
+                                "stop_loss": round(h1, 2),
+                                "height": round(height, 2),
+                                "confirmed": broken,
+                                "volume_ratio": round(v_rs, 2),
+                                "volume_ratio_breakout": round(_volume_ratio(bars, break_idx, 20), 2) if broken else 0,
+                                "volume_confirmed": vol_pattern_ok and vol_break_ok,
+                                "volume_note": f"左肩量{v_ls:.1f}x/頭{v_h:.1f}x/右肩{v_rs:.1f}x"
+                                    + ("；右肩放量" if vol_pattern_ok else "；右肩未放量")
+                                    + "；" + ("頸線突破量增" if vol_break_ok else ("頸線未放量" if broken else "尚未突破")),
+                            }
+                        )
     return out
 
 
@@ -649,11 +663,11 @@ def detect_triangle(bars: list[dict], window: int = 40) -> list[dict]:
     py = np.array([recent[i]["high"] for i in peaks], dtype=float)
     tx = np.array(troughs, dtype=float)
     ty = np.array([recent[i]["low"] for i in troughs], dtype=float)
-    slope_p = np.polyfit(px, py, 1)[0] if len(px) >= 2 else 0.0
-    slope_t = np.polyfit(tx, ty, 1)[0] if len(tx) >= 2 else 0.0
+    slope_p, intercept_p = np.polyfit(px, py, 1)
+    slope_t, intercept_t = np.polyfit(tx, ty, 1)
     price = recent[-1]["close"] or 1.0
-    sp = slope_p / price
-    st = slope_t / price
+    sp = float(slope_p) / price
+    st = float(slope_t) / price
 
     def _anchors_top_bot():
         return [
@@ -669,17 +683,19 @@ def detect_triangle(bars: list[dict], window: int = 40) -> list[dict]:
     pattern_vol_ok = vol_ctx["shrinking"]
     last_close = recent[-1]["close"]
 
+    upper_at_end = float(intercept_p + slope_p * (len(recent) - 1))
+    lower_at_end = float(intercept_t + slope_t * (len(recent) - 1))
+    if upper_at_end <= lower_at_end or lower_at_end <= 0:
+        return out
+
     def _pack_triangle(pid: str, direction: str, base_conf: float) -> dict:
-        # 預估突破點：上緣/下緣由線性回歸延伸到最後一根
-        upper_at_end = float(py[0] + slope_p * (len(recent) - 1 - px[0]))
-        lower_at_end = float(ty[0] + slope_t * (len(recent) - 1 - tx[0]))
         if direction == "bullish":
             entry = upper_at_end
             target = entry + widest
             stop = lower_at_end
         elif direction == "bearish":
             entry = lower_at_end
-            target = entry - widest
+            target = max(0.01, entry - widest)
             stop = upper_at_end
         else:  # both
             entry = None
@@ -707,7 +723,7 @@ def detect_triangle(bars: list[dict], window: int = 40) -> list[dict]:
                 broken = True
                 direction = "bearish"
                 entry = lower_at_end
-                target = entry - widest
+                target = max(0.01, entry - widest)
                 stop = upper_at_end
                 vol_break_ok = _vol_confirm_breakout(bars, n - 1, 1.5)
 
@@ -772,7 +788,7 @@ def detect_wedge(bars: list[dict], window: int = 40) -> list[dict]:
     pattern_vol_ok = vol_ctx["shrinking"]
     last_close = recent[-1]["close"]
 
-    # 上升楔形：看空；目標 = 楔形起點的低點
+    # 上升楔形：兩邊皆上傾且下緣更陡（看空）；目標 = 楔形起點的低點
     if sp > 0.0005 and st > sp and st > 0.001:
         entry = float(recent[troughs[-1]]["low"])  # 下緣最近低點
         target = float(recent[troughs[0]]["low"])
@@ -798,8 +814,8 @@ def detect_wedge(bars: list[dict], window: int = 40) -> list[dict]:
                             + ("符合縮量" if pattern_vol_ok else "未縮量")
                             + "；" + ("跌破量增" if (broken and vol_break_ok) else ("跌破但未放量" if broken else "尚未跌破"))),
         })
-    # 下降楔形：看多
-    elif sp < -0.0005 and st > sp and sp < -0.001:
+    # 下降楔形：兩邊皆下傾且上緣更陡（看多）
+    elif st < -0.0005 and sp < st and sp < -0.001:
         entry = float(recent[peaks[-1]]["high"])
         target = float(recent[peaks[0]]["high"])
         stop = float(recent[troughs[-1]]["low"])
@@ -873,7 +889,7 @@ def detect_rectangle(bars: list[dict], window: int = 40, tol: float = 0.02) -> l
             broken = True
             direction = "bearish"
             entry = bot
-            target = bot - height
+            target = max(0.01, bot - height)
             stop = top
             vol_break_ok = _vol_confirm_breakout(bars, n - 1, 1.5)
         conf = 0.6
@@ -963,7 +979,7 @@ def detect_flag(bars: list[dict]) -> list[dict]:
             break
         if rise < -0.1 and flag_rng < pole_rng * 0.4 and flag[-1]["close"] > pole_end:
             entry = flag_low
-            target = entry - pole_rng
+            target = max(0.01, entry - pole_rng)
             stop = flag_high
             conf = 0.6 + (0.1 if vol_pattern_ok else -0.05)
             out.append({
@@ -1116,18 +1132,22 @@ def _call_ai_detect(bars: list[dict], tf: str) -> list[dict]:
             import requests  # lazy
 
             model = settings.gemini_model or "gemini-2.5-flash"
-            url = f"{settings.gemini_api_base.rstrip('/')}/v1beta/models/{model}:generateContent?key={settings.gemini_api_key}"
+            url = f"{settings.gemini_api_base.rstrip('/')}/v1beta/models/{model}:generateContent"
+            headers = {
+                "x-goog-api-key": settings.gemini_api_key,
+                "Content-Type": "application/json",
+            }
             payload = {
                 "systemInstruction": {"parts": [{"text": _sys_prompt()}]},
                 "contents": [{"role": "user", "parts": [{"text": _build_ai_input(bars, tf)}]}],
                 "generationConfig": {"responseMimeType": "application/json", "temperature": 0.2},
             }
-            r = requests.post(url, json=payload, timeout=60)
+            r = requests.post(url, json=payload, headers=headers, timeout=60)
             if r.status_code == 429 and "2.5-pro" in model:
                 # pro 配額常為 0；自動 fallback
                 model = "gemini-2.5-flash"
-                url = f"{settings.gemini_api_base.rstrip('/')}/v1beta/models/{model}:generateContent?key={settings.gemini_api_key}"
-                r = requests.post(url, json=payload, timeout=60)
+                url = f"{settings.gemini_api_base.rstrip('/')}/v1beta/models/{model}:generateContent"
+                r = requests.post(url, json=payload, headers=headers, timeout=60)
             if r.status_code == 200:
                 data = r.json()
                 text = "".join(

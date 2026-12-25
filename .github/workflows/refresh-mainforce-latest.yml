@@ -2,7 +2,8 @@ name: Refresh latest all-market broker flow
 
 on:
   schedule:
-    # Weekdays 16:20 Asia/Taipei, after broker branch data is normally available.
+    # Sinotrade publishes daily broker branch rankings after ~16:00 Asia/Taipei
+    # (UTC 08:20 Mon-Fri).
     - cron: "20 8 * * 1-5"
   workflow_dispatch:
 
@@ -17,26 +18,147 @@ concurrency:
 jobs:
   refresh:
     runs-on: ubuntu-latest
-    timeout-minutes: 150
+    timeout-minutes: 60
     env:
       DATABASE_URL: sqlite:///./chip_strategy.db
       SCHEDULER_ENABLED: "false"
       AUTO_BOOTSTRAP_ETF_ON_START: "false"
-      DATA_REFRESH_MAX_WORKERS: "6"
+      DATA_REFRESH_MAX_WORKERS: "4"
       DATA_REFRESH_MAINFORCE_LIMIT: "0"
       DATA_REFRESH_MAINFORCE_MIN_VOLUME: "0"
       PYTHONUNBUFFERED: "1"
-    steps:
-      - uses: actions/checkout@v4
 
-      - uses: actions/setup-python@v5
+    steps:
+      - name: Preflight trading-day and already-succeeded guard
+        id: preflight
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+          EVENT_NAME: ${{ github.event_name }}
+        run: |
+          set -euo pipefail
+          if [ "${EVENT_NAME}" != "schedule" ]; then
+            echo "should_run=true" >> "${GITHUB_OUTPUT}"
+            exit 0
+          fi
+
+          session_check="$(python3 - <<'PY'
+          import json, urllib.request
+          from datetime import date, datetime
+          from zoneinfo import ZoneInfo
+
+          today = datetime.now(ZoneInfo("Asia/Taipei")).date()
+          if today.weekday() >= 5:
+              print(f"SKIP:weekend:{today.isoformat()}")
+              raise SystemExit(0)
+
+          CLOSED = ("休市", "無交易", "放假", "補假", "停止交易")
+
+          def parse_date(raw):
+              s = str(raw or "").strip()
+              if len(s) == 7 and s.isdigit():
+                  return date(int(s[:3]) + 1911, int(s[3:5]), int(s[5:7]))
+              if len(s) == 10 and s[4] == "-" and s[7] == "-":
+                  return date.fromisoformat(s)
+              if len(s) == 8 and s.isdigit():
+                  return date(int(s[:4]), int(s[4:6]), int(s[6:8]))
+              return None
+
+          def fetch_rows(year):
+              try:
+                  req = urllib.request.Request(
+                      "https://openapi.twse.com.tw/v1/holidaySchedule/holidaySchedule",
+                      headers={"User-Agent": "Mozilla/5.0 stock-analysis-preflight"},
+                  )
+                  with urllib.request.urlopen(req, timeout=20) as resp:
+                      rows = json.loads(resp.read().decode("utf-8"))
+                  if isinstance(rows, list) and any(
+                      (d := parse_date(row.get("Date"))) and d.year == year
+                      for row in rows if isinstance(row, dict)
+                  ):
+                      return rows
+              except Exception:
+                  pass
+              req = urllib.request.Request(
+                  f"https://www.twse.com.tw/rwd/zh/holidaySchedule/holidaySchedule?date={year:04d}0101&response=json",
+                  headers={"User-Agent": "Mozilla/5.0 stock-analysis-preflight"},
+              )
+              with urllib.request.urlopen(req, timeout=20) as resp:
+                  payload = json.loads(resp.read().decode("utf-8"))
+              if not isinstance(payload, dict) or str(payload.get("stat") or "").lower() != "ok":
+                  raise RuntimeError("TWSE RWD holiday schedule unavailable")
+              out = []
+              for item in payload.get("data") or []:
+                  if isinstance(item, list) and len(item) >= 2:
+                      out.append({
+                          "Date": item[0],
+                          "Name": item[1],
+                          "Description": item[2] if len(item) > 2 else "",
+                      })
+              return out
+
+          try:
+              rows = fetch_rows(today.year)
+              matched = [
+                  row for row in rows
+                  if isinstance(row, dict) and parse_date(row.get("Date")) == today
+              ]
+              desc = " ".join(
+                  f"{row.get('Name') or ''} {row.get('Description') or ''}" for row in matched
+              )
+              if matched and any(marker in desc for marker in CLOSED):
+                  print(f"SKIP:official_holiday:{today.isoformat()}")
+                  raise SystemExit(0)
+          except Exception as exc:
+              print(f"RUN:calendar_fallback:{exc}")
+              raise SystemExit(0)
+          print(f"RUN:trading_day:{today.isoformat()}")
+          PY
+          )"
+          echo "Session check: ${session_check}"
+          if [[ "${session_check}" == SKIP:* ]]; then
+            echo "should_run=false" >> "${GITHUB_OUTPUT}"
+            echo "Skipped mainforce refresh (${session_check})" >> "${GITHUB_STEP_SUMMARY}"
+            exit 0
+          fi
+
+          taipei_date="$(TZ=Asia/Taipei date +%F)"
+          cutoff_utc="$(TZ=Asia/Taipei date -u -d "${taipei_date} 16:00:00" +%Y-%m-%dT%H:%M:%SZ)"
+          already_ok="$(gh run list \
+            --workflow refresh-mainforce-latest.yml \
+            --branch "${DEFAULT_BRANCH}" \
+            --limit 10 \
+            --json conclusion,createdAt \
+            | jq -r --arg since "${cutoff_utc}" 'any(.[]; .createdAt >= $since and .conclusion == "success")')"
+          if [ "${already_ok}" = "true" ]; then
+            echo "should_run=false" >> "${GITHUB_OUTPUT}"
+            echo "Skipped redundant mainforce run: a run already succeeded since ${cutoff_utc}." >> "${GITHUB_STEP_SUMMARY}"
+            exit 0
+          fi
+          echo "should_run=true" >> "${GITHUB_OUTPUT}"
+
+      - name: Checkout repository
+        if: steps.preflight.outputs.should_run == 'true'
+        uses: actions/checkout@v6
+
+      - name: Set up Python
+        if: steps.preflight.outputs.should_run == 'true'
+        uses: actions/setup-python@v6
         with:
           python-version: "3.11"
-          cache: pip
-          cache-dependency-path: requirements.txt
+
+      - name: Restore cached Python virtualenv
+        id: venv-cache
+        if: steps.preflight.outputs.should_run == 'true'
+        uses: actions/cache@v5
+        with:
+          path: .venv
+          key: venv-${{ runner.os }}-py3.11-${{ hashFiles('requirements.txt') }}
 
       - name: Restore SQLite market cache
-        uses: actions/cache@v4
+        if: steps.preflight.outputs.should_run == 'true'
+        uses: actions/cache@v5
         with:
           path: |
             chip_strategy.db
@@ -48,29 +170,39 @@ jobs:
           fail-on-cache-miss: true
 
       - name: Install backend dependencies
-        run: pip install -r requirements.txt
+        if: steps.preflight.outputs.should_run == 'true'
+        run: |
+          if [ "${{ steps.venv-cache.outputs.cache-hit }}" != "true" ]; then
+            python -m venv .venv
+            .venv/bin/pip install -r requirements.txt
+          fi
+          echo "${PWD}/.venv/bin" >> "${GITHUB_PATH}"
 
       - name: Refresh latest broker branch data
+        if: steps.preflight.outputs.should_run == 'true'
         run: |
-          set -euo pipefail
           python scripts/refresh_daily_stage.py \
             --stage mainforce \
             --attempts 2 \
             --retry-seconds 600 \
+            --min-stock-count 1800 \
+            --min-kline-stocks 1800 \
+            --min-institutional-stocks 1600 \
+            --min-mainforce-stocks 1700 \
             --output artifacts/mainforce-refresh.json
 
       - name: Upload refresh diagnostics
-        if: always()
+        if: always() && steps.preflight.outputs.should_run == 'true'
         continue-on-error: true
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v6
         with:
           name: mainforce-refresh-${{ github.run_id }}-${{ github.run_attempt }}
           path: artifacts/mainforce-refresh.json
-          if-no-files-found: warn
           retention-days: 14
+          if-no-files-found: ignore
 
       - name: Retain recent market database caches
-        if: success()
+        if: steps.preflight.outputs.should_run == 'true'
         continue-on-error: true
         env:
           GH_TOKEN: ${{ github.token }}

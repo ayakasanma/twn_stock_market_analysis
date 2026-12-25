@@ -42,9 +42,10 @@
           <h3 id="board-heading">上櫃盤中排行快照</h3>
           <p v-if="board" :class="['snapshot-label', snapshotTone]">資料日 {{ board.as_of }} · {{ snapshotText }}</p>
         </div>
-        <button type="button" class="secondary" :disabled="loading" @click="refreshBoard">{{ loading ? "讀取中…" : "重新查詢" }}</button>
+        <button type="button" class="secondary" :disabled="loading" @click="refreshBoard(true)">{{ loading ? "讀取中…" : "重新查詢" }}</button>
       </div>
       <p v-if="board" class="board-meta">來源最後更新 {{ formatTaipeiTime(board.source_modified_at_latest || board.source_modified_at) }}；本站取得 {{ formatTaipeiTime(board.fetched_at) }}。取得時間不代表交易所發布時間。</p>
+      <p v-if="boardNotice" role="status" class="muted">{{ boardNotice }}</p>
       <p v-if="boardError" role="alert" class="status-error">{{ boardError }}<span v-if="board">；下方保留上次取得的快照。</span></p>
       <p v-if="!board && loading" role="status" class="muted">正在讀取櫃買中心公開排行…</p>
       <div v-if="board" class="rank-grid">
@@ -68,21 +69,25 @@
 </template>
 
 <script setup>
-import { computed, onMounted, onUnmounted, ref, watch } from "vue";
+import { computed, onMounted, onUnmounted, ref, shallowRef, watch } from "vue";
 import { useRoute, useRouter } from "vue-router";
 import StockSearch from "../components/StockSearch.vue";
 import IntradayTpexQuote from "../components/IntradayTpexQuote.vue";
 import { cachedFetch, fetchJson } from "../stores/apiCache";
 import { formatRankNumber, formatTaipeiTime, snapshotState, stockMarket } from "../utils/intradayBoard";
 
+const MANUAL_COOLDOWN_MS = 60_000;
+const AUTO_POLL_BASE_MS = 10 * 60_000;
+
 const route = useRoute();
 const router = useRouter();
 const stockId = ref(/^\d{4}$/.test(String(route.query.stock_id || "")) ? String(route.query.stock_id) : "8358");
-const items = ref([]);
+const items = shallowRef([]);
 const indexLoaded = ref(false);
 const indexError = ref("");
-const board = ref(null);
+const board = shallowRef(null);
 const boardError = ref("");
+const boardNotice = ref("");
 const loading = ref(false);
 const now = ref(new Date());
 const expanded = ref({ gainers: false, decliners: false, active: false });
@@ -101,6 +106,7 @@ const categories = [
 let intervalId = null;
 let requestController = null;
 let lastFetchAt = 0;
+let consecutiveFailures = 0;
 
 function visibleRows(key) {
   const rows = board.value?.rankings?.[key] || [];
@@ -117,25 +123,42 @@ function selectStock(item) {
   router.replace({ path: "/intraday", query: { stock_id: id } });
   window.scrollTo({ top: 0, behavior: "smooth" });
 }
-async function refreshBoard() {
+async function refreshBoard(manual = false) {
   if (loading.value) return;
+  const elapsed = Date.now() - lastFetchAt;
+  if (manual && board.value && lastFetchAt > 0 && elapsed < MANUAL_COOLDOWN_MS) {
+    const waitSeconds = Math.ceil((MANUAL_COOLDOWN_MS - elapsed) / 1000);
+    boardNotice.value = `剛取得最新快照；為節省免費額度，請 ${waitSeconds} 秒後再重新查詢。`;
+    return;
+  }
   requestController?.abort();
   requestController = new AbortController();
   loading.value = true;
   boardError.value = "";
+  boardNotice.value = "";
   lastFetchAt = Date.now();
   try {
-    const response = await fetch("/intraday/tpex-board", { cache: "no-store", signal: requestController.signal });
-    if (!response.ok || !(response.headers.get("content-type") || "").includes("application/json")) throw new Error(`HTTP ${response.status}`);
+    // Use default HTTP cache so browsers honor the Worker's max-age=60 header
+    // and avoid consuming Cloudflare Pages Function invocations on rapid visits.
+    const response = await fetch("/intraday/tpex-board", { cache: "default", signal: requestController.signal });
+    const contentType = response.headers.get("content-type") || "";
+    if (!response.ok) throw new Error(`HTTP ${response.status}`);
+    if (!contentType.includes("application/json")) {
+      throw new Error("盤中排行端點回傳非 JSON（本機開發環境未啟用 Pages Function）");
+    }
     const payload = await response.json();
     if (!/^\d{4}-\d{2}-\d{2}$/.test(String(payload.as_of || "")) ||
         !["gainers", "decliners", "active"].every((key) => Array.isArray(payload.rankings?.[key]))) {
       throw new Error("來源資料格式異常");
     }
     board.value = payload;
+    consecutiveFailures = 0;
     now.value = new Date();
   } catch (error) {
-    if (error?.name !== "AbortError") boardError.value = `上櫃排行暫時無法更新：${error?.message || "未知錯誤"}`;
+    if (error?.name !== "AbortError") {
+      consecutiveFailures = Math.min(consecutiveFailures + 1, 3);
+      boardError.value = `上櫃排行暫時無法更新：${error?.message || "未知錯誤"}`;
+    }
   } finally {
     loading.value = false;
   }
@@ -146,7 +169,7 @@ watch(() => route.query.stock_id, (id) => {
 });
 
 onMounted(async () => {
-  refreshBoard();
+  refreshBoard(false);
   try {
     const payload = await cachedFetch("/api/market/stock-index", () => fetchJson("/api/market/stock-index"));
     items.value = payload.items || [];
@@ -157,7 +180,10 @@ onMounted(async () => {
   }
   intervalId = window.setInterval(() => {
     now.value = new Date();
-    if (document.visibilityState === "visible" && Date.now() - lastFetchAt >= 10 * 60_000) refreshBoard();
+    const backoffMs = AUTO_POLL_BASE_MS * (1 + consecutiveFailures);
+    if (document.visibilityState === "visible" && Date.now() - lastFetchAt >= backoffMs) {
+      refreshBoard(false);
+    }
   }, 60_000);
 });
 onUnmounted(() => {

@@ -7,12 +7,29 @@ from datetime import datetime
 from typing import Any, Callable
 
 
+_MAX_JOBS = 200
 _jobs: dict[str, dict[str, Any]] = {}
 _lock = threading.Lock()
+_write_lock = threading.Lock()
+
+
+def _prune_terminal_jobs_locked() -> None:
+    if len(_jobs) <= _MAX_JOBS:
+        return
+    terminal = [
+        (job.get("updated_at") or job.get("created_at") or "", job_id)
+        for job_id, job in _jobs.items()
+        if job.get("status") in {"completed", "failed"}
+    ]
+    terminal.sort()
+    overflow = len(_jobs) - _MAX_JOBS
+    for _, job_id in terminal[:overflow]:
+        _jobs.pop(job_id, None)
 
 
 def create_job(name: str) -> str:
     job_id = str(uuid.uuid4())[:12]
+    now_s = datetime.now().isoformat(timespec="seconds")
     with _lock:
         _jobs[job_id] = {
             "id": job_id,
@@ -22,9 +39,10 @@ def create_job(name: str) -> str:
             "message": "",
             "result": None,
             "error": None,
-            "created_at": datetime.now().isoformat(timespec="seconds"),
-            "updated_at": datetime.now().isoformat(timespec="seconds"),
+            "created_at": now_s,
+            "updated_at": now_s,
         }
+        _prune_terminal_jobs_locked()
     return job_id
 
 
@@ -43,8 +61,21 @@ def get_job(job_id: str) -> dict[str, Any] | None:
         return dict(job) if job else None
 
 
-def run_in_background(job_id: str, fn: Callable[[], Any]) -> None:
+def run_in_background(
+    job_id: str,
+    fn: Callable[[], Any],
+    *,
+    exclusive_write: bool = True,
+) -> None:
     def _runner():
+        if exclusive_write:
+            update_job(job_id, status="pending", message="等待其他背景寫入任務完成")
+            with _write_lock:
+                _execute()
+        else:
+            _execute()
+
+    def _execute():
         update_job(job_id, status="running", progress=5, message="執行中")
         try:
             result = fn()
@@ -63,5 +94,7 @@ def run_in_background(job_id: str, fn: Callable[[], Any]) -> None:
                 message=str(exc),
                 error=str(exc),
             )
+        with _lock:
+            _prune_terminal_jobs_locked()
 
     threading.Thread(target=_runner, daemon=True).start()

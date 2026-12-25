@@ -122,18 +122,34 @@ def _parse_mops_eps_html(html: str, ad_year: int, quarter: int) -> list[dict[str
 
 
 def _cumulative_to_single(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    """Convert MOPS cumulative EPS to single-quarter EPS."""
+    """Convert MOPS cumulative EPS to single-quarter EPS safely across year/quarter boundaries."""
     if not rows:
         return []
     df = pd.DataFrame(rows)
     out: list[dict[str, Any]] = []
     for sid, g in df.groupby("stock_id"):
-        g = g.sort_values(["year", "quarter"])
-        prev_cum = 0.0
+        g = g.sort_values(["year", "quarter"]).drop_duplicates(subset=["year", "quarter"], keep="last")
+        prev_year: int | None = None
+        prev_quarter: int | None = None
+        prev_cum: float | None = None
         for _, r in g.iterrows():
+            year = int(r["year"])
+            quarter = int(r["quarter"])
             cum = float(r["eps_cumulative"])
-            single = cum - prev_cum if int(r["quarter"]) > 1 else cum
+            if quarter == 1:
+                single: float | None = cum
+            elif prev_year == year and prev_quarter == quarter - 1 and prev_cum is not None:
+                single = cum - prev_cum
+            else:
+                # Missing preceding quarter in the same fiscal year: cannot
+                # derive an unambiguous single-quarter EPS without merging
+                # multiple quarters or subtracting prior year's Q4.
+                single = None
+            prev_year = year
+            prev_quarter = quarter
             prev_cum = cum
+            if single is None:
+                continue
             out.append(
                 {
                     "date": r["date"],
@@ -141,8 +157,8 @@ def _cumulative_to_single(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
                     "eps_basic": round(single, 4),
                     "eps_diluted": None,
                     "source": "mops",
-                    "year": int(r["year"]),
-                    "quarter": int(r["quarter"]),
+                    "year": year,
+                    "quarter": quarter,
                     "updated_at": r["updated_at"],
                 }
             )
@@ -171,8 +187,10 @@ def _fetch_mops_quarter(sess: requests.Session, market: str, ad_year: int, quart
 
 
 def load_real_eps_mops(db: Session, years: int = 5) -> dict[str, Any]:
+    from backend.services.scheduled_refresh import taipei_today
+
     ensure_financial_tables(db)
-    end = date.today()
+    end = taipei_today()
     start = end - timedelta(days=365 * years)
     sess = _mops_session()
     cumulative_rows: list[dict[str, Any]] = []
@@ -203,6 +221,8 @@ def load_real_eps_mops(db: Session, years: int = 5) -> dict[str, Any]:
 
 def load_real_eps_finmind(db: Session, years: int = 5, sleep_sec: float = 6.5) -> dict[str, Any]:
     """FinMind TaiwanStockFinancialStatements — 600 req/hr free tier."""
+    from backend.services.scheduled_refresh import taipei_today
+
     settings = get_settings()
     token = (settings.finmind_token or "").strip()
     if not token:
@@ -213,7 +233,7 @@ def load_real_eps_finmind(db: Session, years: int = 5, sleep_sec: float = 6.5) -
         return {"source": "finmind", "rows_upserted": 0, "error": "FinMind package not installed"}
 
     ensure_financial_tables(db)
-    end = date.today()
+    end = taipei_today()
     start = end - timedelta(days=365 * years)
     start_s = start.strftime("%Y-%m-%d")
     end_s = end.strftime("%Y-%m-%d")
@@ -236,6 +256,7 @@ def load_real_eps_finmind(db: Session, years: int = 5, sleep_sec: float = 6.5) -
     all_rows: list[dict[str, Any]] = []
     now_s = datetime.now().isoformat(timespec="seconds")
     done = 0
+    written = 0
     for sid in sids:
         try:
             fs = api.taiwan_stock_financial_statement(
@@ -265,12 +286,32 @@ def load_real_eps_finmind(db: Session, years: int = 5, sleep_sec: float = 6.5) -
         except Exception:
             pass
         done += 1
-        if done % 50 == 0:
-            upsert_many(db, _EPS_UPSERT_SQL, all_rows)
+        if done % 50 == 0 and all_rows:
+            written += upsert_many(db, _EPS_UPSERT_SQL, all_rows)
             all_rows.clear()
         time.sleep(sleep_sec)
-    written = upsert_many(db, _EPS_UPSERT_SQL, all_rows) if all_rows else 0
+    if all_rows:
+        written += upsert_many(db, _EPS_UPSERT_SQL, all_rows)
     return {"source": "finmind", "rows_upserted": written, "stocks_processed": done}
+
+
+def _parse_openapi_quarter(r: dict[str, Any]) -> tuple[int, int] | None:
+    ym = str(r.get("資料年月") or r.get("YearMonth") or "").strip()
+    if ym.isdigit() and len(ym) == 5:
+        ad_y = int(ym[:3]) + 1911
+        mm = int(ym[3:5])
+        if 1 <= mm <= 12:
+            return ad_y, (mm - 1) // 3 + 1
+    raw_year = str(r.get("年度") or r.get("Year") or "").strip()
+    raw_q = str(r.get("季別") or r.get("Quarter") or "").strip()
+    if raw_year.isdigit() and raw_q.isdigit():
+        y = int(raw_year)
+        if y < 1911:
+            y += 1911
+        q = int(raw_q)
+        if 1 <= q <= 4:
+            return y, q
+    return None
 
 
 def load_latest_eps_openapi(db: Session) -> dict[str, Any]:
@@ -278,34 +319,38 @@ def load_latest_eps_openapi(db: Session) -> dict[str, Any]:
     ensure_financial_tables(db)
     urls = [
         "https://openapi.twse.com.tw/v1/opendata/t187ap06_L_ci",
-        "https://openapi.tpex.org.tw/openapi/v1/mopsfin/t187ap06_O_ci",
+        "https://www.tpex.org.tw/openapi/v1/mopsfin_t187ap06_O_ci",
     ]
     rows: list[dict[str, Any]] = []
     now_s = datetime.now().isoformat(timespec="seconds")
     for url in urls:
         try:
-            arr = requests.get(url, timeout=45, verify=False).json()
+            resp = requests.get(url, timeout=45, verify=False)
+            resp.raise_for_status()
+            arr = resp.json()
         except Exception:
             continue
         if not isinstance(arr, list):
             continue
         for r in arr:
+            if not isinstance(r, dict):
+                continue
             sid = str(r.get("公司代號") or r.get("Code") or "").strip()
             if not (sid.isdigit() and len(sid) == 4):
                 continue
-            ym = str(r.get("資料年月") or r.get("YearMonth") or "").strip()
-            eps = _to_float(r.get("每股盈餘") or r.get("EarningsPerShare"))
+            eps = _to_float(
+                r.get("基本每股盈餘（元）")
+                or r.get("基本每股盈餘(元)")
+                or r.get("每股盈餘")
+                or r.get("EarningsPerShare")
+            )
             if eps is None:
                 continue
-            if ym.isdigit() and len(ym) == 5:
-                ad_y = int(ym[:3]) + 1911
-                mm = int(ym[3:5])
-                q = (mm - 1) // 3 + 1
-                q_end = _quarter_end_date(ad_y, q)
-            else:
-                q_end = date.today()
-                ad_y = q_end.year
-                q = (q_end.month - 1) // 3 + 1
+            parsed_q = _parse_openapi_quarter(r)
+            if parsed_q is None:
+                continue
+            ad_y, q = parsed_q
+            q_end = _quarter_end_date(ad_y, q)
             rows.append(
                 {
                     "date": q_end.isoformat(),

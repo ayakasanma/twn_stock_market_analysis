@@ -210,7 +210,9 @@ def export_strategy_research(
         raise FileNotFoundError(f"SQLite database does not exist: {database}")
 
     database_size = database.stat().st_size
+    wal_path = database.with_name(f"{database.name}-wal")
     database_hash_before = _sha256(database)
+    wal_hash_before = _sha256(wal_path) if wal_path.is_file() else None
     builder = payload_builder or build_strategy_lab_payload
     validator = payload_validator or validate_strategy_lab_payload
     payload: dict[str, Any] = {}
@@ -238,7 +240,11 @@ def export_strategy_research(
         engine.dispose()
 
     database_hash_after = _sha256(database)
-    database_unchanged = database_hash_before == database_hash_after
+    wal_hash_after = _sha256(wal_path) if wal_path.is_file() else None
+    database_unchanged = (
+        database_hash_before == database_hash_after
+        and wal_hash_before == wal_hash_after
+    )
     if not database_unchanged and failure is None:
         failure = RuntimeError("read-only strategy research changed the SQLite database")
     summary = summarize_strategy_payload(

@@ -245,35 +245,32 @@ def _tw_momentum_20d(db: Session, stock_ids: list[str]) -> float | None:
     rows = db.execute(
         text(
             f"""
-            SELECT k.stock_id, k.close
-            FROM kline_technical k
-            JOIN (
-              SELECT stock_id, MAX(date) AS max_date
+            SELECT stock_id, close, rn FROM (
+              SELECT stock_id, close,
+                     ROW_NUMBER() OVER (PARTITION BY stock_id ORDER BY date DESC) AS rn
               FROM kline_technical
               WHERE stock_id IN ({placeholders})
-              GROUP BY stock_id
-            ) m ON m.stock_id=k.stock_id AND m.max_date=k.date
+                AND open IS NOT NULL AND high IS NOT NULL
+                AND low IS NOT NULL AND close IS NOT NULL
+                AND volume IS NOT NULL
+                AND open > 0 AND high > 0 AND low > 0 AND close > 0
+                AND volume > 0
+            )
+            WHERE rn IN (1, 21)
             """
         ),
         params,
     ).fetchall()
-    momentums: list[float] = []
-    for stock_id, close in rows:
-        hist = db.execute(
-            text(
-                """
-                SELECT close FROM kline_technical
-                WHERE stock_id=:sid
-                ORDER BY date DESC LIMIT 21
-                """
-            ),
-            {"sid": str(stock_id)},
-        ).fetchall()
-        if len(hist) < 21:
+    by_stock: dict[str, dict[int, float]] = {}
+    for stock_id, close, rn in rows:
+        if close is None:
             continue
-        latest = float(hist[0][0] or 0)
-        base = float(hist[-1][0] or 0)
-        if base > 0:
+        by_stock.setdefault(str(stock_id), {})[int(rn)] = float(close)
+    momentums: list[float] = []
+    for points in by_stock.values():
+        latest = points.get(1)
+        base = points.get(21)
+        if latest is not None and base is not None and base > 0:
             momentums.append((latest - base) / base * 100.0)
     if not momentums:
         return None
@@ -315,7 +312,7 @@ def _leader_trend_summary(db: Session, segment_id: str) -> str:
     return "neutral"
 
 
-def _scan_segment_news(segment_name: str) -> tuple[int, list[dict[str, str]]]:
+def _scan_segment_news_raw(segment_name: str) -> tuple[int, list[dict[str, str]], bool]:
     query = quote_plus(f'"{segment_name}" (漲價 OR 缺貨 OR 交期) when:14d')
     try:
         response = requests.get(
@@ -336,9 +333,14 @@ def _scan_segment_news(segment_name: str) -> tuple[int, list[dict[str, str]]]:
                         "published_at": str(node.findtext("pubDate") or "").strip(),
                     }
                 )
-        return len(items), items
+        return len(items), items, False
     except Exception:
-        return 0, []
+        return 0, [], True
+
+
+def _scan_segment_news(segment_name: str) -> tuple[int, list[dict[str, str]]]:
+    hit_count, items, _ = _scan_segment_news_raw(segment_name)
+    return hit_count, items
 
 
 def refresh_segment_metrics(
@@ -349,7 +351,15 @@ def refresh_segment_metrics(
 ) -> dict[str, Any]:
     ensure_transmission_tables(db)
     now = datetime.now(timezone.utc)
-    latest_market_date = db.execute(text("SELECT MAX(date) FROM kline_technical")).scalar()
+    latest_market_date = db.execute(
+        text(
+            """
+            SELECT MAX(date) FROM kline_technical
+            WHERE open IS NOT NULL AND high IS NOT NULL AND low IS NOT NULL AND close IS NOT NULL
+              AND open > 0 AND high > 0 AND low > 0 AND close > 0 AND volume > 0
+            """
+        )
+    ).scalar()
     snapshot_date = str(latest_market_date or now.date().isoformat())[:10]
     updated_at = now.isoformat(timespec="seconds")
     segments = load_industry_chain().get("segments") or []
@@ -381,14 +391,14 @@ def refresh_segment_metrics(
     def _news_one(seg: dict[str, Any]) -> dict[str, Any]:
         seg_id = str(seg.get("id") or "")
         name = str(seg.get("name") or seg_id)
-        hit_count, headlines = _scan_segment_news(name)
+        hit_count, headlines, failed = _scan_segment_news_raw(name)
         return {
             "segment_id": seg_id,
             "date": snapshot_date,
             "hit_count": hit_count,
             "headlines_json": json.dumps(headlines, ensure_ascii=False),
             "updated_at": updated_at,
-            "_failed": False,
+            "_failed": failed,
         }
 
     if scan_news:
@@ -396,7 +406,10 @@ def refresh_segment_metrics(
             futures = {pool.submit(_news_one, seg): seg for seg in segments}
             for future in as_completed(futures):
                 try:
-                    news_rows.append(future.result())
+                    row = future.result()
+                    if row.get("_failed"):
+                        news_failures += 1
+                    news_rows.append(row)
                 except Exception:
                     news_failures += 1
 
@@ -671,8 +684,14 @@ def refresh_segment_signals(db: Session, snapshot_date: str | None = None) -> di
     return {"signals_upserted": len(rows), "date": date_value, "direction_counts": direction_counts}
 
 
-def latest_segment_signal(db: Session, segment_id: str) -> dict[str, Any]:
-    ensure_transmission_tables(db)
+def latest_segment_signal(
+    db: Session,
+    segment_id: str,
+    *,
+    ensure_schema: bool = True,
+) -> dict[str, Any]:
+    if ensure_schema:
+        ensure_transmission_tables(db)
     row = db.execute(
         text(
             """
@@ -729,6 +748,31 @@ def _latest_segment_news(db: Session, segment_id: str) -> dict[str, Any]:
     }
 
 
+def _cached_metric(db: Session, segment_id: str, cache: Any) -> dict[str, Any]:
+    if cache is not None and hasattr(cache, "segment_metric"):
+        return cache.segment_metric(db, segment_id)
+    return _latest_segment_metric(db, segment_id)
+
+
+def _cached_news(db: Session, segment_id: str, cache: Any) -> dict[str, Any]:
+    if cache is not None and hasattr(cache, "segment_news"):
+        return cache.segment_news(db, segment_id)
+    return _latest_segment_news(db, segment_id)
+
+
+def _cached_events(
+    db: Session,
+    segment_id: str,
+    limit: int,
+    *,
+    ensure_schema: bool,
+    cache: Any,
+) -> list[dict[str, Any]]:
+    if cache is not None and hasattr(cache, "segment_events"):
+        return cache.segment_events(db, segment_id, limit=limit)
+    return latest_industry_events(db, segment_id, limit=limit, ensure_schema=ensure_schema)
+
+
 _BOTTLENECK_FACTOR_META = {
     "supplier_concentration": ("供應集中度", 0.28),
     "qualification_barrier": ("認證與驗證摩擦", 0.24),
@@ -742,8 +786,26 @@ def compute_segment_chokepoint(
     segment_id: str,
     *,
     assume_schema_ready: bool = False,
+    segment_data_cache: Any = None,
 ) -> dict[str, Any]:
     """Score a bottleneck from explicit structure plus fresh supply/demand evidence."""
+    if segment_data_cache is not None and hasattr(segment_data_cache, "segment_chokepoint"):
+        return segment_data_cache.segment_chokepoint(db, str(segment_id))
+    return _compute_segment_chokepoint_uncached(
+        db,
+        segment_id,
+        assume_schema_ready=assume_schema_ready,
+        segment_data_cache=segment_data_cache,
+    )
+
+
+def _compute_segment_chokepoint_uncached(
+    db: Session,
+    segment_id: str,
+    *,
+    assume_schema_ready: bool = False,
+    segment_data_cache: Any = None,
+) -> dict[str, Any]:
     seg = segment_by_id().get(str(segment_id), {})
     raw_factors = seg.get("bottleneck_factors") or {}
     source_rows = [
@@ -794,14 +856,15 @@ def compute_segment_chokepoint(
         }
 
     structural_score = round((weighted / weight_seen) * 60.0, 1) if weight_seen else 0.0
-    metric = _latest_segment_metric(db, str(segment_id))
+    metric = _cached_metric(db, str(segment_id), segment_data_cache)
     events = [
         event
-        for event in latest_industry_events(
+        for event in _cached_events(
             db,
             str(segment_id),
             limit=8,
             ensure_schema=not assume_schema_ready,
+            cache=segment_data_cache,
         )
         if not event.get("is_stale")
     ]
@@ -888,12 +951,14 @@ def compute_chokepoint_score(
     segment_ids: list[str],
     *,
     assume_schema_ready: bool = False,
+    segment_data_cache: Any = None,
 ) -> dict[str, Any]:
     analyses = [
         compute_segment_chokepoint(
             db,
             seg_id,
             assume_schema_ready=assume_schema_ready,
+            segment_data_cache=segment_data_cache,
         )
         for seg_id in segment_ids
         if seg_id
@@ -919,6 +984,7 @@ def compute_transmission(
     segments: list[dict[str, Any]],
     *,
     assume_schema_ready: bool = False,
+    segment_data_cache: Any = None,
 ) -> list[dict[str, Any]]:
     if not segments:
         return []
@@ -930,6 +996,34 @@ def compute_transmission(
     pricing_level = str(
         primary_seg.get("pricing_power_level") or primary.get("pricing_power_level") or "medium"
     ).lower()
+    if segment_data_cache is not None and hasattr(segment_data_cache, "transmission_for_primary"):
+        return segment_data_cache.transmission_for_primary(
+            db,
+            primary_id,
+            pricing_power,
+            pricing_level,
+        )
+    return _compute_transmission_for_primary(
+        db,
+        primary_id,
+        pricing_power,
+        pricing_level,
+        assume_schema_ready=assume_schema_ready,
+        segment_data_cache=segment_data_cache,
+    )
+
+
+def _compute_transmission_for_primary(
+    db: Session,
+    primary_id: str,
+    pricing_power: str,
+    pricing_level: str,
+    *,
+    assume_schema_ready: bool = False,
+    segment_data_cache: Any = None,
+) -> list[dict[str, Any]]:
+    seg_map = segment_by_id()
+    primary_seg = seg_map.get(primary_id, {})
     conclusions: list[dict[str, Any]] = []
     seen_types: set[str] = set()
 
@@ -938,15 +1032,16 @@ def compute_transmission(
         up_id = path[0]
         up_seg = seg_map.get(up_id, {})
         up_name = str(up_seg.get("name") or up_id)
-        metric = _latest_segment_metric(db, up_id)
-        news = _latest_segment_news(db, up_id)
+        metric = _cached_metric(db, up_id, segment_data_cache)
+        news = _cached_news(db, up_id, segment_data_cache)
         events = [
             event
-            for event in latest_industry_events(
+            for event in _cached_events(
                 db,
                 up_id,
                 limit=5,
                 ensure_schema=not assume_schema_ready,
+                cache=segment_data_cache,
             )
             if not event.get("is_stale")
         ]
@@ -1048,14 +1143,15 @@ def compute_transmission(
                 )
                 seen_types.add("cost_pressure")
 
-    primary_metric = _latest_segment_metric(db, primary_id)
+    primary_metric = _cached_metric(db, primary_id, segment_data_cache)
     primary_events = [
         event
-        for event in latest_industry_events(
+        for event in _cached_events(
             db,
             primary_id,
             limit=5,
             ensure_schema=not assume_schema_ready,
+            cache=segment_data_cache,
         )
         if not event.get("is_stale")
     ]
@@ -1120,21 +1216,41 @@ def transmission_for_stock(
     stock_id: str,
     *,
     assume_schema_ready: bool = False,
+    segments: list[dict[str, Any]] | None = None,
+    segment_data_cache: Any = None,
 ) -> tuple[list[dict[str, Any]], dict[str, Any]]:
-    segments = [
-        segment
-        for segment in get_stock_segments(
+    raw_segments = (
+        segments
+        if segments is not None
+        else get_stock_segments(
             db,
             stock_id,
             ensure_schema=not assume_schema_ready,
         )
+    )
+    formal_segments = [
+        segment
+        for segment in raw_segments
         if not segment_membership_is_display_only(segment)
     ]
-    segment_ids = [str(s.get("id") or "") for s in segments if s.get("id")]
+    segment_ids = [str(s.get("id") or "") for s in formal_segments if s.get("id")]
+    if segment_data_cache is not None:
+        return compute_transmission(
+            db,
+            stock_id,
+            formal_segments,
+            assume_schema_ready=assume_schema_ready,
+            segment_data_cache=segment_data_cache,
+        ), compute_chokepoint_score(
+            db,
+            segment_ids,
+            assume_schema_ready=assume_schema_ready,
+            segment_data_cache=segment_data_cache,
+        )
     return compute_transmission(
         db,
         stock_id,
-        segments,
+        formal_segments,
         assume_schema_ready=assume_schema_ready,
     ), compute_chokepoint_score(
         db,

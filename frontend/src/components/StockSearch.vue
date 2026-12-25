@@ -32,14 +32,15 @@
         <strong>{{ item.stock_id }} {{ item.name }}</strong>
         <span>{{ item.precise_group || item.industry || marketLabel(item.market) }}</span>
       </button>
-      <p v-if="loaded && !matches.length">查無相符股票</p>
+      <p v-if="loadError" class="search-error">{{ loadError }}</p>
+      <p v-else-if="loaded && !matches.length">查無相符股票</p>
       <p v-else-if="!loaded">載入股票索引中...</p>
     </div>
   </div>
 </template>
 
 <script setup>
-import { computed, onMounted, ref, watch } from "vue";
+import { computed, onMounted, onUnmounted, ref, shallowRef, watch } from "vue";
 import { cachedFetch, fetchJson } from "../stores/apiCache";
 import { resolveStock, searchStocks } from "../utils/stockSearch";
 
@@ -53,12 +54,21 @@ const emit = defineEmits(["update:modelValue", "select", "submit"]);
 
 const root = ref(null);
 const query = ref("");
-const items = ref([]);
+const items = shallowRef([]);
 const loaded = ref(false);
+const loadError = ref("");
 const open = ref(false);
 const activeIndex = ref(-1);
+let blurTimer = null;
 const listId = `stock-search-${Math.random().toString(36).slice(2, 9)}`;
 const matches = computed(() => searchStocks(items.value, query.value, 8));
+
+function clearBlurTimer() {
+  if (blurTimer != null) {
+    window.clearTimeout(blurTimer);
+    blurTimer = null;
+  }
+}
 
 function marketLabel(value) {
   const market = String(value || "");
@@ -77,6 +87,7 @@ function syncFromValue() {
 }
 
 function choose(item, submit = false) {
+  clearBlurTimer();
   query.value = displayValue(item);
   emit("update:modelValue", String(item.stock_id));
   emit("select", item);
@@ -95,11 +106,17 @@ function resolveAndSubmit() {
   const result = resolveStock(items.value, query.value);
   if (result.item) {
     choose(result.item, true);
-    return;
+    return true;
   }
   if (matches.value.length === 1) {
     choose(matches.value[0], true);
-    return;
+    return true;
+  }
+  const trimmed = query.value.trim();
+  if (!items.value.length && (/^\d{4}$/.test(trimmed) || /^[A-Za-z][A-Za-z0-9._-]{0,11}$/.test(trimmed))) {
+    const fallback = { stock_id: /^\d{4}$/.test(trimmed) ? trimmed : trimmed.toUpperCase(), name: "" };
+    choose(fallback, true);
+    return true;
   }
   open.value = true;
   activeIndex.value = matches.value.length ? 0 : -1;
@@ -107,6 +124,7 @@ function resolveAndSubmit() {
 }
 
 function onInput() {
+  clearBlurTimer();
   open.value = true;
   activeIndex.value = -1;
   // Never leave a previous stock ID selected after the user edits the query.
@@ -135,14 +153,20 @@ function onKeydown(event) {
 }
 
 function onBlur() {
-  window.setTimeout(() => { open.value = false; }, 100);
+  clearBlurTimer();
+  blurTimer = window.setTimeout(() => {
+    open.value = false;
+    blurTimer = null;
+  }, 100);
 }
 
 function openResults() {
+  clearBlurTimer();
   open.value = true;
 }
 
 function clear() {
+  clearBlurTimer();
   query.value = "";
   emit("update:modelValue", "");
   open.value = true;
@@ -156,11 +180,16 @@ onMounted(async () => {
   try {
     const payload = await cachedFetch("/api/market/stock-index", () => fetchJson("/api/market/stock-index"));
     items.value = payload.items || [];
+    loadError.value = "";
+  } catch (err) {
+    loadError.value = err?.message ? `股票索引載入失敗：${err.message}` : "股票索引暫時無法載入";
   } finally {
     loaded.value = true;
     syncFromValue();
   }
 });
+
+onUnmounted(clearBlurTimer);
 </script>
 
 <style scoped>
@@ -186,4 +215,5 @@ onMounted(async () => {
 .stock-options strong { font-size: 0.86rem; }
 .stock-options span { color: var(--muted); font-size: 0.72rem; white-space: nowrap; }
 .stock-options p { margin: 0; padding: 0.65rem; color: var(--muted); font-size: 0.82rem; }
+.stock-options p.search-error { color: var(--negative); }
 </style>

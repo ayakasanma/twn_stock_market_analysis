@@ -31,11 +31,15 @@ from scripts.export_static_api import (
     StaticApiExporter,
     all_market_stock_ids,
     api_slug_strict,
+    empty_etf_exposure,
     export_etf_static_assets,
+    preload_etf_exposure_by_stock,
     stock_kline_payload_from_daily,
     validate_market_stock_universe,
     write_json,
 )
+
+_DEFAULT_STOCK_ETF_EXPOSURE = stock_etf_exposure
 
 
 def _utc_now() -> str:
@@ -134,7 +138,14 @@ def export_kline_patch(
             missing_base_files.append(stock_id)
             continue
         base_payload = _read_json(base_path)
-        daily_bars = get_kline_series(db, stock_id, limit=2880, tf="D")
+        daily_bars = get_kline_series(
+            db,
+            stock_id,
+            limit=2880,
+            tf="D",
+            is_global=False,
+            assume_schema_ready=True,
+        )
         if not daily_bars:
             raise RuntimeError(f"{stock_id}: no valid daily bars for incremental K-line export")
         latest_date = str(daily_bars[-1].get("date") or "")[:10]
@@ -203,6 +214,11 @@ def patch_stock_etf_exposure(db, static_dir: Path, manifest: dict[str, Any]) -> 
     Reuse existing filenames and source/fallback provenance. Never promote a
     fallback analysis to computed merely because its ETF section was refreshed.
     """
+    preloaded_etf = (
+        preload_etf_exposure_by_stock(db)
+        if db is not None and stock_etf_exposure is _DEFAULT_STOCK_ETF_EXPOSURE
+        else None
+    )
     count = 0
     seen: set[str] = set()
     for entry in manifest.get("urls") or []:
@@ -225,11 +241,15 @@ def patch_stock_etf_exposure(db, static_dir: Path, manifest: dict[str, Any]) -> 
             raise RuntimeError(f"stock analysis identity mismatch: {url}")
         if entry.get("source") == "fallback":
             continue
-        exposure = stock_etf_exposure(db, stock_id)
+        if preloaded_etf is not None:
+            exposure = preloaded_etf.get(stock_id) or empty_etf_exposure(stock_id)
+        else:
+            exposure = stock_etf_exposure(db, stock_id)
         if str(exposure.get("stock_id") or "") != stock_id:
             raise RuntimeError(f"ETF exposure identity mismatch: {url}")
-        payload["etf"] = exposure
-        write_json(path, payload)
+        if payload.get("etf") != exposure:
+            payload["etf"] = exposure
+            write_json(path, payload)
         count += 1
     if not seen:
         raise RuntimeError("ETF patch requires existing stock analysis assets")

@@ -1,9 +1,11 @@
 # backend/config.py
-from pydantic_settings import BaseSettings
 from functools import lru_cache
+from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
 class Settings(BaseSettings):
+    model_config = SettingsConfigDict(env_file=".env", extra="ignore")
+
     finmind_token: str = ""
     database_url: str = "sqlite:///./chip_strategy.db"
     host: str = "0.0.0.0"
@@ -11,6 +13,8 @@ class Settings(BaseSettings):
     scheduler_enabled: bool = True
     scheduler_timezone: str = "Asia/Taipei"
     admin_refresh_token: str = ""
+    cors_allow_origins: str = ""
+    tpex_csv_import_dir: str = ""
     auto_bootstrap_etf_on_start: bool = False
     data_refresh_bootstrap_limit: int = 0
     data_refresh_bootstrap_bars: int = 420
@@ -33,10 +37,6 @@ class Settings(BaseSettings):
     auto_sync_sinotrade_stock_ids: str = ""  # 逗號分隔；空值=依成交量自動挑選
     auto_sync_sinotrade_min_volume: int = 1000
     auto_sync_sinotrade_limit: int = 200
-
-    class Config:
-        env_file = ".env"
-        extra = "ignore"
 
 
 @lru_cache

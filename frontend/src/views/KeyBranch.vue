@@ -1,8 +1,8 @@
 <template>
   <div class="key-branch">
-    <div class="tabs card">
-      <button :class="{ active: tab === 'screen' }" @click="tab = 'screen'">關鍵分點（每日掃描）</button>
-      <button :class="{ active: tab === 'deep' }" @click="tab = 'deep'">個股深度分析（回測驗證）</button>
+    <div class="tabs card" role="tablist" aria-label="關鍵分點模式">
+      <button type="button" role="tab" :aria-selected="tab === 'screen'" :class="{ active: tab === 'screen' }" @click="tab = 'screen'">關鍵分點（每日掃描）</button>
+      <button type="button" role="tab" :aria-selected="tab === 'deep'" :class="{ active: tab === 'deep' }" @click="tab = 'deep'">個股深度分析（回測驗證）</button>
     </div>
 
     <!-- ============== TAB 1 : 每日掃描 ============== -->
@@ -26,7 +26,8 @@
       <p v-if="error" class="error">{{ error }}</p>
       <p v-else-if="asOf" class="muted">基準日：{{ asOf }}（共 {{ items.length }} 檔）</p>
 
-      <table v-if="items.length">
+      <div v-if="items.length" class="table-wrap">
+      <table>
         <thead>
           <tr>
             <th>代碼</th>
@@ -73,6 +74,7 @@
           </tr>
         </tbody>
       </table>
+      </div>
       <p v-else-if="!loading && !error" class="muted">
         尚無符合條件的標的，或目前尚未載入分點資料（`daily_chip`）。可先匯入分點資料後再篩選。
       </p>
@@ -88,7 +90,7 @@
 
       <div class="filters">
         <label>股票代號
-          <StockSearch v-model="deep.stockId" placeholder="代號或名稱，例如台積電" @submit="runDeep()" />
+          <StockSearch ref="deepSearch" v-model="deep.stockId" placeholder="代號或名稱，例如台積電" @submit="runDeep()" />
         </label>
         <label>回看天數
           <input type="number" min="60" max="720" step="30" v-model.number="deep.lookbackDays" :disabled="isStaticApiMode" />
@@ -102,7 +104,7 @@
         <label>Top N
           <input type="number" min="5" max="60" step="5" v-model.number="deep.limit" :disabled="isStaticApiMode" />
         </label>
-        <button :disabled="deep.loading || !deep.stockId" @click="runDeep(true)">
+        <button :disabled="deep.loading" @click="submitDeepAnalysis()">
           {{ deep.loading ? "分析中…" : "開始分析" }}
         </button>
         <button v-if="!isStaticApiMode" :disabled="deep.loading || !deep.stockId"
@@ -166,10 +168,10 @@
               <th>通道性質</th>
               <th>事件數</th>
               <th>樣本信心</th>
-              <th>T+{{ deep.fwdShort }} 報酬</th>
-              <th>T+{{ deep.fwdShort }} 勝率</th>
-              <th>T+{{ deep.fwdLong }} 報酬</th>
-              <th>T+{{ deep.fwdLong }} 勝率</th>
+              <th>T+{{ deep.fwdShortUsed }} 報酬</th>
+              <th>T+{{ deep.fwdShortUsed }} 勝率</th>
+              <th>T+{{ deep.fwdLongUsed }} 報酬</th>
+              <th>T+{{ deep.fwdLongUsed }} 勝率</th>
               <th>隔日沖率</th>
               <th>累積淨買</th>
               <th>近 5 日</th>
@@ -231,7 +233,7 @@
     </div>
 
     <!-- ============== 分點疊圖彈窗 ============== -->
-    <div v-if="overlay.open" class="ov-mask" @click.self="closeOverlay">
+    <div v-if="overlay.open" class="ov-mask" role="dialog" aria-modal="true" :aria-label="`${overlay.stockId} 分點疊圖`" @click.self="closeOverlay">
       <div class="ov-panel">
         <div class="ov-header">
           <div>
@@ -244,7 +246,7 @@
               <span class="sev normal">一般 {{ countBySev("normal") }}</span>
             </span>
           </div>
-          <button class="secondary mini" @click="closeOverlay">關閉</button>
+          <button type="button" class="secondary mini" @click="closeOverlay">關閉</button>
         </div>
         <p class="muted ov-sub">
           顯示最近 {{ overlay.lookbackDays }} 天：上方 K 線、下方分點淨買賣（張），點下方清單可捲動並高亮該事件。
@@ -309,17 +311,20 @@
 </template>
 
 <script setup>
-import { ref, onMounted, onUnmounted, computed, reactive, nextTick } from "vue";
+import { ref, shallowRef, onMounted, onUnmounted, computed, reactive, nextTick, watch } from "vue";
+import { useRoute } from "vue-router";
 import { createChart, ColorType } from "lightweight-charts";
 import { cachedFetch, fetchJson, invalidatePrefix, isStaticApiMode } from "../stores/apiCache";
 import StockSearch from "../components/StockSearch.vue";
 
+const route = useRoute();
 // ---------- Tab 1: 掃描 ----------
 const tab = ref("screen");
 const loading = ref(false);
 const error = ref("");
 const asOf = ref("");
-const items = ref([]);
+const items = shallowRef([]);
+const deepSearch = ref(null);
 
 const lookback = ref(10);
 const minTotalNet = ref(50);
@@ -331,8 +336,9 @@ const apiUrl = computed(
 );
 
 function pct(v) {
-  if (v == null) return "-";
-  return `${(Number(v) * 100).toFixed(1)}%`;
+  if (v == null || v === "") return "-";
+  const n = Number(v);
+  return Number.isFinite(n) ? `${(n * 100).toFixed(1)}%` : "-";
 }
 
 function labelNature(v) {
@@ -350,13 +356,13 @@ function labelNature(v) {
 }
 
 function signed(v) {
-  if (v == null || Number.isNaN(Number(v))) return "-";
+  if (v == null || v === "" || Number.isNaN(Number(v))) return "-";
   const n = Math.round(Number(v));
   return `${n > 0 ? "+" : ""}${n.toLocaleString("zh-TW")}`;
 }
 
 function formatLots(v) {
-  if (v == null || Number.isNaN(Number(v))) return "-";
+  if (v == null || v === "" || Number.isNaN(Number(v))) return "-";
   return Math.round(Number(v)).toLocaleString("zh-TW");
 }
 
@@ -393,7 +399,7 @@ async function fetchData(force = false) {
   error.value = "";
   try {
     const url = apiUrl.value;
-    const data = await cachedFetch(`key-branch:${url}`, () => fetchJson(url), { force });
+    const data = await cachedFetch(`key-branch:${url}`, () => fetchJson(url, { force }), { force });
     asOf.value = data.as_of;
     items.value = data.items || [];
   } catch (e) {
@@ -439,6 +445,9 @@ let ovKSeries = null;
 let ovNetChart = null;
 let ovNetSeries = null;
 let ovRo = null;
+let overlaySeq = 0;
+let deepSeq = 0;
+let unmounted = false;
 
 // 異常配色（K 線 markers 與清單 badge 共用）
 const SEV_STRENGTH = { strong: 2, moderate: 1, normal: 0 };
@@ -484,9 +493,19 @@ function openDeep(sid) {
   runDeep(true);
 }
 
+function submitDeepAnalysis() {
+  if (deep.stockId) {
+    runDeep(true);
+    return;
+  }
+  if (deepSearch.value?.submit() === false) {
+    deep.error = "請輸入完整代號或名稱，或從搜尋結果選擇股票。";
+  }
+}
+
 function destroyOverlayCharts() {
   if (ovRo) {
-    ovRo.disconnect();
+    try { ovRo.disconnect(); } catch (_) {}
     ovRo = null;
   }
   if (ovKChart) {
@@ -502,6 +521,7 @@ function destroyOverlayCharts() {
 }
 
 function closeOverlay() {
+  overlaySeq += 1;
   overlay.open = false;
   overlay.loading = false;
   overlay.error = "";
@@ -514,19 +534,22 @@ function closeOverlay() {
 
 function buildMarkers() {
   const list = filteredAnomalies.value;
-  return list.map((a) => {
-    const colorMap = COLOR[a.direction] || COLOR.buy;
-    const color = overlay.highlightDate === a.date ? COLOR.highlight : (colorMap[a.severity] || colorMap.normal);
-    const label = (overlay.highlightDate === a.date ? "★" : "") + shortTypeText(a.type);
-    return {
-      time: a.date,
-      position: a.direction === "buy" ? "belowBar" : "aboveBar",
-      color,
-      shape: a.direction === "buy" ? "arrowUp" : "arrowDown",
-      text: label,
-      size: SEV_STRENGTH[a.severity] ?? 1,
-    };
-  });
+  return list
+    .filter((a) => a && a.date)
+    .map((a) => {
+      const colorMap = COLOR[a.direction] || COLOR.buy;
+      const color = overlay.highlightDate === a.date ? COLOR.highlight : (colorMap[a.severity] || colorMap.normal);
+      const label = (overlay.highlightDate === a.date ? "★" : "") + shortTypeText(a.type);
+      return {
+        time: a.date,
+        position: a.direction === "buy" ? "belowBar" : "aboveBar",
+        color,
+        shape: a.direction === "buy" ? "arrowUp" : "arrowDown",
+        text: label,
+        size: SEV_STRENGTH[a.severity] ?? 1,
+      };
+    })
+    .sort((a, b) => (a.time < b.time ? -1 : a.time > b.time ? 1 : 0));
 }
 
 function applyMarkers() {
@@ -600,14 +623,19 @@ function buildOverlayCharts() {
   ovNetSeries.setData(netUniq);
   ovNetChart.timeScale().fitContent();
 
-  // 雙圖時間軸同步
+  // 雙圖時間軸同步（含 re-entrancy 防護，避免彼此互相觸發 ping-pong）
+  let syncingRange = false;
   ovKChart.timeScale().subscribeVisibleLogicalRangeChange((r) => {
-    if (!r || !ovNetChart) return;
+    if (syncingRange || !r || !ovNetChart) return;
+    syncingRange = true;
     try { ovNetChart.timeScale().setVisibleLogicalRange(r); } catch (_) {}
+    finally { syncingRange = false; }
   });
   ovNetChart.timeScale().subscribeVisibleLogicalRangeChange((r) => {
-    if (!r || !ovKChart) return;
+    if (syncingRange || !r || !ovKChart) return;
+    syncingRange = true;
     try { ovKChart.timeScale().setVisibleLogicalRange(r); } catch (_) {}
+    finally { syncingRange = false; }
   });
 
   ovRo = new ResizeObserver(() => {
@@ -635,6 +663,7 @@ function focusAnomaly(a) {
 
 async function openOverlay(stockId, branchId, branchName) {
   if (!stockId || !branchId) return;
+  const seq = ++overlaySeq;
   destroyOverlayCharts();
   overlay.open = true;
   overlay.loading = true;
@@ -650,7 +679,8 @@ async function openOverlay(stockId, branchId, branchName) {
       lookback_days: String(overlay.lookbackDays),
     }).toString();
     const url = `/api/stocks/${encodeURIComponent(stockId)}/branch-overlay?${qs}`;
-    const data = await cachedFetch(`branch-overlay:${url}`, () => fetchJson(url), { force: true });
+    const data = await cachedFetch(`branch-overlay:${url}`, () => fetchJson(url, { force: true }), { force: true });
+    if (seq !== overlaySeq || !overlay.open || unmounted) return;
 
     // 初始化 type/severity 篩選（預設全開）
     const tf = {};
@@ -662,44 +692,53 @@ async function openOverlay(stockId, branchId, branchName) {
 
     overlay.result = data;
   } catch (e) {
+    if (seq !== overlaySeq || !overlay.open || unmounted) return;
     overlay.error = e.message || "載入分點疊圖失敗";
     overlay.result = null;
   } finally {
-    overlay.loading = false;
+    if (seq === overlaySeq && !unmounted) overlay.loading = false;
   }
 
   // 關閉 loading 後 DOM 才會掛上 ov-chart 容器；先等兩個 tick + rAF，再建圖
-  if (overlay.result) {
+  if (seq === overlaySeq && overlay.open && overlay.result && !unmounted) {
     await nextTick();
     await new Promise((r) => requestAnimationFrame(r));
     await nextTick();
-    buildOverlayCharts();
+    if (seq === overlaySeq && overlay.open && overlay.result && !unmounted) {
+      buildOverlayCharts();
+    }
   }
 }
 
 async function runDeep(force = false) {
-  if (!deep.stockId) return;
+  const sid = String(deep.stockId || "").trim();
+  if (!sid) return;
+  const seq = ++deepSeq;
   deep.loading = true;
   deep.error = "";
-  deep.fwdShortUsed = deep.fwdShort;
-  deep.fwdLongUsed = deep.fwdLong;
+  const reqFwdShort = deep.fwdShort;
+  const reqFwdLong = deep.fwdLong;
   const qs = new URLSearchParams({
     lookback_days: deep.lookbackDays,
-    fwd_short: deep.fwdShort,
-    fwd_long: deep.fwdLong,
+    fwd_short: reqFwdShort,
+    fwd_long: reqFwdLong,
     limit: deep.limit,
   }).toString();
   const url = isStaticApiMode
-    ? `/api/stocks/${encodeURIComponent(deep.stockId)}/analysis`
-    : `/api/stocks/${encodeURIComponent(deep.stockId)}/key-branches?${qs}`;
+    ? `/api/stocks/${encodeURIComponent(sid)}/analysis`
+    : `/api/stocks/${encodeURIComponent(sid)}/key-branches?${qs}`;
   try {
-    const data = await cachedFetch(`key-branch-deep:${url}`, () => fetchJson(url), { force });
+    const data = await cachedFetch(`key-branch-deep:${url}`, () => fetchJson(url, { force }), { force });
+    if (seq !== deepSeq || unmounted) return;
+    deep.fwdShortUsed = isStaticApiMode ? 5 : reqFwdShort;
+    deep.fwdLongUsed = isStaticApiMode ? 10 : reqFwdLong;
     deep.result = isStaticApiMode ? data?.key_branches || null : data;
   } catch (e) {
+    if (seq !== deepSeq || unmounted) return;
     deep.error = e.message || "分析失敗";
     deep.result = null;
   } finally {
-    deep.loading = false;
+    if (seq === deepSeq && !unmounted) deep.loading = false;
   }
 }
 
@@ -727,23 +766,24 @@ async function backfillOne() {
 }
 
 function fmtPct(v) {
-  if (v == null) return "-";
+  if (v == null || v === "") return "-";
   const n = Number(v);
-  return `${n >= 0 ? "+" : ""}${n.toFixed(2)}%`;
+  return Number.isFinite(n) ? `${n >= 0 ? "+" : ""}${n.toFixed(2)}%` : "-";
 }
 function fmtRate(v) {
-  if (v == null) return "-";
-  return `${Number(v).toFixed(1)}%`;
+  if (v == null || v === "") return "-";
+  const n = Number(v);
+  return Number.isFinite(n) ? `${n.toFixed(1)}%` : "-";
 }
 function rateToPct(v) {
-  return v == null ? null : Number(v) * 100;
+  return v == null || v === "" ? null : Number(v) * 100;
 }
 function classForReturn(v) {
-  if (v == null) return "muted";
+  if (v == null || v === "") return "muted";
   return Number(v) >= 0 ? "positive" : "negative";
 }
 function classForFlip(v) {
-  if (v == null) return "muted";
+  if (v == null || v === "") return "muted";
   if (Number(v) >= 0.7) return "negative";
   if (Number(v) >= 0.5) return "warn";
   return "positive";
@@ -752,19 +792,33 @@ function isFlip(b) {
   return (b?.overnight_flip_rate ?? 0) >= 0.7;
 }
 
-// ---------- 初始化：支援 ?stock_id=xxxx#deep ----------
-onMounted(() => {
-  fetchData(false);
-  const params = new URLSearchParams(window.location.search);
-  const sid = params.get("stock_id");
+function applyRouteQuery() {
+  const qTab = String(route.query.tab || "");
+  const sid = String(route.query.stock_id || "").trim();
+  if (qTab === "deep" || sid) {
+    tab.value = "deep";
+  }
   if (sid) {
     deep.stockId = sid;
-    tab.value = "deep";
     runDeep(false);
   }
+}
+
+function onOverlayKeydown(event) {
+  if (event.key === "Escape" && overlay.open) closeOverlay();
+}
+
+onMounted(() => {
+  window.addEventListener("keydown", onOverlayKeydown);
+  fetchData(false);
+  applyRouteQuery();
 });
 
+watch(() => route.query, applyRouteQuery);
+
 onUnmounted(() => {
+  unmounted = true;
+  window.removeEventListener("keydown", onOverlayKeydown);
   destroyOverlayCharts();
 });
 </script>
@@ -781,6 +835,8 @@ onUnmounted(() => {
 .filters label { font-size: 0.85rem; color: var(--muted); display: inline-flex; align-items: center; gap: 0.3rem; }
 .filters input { width: 110px; }
 .reason { max-width: 360px; }
+.table-wrap { overflow-x: auto; max-width: 100%; }
+.table-wrap table { min-width: 1120px; }
 .deep-result { overflow-x: auto; }
 .deep-result table { min-width: 1500px; }
 .recent-flow { display: grid; grid-template-columns: 1fr 1fr; gap: .6rem; margin-bottom: .7rem; }

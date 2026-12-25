@@ -2,10 +2,12 @@ name: Guard daily market refresh schedules
 
 on:
   schedule:
-    # Early close checks at 14:25/14:35 plus the existing hourly recovery
-    # window, 15:05-23:05 Asia/Taipei. GitHub schedules are best-effort.
-    - cron: "25,35 6 * * 1-5"
-    - cron: "5 7-15 * * 1-5"
+    # Targeted post-stage recovery checks (Taipei Mon-Fri: 14:35, 16:55, 18:35, 22:05, 23:05).
+    - cron: "35 6 * * 1-5"
+    - cron: "55 8 * * 1-5"
+    - cron: "35 10 * * 1-5"
+    - cron: "5 14 * * 1-5"
+    - cron: "5 15 * * 1-5"
   workflow_dispatch:
 
 permissions:
@@ -20,82 +22,204 @@ jobs:
   guard:
     runs-on: ubuntu-latest
     timeout-minutes: 10
-    env:
-      GH_TOKEN: ${{ github.token }}
-      GH_REPO: ${{ github.repository }}
-      DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
     steps:
-      - name: Detect missing runs and dispatch recovery
+      - name: Check Taiwan trading day and dispatch earliest missing stage
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+          EVENT_NAME: ${{ github.event_name }}
+          MAX_DAILY_RECOVERY_DISPATCHES: "2"
+          MAX_DAILY_STAGE_FAILURES: "3"
         run: |
           set -euo pipefail
 
-          local_day="$(TZ=Asia/Taipei date +%F)"
-          now_epoch="$(date +%s)"
+          # Skip scheduled watchdog checks on official TWSE holidays so
+          # closed-market days never trigger futile writer cascades.
+          if [ "${EVENT_NAME}" = "schedule" ]; then
+            session_check="$(python3 - <<'PY'
+          import json, urllib.request
+          from datetime import date, datetime
+          from zoneinfo import ZoneInfo
+
+          today = datetime.now(ZoneInfo("Asia/Taipei")).date()
+          if today.weekday() >= 5:
+              print(f"SKIP:weekend:{today.isoformat()}")
+              raise SystemExit(0)
+
+          CLOSED = ("休市", "無交易", "放假", "補假", "停止交易")
+
+          def parse_date(raw):
+              s = str(raw or "").strip()
+              if len(s) == 7 and s.isdigit():
+                  return date(int(s[:3]) + 1911, int(s[3:5]), int(s[5:7]))
+              if len(s) == 10 and s[4] == "-" and s[7] == "-":
+                  return date.fromisoformat(s)
+              if len(s) == 8 and s.isdigit():
+                  return date(int(s[:4]), int(s[4:6]), int(s[6:8]))
+              return None
+
+          def fetch_rows(year):
+              try:
+                  req = urllib.request.Request(
+                      "https://openapi.twse.com.tw/v1/holidaySchedule/holidaySchedule",
+                      headers={"User-Agent": "Mozilla/5.0 stock-analysis-watchdog"},
+                  )
+                  with urllib.request.urlopen(req, timeout=20) as resp:
+                      rows = json.loads(resp.read().decode("utf-8"))
+                  if isinstance(rows, list) and any(
+                      (d := parse_date(row.get("Date"))) and d.year == year
+                      for row in rows if isinstance(row, dict)
+                  ):
+                      return rows
+              except Exception:
+                  pass
+              req = urllib.request.Request(
+                  f"https://www.twse.com.tw/rwd/zh/holidaySchedule/holidaySchedule?date={year:04d}0101&response=json",
+                  headers={"User-Agent": "Mozilla/5.0 stock-analysis-watchdog"},
+              )
+              with urllib.request.urlopen(req, timeout=20) as resp:
+                  payload = json.loads(resp.read().decode("utf-8"))
+              if not isinstance(payload, dict) or str(payload.get("stat") or "").lower() != "ok":
+                  raise RuntimeError("TWSE RWD holiday schedule unavailable")
+              out = []
+              for item in payload.get("data") or []:
+                  if isinstance(item, list) and len(item) >= 2:
+                      out.append({
+                          "Date": item[0],
+                          "Name": item[1],
+                          "Description": item[2] if len(item) > 2 else "",
+                      })
+              return out
+
+          try:
+              rows = fetch_rows(today.year)
+              matched = [
+                  row for row in rows
+                  if isinstance(row, dict) and parse_date(row.get("Date")) == today
+              ]
+              desc = " ".join(
+                  f"{row.get('Name') or ''} {row.get('Description') or ''}" for row in matched
+              )
+              if matched and any(marker in desc for marker in CLOSED):
+                  print(f"SKIP:official_holiday:{today.isoformat()}")
+                  raise SystemExit(0)
+          except Exception as exc:
+              print(f"RUN:calendar_fallback:{exc}")
+              raise SystemExit(0)
+          print(f"RUN:trading_day:{today.isoformat()}")
+          PY
+          )"
+            echo "Session check: ${session_check}"
+            if [[ "${session_check}" == SKIP:* ]]; then
+              {
+                echo "## Daily refresh schedule watchdog"
+                echo ""
+                echo "- Skipped (${session_check})"
+              } >> "${GITHUB_STEP_SUMMARY}"
+              exit 0
+            fi
+          fi
+
+          taipei_date="$(TZ=Asia/Taipei date +%F)"
+          taipei_hm="$(TZ=Asia/Taipei date +%H%M)"
+          taipei_dow="$(TZ=Asia/Taipei date +%u)"
+          cutoff_utc() {
+            TZ=Asia/Taipei date -u -d "${taipei_date} $1" +%Y-%m-%dT%H:%M:%SZ
+          }
 
           workflow_state() {
             local workflow="$1"
-            local cutoff_epoch="$2"
-            local health_marker="$3"
-            local runs
-            runs="$(gh run list --workflow "${workflow}" --branch "${DEFAULT_BRANCH}" --limit 30 \
-              --json createdAt,status,conclusion,displayTitle)"
-            if jq -e --argjson cutoff "${cutoff_epoch}" --arg marker "${health_marker}" '
-              any(.[];
-                ((.createdAt | fromdateiso8601) >= $cutoff)
-                and ($marker == "" or (.displayTitle | startswith($marker)))
-                and .status == "completed"
-                and .conclusion == "success"
-              )
-            ' <<<"${runs}" >/dev/null; then
-              echo success
-            elif jq -e --argjson cutoff "${cutoff_epoch}" --arg marker "${health_marker}" '
-              any(.[];
-                ((.createdAt | fromdateiso8601) >= $cutoff)
-                and ($marker == "" or (.displayTitle | startswith($marker)))
-                and .status != "completed"
-              )
-            ' <<<"${runs}" >/dev/null; then
-              echo active
-            else
-              echo missing
-            fi
+            local since_utc="$2"
+            local title_prefix="${3:-}"
+            gh run list \
+              --workflow "${workflow}" \
+              --branch "${DEFAULT_BRANCH}" \
+              --limit 30 \
+              --json status,conclusion,createdAt,displayTitle,event \
+              | jq -r \
+                --arg since "${since_utc}" \
+                --arg marker "${title_prefix}" \
+                --argjson max_dispatches "${MAX_DAILY_RECOVERY_DISPATCHES}" \
+                --argjson max_failures "${MAX_DAILY_STAGE_FAILURES}" '
+                [ .[]
+                  | select(.createdAt >= $since)
+                  | select($marker == "" or ((.displayTitle // "") | startswith($marker)))
+                ] as $runs
+                | if ($runs | any(.conclusion == "success")) then "success"
+                  elif ($runs | any(.status != "completed")) then "active"
+                  elif (
+                    ([$runs[] | select(.event == "workflow_dispatch")] | length) >= $max_dispatches
+                    or ([$runs[] | select(.conclusion == "failure")] | length) >= $max_failures
+                  ) then "circuit_open"
+                  else "missing"
+                  end
+              '
           }
 
-          guard_workflow() {
-            local workflow="$1"
-            local cutoff_time="$2"
-            local normal_schedule="$3"
-            local health_marker="$4"
-            shift 4
-            local cutoff_epoch
-            cutoff_epoch="$(TZ=Asia/Taipei date -d "${local_day} ${cutoff_time}" +%s)"
-            if [ "${now_epoch}" -lt "${cutoff_epoch}" ]; then
-              echo "- ${workflow} (${normal_schedule} UTC): cutoff ${cutoff_time} has not arrived" >> "${GITHUB_STEP_SUMMARY}"
-              return 1
+          summary_lines=(
+            "## Daily refresh schedule watchdog"
+            ""
+            "- Taipei time: \`${taipei_date} ${taipei_hm}\`"
+            "- Branch: \`${DEFAULT_BRANCH}\`"
+            "- Circuit breaker: max \`${MAX_DAILY_RECOVERY_DISPATCHES}\` recovery dispatches / \`${MAX_DAILY_STAGE_FAILURES}\` failures per stage"
+          )
+
+          # Stop at the first missing or active stage so downstream jobs wait
+          # for their upstream SQLite writer instead of wasting runner minutes.
+          check_and_dispatch() {
+            local label="$1"
+            local required_hm="$2"
+            local workflow="$3"
+            local cutoff_taipei="$4"
+            local title_prefix="$5"
+            shift 5
+
+            if [ "${taipei_hm}" -lt "${required_hm}" ]; then
+              summary_lines+=("- ${label}: before ${required_hm} Taipei cutoff")
+              return 0
             fi
-            case "$(workflow_state "${workflow}" "${cutoff_epoch}" "${health_marker}")" in
-              success)
-                echo "- ${workflow} (${normal_schedule} UTC): successful default-branch run exists after ${cutoff_time}" >> "${GITHUB_STEP_SUMMARY}"
-                return 0
-                ;;
-              active)
-                echo "- ${workflow} (${normal_schedule} UTC): default-branch run is active; downstream recovery waits" >> "${GITHUB_STEP_SUMMARY}"
-                return 1
-                ;;
-              *)
-                echo "- ${workflow} (${normal_schedule} UTC): missing or failed; recovery dispatched on ${DEFAULT_BRANCH}" >> "${GITHUB_STEP_SUMMARY}"
-                gh workflow run "${workflow}" --ref "${DEFAULT_BRANCH}" "$@"
-                return 1
-                ;;
-            esac
+
+            local since_utc state
+            since_utc="$(cutoff_utc "${cutoff_taipei}")"
+            state="$(workflow_state "${workflow}" "${since_utc}" "${title_prefix}")"
+            summary_lines+=("- ${label}: \`${state}\` (since \`${since_utc}\`)")
+            if [ "${state}" = "success" ]; then
+              return 0
+            fi
+            if [ "${state}" = "active" ]; then
+              summary_lines+=("- Action: waiting for active \`${workflow}\` run")
+              return 10
+            fi
+            if [ "${state}" = "circuit_open" ]; then
+              summary_lines+=("- Action: circuit breaker open for \`${workflow}\`; refusing further retry dispatches today")
+              return 10
+            fi
+
+            gh workflow run "${workflow}" --ref "${DEFAULT_BRANCH}" "$@"
+            summary_lines+=("- Action: dispatched \`${workflow}\` on \`${DEFAULT_BRANCH}\`")
+            return 10
           }
 
-          echo "## Daily refresh watchdog (${local_day} Asia/Taipei)" >> "${GITHUB_STEP_SUMMARY}"
-          # Stop at the first missing, failed, or still-active prerequisite.
-          # This dispatches at most one DB writer per watchdog run and prevents
-          # GitHub's shared concurrency queue from replacing a pending recovery.
-          guard_workflow refresh-market-close.yml 13:30 "13:45, 14:05, 14:20 Asia/Taipei" "" || exit 0
-          guard_workflow refresh-mainforce-latest.yml 16:00 "20 8 * * 1-5" "" || exit 0
-          guard_workflow deploy-cloudflare-pages.yml 17:10 "10 9 * * 1-5" "pages:twn-stock-market-analysis mode:" -f refresh_mode=daily || exit 0
-          guard_workflow refresh-etf-holdings.yml 22:40 "40 12,14 * * 1-5" "" || exit 0
-          guard_workflow backfill-mainforce.yml 22:20 "20 14 * * 1-5" "" -f stock_limit=60 || exit 0
+          rc=0
+          check_and_dispatch "Market-close K-lines" 1425 refresh-market-close.yml "13:30:00" "" || rc=$?
+          if [ "${rc}" -eq 0 ]; then
+            check_and_dispatch "Mainforce latest" 1650 refresh-mainforce-latest.yml "16:00:00" "" || rc=$?
+          fi
+          if [ "${rc}" -eq 0 ]; then
+            check_and_dispatch "Full daily static deploy" 1800 deploy-cloudflare-pages.yml "17:00:00" \
+              "pages:twn-stock-market-analysis mode:" -f refresh_mode=daily || rc=$?
+          fi
+          if [ "${rc}" -eq 0 ]; then
+            check_and_dispatch "ETF holdings refresh" 2200 refresh-etf-holdings.yml "20:00:00" "" || rc=$?
+          fi
+          if [ "${rc}" -eq 0 ] && [ "${taipei_dow}" -eq 3 ]; then
+            check_and_dispatch "Mainforce history backfill" 2300 backfill-mainforce.yml "22:00:00" "" \
+              -f stock_limit=60 || rc=$?
+          fi
+
+          printf '%s\n' "${summary_lines[@]}" >> "${GITHUB_STEP_SUMMARY}"
+          printf '%s\n' "${summary_lines[@]}"
+          if [ "${rc}" -ne 0 ] && [ "${rc}" -ne 10 ]; then
+            exit "${rc}"
+          fi

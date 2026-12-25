@@ -36,9 +36,10 @@ export async function cachedFetch(key, fetcherOrOptions, options = {}) {
   let opts = options;
   if (typeof fetcherOrOptions !== "function") {
     opts = fetcherOrOptions || {};
-    fetcher = () => fetchJson(key);
+    fetcher = null;
   }
   const { force = false, ttlMs = DEFAULT_TTL } = opts;
+  const runFetch = fetcher || (() => fetchJson(key, { force }));
   const now = Date.now();
   const entry = cache.get(key);
 
@@ -55,7 +56,7 @@ export async function cachedFetch(key, fetcherOrOptions, options = {}) {
   }
 
   const p = Promise.resolve()
-    .then(() => fetcher())
+    .then(() => runFetch())
     .then((data) => {
       // An older response must not undo a refresh or repopulate invalidated data.
       if (cache.get(key)?.promise === p) {
@@ -65,10 +66,14 @@ export async function cachedFetch(key, fetcherOrOptions, options = {}) {
       return data;
     })
     .catch((err) => {
-      // 失敗不寫入快取，下一次會重試
+      // 失敗不寫入快取，下一次會重試；若原本就無資料則移除空槽避免浪費 LRU 名額
       const cur = cache.get(key);
       if (cur && cur.promise === p) {
-        cache.set(key, { ...cur, promise: null });
+        if (cur.data === undefined) {
+          cache.delete(key);
+        } else {
+          cache.set(key, { ...cur, promise: null });
+        }
         trimCache();
       }
       throw err;
@@ -117,17 +122,44 @@ export async function fetchJson(url, init) {
 
   const res = await fetch(target, effectiveInit);
   const contentType = res.headers.get("content-type") || "";
-  const json = await res.json().catch(() => ({}));
   if (!res.ok) {
-    const err = new Error(json.detail || `HTTP ${res.status}`);
+    const errBody = await res.json().catch(() => ({}));
+    const err = new Error(errBody.detail || `HTTP ${res.status}`);
     err.status = res.status;
     throw err;
   }
   if (isStaticApiMode && String(url).startsWith("/api/") && !contentType.includes("application/json")) {
     throw new Error(`靜態快取尚未包含 ${url}`);
   }
+  let json;
+  try {
+    json = await res.json();
+  } catch {
+    throw new Error(`資料格式解析失敗（${url}）`);
+  }
   if (isStaticApiMode && json?._static_export_error) {
     throw new Error(`本次靜態資料更新失敗：${json._static_export_error}`);
   }
   return json;
+}
+
+export async function fetchStaticManifest({ force = false } = {}) {
+  if (!isStaticApiMode) return null;
+  const base = STATIC_API_BASE.replace(/\/$/, "");
+  const manifestKey = "__static_manifest__";
+  try {
+    return await cachedFetch(
+      manifestKey,
+      async () => {
+        const target = force ? `${base}/_manifest.json?refresh=${Date.now()}` : `${base}/_manifest.json`;
+        const res = await fetch(target, { cache: force ? "reload" : "default" });
+        const contentType = res.headers.get("content-type") || "";
+        if (!res.ok || !contentType.includes("application/json")) return null;
+        return await res.json();
+      },
+      { force, ttlMs: 5 * 60 * 1000 },
+    );
+  } catch {
+    return null;
+  }
 }

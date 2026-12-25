@@ -119,7 +119,8 @@ def industry_topics() -> list[dict[str, Any]]:
     ]
 
 
-def normalized_relations() -> list[dict[str, Any]]:
+@lru_cache(maxsize=1)
+def _normalized_relations_cached() -> tuple[dict[str, Any], ...]:
     relations: list[dict[str, Any]] = []
     seen: set[tuple[str, str, str]] = set()
 
@@ -160,30 +161,39 @@ def normalized_relations() -> list[dict[str, Any]]:
             review_status=row.get("review_status", "curated_structure"),
         )
     if explicit:
-        return relations
+        return tuple(relations)
     for segment_id, segment in segment_by_id().items():
         for target_id in segment.get("downstream") or []:
             add(segment_id, target_id)
         for source_id in segment.get("upstream") or []:
             add(source_id, segment_id)
-    return relations
+    return tuple(relations)
 
 
-def relation_paths_to(segment_id: str, max_hops: int = 2) -> list[list[str]]:
+def normalized_relations() -> list[dict[str, Any]]:
+    return [dict(row) for row in _normalized_relations_cached()]
+
+
+@lru_cache(maxsize=512)
+def _relation_paths_to_cached(segment_id: str, max_hops: int = 2) -> tuple[tuple[str, ...], ...]:
     incoming: dict[str, list[str]] = {}
-    for relation in normalized_relations():
+    for relation in _normalized_relations_cached():
         incoming.setdefault(str(relation["target"]), []).append(str(relation["source"]))
-    paths: list[list[str]] = []
-    frontier: list[list[str]] = [[str(segment_id)]]
+    paths: list[tuple[str, ...]] = []
+    frontier: list[tuple[str, ...]] = [(str(segment_id),)]
     for _ in range(max(1, max_hops)):
-        next_frontier: list[list[str]] = []
+        next_frontier: list[tuple[str, ...]] = []
         for path in frontier:
             for source in incoming.get(path[0], []):
-                candidate = [source, *path]
+                candidate = (source, *path)
                 paths.append(candidate)
                 next_frontier.append(candidate)
         frontier = next_frontier
-    return paths
+    return tuple(paths)
+
+
+def relation_paths_to(segment_id: str, max_hops: int = 2) -> list[list[str]]:
+    return [list(path) for path in _relation_paths_to_cached(str(segment_id), int(max_hops))]
 
 
 def _keyword_segment_id(precise_group: str, stock_name: str = "", industry: str = "") -> str | None:
@@ -307,7 +317,7 @@ def build_stock_segment_map(db: Session) -> dict[str, Any]:
             reference_stock_ids.add(sid_s)
 
     db.execute(text("DELETE FROM stock_segment_map"))
-    for row in rows:
+    if rows:
         db.execute(
             text(
                 """
@@ -321,7 +331,7 @@ def build_stock_segment_map(db: Session) -> dict[str, Any]:
                 )
                 """
             ),
-            row,
+            rows,
         )
     db.commit()
     sync_precise_group_from_primary(db)
@@ -705,11 +715,13 @@ def supply_chain_map_payload(db: Session) -> dict[str, Any]:
     verified_count_map = {str(r[0]): int(r[1] or 0) for r in verified_counts}
     from backend.services.price_transmission import (
         compute_segment_chokepoint,
+        ensure_transmission_tables,
         latest_industry_events,
         latest_segment_observation,
         latest_segment_signal,
     )
 
+    ensure_transmission_tables(db)
     membership_rows = db.execute(
         text(
             """
@@ -783,11 +795,11 @@ def supply_chain_map_payload(db: Session) -> dict[str, Any]:
                     "ratio": round(evidence_count / len(segment_members), 3) if segment_members else None,
                 },
                 "leaders": seg.get("leaders") or [],
-                "metrics": latest_segment_observation(db, seg_id),
+                "metrics": latest_segment_observation(db, seg_id, ensure_schema=False),
                 "capital_flow": capital_flows.get(seg_id, {"days": 5, "data_status": "insufficient", "heat_score": None}),
-                "signal": latest_segment_signal(db, seg_id),
-                "chokepoint": compute_segment_chokepoint(db, seg_id),
-                "events": latest_industry_events(db, seg_id, limit=4),
+                "signal": latest_segment_signal(db, seg_id, ensure_schema=False),
+                "chokepoint": compute_segment_chokepoint(db, seg_id, assume_schema_ready=True),
+                "events": latest_industry_events(db, seg_id, limit=4, ensure_schema=False),
             }
         )
     _add_capital_heat_scores(segments)

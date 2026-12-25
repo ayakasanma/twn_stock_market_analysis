@@ -37,7 +37,10 @@
         </div>
       </div>
 
-      <p v-if="!isActionable" class="evidence-warning">
+      <p v-if="gateStatus === 'unknown'" class="evidence-warning">
+        後端尚未提供本家族的樣本外執行門檻判定（狀態未知）；在狀態明確前不顯示買進／技術減碼價位。
+      </p>
+      <p v-else-if="!isActionable" class="evidence-warning">
         樣本外樣本數、淨期望與 Profit Factor 尚未同時過門檻；規則會保留為研究觀察，通過前不顯示買進／技術減碼價位。
       </p>
 
@@ -47,7 +50,7 @@
         <span>全期 {{ integer(fullMetrics?.sample_count) }} 筆</span>
         <span>{{ isAvoid ? "避跌效益" : "淨平均" }} <b :class="metricTone(fullMetrics?.avg_return_pct)">{{ pct(fullMetrics?.avg_return_pct) }}</b></span>
         <span>勝率 {{ pct(fullMetrics?.win_rate_pct) }}</span>
-        <span>PF {{ number(fullMetrics?.profit_factor, 2) }}</span>
+        <span>PF {{ profitFactor(fullMetrics) }}</span>
         <span>截至 {{ payload.as_of || "-" }}</span>
       </div>
 
@@ -59,8 +62,9 @@
 </template>
 
 <script setup>
-import { computed, onMounted, ref } from "vue";
+import { computed, onMounted, ref, shallowRef } from "vue";
 import { cachedFetch, fetchJson } from "../stores/apiCache";
+import { evidenceNumber, formatProfitFactor, strategyFamilyLabel } from "../models/strategyEvidenceModel.js";
 
 const props = defineProps({
   family: { type: String, required: true },
@@ -70,7 +74,7 @@ const props = defineProps({
 
 const loading = ref(false);
 const error = ref("");
-const payload = ref(null);
+const payload = shallowRef(null);
 
 const familyResult = computed(() =>
   (payload.value?.families || []).find((item) => item.family === props.family) || null
@@ -88,33 +92,17 @@ const walkMetrics = computed(() => familyResult.value?.metrics || null);
 const fullMetrics = computed(() => variant.value?.metrics || null);
 const isAvoid = computed(() => variant.value?.direction === "avoid");
 const evidenceGate = computed(() => payload.value?.evidence_policy?.family_gates?.[props.family] || null);
-const isActionable = computed(() => {
-  if (typeof evidenceGate.value?.actionable === "boolean") return evidenceGate.value.actionable;
-  const avg = finite(walkMetrics.value?.avg_return_pct);
-  const pf = finite(walkMetrics.value?.profit_factor);
-  const winRate = finite(walkMetrics.value?.win_rate_pct);
-  const profitFactorPassed = (pf != null && pf > 1) || (pf == null && winRate != null && winRate >= 100);
-  return (walkMetrics.value?.status || familyResult.value?.status) === "ready"
-    && Number(walkMetrics.value?.sample_count || 0) >= 30
-    && avg != null
-    && avg > 0
-    && profitFactorPassed;
+// Strictly follow backend family_gates; never infer actionable status from metrics.
+const gateStatus = computed(() => {
+  if (typeof evidenceGate.value?.actionable === "boolean") {
+    return evidenceGate.value.actionable ? "actionable" : "blocked";
+  }
+  return "unknown";
 });
-
-const familyNames = {
-  breakout: "量價突破",
-  boll_squeeze: "布林收斂突破",
-  ma20_pullback: "月線回檔",
-  floor_reversal: "地板反轉",
-  distribution_warning: "出貨警示",
-  persistent_momentum: "報酬持續性動能",
-  signed_volume_continuation: "Signed-volume 量價延續",
-  trend_filtered_reversion: "上升趨勢短線超跌",
-  annual_high_proximity: "年度高點附近趨勢",
-};
+const isActionable = computed(() => gateStatus.value === "actionable");
 
 function familyLabel(value) {
-  return familyNames[value] || value || "策略";
+  return strategyFamilyLabel(value);
 }
 
 function exitPolicyLabel(value) {
@@ -125,39 +113,28 @@ function exitPolicyLabel(value) {
   })[value] || "出場規則未標示";
 }
 
-function finite(value) {
-  const n = Number(value);
-  return value != null && Number.isFinite(n) ? n : null;
-}
-
 function pct(value) {
-  const n = finite(value);
+  const n = evidenceNumber(value);
   return n == null ? "-" : `${n.toFixed(2)}%`;
 }
 
-function number(value, digits = 2) {
-  const n = finite(value);
-  return n == null ? "-" : n.toFixed(digits);
-}
-
 function profitFactor(metrics) {
-  const pf = finite(metrics?.profit_factor);
-  if (pf != null) return pf.toFixed(2);
-  return finite(metrics?.win_rate_pct) >= 100 && Number(metrics?.sample_count || 0) > 0 ? "∞（無虧損）" : "-";
+  const label = formatProfitFactor(metrics);
+  return label === "未知" ? "-" : label;
 }
 
 function integer(value) {
-  const n = finite(value);
+  const n = evidenceNumber(value);
   return n == null ? "-" : Math.round(n).toLocaleString();
 }
 
 function interval(values) {
-  if (!Array.isArray(values) || values.length !== 2 || values.some((v) => finite(v) == null)) return "-";
-  return `${Number(values[0]).toFixed(1)}–${Number(values[1]).toFixed(1)}%`;
+  if (!Array.isArray(values) || values.length !== 2 || values.some((v) => evidenceNumber(v) == null)) return "-";
+  return `${evidenceNumber(values[0]).toFixed(1)}–${evidenceNumber(values[1]).toFixed(1)}%`;
 }
 
 function metricTone(value) {
-  const n = finite(value);
+  const n = evidenceNumber(value);
   if (n == null) return "muted";
   return n > 0 ? "positive" : n < 0 ? "negative" : "";
 }

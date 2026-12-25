@@ -6,8 +6,8 @@
         可指定你要長期觀察的股票，並快速進入 K 線分析或執行分點歷史回補。
       </p>
 
-      <form class="add-row" @submit.prevent="addStock">
-        <StockSearch v-model="newStockId" placeholder="輸入股票代號或名稱" @submit="addStock" />
+      <form class="add-row" @submit.prevent="submitWatchlistInput">
+        <StockSearch ref="watchlistSearch" v-model="newStockId" placeholder="輸入股票代號或名稱" @submit="addStock" />
         <button type="submit">加入自選</button>
       </form>
 
@@ -145,21 +145,24 @@
 </template>
 
 <script setup>
-import { ref, onMounted } from "vue";
-import { cachedFetch, fetchJson, isStaticApiMode } from "../stores/apiCache";
+import { ref, shallowRef, onMounted } from "vue";
+import { cachedFetch, fetchJson, invalidate, isStaticApiMode } from "../stores/apiCache";
+import { isWatchlistPlanExecutable } from "../models/chartModel.js";
+import { strategyFamilyLabel } from "../models/strategyEvidenceModel.js";
 import StockSearch from "../components/StockSearch.vue";
 
 const WATCHLIST_KEY = "chip_strategy_watchlist_v1";
 const WATCHLIST_LEGACY_BACKUP_KEY = "chip_strategy_watchlist_v1_migrated_backup";
 
 const watchlist = ref([]);
+const watchlistSearch = ref(null);
 const newStockId = ref("");
 const error = ref("");
 const message = ref("");
 const historyLoading = ref(false);
 const scanLoading = ref(false);
-const scanResult = ref([]);
-const entrySignals = ref({});
+const scanResult = shallowRef([]);
+const entrySignals = shallowRef({});
 
 function normalizeStockId(v) {
   return String(v || "")
@@ -188,14 +191,14 @@ function saveStaticWatchlist(ids) {
 
 async function loadEntrySignals(force = false) {
   const url = "/api/market/entry-signals?limit=5000";
-  const payload = await cachedFetch(url, () => fetchJson(url), { force });
+  const payload = await cachedFetch(url, () => fetchJson(url, { force }), { force });
   entrySignals.value = Object.fromEntries(
     (payload.items || []).map((item) => [String(item.stock_id), item])
   );
   return entrySignals.value;
 }
 
-async function loadWatchlistFromApi() {
+async function loadWatchlistFromApi(force = false) {
   if (isStaticApiMode) {
     const ids = readLegacyWatchlist();
     watchlist.value = ids.map((stockId) => {
@@ -209,7 +212,8 @@ async function loadWatchlistFromApi() {
     });
     return;
   }
-  const data = await cachedFetch("/api/watchlist", () => fetchJson("/api/watchlist"));
+  if (force) invalidate("/api/watchlist");
+  const data = await cachedFetch("/api/watchlist", () => fetchJson("/api/watchlist", { force }), { force });
   const items = data.items || [];
   if (!items.length) {
     watchlist.value = [];
@@ -217,8 +221,8 @@ async function loadWatchlistFromApi() {
   }
   const ids = items.map((x) => x.stock_id).join(",");
   try {
-    const valUrl = `/api/valuation?stock_ids=${encodeURIComponent(ids)}&limit=50`;
-    const val = await cachedFetch(valUrl, () => fetchJson(valUrl));
+    const valUrl = `/api/valuation?stock_ids=${encodeURIComponent(ids)}&limit=${Math.max(50, items.length)}`;
+    const val = await cachedFetch(valUrl, () => fetchJson(valUrl, { force }), { force });
     const tierMap = Object.fromEntries(
       (val.items || []).map((v) => [v.stock_id, v.tier])
     );
@@ -239,9 +243,7 @@ function tierClass(tier) {
 }
 
 function keyBranchLink(stockId) {
-  return isStaticApiMode
-    ? "/key-branch"
-    : `/key-branch?tab=deep&stock_id=${encodeURIComponent(stockId)}`;
+  return `/key-branch?tab=deep&stock_id=${encodeURIComponent(stockId)}`;
 }
 
 async function migrateLegacyWatchlistIfNeeded() {
@@ -251,6 +253,7 @@ async function migrateLegacyWatchlistIfNeeded() {
   try {
     const ids = legacyIds.join(",");
     await fetchJson(`/api/watchlist/import?stock_ids=${encodeURIComponent(ids)}`, { method: "POST" });
+    invalidate("/api/watchlist");
     localStorage.setItem(WATCHLIST_LEGACY_BACKUP_KEY, localStorage.getItem(WATCHLIST_KEY) || "[]");
     localStorage.removeItem(WATCHLIST_KEY);
     message.value = `已將舊版本機自選股匯入資料庫（${legacyIds.length} 檔）。`;
@@ -269,13 +272,23 @@ async function initPage() {
     }
   }
   await migrateLegacyWatchlistIfNeeded();
-  await loadWatchlistFromApi();
+  await loadWatchlistFromApi(false);
 }
 
-async function addStock() {
+function submitWatchlistInput() {
+  if (newStockId.value.trim()) {
+    addStock();
+    return;
+  }
+  if (watchlistSearch.value?.submit() === false) {
+    error.value = "請輸入完整代號或名稱，或從搜尋結果選擇股票。";
+  }
+}
+
+async function addStock(selectedItem) {
   error.value = "";
   message.value = "";
-  const stockId = normalizeStockId(newStockId.value);
+  const stockId = normalizeStockId(selectedItem?.stock_id || newStockId.value);
   if (!stockId) {
     error.value = "請先輸入股票代號。";
     return;
@@ -285,19 +298,28 @@ async function addStock() {
     return;
   }
   if (isStaticApiMode) {
+    if (!Object.keys(entrySignals.value).length) {
+      try {
+        await loadEntrySignals();
+      } catch (e) {
+        error.value = e?.message || "載入全市場建倉資料失敗";
+        return;
+      }
+    }
     if (!entrySignals.value[stockId]) {
       error.value = `找不到 ${stockId} 的市場資料。`;
       return;
     }
     saveStaticWatchlist([...readLegacyWatchlist(), stockId]);
-    await loadWatchlistFromApi();
+    await loadWatchlistFromApi(false);
     newStockId.value = "";
     message.value = `已加入 ${stockId}（儲存在這台裝置）。`;
     return;
   }
   try {
     await fetchJson(`/api/watchlist/add?stock_id=${encodeURIComponent(stockId)}`, { method: "POST" });
-    await loadWatchlistFromApi();
+    invalidate("/api/watchlist");
+    await loadWatchlistFromApi(true);
     newStockId.value = "";
     message.value = `已加入 ${stockId}。`;
   } catch (e) {
@@ -310,13 +332,14 @@ async function removeStock(stockId) {
   message.value = "";
   if (isStaticApiMode) {
     saveStaticWatchlist(readLegacyWatchlist().filter((id) => id !== stockId));
-    await loadWatchlistFromApi();
+    await loadWatchlistFromApi(false);
     message.value = `已移除 ${stockId}。`;
     return;
   }
   try {
     await fetchJson(`/api/watchlist/remove?stock_id=${encodeURIComponent(stockId)}`, { method: "POST" });
-    await loadWatchlistFromApi();
+    invalidate("/api/watchlist");
+    await loadWatchlistFromApi(true);
     message.value = `已移除 ${stockId}。`;
   } catch (e) {
     error.value = e?.message || "移除失敗";
@@ -335,7 +358,9 @@ async function clearAll() {
   }
   try {
     await fetchJson("/api/watchlist/clear", { method: "POST" });
+    invalidate("/api/watchlist");
     watchlist.value = [];
+    scanResult.value = [];
     message.value = "已清空自選清單。";
   } catch (e) {
     error.value = e?.message || "清空失敗";
@@ -349,12 +374,10 @@ async function backfillWatchlist() {
   message.value = "";
   try {
     const ids = watchlist.value.map((x) => x.stock_id).join(",");
-    const r = await fetch(
+    const data = await fetchJson(
       `/api/data/load-sinotrade-mainforce-history-bulk?months=3&stock_ids=${encodeURIComponent(ids)}`,
       { method: "POST" }
     );
-    const data = await r.json().catch(() => ({}));
-    if (!r.ok) throw new Error(data?.detail || "歷史回補失敗");
     message.value = `回補完成：共載入 ${data.loaded_total ?? 0} 筆，交易日 ${data.days ?? 0} 天。`;
   } catch (e) {
     error.value = e?.message || "回補失敗";
@@ -380,11 +403,9 @@ async function scanBuildCandidates() {
       message.value = `評估完成：${scanResult.value.length} 檔候選（每日靜態快取更新）。`;
       return;
     }
-    const r = await fetch(
-      `/api/watchlist/build-candidates?stock_ids=${encodeURIComponent(ids)}&lookback_days=180&limit=50`
+    const data = await fetchJson(
+      `/api/watchlist/build-candidates?stock_ids=${encodeURIComponent(ids)}&lookback_days=180&limit=${Math.max(50, watchlist.value.length)}`
     );
-    const data = await r.json().catch(() => ({}));
-    if (!r.ok) throw new Error(data?.detail || "掃描失敗");
     scanResult.value = data.items || [];
     message.value = `掃描完成：${scanResult.value.length} 檔候選（基準日 ${data.as_of || "-"}）。`;
   } catch (e) {
@@ -401,50 +422,43 @@ function trancheLabel(plan) {
 }
 
 function signedPct(value) {
-  if (value == null) return "-";
+  if (value == null || value === "" || typeof value === "boolean") return "-";
   const n = Number(value);
-  return `${n > 0 ? "+" : ""}${n.toFixed(2)}%`;
+  return Number.isFinite(n) ? `${n > 0 ? "+" : ""}${n.toFixed(2)}%` : "-";
 }
 
 function fmtNumber(value) {
+  if (value == null || value === "" || typeof value === "boolean") return "-";
   const n = Number(value);
   return Number.isFinite(n) ? n.toFixed(2) : "-";
 }
 
 function fmtInt(value) {
+  if (value == null || value === "" || typeof value === "boolean") return "-";
   const n = Number(value);
-  return value != null && Number.isFinite(n) ? Math.round(n).toLocaleString() : "-";
+  return Number.isFinite(n) ? Math.round(n).toLocaleString() : "-";
 }
 
 function pct(value) {
+  if (value == null || value === "" || typeof value === "boolean") return "-";
   const n = Number(value);
-  return value != null && Number.isFinite(n) ? `${n.toFixed(2)}%` : "-";
+  return Number.isFinite(n) ? `${n.toFixed(2)}%` : "-";
 }
 
 function metricClass(value) {
+  if (value == null || value === "" || typeof value === "boolean") return "muted";
   const n = Number(value);
-  return value == null || !Number.isFinite(n) ? "muted" : n > 0 ? "positive" : n < 0 ? "negative" : "";
+  return !Number.isFinite(n) ? "muted" : n > 0 ? "positive" : n < 0 ? "negative" : "";
 }
 
 function hasExecutablePlan(row) {
-  const validation = row?.strategy_validation;
-  const decision = validation?.final_decision || validation?.decision;
-  const range = row?.suggest_buy_range;
-  return Boolean(
-    validation
-    && validation.is_active_signal !== false
-    && validation.evidence_gate?.actionable !== false
-    && ["buy_on_confirmation", "wait_pullback"].includes(decision)
-    && Array.isArray(range)
-    && range.length === 2
-    && range.every((value) => value != null && Number.isFinite(Number(value)))
-  );
+  return isWatchlistPlanExecutable(row);
 }
 
 function executionBlockReason(row) {
   if (!row?.strategy_validation) return "今日沒有經回測且已觸發的策略訊號";
-  if (row.strategy_validation.evidence_gate?.actionable === false || row.strategy_validation.decision === "wait_backtest_evidence") {
-    return "樣本外淨期望／PF 未過門檻";
+  if (row.strategy_validation.evidence_gate?.actionable !== true || row.strategy_validation.decision === "wait_backtest_evidence") {
+    return "樣本外淨期望／PF 門檻尚未通過或未知";
   }
   return "訊號或確認條件尚未成立";
 }
@@ -455,10 +469,6 @@ function chaseLabel(value) {
 
 function chaseClass(value) {
   return value === "chase_allowed" ? "positive" : "warn";
-}
-
-function strategyFamilyLabel(value) {
-  return ({ breakout: "量價突破", boll_squeeze: "布林收斂突破", ma20_pullback: "月線回檔", floor_reversal: "地板反轉", distribution_warning: "出貨警示", persistent_momentum: "報酬持續性動能", signed_volume_continuation: "Signed-volume 量價延續", trend_filtered_reversion: "上升趨勢短線超跌", annual_high_proximity: "年度高點附近趨勢" })[value] || value || "-";
 }
 
 function formatTime(ts) {

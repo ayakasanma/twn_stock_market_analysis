@@ -596,7 +596,13 @@ def _with_theme_opportunity(
 
 def _rolling(grouped: Any, column: str, window: int, min_periods: int | None = None, op: str = "mean") -> pd.Series:
     minimum = min_periods if min_periods is not None else window
-    return grouped[column].transform(lambda series: getattr(series.rolling(window, min_periods=minimum), op)())
+    rolled = getattr(grouped[column].rolling(window, min_periods=minimum), op)()
+    return rolled.droplevel(list(range(rolled.index.nlevels - 1)))
+
+
+def _series_rolling(series: pd.Series, keys: list[pd.Series], window: int, min_periods: int, op: str) -> pd.Series:
+    rolled = getattr(series.groupby(keys, sort=False).rolling(window, min_periods=min_periods), op)()
+    return rolled.droplevel(list(range(rolled.index.nlevels - 1)))
 
 
 def build_kline_features(
@@ -621,10 +627,25 @@ def build_kline_features(
     for column in ["open", "high", "low", "close", "volume"]:
         df[column] = pd.to_numeric(df[column], errors="coerce")
     df = df.dropna(subset=["date", "open", "high", "low", "close", "volume"]).sort_values(["stock_id", "date"])
-    df = df[(df[["open", "high", "low", "close"]] > 0).all(axis=1) & (df["volume"] > 0)].copy()
-    df = df.reset_index(drop=True)
+    ohlcv = df[["open", "high", "low", "close", "volume"]].to_numpy(dtype=float)
+    valid_mask = np.isfinite(ohlcv).all(axis=1) & (ohlcv > 0).all(axis=1)
+    df = df.loc[valid_mask].copy().reset_index(drop=True)
+    if df.empty:
+        empty_market = pd.DataFrame(
+            columns=[
+                "date",
+                "breadth_above_ma20",
+                "median_return_20d",
+                "median_volatility_20d",
+                "stock_count",
+                "trend_regime",
+                "vol_regime",
+                "regime",
+            ]
+        )
+        return df, empty_market
 
-    raw_grouped = df.groupby("stock_id", group_keys=False)
+    raw_grouped = df.groupby("stock_id", sort=False, group_keys=False)
     previous_date = raw_grouped["date"].shift(1)
     raw_previous_close = raw_grouped["close"].shift(1)
     df["research_gap_calendar_days"] = (df["date"] - previous_date).dt.days.astype("float32")
@@ -636,7 +657,7 @@ def build_kline_features(
         | (df["research_raw_return_pct"].abs() > RESEARCH_MAX_ABS_RAW_RETURN_PCT)
     )
     df["research_segment_id"] = (
-        df["research_discontinuity"].astype("int16").groupby(df["stock_id"]).cumsum().astype("int16")
+        df["research_discontinuity"].astype("int16").groupby(df["stock_id"], sort=False).cumsum().astype("int16")
     )
     df["research_segment_position"] = (
         df.groupby(["stock_id", "research_segment_id"], sort=False).cumcount().astype("int32")
@@ -654,7 +675,7 @@ def build_kline_features(
         df["research_latest_bar_lag_days"] > RESEARCH_MAX_LATEST_BAR_LAG_DAYS
     )
 
-    grouped = df.groupby(["stock_id", "research_segment_id"], group_keys=False)
+    grouped = df.groupby(["stock_id", "research_segment_id"], sort=False, group_keys=False)
 
     df["prev_close"] = grouped["close"].shift(1)
     df["day_return_pct"] = (df["close"] / df["prev_close"] - 1.0) * 100.0
@@ -662,10 +683,11 @@ def build_kline_features(
     df["ma20"] = _rolling(grouped, "close", 20)
     df["ma60"] = _rolling(grouped, "close", 60)
     df["ma120"] = _rolling(grouped, "close", 120)
-    df["ma120_20d_ago"] = grouped["ma120"].shift(20).astype("float32")
+    # Keep float64 precision so ma120 > ma120_20d_ago and close / annual_high252 <= 1.0 are exact.
+    df["ma120_20d_ago"] = grouped["ma120"].shift(20)
     # The current bar is known at the signal close; require a full uninterrupted
     # 252-observation anchor, never a short-history/new-listing approximation.
-    df["annual_high252"] = _rolling(grouped, "high", 252, op="max").astype("float32")
+    df["annual_high252"] = _rolling(grouped, "high", 252, op="max")
     previous_ma20 = grouped["ma20"].shift(1)
     df["ma20_slope_pct"] = (df["ma20"] / previous_ma20 - 1.0) * 100.0
     df["ma20_gap_pct"] = (df["close"] / df["ma20"] - 1.0) * 100.0
@@ -683,30 +705,25 @@ def build_kline_features(
     monthly_frame = pd.concat(monthly_returns, axis=1)
     df["positive_months_6"] = (monthly_frame > 0).sum(axis=1).where(monthly_frame.notna().all(axis=1))
     df["ret126_market_pct"] = df.groupby("date")["ret126_pct"].rank(pct=True, method="average")
-    df["prior20_high"] = grouped["high"].transform(lambda s: s.shift(1).rolling(20, min_periods=20).max())
-    df["prior60_high"] = grouped["high"].transform(lambda s: s.shift(1).rolling(60, min_periods=60).max())
-    df["prior20_low"] = grouped["low"].transform(lambda s: s.shift(1).rolling(20, min_periods=20).min())
-    df["avg20_volume"] = grouped["volume"].transform(lambda s: s.shift(1).rolling(20, min_periods=15).mean())
+    research_groups = [df["stock_id"], df["research_segment_id"]]
+    df["prior20_high"] = _series_rolling(grouped["high"].shift(1), research_groups, 20, 20, "max")
+    df["prior60_high"] = _series_rolling(grouped["high"].shift(1), research_groups, 60, 60, "max")
+    df["prior20_low"] = _series_rolling(grouped["low"].shift(1), research_groups, 20, 20, "min")
+    df["avg20_volume"] = _series_rolling(grouped["volume"].shift(1), research_groups, 20, 15, "mean")
     df["volume_ratio"] = df["volume"] / df["avg20_volume"].replace(0, np.nan)
     traded_value_million = df["close"] * df["volume"] / 1000.0
-    research_groups = [df["stock_id"], df["research_segment_id"]]
-    df["median20_traded_value_million"] = traded_value_million.groupby(research_groups).transform(
-        lambda s: s.shift(1).rolling(20, min_periods=15).median()
-    )
+    shifted_traded_value = traded_value_million.groupby(research_groups, sort=False).shift(1)
+    df["median20_traded_value_million"] = _series_rolling(shifted_traded_value, research_groups, 20, 15, "median")
     signed_volume = np.sign(df["day_return_pct"]) * df["volume"]
-    signed_sum20 = signed_volume.groupby(research_groups).transform(
-        lambda s: s.rolling(20, min_periods=15).sum()
-    )
-    volume_sum20 = df["volume"].groupby(research_groups).transform(
-        lambda s: s.rolling(20, min_periods=15).sum()
-    )
+    signed_sum20 = _series_rolling(signed_volume, research_groups, 20, 15, "sum")
+    volume_sum20 = _series_rolling(df["volume"], research_groups, 20, 15, "sum")
     df["signed_volume20"] = signed_sum20 / volume_sum20.replace(0, np.nan)
     std20 = _rolling(grouped, "close", 20, op="std")
     df["boll_upper"] = df["ma20"] + std20 * 2.0
     df["boll_lower"] = df["ma20"] - std20 * 2.0
     df["boll_width_pct"] = (df["boll_upper"] - df["boll_lower"]) / df["ma20"] * 100.0
     df["prev_boll_width_pct"] = grouped["boll_width_pct"].shift(1)
-    previous_close = grouped["close"].shift(1)
+    previous_close = df["prev_close"]
     true_range = pd.concat(
         [
             (df["high"] - df["low"]).abs(),
@@ -715,13 +732,11 @@ def build_kline_features(
         ],
         axis=1,
     ).max(axis=1)
-    df["atr14"] = true_range.groupby(research_groups).transform(lambda s: s.rolling(14, min_periods=10).mean())
-    df["volatility20"] = df["day_return_pct"].groupby(research_groups).transform(
-        lambda s: s.rolling(20, min_periods=15).std()
-    )
-    df["ma_gap_q10"] = df["ma20_gap_pct"].groupby(research_groups).transform(
-        lambda s: s.shift(1).rolling(252, min_periods=120).quantile(0.10)
-    )
+    df["atr14"] = _series_rolling(true_range, research_groups, 14, 10, "mean")
+    df["volatility20"] = _series_rolling(df["day_return_pct"], research_groups, 20, 15, "std")
+    shifted_ma_gap = grouped["ma20_gap_pct"].shift(1)
+    rolled_q10 = shifted_ma_gap.groupby(research_groups, sort=False).rolling(252, min_periods=120).quantile(0.10)
+    df["ma_gap_q10"] = rolled_q10.droplevel(list(range(rolled_q10.index.nlevels - 1)))
 
     market = (
         df[~df["research_discontinuity"]]
@@ -937,6 +952,73 @@ def _managed_exit(
     return exit_price, exit_date, reason, mfe, mae
 
 
+def _managed_exit_arrays(
+    opens: list[float],
+    highs: list[float],
+    lows: list[float],
+    closes: list[float],
+    date_strs: list[str],
+    start: int,
+    end: int,
+    entry_open: float,
+    definition: StrategyDefinition,
+) -> tuple[float, str, str, float, float]:
+    """Fast Python-list equivalent of _managed_exit with identical conservative semantics."""
+    stop = entry_open * (1.0 - definition.stop_pct / 100.0)
+    uses_bracket = definition.exit_policy == "bracket_trailing"
+    target = (
+        entry_open * (1.0 + definition.target_pct / 100.0)
+        if uses_bracket and definition.target_pct > 0
+        else None
+    )
+    peak = entry_open
+    trailing_trigger = entry_open * 1.05
+    exit_price = closes[end - 1]
+    exit_date = date_strs[end - 1]
+    reason = "time_stop"
+    max_high = -math.inf
+    min_low = math.inf
+    seen = False
+    for idx in range(start, end):
+        open_ = opens[idx]
+        high = highs[idx]
+        low = lows[idx]
+        if high > max_high:
+            max_high = high
+        if low < min_low:
+            min_low = low
+        seen = True
+        if open_ <= stop:
+            exit_price, reason = open_, "gap_stop"
+            exit_date = date_strs[idx]
+            break
+        if target is not None and low <= stop and high >= target:
+            exit_price, reason = stop, "stop_first_same_bar"
+            exit_date = date_strs[idx]
+            break
+        if low <= stop:
+            exit_price, reason = stop, "risk_stop"
+            exit_date = date_strs[idx]
+            break
+        if target is not None and high >= target:
+            exit_price, reason = target, "target"
+            exit_date = date_strs[idx]
+            break
+        if high > peak:
+            peak = high
+        if uses_bracket and peak >= trailing_trigger:
+            trailing = peak * 0.93
+            if trailing > stop:
+                stop = trailing
+            if low <= stop:
+                exit_price, reason = stop, "trailing_stop"
+                exit_date = date_strs[idx]
+                break
+    mfe = (max_high / entry_open - 1.0) * 100.0 if seen else 0.0
+    mae = (min_low / entry_open - 1.0) * 100.0 if seen else 0.0
+    return exit_price, exit_date, reason, mfe, mae
+
+
 def _dedupe_indices(indices: Iterable[int], cooldown: int) -> list[int]:
     selected: list[int] = []
     last = -10_000
@@ -947,102 +1029,230 @@ def _dedupe_indices(indices: Iterable[int], cooldown: int) -> list[int]:
     return selected
 
 
-def evaluate_strategy_records(features: pd.DataFrame) -> tuple[pd.DataFrame, dict[str, int]]:
-    masks = strategy_masks(features)
+def evaluate_strategy_records(
+    features: pd.DataFrame,
+    *,
+    masks: dict[str, pd.Series] | None = None,
+) -> tuple[pd.DataFrame, dict[str, int]]:
+    resolved_masks = masks if masks is not None else strategy_masks(features)
     definition_map = {definition.id: definition for definition in STRATEGIES}
-    records: list[dict[str, Any]] = []
     skipped = {
         "insufficient_future": 0,
         "invalid_entry": 0,
         "limit_locked": 0,
         "research_quality_quarantine": 0,
     }
-    for stock_id, original in features.groupby("stock_id", sort=False):
-        original = original.sort_values("date")
-        group = original.reset_index(drop=True)
+    if features.empty:
+        return pd.DataFrame(), skipped
+
+    max_horizon = max(HORIZONS)
+    has_seg = "research_segment_id" in features.columns
+    has_disc = "research_discontinuity" in features.columns
+    has_regime = "regime" in features.columns
+
+    # Align masks to features without sorting/copying when already sorted by (stock_id, date).
+    sids_raw = features["stock_id"].astype(str).to_numpy()
+    dates_raw = pd.to_datetime(features["date"])
+    dates_ns = dates_raw.to_numpy()
+    already_sorted = bool(
+        len(sids_raw) <= 1
+        or (
+            (sids_raw[1:] > sids_raw[:-1])
+            | ((sids_raw[1:] == sids_raw[:-1]) & (dates_ns[1:] >= dates_ns[:-1]))
+        ).all()
+    )
+    mask_arrays = {
+        strategy_id: resolved_masks[strategy_id].reindex(features.index).fillna(False).to_numpy(dtype=bool)
+        for strategy_id in definition_map
+    }
+    if already_sorted:
+        sorted_features = features
+        sids_arr = sids_raw
+        dates_ts = dates_raw
+    else:
+        order_idx = np.lexsort((dates_ns, sids_raw))
+        sorted_features = features.iloc[order_idx]
+        sids_arr = sids_raw[order_idx]
+        dates_ts = dates_raw.iloc[order_idx]
+        mask_arrays = {sid: arr[order_idx] for sid, arr in mask_arrays.items()}
+
+    unique_ts = pd.Index(dates_ts.unique())
+    date_lookup = {ts: ts.strftime("%Y-%m-%d") for ts in unique_ts}
+    date_strs_all = dates_ts.map(date_lookup).tolist()
+    years_all = dates_ts.dt.year.to_numpy(dtype=np.int32).tolist()
+    opens_all = pd.to_numeric(sorted_features["open"], errors="coerce").to_numpy(dtype=float).tolist()
+    highs_all = pd.to_numeric(sorted_features["high"], errors="coerce").to_numpy(dtype=float).tolist()
+    lows_all = pd.to_numeric(sorted_features["low"], errors="coerce").to_numpy(dtype=float).tolist()
+    closes_all = pd.to_numeric(sorted_features["close"], errors="coerce").to_numpy(dtype=float).tolist()
+    vols_all = pd.to_numeric(sorted_features["volume"], errors="coerce").fillna(0.0).to_numpy(dtype=float).tolist()
+    segs_all = sorted_features["research_segment_id"].to_numpy().tolist() if has_seg else None
+    discs_all = (
+        sorted_features["research_discontinuity"].fillna(False).to_numpy(dtype=bool).tolist()
+        if has_disc
+        else None
+    )
+    regimes_all = (
+        sorted_features["regime"].fillna("unknown").astype(str).tolist()
+        if has_regime
+        else None
+    )
+
+    # Columnar accumulators avoid per-trade dict allocation and DataFrame dict scanning.
+    col_strategy_id: list[str] = []
+    col_family: list[str] = []
+    col_optimized: list[bool] = []
+    col_direction: list[str] = []
+    col_stock_id: list[str] = []
+    col_signal_date: list[str] = []
+    col_entry_date: list[str] = []
+    col_exit_date: list[str] = []
+    col_year: list[int] = []
+    col_regime: list[str] = []
+    col_return_pct: list[float] = []
+    col_mfe_pct: list[float] = []
+    col_mae_pct: list[float] = []
+    col_exit_reason: list[str] = []
+    col_horizon_ret: dict[int, list[float]] = {h: [] for h in HORIZONS}
+    col_horizon_exit: dict[int, list[str]] = {h: [] for h in HORIZONS}
+
+    n_total = len(sids_arr)
+    boundaries = np.flatnonzero(sids_arr[1:] != sids_arr[:-1]) + 1
+    slice_starts = np.concatenate(([0], boundaries)).tolist()
+    slice_ends = np.concatenate((boundaries, [n_total])).tolist()
+
+    slip_buy = 1.0 + SLIPPAGE_BPS_PER_SIDE / 10000.0
+    slip_sell = 1.0 - SLIPPAGE_BPS_PER_SIDE / 10000.0
+
+    for g_start, g_end in zip(slice_starts, slice_ends):
+        stock_id = str(sids_arr[g_start])
+        g_len = g_end - g_start
+        g_opens = opens_all[g_start:g_end]
+        g_highs = highs_all[g_start:g_end]
+        g_lows = lows_all[g_start:g_end]
+        g_closes = closes_all[g_start:g_end]
+        g_vols = vols_all[g_start:g_end]
+        g_dates = date_strs_all[g_start:g_end]
+        g_years = years_all[g_start:g_end]
+        g_segs = segs_all[g_start:g_end] if segs_all is not None else None
+        g_discs = discs_all[g_start:g_end] if discs_all is not None else None
+        g_regimes = regimes_all[g_start:g_end] if regimes_all is not None else None
+
         for strategy_id, definition in definition_map.items():
-            # The global mask retains the feature frame's original row indices.
-            signal_positions = np.flatnonzero(
-                masks[strategy_id].loc[original.index].fillna(False).to_numpy()
-            )
+            signal_positions = np.flatnonzero(mask_arrays[strategy_id][g_start:g_end])
+            if not len(signal_positions):
+                continue
+            primary_horizon = definition.primary_horizon
+            is_avoid = definition.direction == "avoid"
+            is_long = definition.direction == "long"
+            family = definition.family
+            optimized = definition.optimized
+            direction = definition.direction
+
             for signal_idx in _dedupe_indices(signal_positions, definition.cooldown_days):
                 entry_idx = signal_idx + 1
-                max_horizon = max(HORIZONS)
-                if entry_idx >= len(group) or signal_idx + max_horizon >= len(group):
+                if entry_idx >= g_len or signal_idx + max_horizon >= g_len:
                     skipped["insufficient_future"] += 1
                     continue
-                if "research_segment_id" in group.columns:
-                    signal_segment = group.iloc[signal_idx]["research_segment_id"]
-                    research_window = group.iloc[signal_idx : signal_idx + max_horizon + 1]
-                    crosses_boundary = bool((research_window["research_segment_id"] != signal_segment).any())
-                    signal_is_boundary = bool(
-                        group.iloc[signal_idx].get("research_discontinuity", False)
-                    )
-                    if crosses_boundary or signal_is_boundary:
+                if g_segs is not None:
+                    signal_segment = g_segs[signal_idx]
+                    window_end = signal_idx + max_horizon + 1
+                    if g_segs[window_end - 1] != signal_segment:
                         skipped["research_quality_quarantine"] += 1
                         continue
-                entry_bar = group.iloc[entry_idx]
-                entry_open = _finite(entry_bar["open"], 8)
-                if entry_open is None or entry_open <= 0 or float(entry_bar["volume"] or 0) <= 0:
+                    if any(seg != signal_segment for seg in g_segs[signal_idx:window_end]):
+                        skipped["research_quality_quarantine"] += 1
+                        continue
+                    if g_discs is not None and g_discs[signal_idx]:
+                        skipped["research_quality_quarantine"] += 1
+                        continue
+                raw_entry_open = g_opens[entry_idx]
+                if not math.isfinite(raw_entry_open) or raw_entry_open <= 0.0 or g_vols[entry_idx] <= 0.0:
                     skipped["invalid_entry"] += 1
                     continue
-                previous_close = float(group.iloc[signal_idx]["close"])
+                entry_open = round(raw_entry_open, 8)
+                previous_close = g_closes[signal_idx]
                 if (
-                    definition.direction == "long"
+                    is_long
                     and entry_open >= previous_close * 1.095
-                    and float(entry_bar["high"]) == float(entry_bar["low"])
+                    and g_highs[entry_idx] == g_lows[entry_idx]
                 ):
                     skipped["limit_locked"] += 1
                     continue
-                horizon_returns: dict[str, float | str] = {}
+
+                effective_entry = entry_open * slip_buy
                 for horizon in HORIZONS:
-                    horizon_bar = group.iloc[signal_idx + horizon]
-                    exit_close = float(horizon_bar["close"])
-                    long_return = _net_long_return(entry_open, exit_close)
-                    horizon_returns[f"return_{horizon}d_pct"] = (
-                        -((exit_close / entry_open - 1.0) * 100.0)
-                        if definition.direction == "avoid"
-                        else long_return
-                    )
-                    # Horizon diagnostics need their own realization date.  A
-                    # managed trade may stop on day 1 while its hypothetical
-                    # 20-day return belongs on day 20; using the managed exit
-                    # date would distort the cohort equity/drawdown sequence.
-                    horizon_returns[f"exit_date_{horizon}d"] = str(
-                        pd.Timestamp(horizon_bar["date"]).date()
-                    )
-                primary_bars = group.iloc[entry_idx : signal_idx + definition.primary_horizon + 1]
-                if definition.direction == "avoid":
-                    forward_return = (float(primary_bars.iloc[-1]["close"]) / entry_open - 1.0) * 100.0
+                    h_idx = signal_idx + horizon
+                    exit_close = g_closes[h_idx]
+                    if is_avoid:
+                        col_horizon_ret[horizon].append(-((exit_close / entry_open - 1.0) * 100.0))
+                    else:
+                        col_horizon_ret[horizon].append(
+                            ((exit_close * slip_sell) / effective_entry - 1.0) * 100.0 - ROUND_TRIP_COST_PCT
+                        )
+                    col_horizon_exit[horizon].append(g_dates[h_idx])
+
+                prim_end = signal_idx + primary_horizon + 1
+                if is_avoid:
+                    forward_return = (g_closes[prim_end - 1] / entry_open - 1.0) * 100.0
                     managed_return = -forward_return
-                    exit_date = str(pd.Timestamp(primary_bars.iloc[-1]["date"]).date())
+                    exit_date = g_dates[prim_end - 1]
                     exit_reason = "avoidance_horizon"
-                    mfe = (primary_bars["high"].max() / entry_open - 1.0) * 100.0
-                    mae = (primary_bars["low"].min() / entry_open - 1.0) * 100.0
+                    mfe = (max(g_highs[entry_idx:prim_end]) / entry_open - 1.0) * 100.0
+                    mae = (min(g_lows[entry_idx:prim_end]) / entry_open - 1.0) * 100.0
                 else:
-                    exit_price, exit_date, exit_reason, mfe, mae = _managed_exit(primary_bars, entry_open, definition)
-                    managed_return = _net_long_return(entry_open, exit_price)
-                signal_row = group.iloc[signal_idx]
-                records.append(
-                    {
-                        "strategy_id": strategy_id,
-                        "family": definition.family,
-                        "optimized": definition.optimized,
-                        "direction": definition.direction,
-                        "stock_id": str(stock_id),
-                        "signal_date": str(pd.Timestamp(signal_row["date"]).date()),
-                        "entry_date": str(pd.Timestamp(entry_bar["date"]).date()),
-                        "exit_date": exit_date,
-                        "year": int(pd.Timestamp(signal_row["date"]).year),
-                        "regime": str(signal_row.get("regime") or "unknown"),
-                        "return_pct": managed_return,
-                        "mfe_pct": mfe,
-                        "mae_pct": mae,
-                        "exit_reason": exit_reason,
-                        **horizon_returns,
-                    }
-                )
-    return pd.DataFrame(records), skipped
+                    exit_price, exit_date, exit_reason, mfe, mae = _managed_exit_arrays(
+                        g_opens,
+                        g_highs,
+                        g_lows,
+                        g_closes,
+                        g_dates,
+                        entry_idx,
+                        prim_end,
+                        entry_open,
+                        definition,
+                    )
+                    managed_return = (
+                        ((exit_price * slip_sell) / effective_entry - 1.0) * 100.0 - ROUND_TRIP_COST_PCT
+                    )
+
+                col_strategy_id.append(strategy_id)
+                col_family.append(family)
+                col_optimized.append(optimized)
+                col_direction.append(direction)
+                col_stock_id.append(stock_id)
+                col_signal_date.append(g_dates[signal_idx])
+                col_entry_date.append(g_dates[entry_idx])
+                col_exit_date.append(exit_date)
+                col_year.append(g_years[signal_idx])
+                col_regime.append(g_regimes[signal_idx] if g_regimes is not None else "unknown")
+                col_return_pct.append(managed_return)
+                col_mfe_pct.append(mfe)
+                col_mae_pct.append(mae)
+                col_exit_reason.append(exit_reason)
+
+    if not col_strategy_id:
+        return pd.DataFrame(), skipped
+
+    data: dict[str, Any] = {
+        "strategy_id": col_strategy_id,
+        "family": col_family,
+        "optimized": col_optimized,
+        "direction": col_direction,
+        "stock_id": col_stock_id,
+        "signal_date": col_signal_date,
+        "entry_date": col_entry_date,
+        "exit_date": col_exit_date,
+        "year": col_year,
+        "regime": col_regime,
+        "return_pct": col_return_pct,
+        "mfe_pct": col_mfe_pct,
+        "mae_pct": col_mae_pct,
+        "exit_reason": col_exit_reason,
+    }
+    for horizon in HORIZONS:
+        data[f"return_{horizon}d_pct"] = col_horizon_ret[horizon]
+        data[f"exit_date_{horizon}d"] = col_horizon_exit[horizon]
+    return pd.DataFrame(data), skipped
 
 
 def wilson_interval(wins: int, total: int, z: float = 1.96) -> tuple[float | None, float | None]:
@@ -1099,10 +1309,15 @@ def summarize_trades(trades: pd.DataFrame, return_column: str = "return_pct") ->
     positive_years = int((years["mean"] > 0).sum())
     years_tested = int(len(years))
     profit_factor = positive_sum / negative_sum if negative_sum > 0 else None
+    effective_pf = (
+        profit_factor
+        if profit_factor is not None
+        else (math.inf if positive_sum > 0 else 0.0)
+    )
     avg_return = float(returns.mean())
-    if len(returns) >= 100 and years_tested >= 3 and avg_return > 0 and (profit_factor or 0) >= 1.15 and positive_years / years_tested >= 0.60:
+    if len(returns) >= 100 and years_tested >= 3 and avg_return > 0 and effective_pf >= 1.15 and positive_years / years_tested >= 0.60:
         grade = "A"
-    elif len(returns) >= 50 and years_tested >= 2 and avg_return > 0 and (profit_factor or 0) >= 1.0:
+    elif len(returns) >= 50 and years_tested >= 2 and avg_return > 0 and effective_pf >= 1.0:
         grade = "B"
     elif len(returns) >= 20:
         grade = "C"
@@ -1140,10 +1355,20 @@ def _compact_metric(metric: dict[str, Any]) -> dict[str, Any]:
 def _robust_selection_score(metric: dict[str, Any]) -> float:
     if int(metric.get("sample_count") or 0) < 30:
         return -1e9
-    avg_return = float(metric.get("avg_return_pct") or -99.0)
-    profit_factor = float(metric.get("profit_factor") or 0.0)
-    win_rate = float(metric.get("win_rate_pct") or 0.0)
-    drawdown = abs(float(metric.get("max_drawdown_pct") or 0.0))
+    raw_avg = metric.get("avg_return_pct")
+    avg_return = -99.0 if raw_avg is None else float(raw_avg)
+    raw_wr = metric.get("win_rate_pct")
+    win_rate = 0.0 if raw_wr is None else float(raw_wr)
+    raw_pf = metric.get("profit_factor")
+    if raw_pf is not None:
+        profit_factor = float(raw_pf)
+    elif avg_return > 0 and win_rate >= 99.99:
+        # All-winning sample (zero losing trades) has undefined PF=inf; cap bonus cleanly.
+        profit_factor = 3.0
+    else:
+        profit_factor = 0.0
+    raw_dd = metric.get("max_drawdown_pct")
+    drawdown = abs(0.0 if raw_dd is None else float(raw_dd))
     return avg_return + (profit_factor - 1.0) * 0.5 + (win_rate - 50.0) * 0.03 - drawdown * 0.01
 
 
@@ -1192,6 +1417,7 @@ def walk_forward_family(trades: pd.DataFrame, family: str) -> dict[str, Any]:
         }
     direction = str(family_trades.iloc[0].get("direction") or "long")
     years = sorted(int(year) for year in family_trades["year"].dropna().unique())
+    observable_exit = pd.to_datetime(family_trades["exit_date"], errors="coerce")
     selections: list[dict[str, Any]] = []
     test_parts: list[pd.DataFrame] = []
     for test_year in years[1:]:
@@ -1199,7 +1425,6 @@ def walk_forward_family(trades: pd.DataFrame, family: str) -> dict[str, Any]:
         # late-December signal that exits in January must not influence the
         # variant selected at the start of that January test year.
         cutoff = pd.Timestamp(year=test_year, month=1, day=1)
-        observable_exit = pd.to_datetime(family_trades["exit_date"], errors="coerce")
         training = family_trades[observable_exit < cutoff]
         candidates = []
         for strategy_id, group in training.groupby("strategy_id"):
@@ -1350,6 +1575,8 @@ def _current_signal_rows(
     trades: pd.DataFrame,
     family_payloads: dict[str, dict[str, Any]],
     names: dict[str, str],
+    *,
+    market_views: dict[str, dict[str, Any]] | None = None,
 ) -> list[dict[str, Any]]:
     definitions = {
         definition.id: definition
@@ -1362,10 +1589,18 @@ def _current_signal_rows(
     )
     current: list[dict[str, Any]] = []
     for stock_id, original in features.groupby("stock_id", sort=False):
-        original = original.sort_values("date")
+        sid = str(stock_id)
+        if not original["date"].is_monotonic_increasing:
+            original = original.sort_values("date")
         if original.empty:
             continue
-        market_view = _market_view(original)
+        market_view = (
+            market_views[sid]
+            if market_views is not None and sid in market_views
+            else _market_view(original)
+        )
+        if market_views is not None and sid not in market_views:
+            market_views[sid] = market_view
         # A stale quote or a newly detected price/session discontinuity may
         # still be shown on the raw chart, but it is not a current executable
         # research state.  Keep the per-stock directional view in
@@ -1385,6 +1620,7 @@ def _current_signal_rows(
             ma20 = _finite(row.get("ma20"), 4)
             atr = _finite(row.get("atr14"), 4) or close * 0.025
             gap = _finite(row.get("ma20_gap_pct"), 3)
+            day_ret = _finite(row.get("day_return_pct"), 4)
             if definition.direction == "avoid":
                 decision = "avoid_or_reduce"
                 chase = "do_not_chase"
@@ -1402,21 +1638,38 @@ def _current_signal_rows(
                 targets = []
                 risk_reward = None
             else:
-                if definition.family in {"breakout", "boll_squeeze"} and age <= 3 and (gap is None or gap <= 8.0) and float(row.get("day_return_pct") or 0) <= 5.0:
-                    decision = "buy_on_confirmation"
-                    chase = "chase_allowed"
+                can_buy_confirm = (
+                    definition.family in {"breakout", "boll_squeeze"}
+                    and age <= 3
+                    and (gap is None or gap <= 8.0)
+                    and (day_ret is None or day_ret <= 5.0)
+                )
+                if can_buy_confirm:
+                    prior60_val = _finite(row.get("prior60_high"), 4)
                     breakout_floor = (
-                        float(row.get("prior60_high") or close * 0.99)
-                        if definition.family == "breakout"
+                        prior60_val
+                        if definition.family == "breakout" and prior60_val is not None and prior60_val > 0
                         else close * 0.99
                     )
                     entry_low = max(breakout_floor, close * 0.99)
                     entry_high = min(close * 1.01, close + atr * 0.5)
+                    if entry_low <= entry_high:
+                        decision = "buy_on_confirmation"
+                        chase = "chase_allowed"
+                    else:
+                        # If breakout floor sits above entry_high (e.g. faded below prior60_high),
+                        # fall back cleanly to a non-inverted pullback band.
+                        decision = "wait_pullback"
+                        chase = "pullback_only"
+                        centre = ma20 or close * 0.97
+                        entry_low, entry_high = centre * 0.99, centre * 1.02
                 else:
                     decision = "wait_pullback"
                     chase = "pullback_only"
                     centre = ma20 or close * 0.97
                     entry_low, entry_high = centre * 0.99, centre * 1.02
+                if entry_low > entry_high:
+                    entry_low, entry_high = entry_high, entry_low
                 entry_mid = (entry_low + entry_high) / 2.0
                 stop = entry_mid * (1.0 - definition.stop_pct / 100.0)
                 targets = (
@@ -1442,12 +1695,12 @@ def _current_signal_rows(
                 stop = None
                 targets = []
                 risk_reward = None
-            history_positions = trade_groups.get((str(stock_id), definition.id))
+            history_positions = trade_groups.get((sid, definition.id))
             stock_history = trades.iloc[history_positions] if history_positions is not None else trades.iloc[0:0]
             current.append(
                 {
-                    "stock_id": str(stock_id),
-                    "name": names.get(str(stock_id), ""),
+                    "stock_id": sid,
+                    "name": names.get(sid, ""),
                     "strategy_id": strategy_id,
                     "family": definition.family,
                     "signal_date": str(pd.Timestamp(original.iloc[signal_position]["date"]).date()),
@@ -1506,7 +1759,9 @@ def _current_signal_rows(
     current.sort(
         key=lambda item: (
             item["decision"] == "avoid_or_reduce",
-            ((item.get("backtest") or {}).get("walk_forward_market") or {}).get("avg_return_pct") or -999,
+            -999.0
+            if (((item.get("backtest") or {}).get("walk_forward_market") or {}).get("avg_return_pct")) is None
+            else float(((item.get("backtest") or {}).get("walk_forward_market") or {}).get("avg_return_pct")),
         ),
         reverse=True,
     )
@@ -1520,6 +1775,8 @@ def _stock_decision_rows(
     family_payloads: dict[str, dict[str, Any]],
     names: dict[str, str],
     themes_by_stock: dict[str, list[dict[str, Any]]] | None = None,
+    *,
+    market_views: dict[str, dict[str, Any]] | None = None,
 ) -> list[dict[str, Any]]:
     """Return exactly one point-in-time decision for every covered stock.
 
@@ -1540,8 +1797,15 @@ def _stock_decision_rows(
     decisions: list[dict[str, Any]] = []
     for stock_id, group in features.groupby("stock_id", sort=False):
         sid = str(stock_id)
+        if not group["date"].is_monotonic_increasing:
+            group = group.sort_values("date")
+        base_view = (
+            market_views[sid]
+            if market_views is not None and sid in market_views
+            else _market_view(group)
+        )
         market_view = _with_theme_opportunity(
-            _market_view(group),
+            base_view,
             (themes_by_stock or {}).get(sid),
         )
         quality_quarantined = market_view.get("quality_status") == "quarantined"
@@ -1550,9 +1814,9 @@ def _stock_decision_rows(
             # Distribution warnings are vetoes. Among long signals, preserve
             # an evidence-approved executable opportunity ahead of a higher
             # raw expectancy candidate whose PF/sample gate failed.
-            chosen = max(
-                candidates,
-                key=lambda item: (
+            def _cand_key(item: dict[str, Any]) -> tuple[int, float]:
+                avg_ret = (((item.get("backtest") or {}).get("walk_forward_market") or {}).get("avg_return_pct"))
+                return (
                     4
                     if item.get("decision") == "avoid_or_reduce"
                     else 3
@@ -1561,29 +1825,34 @@ def _stock_decision_rows(
                     else 2
                     if bool((item.get("evidence_gate") or {}).get("actionable"))
                     else 1,
-                    float(
-                        (((item.get("backtest") or {}).get("walk_forward_market") or {}).get("avg_return_pct"))
-                        or -999.0
-                    ),
-                ),
-            )
+                    -999.0 if avg_ret is None else float(avg_ret),
+                )
+
+            chosen = max(candidates, key=_cand_key)
             selected = dict(chosen)
             selected["market_view"] = market_view
             selected["research_quality"] = market_view.get("quality")
             decisions.append(selected)
             continue
 
-        latest = group.sort_values("date").iloc[-1]
+        latest = group.iloc[-1]
         trend = str(latest.get("trend_regime") or "range")
         stance = str(market_view.get("stance") or "bearish")
+        ret126_pct = _finite(latest.get("ret126_market_pct"), 6)
+        close_val = _finite(latest.get("close"), 6)
+        ma60_val = _finite(latest.get("ma60"), 6)
+        ma20_gap_val = _finite(latest.get("ma20_gap_pct"), 6)
         if stance == "bearish":
             family = "distribution_warning"
         elif (
-            float(latest.get("ret126_market_pct") or 0.0) >= 0.80
-            and float(latest.get("close") or 0.0) > float(latest.get("ma60") or math.inf)
+            ret126_pct is not None
+            and ret126_pct >= 0.80
+            and close_val is not None
+            and ma60_val is not None
+            and close_val > ma60_val
         ):
             family = "persistent_momentum"
-        elif trend == "bull" and float(latest.get("ma20_gap_pct") or 0.0) >= 3.0:
+        elif trend == "bull" and ma20_gap_val is not None and ma20_gap_val >= 3.0:
             family = "breakout"
         else:
             family = "ma20_pullback"
@@ -1772,7 +2041,11 @@ def build_strategy_lab_payload(db: Session, as_of: date | None = None) -> dict[s
         ORDER BY k.stock_id, k.date
         """
     )
-    raw = pd.read_sql_query(query, db.connection(), params={"start": start, "end": as_of})
+    raw = pd.read_sql_query(
+        query,
+        db.connection(),
+        params={"start": start.isoformat(), "end": as_of.isoformat()},
+    )
     if raw.empty:
         return {"status": "unavailable", "reason": "no_eligible_kline_data", "model_version": MODEL_VERSION}
     names = {
@@ -1780,7 +2053,10 @@ def build_strategy_lab_payload(db: Session, as_of: date | None = None) -> dict[s
         for row in db.execute(text("SELECT stock_id, name FROM stock_basic")).fetchall()
     }
     features, market = build_kline_features(raw, as_of=as_of)
-    trades, skipped = evaluate_strategy_records(features)
+    if features.empty:
+        return {"status": "unavailable", "reason": "no_eligible_kline_data", "model_version": MODEL_VERSION}
+    masks = strategy_masks(features)
+    trades, skipped = evaluate_strategy_records(features, masks=masks)
     evaluation_start = as_of - timedelta(days=365 * 10)
     if not trades.empty:
         trades = trades[trades["signal_date"] >= evaluation_start.isoformat()].reset_index(drop=True)
@@ -1789,7 +2065,7 @@ def build_strategy_lab_payload(db: Session, as_of: date | None = None) -> dict[s
             "status": "unavailable",
             "reason": "no_strategy_trades",
             "model_version": MODEL_VERSION,
-            "as_of": str(as_of),
+            "as_of": as_of.isoformat(),
         }
     variants = [_variant_payload(trades, definition, as_of) for definition in STRATEGIES]
     families = {definition.family for definition in STRATEGIES}
@@ -1798,16 +2074,40 @@ def build_strategy_lab_payload(db: Session, as_of: date | None = None) -> dict[s
         family: _family_evidence_gate(payload, str(payload.get("direction") or "long"))
         for family, payload in family_payloads.items()
     }
-    masks = strategy_masks(features)
-    current = _current_signal_rows(features, masks, trades, family_payloads, names)
-    from backend.services.company_profile import load_company_profile_cache
+    shared_market_views: dict[str, dict[str, Any]] = {}
+    current = _current_signal_rows(
+        features,
+        masks,
+        trades,
+        family_payloads,
+        names,
+        market_views=shared_market_views,
+    )
+    from sqlalchemy import inspect as sa_inspect
     from backend.services.industry_taxonomy import load_stock_segments
 
     curated_themes = {
         str(stock_id): list((payload or {}).get("themes") or [])
         for stock_id, payload in (load_stock_segments().get("stocks") or {}).items()
     }
-    profile_cache = load_company_profile_cache(db)
+    profile_cache: dict[str, dict[str, Any]] = {}
+    try:
+        bind = db.get_bind()
+        if bind is not None and sa_inspect(bind).has_table("company_profile_cache"):
+            profile_rows = db.execute(
+                text("SELECT stock_id, payload_json FROM company_profile_cache")
+            ).fetchall()
+            for row in profile_rows:
+                if not row or not row[0]:
+                    continue
+                try:
+                    parsed = json.loads(str(row[1] or "{}"))
+                except Exception:
+                    parsed = {}
+                if isinstance(parsed, dict):
+                    profile_cache[str(row[0])] = parsed
+    except Exception:
+        profile_cache = {}
     themes_by_stock = {
         stock_id: list((payload or {}).get("themes") or curated_themes.get(stock_id) or [])
         for stock_id, payload in profile_cache.items()
@@ -1827,12 +2127,14 @@ def build_strategy_lab_payload(db: Session, as_of: date | None = None) -> dict[s
         family_payloads,
         names,
         themes_by_stock,
+        market_views=shared_market_views,
     )
     current_count = len(current)
     overlaid = _apply_current_chip_confirmations(db, as_of, [*current, *stock_decisions])
     current = overlaid[:current_count]
     stock_decisions = overlaid[current_count:]
     recent_market = market.tail(1).to_dict("records")
+    as_of_iso = as_of.isoformat()
     branch_coverage = db.execute(
         text(
             """
@@ -1841,7 +2143,7 @@ def build_strategy_lab_payload(db: Session, as_of: date | None = None) -> dict[s
             WHERE date<=:as_of
             """
         ),
-        {"as_of": as_of},
+        {"as_of": as_of_iso},
     ).fetchone()
     institutional_coverage = db.execute(
         text(
@@ -1851,7 +2153,7 @@ def build_strategy_lab_payload(db: Session, as_of: date | None = None) -> dict[s
             WHERE date<=:as_of
             """
         ),
-        {"as_of": as_of},
+        {"as_of": as_of_iso},
     ).fetchone()
     branch_stock_rows = db.execute(
         text(
@@ -1862,7 +2164,7 @@ def build_strategy_lab_payload(db: Session, as_of: date | None = None) -> dict[s
             GROUP BY stock_id
             """
         ),
-        {"start": as_of - timedelta(days=90), "as_of": as_of},
+        {"start": (as_of - timedelta(days=90)).isoformat(), "as_of": as_of_iso},
     ).fetchall()
     branch_stock_days = [int(row[1] or 0) for row in branch_stock_rows]
     bars_per_stock = features.groupby("stock_id").size()

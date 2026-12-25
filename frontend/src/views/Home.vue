@@ -7,8 +7,8 @@
         <p>把產業資金、籌碼訊號與個股分析放在同一個工作入口。</p>
       </div>
       <div class="market-status">
-        <span :class="['status-dot', { ready: !loading && !error }]"></span>
-        <div><strong>{{ loading ? "同步中" : error ? "資料異常" : "盤後資料就緒" }}</strong><small>{{ asOfLabel }}</small></div>
+        <span :class="['status-dot', marketStatusClass]"></span>
+        <div><strong>{{ marketStatusTitle }}</strong><small>{{ asOfLabel }}</small></div>
       </div>
     </header>
 
@@ -107,7 +107,7 @@
 </template>
 
 <script setup>
-import { computed, markRaw, onMounted, ref } from "vue";
+import { computed, markRaw, onMounted, ref, shallowRef } from "vue";
 import { useRouter } from "vue-router";
 import {
   AlertTriangle, ArrowRight, BookOpenCheck, Bot, BriefcaseBusiness, ChevronRight,
@@ -115,13 +115,15 @@ import {
   ShieldAlert, Star, UsersRound,
 } from "@lucide/vue";
 import StockSearch from "../components/StockSearch.vue";
-import { cachedFetch, fetchJson } from "../stores/apiCache";
+import { cachedFetch, fetchJson, fetchStaticManifest } from "../stores/apiCache";
+import { taipeiCalendarAgeDays } from "../utils/intradayBoard";
 
 const router = useRouter();
 const loading = ref(true);
 const error = ref("");
-const mapData = ref(null);
-const dashboard = ref(null);
+const mapData = shallowRef(null);
+const dashboard = shallowRef(null);
+const manifest = shallowRef(null);
 const stockId = ref("");
 const heatMetric = ref("flow");
 
@@ -163,7 +165,33 @@ const flowLeaders = computed(() => [...segments.value]
   .sort((a, b) => Number(b.capital_flow?.institutional_net_million || 0) - Number(a.capital_flow?.institutional_net_million || 0))
   .slice(0, 7));
 const capitalDate = computed(() => flowLeaders.value[0]?.capital_flow?.as_of || "-");
-const asOfLabel = computed(() => capitalDate.value !== "-" ? `資料日 ${capitalDate.value}` : "等待盤後排程");
+const manifestFullDate = computed(() => String(manifest.value?.production_freshness?.target_date || manifest.value?.as_of || "").slice(0, 10));
+const manifestKlineDate = computed(() => String(manifest.value?.incremental_updates?.kline?.as_of || "").slice(0, 10));
+const effectiveDataDate = computed(() => {
+  const candidates = [manifestKlineDate.value, manifestFullDate.value, capitalDate.value !== "-" ? capitalDate.value : ""]
+    .filter((d) => /^\d{4}-\d{2}-\d{2}$/.test(d));
+  return candidates.sort().slice(-1)[0] || "";
+});
+const dataAgeDays = computed(() => taipeiCalendarAgeDays(effectiveDataDate.value));
+const isDataStale = computed(() => dataAgeDays.value != null && dataAgeDays.value > 3);
+const marketStatusClass = computed(() => {
+  if (loading.value || error.value) return "";
+  return isDataStale.value ? "stale" : "ready";
+});
+const marketStatusTitle = computed(() => {
+  if (loading.value) return "同步中";
+  if (error.value) return "資料異常";
+  if (isDataStale.value) return "盤後資料待更新";
+  return "盤後資料就緒";
+});
+const asOfLabel = computed(() => {
+  if (!effectiveDataDate.value) return "等待盤後排程";
+  if (manifestKlineDate.value && manifestFullDate.value && manifestKlineDate.value > manifestFullDate.value) {
+    return `K 線 ${manifestKlineDate.value} · 全站 ${manifestFullDate.value}`;
+  }
+  const staleSuffix = isDataStale.value ? `（已間隔 ${dataAgeDays.value} 天）` : "";
+  return `資料日 ${effectiveDataDate.value}${staleSuffix}`;
+});
 const signals = computed(() => {
   const rising = (dashboard.value?.rising_storm || []).slice(0, 2).map((item) => ({ ...item, kind: "rising", label: "量價轉強", tone: "hot", note: "飆風向上候選" }));
   const swing = (dashboard.value?.swing_main || []).slice(0, 2).map((item) => ({ ...item, kind: "swing", label: "主力波段", tone: "focus", note: "近 20 日籌碼集中" }));
@@ -171,8 +199,14 @@ const signals = computed(() => {
   return [...rising, ...swing, ...risk];
 });
 
+function finite(value) {
+  if (value == null || value === "" || typeof value === "boolean") return null;
+  const parsed = Number(value);
+  return Number.isFinite(parsed) ? parsed : null;
+}
 function heatValue(segment) {
-  return heatMetric.value === "flow" ? Number(segment.capital_flow?.heat_score || 0) : Number(segment.metrics?.tw_momentum_20d || 0);
+  const raw = heatMetric.value === "flow" ? segment.capital_flow?.heat_score : segment.metrics?.tw_momentum_20d;
+  return finite(raw) ?? 0;
 }
 function heatStyle(segment) {
   const value = heatValue(segment);
@@ -181,11 +215,17 @@ function heatStyle(segment) {
   if (value < 0) return { "--tile-bg": `rgba(31, 134, 112, ${0.05 + strength * 0.16})`, "--tile-border": `rgba(24, 118, 99, ${0.2 + strength * 0.4})` };
   return { "--tile-bg": "#f5f5f2", "--tile-border": "rgba(49, 53, 55, 0.14)" };
 }
-function tone(value) { return Number(value) > 0 ? "positive" : Number(value) < 0 ? "negative" : ""; }
-function percent(value, digits = 1) { return value == null ? "-" : `${Number(value) >= 0 ? "+" : ""}${Number(value).toFixed(digits)}%`; }
+function tone(value) {
+  const n = finite(value);
+  return n == null || n === 0 ? "" : n > 0 ? "positive" : "negative";
+}
+function percent(value, digits = 1) {
+  const n = finite(value);
+  return n == null ? "-" : `${n >= 0 ? "+" : ""}${n.toFixed(digits)}%`;
+}
 function money(value, compact = false) {
-  if (value == null) return "-";
-  const n = Number(value);
+  const n = finite(value);
+  if (n == null) return "-";
   const sign = n > 0 ? "+" : "";
   if (Math.abs(n) >= 100) return `${sign}${(n / 100).toFixed(1)} 億`;
   return `${sign}${n.toLocaleString("zh-TW", { maximumFractionDigits: compact ? 0 : 1 })} 百萬`;
@@ -201,14 +241,22 @@ function openStock(item) {
 
 onMounted(async () => {
   try {
-    const [chain, overview] = await Promise.all([
+    const [chainResult, overviewResult, manifestResult] = await Promise.allSettled([
       cachedFetch("/api/market/supply-chain-map", () => fetchJson("/api/market/supply-chain-map")),
       cachedFetch("/api/dashboard", () => fetchJson("/api/dashboard")),
+      fetchStaticManifest(),
     ]);
-    mapData.value = chain;
-    dashboard.value = overview;
-  } catch (event) {
-    error.value = event?.message || "首頁資料載入失敗";
+    if (chainResult.status === "fulfilled") {
+      mapData.value = chainResult.value;
+    } else {
+      error.value = chainResult.reason?.message || "首頁資料載入失敗";
+    }
+    if (overviewResult.status === "fulfilled") {
+      dashboard.value = overviewResult.value;
+    }
+    if (manifestResult.status === "fulfilled") {
+      manifest.value = manifestResult.value;
+    }
   } finally {
     loading.value = false;
   }
@@ -223,7 +271,7 @@ onMounted(async () => {
 .eyebrow { margin: 0; color: #52606a; font-size: 0.68rem; font-weight: 800; letter-spacing: 0.12em; }
 .market-status { display: flex; align-items: center; gap: 0.65rem; min-width: 170px; padding: 0.65rem 0.8rem; border: 1px solid var(--border); border-radius: 6px; background: var(--card); }
 .market-status div { display: grid; gap: 0.12rem; }.market-status strong { font-size: 0.78rem; }.market-status small { color: var(--muted); font-size: 0.68rem; }
-.status-dot { width: 9px; height: 9px; border-radius: 50%; background: #d19a38; box-shadow: 0 0 0 4px rgba(209,154,56,0.12); }.status-dot.ready { background: #23866f; box-shadow: 0 0 0 4px rgba(35,134,111,0.12); }
+.status-dot { width: 9px; height: 9px; border-radius: 50%; background: #d19a38; box-shadow: 0 0 0 4px rgba(209,154,56,0.12); }.status-dot.ready { background: #23866f; box-shadow: 0 0 0 4px rgba(35,134,111,0.12); }.status-dot.stale { background: #d19a38; box-shadow: 0 0 0 4px rgba(209,154,56,0.18); }
 .stock-jump { position: relative; z-index: 20; display: grid; grid-template-columns: auto minmax(170px, 1fr) minmax(280px, 420px); align-items: center; gap: 0.8rem; padding: 0.85rem 1rem; border: 1px solid #cbd2d5; border-left: 4px solid #1f6f8b; border-radius: 6px; background: #f9fbfb; }
 .stock-jump > svg { color: #1f6f8b; }.stock-jump > div { display: grid; gap: 0.15rem; }.stock-jump strong { font-size: 0.86rem; }.stock-jump span { color: var(--muted); font-size: 0.7rem; }
 .capital-section { padding: 1rem; border: 1px solid var(--border); border-radius: 8px; background: var(--card); box-shadow: 0 5px 20px rgba(32, 38, 40, 0.05); }

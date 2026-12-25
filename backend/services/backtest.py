@@ -1,5 +1,7 @@
 # backend/services/backtest.py - 簡易回測：強勢買進訊號持有 N 日報酬
-from datetime import date, timedelta
+from __future__ import annotations
+
+from datetime import date, datetime
 from typing import List
 from sqlalchemy import text
 from sqlalchemy.orm import Session
@@ -9,6 +11,14 @@ from backend.services.screening_engine import (
     screening_high_risk,
     generate_signal,
 )
+
+
+def _to_date(value: date | datetime | str) -> date:
+    if isinstance(value, datetime):
+        return value.date()
+    if isinstance(value, date):
+        return value
+    return date.fromisoformat(str(value)[:10])
 
 
 def backtest_strong_buy(
@@ -21,24 +31,27 @@ def backtest_strong_buy(
     """
     回測：每個交易日若出現強勢買進（七因子>=5 且非高危險），則以收盤價買進，hold_days 日後收盤賣出，計算報酬率。
     """
-    # 取得區間內所有交易日
     rows = db.execute(
         text("""
             SELECT DISTINCT date FROM kline_technical
             WHERE date >= :sd AND date <= :ed
+              AND close IS NOT NULL AND close > 0
+              AND volume IS NOT NULL AND volume > 0
             ORDER BY date
         """),
-        {"sd": start_date, "ed": end_date},
+        {"sd": _to_date(start_date).isoformat(), "ed": _to_date(end_date).isoformat()},
     ).fetchall()
     if not rows:
         return []
-    trading_dates = [r[0] for r in rows]
+    trading_dates = [_to_date(r[0]) for r in rows if r and r[0] is not None]
     results = []
     for i, d in enumerate(trading_dates):
         if i + hold_days >= len(trading_dates):
             break
         seven = screening_seven_factors(db, d, min_volume=min_volume)
         high_risk_ids = {x["stock_id"] for x in screening_high_risk(db, d, min_volume=min_volume)}
+        sell_date = trading_dates[i + hold_days]
+        sell_date_iso = sell_date.isoformat()
         for item in seven:
             if item.get("count_bull", 0) < 5 or item["stock_id"] in high_risk_ids:
                 continue
@@ -48,21 +61,25 @@ def backtest_strong_buy(
             buy_price = sig.get("close")
             if not buy_price or buy_price <= 0:
                 continue
-            sell_date = trading_dates[i + hold_days]
             sell_row = db.execute(
-                text("SELECT close FROM kline_technical WHERE stock_id = :sid AND date = :d"),
-                {"sid": item["stock_id"], "d": sell_date},
+                text("""
+                    SELECT close FROM kline_technical
+                    WHERE stock_id = :sid AND date = :d
+                      AND close IS NOT NULL AND close > 0
+                      AND volume IS NOT NULL AND volume > 0
+                """),
+                {"sid": item["stock_id"], "d": sell_date_iso},
             ).fetchone()
-            if not sell_row or not sell_row[0]:
+            if not sell_row or not sell_row[0] or float(sell_row[0]) <= 0:
                 continue
-            sell_price = sell_row[0]
-            ret_pct = (sell_price - buy_price) / buy_price * 100
+            sell_price = float(sell_row[0])
+            ret_pct = (sell_price - float(buy_price)) / float(buy_price) * 100.0
             results.append({
                 "stock_id": item["stock_id"],
                 "name": item.get("name", ""),
-                "buy_date": str(d),
-                "sell_date": str(sell_date),
-                "buy_price": round(buy_price, 2),
+                "buy_date": d.isoformat(),
+                "sell_date": sell_date_iso,
+                "buy_price": round(float(buy_price), 2),
                 "sell_price": round(sell_price, 2),
                 "return_pct": round(ret_pct, 2),
             })

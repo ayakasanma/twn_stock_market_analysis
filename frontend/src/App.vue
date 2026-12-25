@@ -29,7 +29,13 @@
 
     <div class="body">
       <header class="topbar">
-        <button class="menu-btn" aria-label="開啟選單" @click="navOpen = !navOpen">
+        <button
+          type="button"
+          class="menu-btn"
+          aria-label="開啟選單"
+          :aria-expanded="navOpen ? 'true' : 'false'"
+          @click="navOpen = !navOpen"
+        >
           <span></span><span></span><span></span>
         </button>
         <h1 class="page-title">{{ pageTitle }}</h1>
@@ -42,7 +48,7 @@
 </template>
 
 <script setup>
-import { ref, computed, markRaw } from "vue";
+import { ref, computed, markRaw, onMounted, onUnmounted } from "vue";
 import { useRoute } from "vue-router";
 import {
   BadgeCheck, Bot, BriefcaseBusiness, ChartNoAxesCombined, CircleDollarSign, Database,
@@ -51,6 +57,12 @@ import {
 
 const navOpen = ref(false);
 const route = useRoute();
+
+function onGlobalKeydown(event) {
+  if (event.key === "Escape" && navOpen.value) navOpen.value = false;
+}
+onMounted(() => window.addEventListener("keydown", onGlobalKeydown));
+onUnmounted(() => window.removeEventListener("keydown", onGlobalKeydown));
 
 const groups = [
   {
@@ -329,6 +341,10 @@ input:focus, select:focus, textarea:focus {
   outline: none;
   border-color: var(--accent);
   box-shadow: 0 0 0 3.5px var(--accent-weak);
+}
+button:focus-visible, a:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
 }
 
 /* ---------- 通用語意 ---------- */

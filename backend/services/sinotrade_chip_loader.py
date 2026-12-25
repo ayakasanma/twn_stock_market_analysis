@@ -4,7 +4,7 @@ import math
 import re
 import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
-from datetime import date, timedelta
+from datetime import date, datetime, timedelta
 from urllib.parse import urlparse, parse_qs
 
 import requests
@@ -193,6 +193,21 @@ def _validated_snapshot_items(
     return normalized, None
 
 
+_ORIGINAL_REQUESTS_GET = requests.get
+_HTTP_LOCAL = __import__("threading").local()
+
+
+def _sinotrade_http_get(url: str) -> requests.Response:
+    if requests.get is not _ORIGINAL_REQUESTS_GET:
+        return requests.get(url, timeout=30, verify=False, headers=_HEADERS)
+    sess = getattr(_HTTP_LOCAL, "session", None)
+    if sess is None:
+        sess = requests.Session()
+        sess.headers.update(_HEADERS)
+        _HTTP_LOCAL.session = sess
+    return sess.get(url, timeout=30, verify=False)
+
+
 def _fetch_sinotrade_mainforce(stock_id: str) -> tuple[date | None, list[dict]]:
     """
     抓永豐主力進出頁（zco_{stock}.djhtm）並解析為券商買賣列表。
@@ -200,7 +215,7 @@ def _fetch_sinotrade_mainforce(stock_id: str) -> tuple[date | None, list[dict]]:
     rows 欄位：securities_trader_id, securities_trader, buy, sell
     """
     url = SINO_ZCO_URL.format(stock_id=stock_id)
-    r = requests.get(url, timeout=30, verify=False, headers=_HEADERS)
+    r = _sinotrade_http_get(url)
     r.raise_for_status()
     # 頁面宣告 big5；以 big5 解碼可避免中文亂碼
     text = r.content.decode("big5", errors="ignore")
@@ -211,7 +226,7 @@ def _fetch_sinotrade_mainforce(stock_id: str) -> tuple[date | None, list[dict]]:
 def _fetch_sinotrade_mainforce_by_date(stock_id: str, d: date) -> tuple[date | None, list[dict]]:
     ds = d.isoformat()
     url = SINO_ZCO_RANGE_URL.format(stock_id=stock_id, start=ds, end=ds)
-    r = requests.get(url, timeout=30, verify=False, headers=_HEADERS)
+    r = _sinotrade_http_get(url)
     r.raise_for_status()
     text = r.content.decode("big5", errors="ignore")
     return _parse_mainforce_html(text)
@@ -546,7 +561,7 @@ def purge_low_density_daily_chip_snapshots(
             ) < :min_rows
             """
         ),
-        {"snapshot_date": snapshot_date, "min_rows": threshold},
+        {"snapshot_date": snapshot_date.isoformat(), "min_rows": threshold},
     ).fetchall()
     row_floors = {
         str(stock_id): max(1, min(threshold, int(value or 1)))
@@ -560,12 +575,14 @@ def purge_low_density_daily_chip_snapshots(
     stock_ids = [str(row[0]) for row in rejected_rows]
     removed_rows = sum(int(row[1] or 0) for row in rejected_rows)
     if stock_ids:
-        db.execute(
-            delete(DailyChip).where(
-                DailyChip.date == snapshot_date,
-                DailyChip.stock_id.in_(stock_ids),
+        for i in range(0, len(stock_ids), 500):
+            chunk = stock_ids[i : i + 500]
+            db.execute(
+                delete(DailyChip).where(
+                    DailyChip.date == snapshot_date,
+                    DailyChip.stock_id.in_(chunk),
+                )
             )
-        )
         db.commit()
     return {
         "date": snapshot_date.isoformat(),
@@ -599,42 +616,52 @@ def load_sinotrade_daily_chip_history(
     existing: set[tuple[str, date]] = set()
     trading_pairs: list[tuple[str, date]] = []
     if ids:
-        placeholders = ",".join(f":sid{i}" for i in range(len(ids)))
-        params = {"start": start_date, "end": end_date, **{f"sid{i}": sid for i, sid in enumerate(ids)}}
-        # Use each stock's actual valid K-line sessions. This avoids weekend and
-        # holiday HTTP calls, and it naturally skips dates before a recent IPO.
-        trading_rows = db.execute(
-            sql_text(
-                f"""
-                SELECT stock_id, date
-                FROM kline_technical
-                WHERE stock_id IN ({placeholders})
-                  AND date BETWEEN :start AND :end
-                  AND open IS NOT NULL AND high IS NOT NULL
-                  AND low IS NOT NULL AND close IS NOT NULL
-                  AND open>0 AND high>0 AND low>0 AND close>0
-                  AND volume IS NOT NULL AND volume>0
-                ORDER BY stock_id, date
-                """
-            ),
-            params,
-        ).fetchall()
         def _db_date(value: object) -> date:
+            if isinstance(value, datetime):
+                return value.date()
             return value if isinstance(value, date) else date.fromisoformat(str(value)[:10])
 
-        trading_pairs = [(str(row[0]), _db_date(row[1])) for row in trading_rows]
-        existing_rows = db.execute(
-            sql_text(
-                f"""
-                SELECT DISTINCT stock_id, date
-                FROM daily_chip
-                WHERE stock_id IN ({placeholders})
-                  AND date BETWEEN :start AND :end
-                """
-            ),
-            params,
-        ).fetchall()
-        existing = {(str(row[0]), _db_date(row[1])) for row in existing_rows}
+        start_s = start_date.isoformat()
+        end_s = end_date.isoformat()
+        for offset in range(0, len(ids), 500):
+            chunk = ids[offset : offset + 500]
+            placeholders = ",".join(f":sid{i}" for i in range(len(chunk)))
+            params = {
+                "start": start_s,
+                "end": end_s,
+                **{f"sid{i}": sid for i, sid in enumerate(chunk)},
+            }
+            # Use each stock's actual valid K-line sessions. This avoids weekend and
+            # holiday HTTP calls, and it naturally skips dates before a recent IPO.
+            trading_rows = db.execute(
+                sql_text(
+                    f"""
+                    SELECT stock_id, date
+                    FROM kline_technical
+                    WHERE stock_id IN ({placeholders})
+                      AND date BETWEEN :start AND :end
+                      AND open IS NOT NULL AND high IS NOT NULL
+                      AND low IS NOT NULL AND close IS NOT NULL
+                      AND open>0 AND high>0 AND low>0 AND close>0
+                      AND volume IS NOT NULL AND volume>0
+                    ORDER BY stock_id, date
+                    """
+                ),
+                params,
+            ).fetchall()
+            trading_pairs.extend((str(row[0]), _db_date(row[1])) for row in trading_rows)
+            existing_rows = db.execute(
+                sql_text(
+                    f"""
+                    SELECT DISTINCT stock_id, date
+                    FROM daily_chip
+                    WHERE stock_id IN ({placeholders})
+                      AND date BETWEEN :start AND :end
+                    """
+                ),
+                params,
+            ).fetchall()
+            existing.update((str(row[0]), _db_date(row[1])) for row in existing_rows)
 
     if trading_pairs:
         tasks = [(d, sid) for sid, d in trading_pairs if (sid, d) not in existing]
@@ -672,6 +699,18 @@ def load_sinotrade_daily_chip_history(
         except Exception as e:
             return {"stock_id": sid, "date": str(d), "loaded": 0, "error": str(e), "items": []}
 
+    from backend.services.bulk_write import upsert_many
+
+    chip_upsert_sql = """
+    INSERT INTO daily_chip(date, stock_id, securities_trader_id, securities_trader, price, buy, sell)
+    VALUES(:date, :stock_id, :securities_trader_id, :securities_trader, :price, :buy, :sell)
+    ON CONFLICT(date, stock_id, securities_trader_id) DO UPDATE SET
+      securities_trader=excluded.securities_trader,
+      price=excluded.price,
+      buy=excluded.buy,
+      sell=excluded.sell
+    """
+    batch: list[dict] = []
     with ThreadPoolExecutor(max_workers=6) as pool:
         futures = [pool.submit(_fetch_one, t) for t in tasks]
         for fut in as_completed(futures):
@@ -682,25 +721,30 @@ def load_sinotrade_daily_chip_history(
             if res.get("skipped"):
                 details.append(res)
                 continue
-            n = 0
-            d = date.fromisoformat(res["date"])
+            d_iso = res["date"]
             sid = res["stock_id"]
-            for it in res.get("items") or []:
-                rec = DailyChip(
-                    date=d,
-                    stock_id=sid,
-                    securities_trader_id=it["securities_trader_id"],
-                    securities_trader=it["securities_trader"],
-                    price=None,
-                    buy=int(it["buy"]),
-                    sell=int(it["sell"]),
+            items_out = res.get("items") or []
+            for it in items_out:
+                batch.append(
+                    {
+                        "date": d_iso,
+                        "stock_id": sid,
+                        "securities_trader_id": it["securities_trader_id"],
+                        "securities_trader": it["securities_trader"],
+                        "price": None,
+                        "buy": int(it["buy"]),
+                        "sell": int(it["sell"]),
+                    }
                 )
-                db.merge(rec)
-                n += 1
-            if n:
-                db.commit()
+            n = len(items_out)
+            if len(batch) >= 5000:
+                upsert_many(db, chip_upsert_sql, batch, commit=True)
+                batch.clear()
             loaded_total += n
-            details.append({"stock_id": sid, "date": res["date"], "loaded": n})
+            details.append({"stock_id": sid, "date": d_iso, "loaded": n})
+    if batch:
+        upsert_many(db, chip_upsert_sql, batch, commit=True)
+        batch.clear()
 
     return {
         "loaded_total": loaded_total,

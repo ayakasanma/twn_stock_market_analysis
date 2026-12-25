@@ -90,7 +90,7 @@ def import_watchlist(db: Session, stock_ids: list[str]) -> dict[str, Any]:
         sid = _normalize_stock_id(raw)
         if not sid:
             continue
-        db.execute(
+        res = db.execute(
             text(
                 """
                 INSERT INTO watchlist(stock_id, added_at)
@@ -100,6 +100,6 @@ def import_watchlist(db: Session, stock_ids: list[str]) -> dict[str, Any]:
             ),
             {"sid": sid, "ts": now},
         )
-        inserted += 1
+        inserted += int(res.rowcount or 0)
     db.commit()
     return {"ok": True, "imported": inserted}

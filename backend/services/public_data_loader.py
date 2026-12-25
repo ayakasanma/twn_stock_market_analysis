@@ -1,6 +1,7 @@
 # backend/services/public_data_loader.py
 from __future__ import annotations
 
+import logging
 import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import date, timedelta
@@ -16,14 +17,44 @@ from sqlalchemy.orm import Session
 from backend.models import CustodianShareholders, InstitutionalDaily, KLineTechnical
 
 urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
+logger = logging.getLogger(__name__)
 
 _UA = {"User-Agent": "Mozilla/5.0 (ChipSoftware/1.0)", "Accept": "*/*"}
 
+_KLINE_UPSERT_SQL = """
+INSERT INTO kline_technical(date, stock_id, open, high, low, close, volume)
+VALUES(:date, :stock_id, :open, :high, :low, :close, :volume)
+ON CONFLICT(date, stock_id) DO UPDATE SET
+  open=excluded.open,
+  high=excluded.high,
+  low=excluded.low,
+  close=excluded.close,
+  volume=excluded.volume
+"""
 
-def _daterange(start: date, end: date) -> Iterable[date]:
+_INSTITUTIONAL_UPSERT_SQL = """
+INSERT INTO institutional_daily(date, stock_id, name, buy, sell)
+VALUES(:date, :stock_id, :name, :buy, :sell)
+ON CONFLICT(date, stock_id, name) DO UPDATE SET
+  buy=excluded.buy,
+  sell=excluded.sell
+"""
+
+_CUSTODIAN_UPSERT_SQL = """
+INSERT INTO custodian_shareholders(date, stock_id, holding_shares_level, people, unit, percent)
+VALUES(:date, :stock_id, :holding_shares_level, :people, :unit, :percent)
+ON CONFLICT(date, stock_id, holding_shares_level) DO UPDATE SET
+  people=excluded.people,
+  unit=excluded.unit,
+  percent=excluded.percent
+"""
+
+
+def _daterange(start: date, end: date, *, skip_weekends: bool = True) -> Iterable[date]:
     cur = start
     while cur <= end:
-        yield cur
+        if not skip_weekends or cur.weekday() < 5:
+            yield cur
         cur += timedelta(days=1)
 
 
@@ -55,7 +86,7 @@ def _shares_to_lots(raw: str | int | float | None) -> int:
     return int(_to_int(raw) / 1000)
 
 
-def _fetch_twse_daily_ohlcv(d: date) -> list[dict]:
+def _fetch_twse_daily_ohlcv(d: date, *, extra_stock_ids: set[str] | None = None) -> list[dict]:
     j = requests.get(
         "https://www.twse.com.tw/exchangeReport/MI_INDEX",
         params={"response": "json", "date": d.strftime("%Y%m%d"), "type": "ALLBUT0999"},
@@ -72,7 +103,8 @@ def _fetch_twse_daily_ohlcv(d: date) -> list[dict]:
     out = []
     for r in rows:
         sid = str(r[0]).strip()
-        if not sid.isdigit() or len(sid) != 4:
+        is_four_digit = sid.isdigit() and len(sid) == 4
+        if not is_four_digit and not (extra_stock_ids and sid in extra_stock_ids):
             continue
         out.append(
             {
@@ -371,10 +403,16 @@ def reconcile_stock_kline_from_official(db: Session, stock_id: str, start: date,
     }
 
 
-def _recompute_kline_indicators(db: Session, stock_ids: list[str]) -> int:
+def _recompute_kline_indicators(
+    db: Session,
+    stock_ids: list[str],
+    *,
+    since_date: date | None = None,
+) -> int:
     from backend.services.bulk_write import upsert_many
 
     updated = 0
+    cutoff_s = since_date.isoformat() if since_date is not None else None
     update_sql = """
     UPDATE kline_technical
     SET kd_k = :kd_k, kd_d = :kd_d,
@@ -387,7 +425,7 @@ def _recompute_kline_indicators(db: Session, stock_ids: list[str]) -> int:
         rows = db.execute(
             text(
                 """
-                SELECT date, open, high, low, close, volume
+                SELECT date, open, high, low, close, volume, kd_k
                 FROM kline_technical
                 WHERE stock_id = :sid
                   AND open IS NOT NULL AND high IS NOT NULL
@@ -402,33 +440,48 @@ def _recompute_kline_indicators(db: Session, stock_ids: list[str]) -> int:
         ).fetchall()
         if len(rows) < 10:
             continue
-        df = pd.DataFrame(rows, columns=["date", "open", "high", "low", "close", "volume"])
-        c = pd.to_numeric(df["close"], errors="coerce")
-        h = pd.to_numeric(df["high"], errors="coerce")
-        l = pd.to_numeric(df["low"], errors="coerce")
+        dates = [str(r[0]) for r in rows]
+        old_k = [r[6] for r in rows]
+        c = pd.Series([r[4] for r in rows], dtype="float64")
+        h = pd.Series([r[2] for r in rows], dtype="float64")
+        l = pd.Series([r[3] for r in rows], dtype="float64")
         low_9 = l.rolling(9).min()
         high_9 = h.rolling(9).max()
         rsv = (c - low_9) / (high_9 - low_9 + 1e-10) * 100
-        df["kd_k"] = rsv.ewm(com=2, adjust=False).mean()
-        df["kd_d"] = df["kd_k"].ewm(com=2, adjust=False).mean()
-        df["boll_mid"] = c.rolling(20).mean()
-        std20 = c.rolling(20).std()
-        df["boll_upper"] = df["boll_mid"] + 2 * std20
-        df["boll_lower"] = df["boll_mid"] - 2 * std20
-        df["ma20"] = c.rolling(20).mean()
-        df["ma20_slope_pct"] = (df["ma20"] - df["ma20"].shift(1)) / (df["ma20"].shift(1) + 1e-10) * 100
-        for _, row in df.iterrows():
+        kd_k = rsv.ewm(com=2, adjust=False).mean().to_numpy()
+        kd_d = pd.Series(kd_k).ewm(com=2, adjust=False).mean().to_numpy()
+        ma20_s = c.rolling(20).mean()
+        std20_s = c.rolling(20).std()
+        boll_mid = ma20_s.to_numpy()
+        boll_upper = (ma20_s + 2 * std20_s).to_numpy()
+        boll_lower = (ma20_s - 2 * std20_s).to_numpy()
+        ma20_prev = ma20_s.shift(1)
+        ma20_slope = ((ma20_s - ma20_prev) / (ma20_prev + 1e-10) * 100).to_numpy()
+
+        for d_s, prev_k, k_v, d_v, bu_v, bm_v, bl_v, m_v, sl_v in zip(
+            dates,
+            old_k,
+            kd_k,
+            kd_d,
+            boll_upper,
+            boll_mid,
+            boll_lower,
+            boll_mid,
+            ma20_slope,
+        ):
+            if cutoff_s is not None and d_s < cutoff_s and prev_k is not None:
+                continue
             batch.append(
                 {
                     "sid": sid,
-                    "d": row["date"],
-                    "kd_k": None if pd.isna(row["kd_k"]) else float(row["kd_k"]),
-                    "kd_d": None if pd.isna(row["kd_d"]) else float(row["kd_d"]),
-                    "boll_upper": None if pd.isna(row["boll_upper"]) else float(row["boll_upper"]),
-                    "boll_mid": None if pd.isna(row["boll_mid"]) else float(row["boll_mid"]),
-                    "boll_lower": None if pd.isna(row["boll_lower"]) else float(row["boll_lower"]),
-                    "ma20": None if pd.isna(row["ma20"]) else float(row["ma20"]),
-                    "ma20_slope_pct": None if pd.isna(row["ma20_slope_pct"]) else float(row["ma20_slope_pct"]),
+                    "d": d_s,
+                    "kd_k": None if pd.isna(k_v) else float(k_v),
+                    "kd_d": None if pd.isna(d_v) else float(d_v),
+                    "boll_upper": None if pd.isna(bu_v) else float(bu_v),
+                    "boll_mid": None if pd.isna(bm_v) else float(bm_v),
+                    "boll_lower": None if pd.isna(bl_v) else float(bl_v),
+                    "ma20": None if pd.isna(m_v) else float(m_v),
+                    "ma20_slope_pct": None if pd.isna(sl_v) else float(sl_v),
                 }
             )
         if len(batch) >= 8000:
@@ -439,98 +492,188 @@ def _recompute_kline_indicators(db: Session, stock_ids: list[str]) -> int:
     return updated
 
 
-def _fetch_twse_day_bundle(d: date) -> tuple[date, list[dict], list[dict]]:
+def _tracked_etf_ids(db: Session) -> set[str]:
+    try:
+        rows = db.execute(text("SELECT etf_id FROM etf_basic")).fetchall()
+        return {str(r[0]).strip() for r in rows if r and r[0]}
+    except Exception:
+        return set()
+
+
+def _fetch_twse_day_bundle(
+    d: date,
+    *,
+    extra_stock_ids: set[str] | None = None,
+) -> tuple[date, list[dict], list[dict]]:
     """單日抓取 TWSE K 線與上市/上櫃法人，回傳純 dict。"""
     try:
-        ohlcv = _fetch_twse_daily_ohlcv(d)
-    except Exception:
+        ohlcv = _fetch_twse_daily_ohlcv(d, extra_stock_ids=extra_stock_ids)
+    except Exception as exc:
+        logger.warning("TWSE daily OHLCV fetch failed for %s: %s", d, exc)
         ohlcv = []
     # 法人部分另外包一份 dict（避免把 ORM 物件帶出執行緒）
     inst_rows: list[dict] = []
     try:
         for r in _fetch_twse_institutional(d):
             inst_rows.append(
-                {"date": r.date, "stock_id": r.stock_id, "name": r.name, "buy": r.buy, "sell": r.sell}
+                {
+                    "date": r.date.isoformat() if isinstance(r.date, date) else str(r.date),
+                    "stock_id": r.stock_id,
+                    "name": r.name,
+                    "buy": r.buy,
+                    "sell": r.sell,
+                }
             )
-    except Exception:
-        pass
+    except Exception as exc:
+        logger.warning("TWSE institutional fetch failed for %s: %s", d, exc)
     try:
         for r in _fetch_tpex_institutional(d):
             inst_rows.append(
-                {"date": r.date, "stock_id": r.stock_id, "name": r.name, "buy": r.buy, "sell": r.sell}
+                {
+                    "date": r.date.isoformat() if isinstance(r.date, date) else str(r.date),
+                    "stock_id": r.stock_id,
+                    "name": r.name,
+                    "buy": r.buy,
+                    "sell": r.sell,
+                }
             )
-    except Exception:
-        pass
+    except Exception as exc:
+        logger.warning("TPEx institutional fetch failed for %s: %s", d, exc)
     return d, ohlcv, inst_rows
 
 
 def load_twse_public_data(db: Session, start: date, end: date, max_workers: int = 6) -> dict:
+    from backend.services.bulk_write import upsert_many
+
     kline_upsert = 0
     inst_upsert = 0
     touched: set[str] = set()
-    days = list(_daterange(start, end))
+    mutated_dates: set[date] = set()
+    days = list(_daterange(start, end, skip_weekends=True))
+    extra_etf_ids = _tracked_etf_ids(db)
 
     # 並行抓取每日資料，再在主執行緒序列化寫入 DB
-    with ThreadPoolExecutor(max_workers=max(1, min(max_workers, 8))) as pool:
-        futures = [pool.submit(_fetch_twse_day_bundle, d) for d in days]
-        bundles: list[tuple[date, list[dict], list[dict]]] = []
-        for fut in as_completed(futures):
-            try:
-                bundles.append(fut.result())
-            except Exception:
-                continue
+    bundles: list[tuple[date, list[dict], list[dict]]] = []
+    if days:
+        with ThreadPoolExecutor(max_workers=max(1, min(max_workers, 8))) as pool:
+            futures = [
+                pool.submit(_fetch_twse_day_bundle, d, extra_stock_ids=extra_etf_ids or None)
+                for d in days
+            ]
+            for fut in as_completed(futures):
+                try:
+                    bundles.append(fut.result())
+                except Exception as exc:
+                    logger.warning("TWSE day bundle worker failed: %s", exc)
+                    continue
 
     bundles.sort(key=lambda t: t[0])
+    kline_batch: list[dict] = []
+    inst_batch: list[dict] = []
     for d, ohlcv, inst in bundles:
         for x in ohlcv:
             touched.add(x["stock_id"])
-            db.merge(
-                KLineTechnical(
-                    date=x["date"],
-                    stock_id=x["stock_id"],
-                    open=x["open"],
-                    high=x["high"],
-                    low=x["low"],
-                    close=x["close"],
-                    volume=x["volume"],
-                )
+            row_date = x["date"]
+            if isinstance(row_date, date):
+                mutated_dates.add(row_date)
+                d_iso = row_date.isoformat()
+            else:
+                d_iso = str(row_date)[:10]
+            kline_batch.append(
+                {
+                    "date": d_iso,
+                    "stock_id": x["stock_id"],
+                    "open": x["open"],
+                    "high": x["high"],
+                    "low": x["low"],
+                    "close": x["close"],
+                    "volume": x["volume"],
+                }
             )
             kline_upsert += 1
         for row in inst:
             touched.add(row["stock_id"])
-            db.merge(InstitutionalDaily(**row))
+            row_d = row["date"]
+            if isinstance(row_d, date):
+                mutated_dates.add(row_d)
+                d_iso = row_d.isoformat()
+            else:
+                d_iso = str(row_d)[:10]
+                try:
+                    mutated_dates.add(date.fromisoformat(d_iso))
+                except ValueError:
+                    pass
+            inst_batch.append(
+                {
+                    "date": d_iso,
+                    "stock_id": row["stock_id"],
+                    "name": row["name"],
+                    "buy": row["buy"],
+                    "sell": row["sell"],
+                }
+            )
             inst_upsert += 1
-        db.commit()
+        if len(kline_batch) >= 10000:
+            upsert_many(db, _KLINE_UPSERT_SQL, kline_batch, commit=True)
+            kline_batch.clear()
+        if len(inst_batch) >= 15000:
+            upsert_many(db, _INSTITUTIONAL_UPSERT_SQL, inst_batch, commit=True)
+            inst_batch.clear()
+
+    if kline_batch:
+        upsert_many(db, _KLINE_UPSERT_SQL, kline_batch, commit=True)
+        kline_batch.clear()
+    if inst_batch:
+        upsert_many(db, _INSTITUTIONAL_UPSERT_SQL, inst_batch, commit=True)
+        inst_batch.clear()
 
     # TPEX 公開歷史日線（不含法人）
     tpex_ohlcv = _fetch_tpex_daily_ohlcv_range(start, end)
-    tpex_upsert = 0
+    tpex_batch: list[dict] = []
     for x in tpex_ohlcv:
         touched.add(x["stock_id"])
-        db.merge(
-            KLineTechnical(
-                date=x["date"],
-                stock_id=x["stock_id"],
-                open=x["open"],
-                high=x["high"],
-                low=x["low"],
-                close=x["close"],
-                volume=x["volume"],
-            )
+        row_date = x["date"]
+        if isinstance(row_date, date):
+            mutated_dates.add(row_date)
+            d_iso = row_date.isoformat()
+        else:
+            d_iso = str(row_date)[:10]
+            try:
+                mutated_dates.add(date.fromisoformat(d_iso))
+            except ValueError:
+                pass
+        tpex_batch.append(
+            {
+                "date": d_iso,
+                "stock_id": x["stock_id"],
+                "open": x["open"],
+                "high": x["high"],
+                "low": x["low"],
+                "close": x["close"],
+                "volume": x["volume"],
+            }
         )
-        tpex_upsert += 1
-    db.commit()
-    ind_updated = _recompute_kline_indicators(db, sorted(touched))
+    tpex_upsert = len(tpex_batch)
+    if tpex_batch:
+        upsert_many(db, _KLINE_UPSERT_SQL, tpex_batch, commit=True)
+
+    inv_start = min(mutated_dates) if mutated_dates else start
+    inv_end = max(mutated_dates) if mutated_dates else end
+    since_cutoff = min(start, inv_start) - timedelta(days=90)
+    ind_updated = _recompute_kline_indicators(
+        db,
+        sorted(touched),
+        since_date=since_cutoff,
+    )
     if inst_upsert > 0 or kline_upsert > 0 or tpex_upsert > 0:
         try:
             from backend.services.screen_cache import invalidate_range
 
-            # Only invalidate the dates covered by this refresh.  The overlap
-            # is inclusive, and older/future historical snapshots remain
-            # untouched while every refreshed as_of can be recomputed.
-            invalidate_range(db, start, end)
-        except Exception:
-            pass
+            # Invalidate the inclusive union of requested and actually mutated
+            # dates (including any TPEx fallback date earlier than `start`).
+            invalidate_range(db, min(start, inv_start), max(end, inv_end))
+        except Exception as exc:
+            logger.warning("Failed to invalidate screen cache range: %s", exc)
     return {
         "kline_upserted": kline_upsert,
         "kline_tpex_upserted": tpex_upsert,
@@ -548,7 +691,7 @@ def _fetch_tdcc_custodian_csv() -> list[dict]:
         "https://smart.tdcc.com.tw/opendata/getOD.ashx",
         params={"id": "1-5"},
         headers=_UA,
-        timeout=45,
+        timeout=(10, 45),
         verify=False,
         allow_redirects=True,
     )
@@ -593,27 +736,28 @@ def _fetch_tdcc_custodian_csv() -> list[dict]:
 
 def load_custodian_tdcc(db: Session) -> dict:
     """抓取集保中心最新一週股權分散表，匯入 custodian_shareholders。"""
+    from backend.services.bulk_write import upsert_many
+
     records = _fetch_tdcc_custodian_csv()
     if not records:
         return {"upserted": 0, "stocks": 0, "dates": []}
-    inserted = 0
     dates_seen: set[date] = set()
     stocks: set[str] = set()
+    batch: list[dict] = []
     for rec in records:
         dates_seen.add(rec["date"])
         stocks.add(rec["stock_id"])
-        db.merge(
-            CustodianShareholders(
-                date=rec["date"],
-                stock_id=rec["stock_id"],
-                holding_shares_level=rec["level"],
-                people=rec["people"],
-                unit=rec["shares"],
-                percent=rec["percent"],
-            )
+        batch.append(
+            {
+                "date": rec["date"].isoformat() if isinstance(rec["date"], date) else str(rec["date"]),
+                "stock_id": rec["stock_id"],
+                "holding_shares_level": rec["level"],
+                "people": rec["people"],
+                "unit": rec["shares"],
+                "percent": rec["percent"],
+            }
         )
-        inserted += 1
-    db.commit()
+    inserted = upsert_many(db, _CUSTODIAN_UPSERT_SQL, batch, commit=True)
     return {
         "upserted": inserted,
         "stocks": len(stocks),
@@ -623,8 +767,9 @@ def load_custodian_tdcc(db: Session) -> dict:
 
 def delete_kline_before(db: Session, cutoff: date) -> int:
     """刪除指定日期之前的 K 線與法人資料，避免不連續 gap。"""
-    res1 = db.execute(text("DELETE FROM kline_technical WHERE date < :d"), {"d": cutoff})
-    res2 = db.execute(text("DELETE FROM institutional_daily WHERE date < :d"), {"d": cutoff})
+    cutoff_s = cutoff.isoformat() if isinstance(cutoff, date) else str(cutoff)
+    res1 = db.execute(text("DELETE FROM kline_technical WHERE date < :d"), {"d": cutoff_s})
+    res2 = db.execute(text("DELETE FROM institutional_daily WHERE date < :d"), {"d": cutoff_s})
     db.commit()
     return (res1.rowcount or 0) + (res2.rowcount or 0)
 
@@ -1109,8 +1254,9 @@ def select_active_stock_ids(
     if as_of is None and (not latest or not latest[0]):
         return []
     last_d = as_of or latest[0]
+    last_d_s = last_d.isoformat() if isinstance(last_d, date) else str(last_d)[:10]
     limit_sql = " LIMIT :n" if int(limit or 0) > 0 else ""
-    params = {"d": last_d, "v": min_volume}
+    params = {"d": last_d_s, "v": min_volume}
     if limit_sql:
         params["n"] = int(limit)
     rows = db.execute(

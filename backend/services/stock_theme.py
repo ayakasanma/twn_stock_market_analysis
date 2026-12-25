@@ -464,41 +464,91 @@ def upsert_stock_theme(
     }
 
 
+def preload_stock_themes(db: Session) -> dict[str, dict[str, Any]]:
+    """Load stock themes in one read-only query for static exports."""
+    try:
+        rows = db.execute(
+            text(
+                """
+                SELECT sb.stock_id,
+                       COALESCE(stc.name, sb.name, '') AS name,
+                       COALESCE(stc.industry, sb.industry, '未知') AS industry,
+                       COALESCE(stc.precise_group, '') AS precise_group,
+                       COALESCE(stc.hot_tags, '[]') AS hot_tags,
+                       stc.updated_at
+                FROM stock_basic sb
+                LEFT JOIN stock_theme_cache stc ON stc.stock_id = sb.stock_id
+                """
+            )
+        ).fetchall()
+    except Exception:
+        db.rollback()
+        rows = db.execute(
+            text("SELECT stock_id, COALESCE(name, ''), COALESCE(industry, '未知'), '', '[]', '' FROM stock_basic")
+        ).fetchall()
+    out: dict[str, dict[str, Any]] = {}
+    for row in rows:
+        sid = str(row[0] or "").strip()
+        if not sid:
+            continue
+        name = str(row[1] or "")
+        industry = normalize_industry(str(row[2] or "未知"))
+        grp = str(row[3] or "").strip() or infer_precise_group(sid, industry, name)
+        try:
+            tags = json.loads(str(row[4] or "[]"))
+            if not isinstance(tags, list):
+                tags = []
+        except Exception:
+            tags = []
+        tags = [str(x).strip() for x in tags if str(x).strip()]
+        if not tags:
+            tags = compose_hot_tags(stock_id=sid, stock_name=name, industry=industry, precise_group=grp)
+        out[sid] = {
+            "stock_id": sid,
+            "name": name,
+            "industry": industry,
+            "precise_group": grp,
+            "hot_tags": tags,
+            "updated_at": str(row[5] or ""),
+        }
+    return out
+
+
 def get_stock_theme(db: Session, stock_id: str) -> dict[str, Any]:
     sid = str(stock_id or "").strip()
     if not sid:
         raise ValueError("stock_id 不可為空")
-    db.execute(
-        text(
-            """
-            CREATE TABLE IF NOT EXISTS stock_theme_cache (
-                stock_id TEXT PRIMARY KEY,
-                name TEXT,
-                industry TEXT,
-                precise_group TEXT,
-                hot_tags TEXT,
-                updated_at TEXT
-            )
-            """
-        )
-    )
-    row = db.execute(
-        text(
-            """
-            SELECT sb.stock_id,
-                   COALESCE(stc.name, sb.name, '') AS name,
-                   COALESCE(stc.industry, sb.industry, '未知') AS industry,
-                   COALESCE(stc.precise_group, '') AS precise_group,
-                   COALESCE(stc.hot_tags, '[]') AS hot_tags,
-                   stc.updated_at
-            FROM stock_basic sb
-            LEFT JOIN stock_theme_cache stc ON stc.stock_id = sb.stock_id
-            WHERE sb.stock_id = :sid
-            LIMIT 1
-            """
-        ),
-        {"sid": sid},
-    ).fetchone()
+    try:
+        row = db.execute(
+            text(
+                """
+                SELECT sb.stock_id,
+                       COALESCE(stc.name, sb.name, '') AS name,
+                       COALESCE(stc.industry, sb.industry, '未知') AS industry,
+                       COALESCE(stc.precise_group, '') AS precise_group,
+                       COALESCE(stc.hot_tags, '[]') AS hot_tags,
+                       stc.updated_at
+                FROM stock_basic sb
+                LEFT JOIN stock_theme_cache stc ON stc.stock_id = sb.stock_id
+                WHERE sb.stock_id = :sid
+                LIMIT 1
+                """
+            ),
+            {"sid": sid},
+        ).fetchone()
+    except Exception:
+        db.rollback()
+        row = db.execute(
+            text(
+                """
+                SELECT stock_id, COALESCE(name, ''), COALESCE(industry, '未知'), '', '[]', ''
+                FROM stock_basic
+                WHERE stock_id = :sid
+                LIMIT 1
+                """
+            ),
+            {"sid": sid},
+        ).fetchone()
     if not row:
         raise ValueError(f"找不到股票代號：{sid}")
     name = str(row[1] or "")
@@ -513,9 +563,6 @@ def get_stock_theme(db: Session, stock_id: str) -> dict[str, Any]:
     tags = [str(x).strip() for x in tags if str(x).strip()]
     if not tags:
         tags = compose_hot_tags(stock_id=sid, stock_name=name, industry=industry, precise_group=grp)
-    # 若 cache 尚未存在或不完整，順手補齊，讓後續查詢更快
-    if (not row[3]) or (not str(row[4] or "").strip()):
-        upsert_stock_theme(db, stock_id=sid, precise_group=grp, hot_tags=tags)
     return {
         "stock_id": sid,
         "name": name,

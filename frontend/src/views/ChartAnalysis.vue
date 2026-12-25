@@ -13,14 +13,14 @@
       </div>
       <div class="row">
         <label class="sr-only" for="chart-stock-id">股票代號</label>
-        <StockSearch v-model="stockId" input-id="chart-stock-id" placeholder="輸入台股或海外代號，例如 2330、NVDA" @submit="loadKline(false)" />
+        <StockSearch ref="chartSearch" v-model="stockId" input-id="chart-stock-id" placeholder="輸入台股或海外代號，例如 2330、NVDA" @submit="loadKline(false)" />
         <div class="tf-group" role="group" aria-label="timeframe">
           <button type="button" v-for="t in ['D','W','M']" :key="t" :class="['tf', tf===t && 'active']" @click="switchTf(t)">{{ tfLabel(t) }}</button>
         </div>
-        <button type="button" :disabled="loading" @click="loadKline(false)">載入分析</button>
+        <button type="button" :disabled="loading" @click="submitChartStock">載入分析</button>
         <button v-if="!isStaticApiMode" type="button" class="secondary" :disabled="loading" @click="loadKline(true)">強制重抓</button>
         <button v-if="!isStaticApiMode && !isGlobal" type="button" class="secondary" :disabled="loading || !bars.length" @click="runAi(false)">AI / 規則分析</button>
-        <button v-if="!isGlobal" type="button" class="secondary" :disabled="loading || !bars.length" @click="detectPatterns(true)">{{ isStaticApiMode ? "重新載入型態" : "重新偵測型態" }}</button>
+        <button v-if="!isGlobal" type="button" class="secondary" :disabled="loading || !bars.length || (isStaticApiMode && tf !== 'D')" @click="detectPatterns(true)">{{ isStaticApiMode ? "重新載入型態" : "重新偵測型態" }}</button>
       </div>
       <div class="row overlays">
         <span class="muted small">疊加型態線：</span>
@@ -94,7 +94,8 @@
       <div v-if="!isGlobal">
         <span>目前估值</span>
         <strong :class="valuationTierClass">{{ valuationSnapshot?.tier || "資料不足" }}</strong>
-        <em v-if="valuationSnapshot?.current_pe">PE {{ fmtNumber(valuationSnapshot.current_pe, 1) }}x</em>
+        <em v-if="valuationIsPs">同業 P/S 替代估值</em>
+        <em v-else-if="valuationSnapshot?.current_pe">PE {{ fmtNumber(valuationSnapshot.current_pe, 1) }}x</em>
       </div>
       <div v-else>
         <span>報價幣別</span>
@@ -200,7 +201,7 @@
       <div class="chart-card-head">
         <div>
           <h3>{{ isGlobal ? "海外價格與成交量" : "價格、成交量與估值帶" }}</h3>
-          <p class="muted small">{{ isGlobal ? "紅漲綠跌；資料由每日海外指標更新流程建檔。" : "紅漲綠跌；估值線依目前選用的前瞻 EPS 與近五年 PE 分位數計算。" }}</p>
+          <p class="muted small">{{ chartSubtitle }}</p>
         </div>
         <div v-if="valuationBounds.length" class="valuation-legend">
           <span v-for="(value, i) in valuationBounds" :key="i"><i :class="'vline-' + i"></i>{{ tierBoundaryNames[i] }} {{ fmtNumber(value, 0) }}</span>
@@ -291,7 +292,7 @@
       <div class="section-head"><div><p class="eyebrow">FUNDAMENTAL</p><h3>基本面與估值</h3></div><router-link :to="`/valuation?stock_id=${stockId}`">完整估值卡</router-link></div>
       <div class="fundamental-metrics">
         <div><span>估值水位</span><strong :class="valuationTierClass">{{ valuationSnapshot?.tier || "-" }}</strong></div>
-        <div><span>前瞻 EPS</span><strong>{{ fmtNumber(valuationSnapshot?.forecast_eps, 2) }}</strong></div>
+        <div><span>{{ valuationIsPs ? "估值方法" : "前瞻 EPS" }}</span><strong>{{ valuationIsPs ? "同業 P/S" : fmtNumber(valuationSnapshot?.forecast_eps, 2) }}</strong></div>
         <div><span>TTM EPS</span><strong>{{ fmtNumber(valuation?.estimates?.ttm, 2) }}</strong></div>
         <div><span>月營收 YoY</span><strong :class="metricTone(valuation?.estimates?.revenue_avg_yoy, true)">{{ fmtPct(valuation?.estimates?.revenue_avg_yoy) }}</strong></div>
       </div>
@@ -662,6 +663,7 @@
           <p class="meta ai-rat" v-if="p.rationale"><b>AI 判讀：</b>{{ p.rationale }}</p>
         </div>
       </div>
+      <p v-else-if="isStaticApiMode && tf !== 'D'" class="muted">線上靜態版僅預計算日線技術型態；切回「日」線即可檢視與疊加型態線。</p>
       <p v-else-if="!patternsLoading && !patternsError" class="muted">尚無明確型態，嘗試切換週期或延長 K 線區間。</p>
     </div>
 
@@ -709,59 +711,61 @@
 </template>
 
 <script setup>
-import { ref, onMounted, onUnmounted, nextTick, watch, computed } from "vue";
-import { useRoute } from "vue-router";
+import { ref, shallowRef, onMounted, onUnmounted, nextTick, watch, computed } from "vue";
+import { useRoute, useRouter } from "vue-router";
 import { createChart, ColorType, LineStyle } from "lightweight-charts";
 import { cachedFetch, fetchJson, isStaticApiMode } from "../stores/apiCache";
+import {
+  isStrategyDecisionExecutable,
+  mergeChartMarkers,
+  normalizeChartBars,
+  selectAnalysisPatternsForTimeframe,
+} from "../models/chartModel.js";
+import { isPsValuation } from "../models/valuationModel.js";
 import StockSearch from "../components/StockSearch.vue";
 import FactorStateBadges from "../components/FactorStateBadges.vue";
 
 const route = useRoute();
+const router = useRouter();
+const chartSearch = ref(null);
 const stockId = ref("2330");
 const tf = ref("D");
 const chartEl = ref(null);
 const loading = ref(false);
 const error = ref("");
-const bars = ref([]);
+const bars = shallowRef([]);
 const name = ref("");
 const metaLine = ref("");
 const themeInfo = ref(null);
 const isGlobal = ref(false);
 const globalMarket = ref("");
 const globalCurrency = ref("");
-const aiResult = ref(null);
+const aiResult = shallowRef(null);
 const aiError = ref("");
 const aiAvail = ref(null);
 const aiAvailLoading = ref(false);
 const chip = ref(null);
 const chipLoading = ref(false);
 const chipError = ref("");
-const chipSeries = ref(null);
+const chipSeries = shallowRef(null);
 const chipSeriesLoading = ref(false);
 const chipChartMainEl = ref(null);
 const chipChartCustEl = ref(null);
 const chipChartProfitEl = ref(null);
 let chipMiniCharts = [];
-const analysis = ref(null);
+const analysis = shallowRef(null);
 const analysisError = ref("");
-const valuation = ref(null);
-const derivatives = ref(null);
-const institutional = ref(null);
-const etfExposure = ref(null);
-const warrants = ref(null);
-const supplyChain = ref(null);
+const valuation = shallowRef(null);
+const derivatives = shallowRef(null);
+const institutional = shallowRef(null);
+const etfExposure = shallowRef(null);
+const warrants = shallowRef(null);
+const supplyChain = shallowRef(null);
 const selectedSegmentId = ref("");
 const strategyMarketView = computed(() => analysis.value?.strategy_decision?.market_view || null);
 const strategyViewDrivers = computed(() => topStrategyViewDrivers(strategyMarketView.value));
 const strategyThemeOpportunity = computed(() => strategyThemeFromView(strategyMarketView.value));
-const strategyExecutionActive = computed(() => {
-  const decision = analysis.value?.strategy_decision;
-  if (!decision || decision.is_active_signal === false || decision.evidence_gate?.actionable === false) return false;
-  const finalDecision = decision.final_decision || decision.decision;
-  if (!["buy_on_confirmation", "wait_pullback"].includes(finalDecision)) return false;
-  const range = decision.entry?.range;
-  return Array.isArray(range) && range.length === 2 && range.every((value) => value != null && Number.isFinite(Number(value)));
-});
+const strategyExecutionActive = computed(() => isStrategyDecisionExecutable(analysis.value?.strategy_decision));
 const hasSpeculativeThemes = computed(() => (supplyChain.value?.themes || []).some((theme) =>
   ["qualification_and_ramp_watch", "market_narrative_watch"].includes(theme?.status)
 ));
@@ -872,7 +876,7 @@ async function loadAiAvailability(force = false) {
   aiAvailLoading.value = true;
   try {
     const key = "ai-availability";
-    const json = await cachedFetch(key, () => fetchJson("/api/ai/availability"), { force, ttlMs: 30000 });
+    const json = await cachedFetch(key, () => fetchJson("/api/ai/availability", { force }), { force, ttlMs: 30000 });
     aiAvail.value = json || null;
   } catch (_) {
     aiAvail.value = null;
@@ -1219,20 +1223,21 @@ const chipSummary = computed(() => {
   if (!c) return { level: "neutral", label: "中性", reason: "尚無資料" };
   let score = 0;
   const reasons = [];
-  const main = Number(c.main_force_ratio_pct);
-  const cust = Number(c.custodian_change_rate_pct);
-  const prof = Number(c.profit_ratio_pct);
-  if (!Number.isNaN(main)) {
+  const parseOpt = (v) => (v == null || v === "" || typeof v === "boolean" ? Number.NaN : Number(v));
+  const main = parseOpt(c.main_force_ratio_pct);
+  const cust = parseOpt(c.custodian_change_rate_pct);
+  const prof = parseOpt(c.profit_ratio_pct);
+  if (Number.isFinite(main)) {
     if (main >= 1.5) { score += 2; reasons.push("主力買盤偏強"); }
     else if (main >= 0.3) { score += 1; reasons.push("主力略偏多"); }
     else if (main <= -1.5) { score -= 2; reasons.push("主力賣壓偏重"); }
     else if (main <= -0.3) { score -= 1; reasons.push("主力偏空"); }
   }
-  if (!Number.isNaN(cust)) {
+  if (Number.isFinite(cust)) {
     if (cust <= -0.5) { score += 1; reasons.push("戶數下降偏集中"); }
     else if (cust >= 0.8) { score -= 1; reasons.push("戶數增加偏分散"); }
   }
-  if (!Number.isNaN(prof)) {
+  if (Number.isFinite(prof)) {
     if (prof >= 12) { score -= 1; reasons.push("短線獲利高，留意調節"); }
     else if (prof <= -5) { score += 1; reasons.push("價格接近/低於成本區"); }
   }
@@ -1281,6 +1286,7 @@ const valuationSnapshot = computed(() => {
   const bounds = base.price_bounds || [];
   return {
     ...snapshot,
+    band_metric: base.band_metric || snapshot.band_metric,
     forecast_eps: base.eps,
     forecast_method: base.method,
     current_pe: base.current_pe,
@@ -1291,6 +1297,21 @@ const valuationSnapshot = computed(() => {
     price_b4: bounds[3],
     price_b5: bounds[4],
   };
+});
+const valuationIsPs = computed(() => (
+  isPsValuation(valuationSnapshot.value) || isPsValuation(valuation.value?.primary_valuation)
+));
+const chartSubtitle = computed(() => {
+  if (isGlobal.value) return "紅漲綠跌；資料由每日海外指標更新流程建檔。";
+  const base = valuationIsPs.value
+    ? "紅漲綠跌；估值線依同業 P/S 與近 12 月營收替代估算。"
+    : "紅漲綠跌；估值線依目前選用的前瞻 EPS 與近五年 PE 分位數計算。";
+  const kDate = latestBar.value?.date;
+  const aDate = analysis.value?.as_of || chip.value?.as_of;
+  if (kDate && aDate && kDate !== aDate) {
+    return `${base}（K 線最新 ${kDate}；完整分析基準 ${aDate}）`;
+  }
+  return base;
 });
 const valuationBounds = computed(() => {
   const s = valuationSnapshot.value || {};
@@ -1317,48 +1338,61 @@ const forecastMethodText = computed(() => ({
   peer_ps: "同業 P/S 替代估值",
 }[valuationSnapshot.value?.forecast_method] || "前瞻 EPS 模型"));
 
-async function loadStockAnalysis(force = false) {
-  const id = stockId.value || "";
+function applyStockAnalysisPayload(payload, targetTf) {
+  analysis.value = payload || null;
+  valuation.value = payload?.valuation || null;
+  derivatives.value = payload?.derivatives || null;
+  institutional.value = payload?.institutional || null;
+  etfExposure.value = payload?.etf || null;
+  warrants.value = payload?.warrants || null;
+  supplyChain.value = payload?.supply_chain || null;
+  selectedSegmentId.value =
+    payload?.supply_chain?.active_segment_id
+    || payload?.supply_chain?.primary_segment?.id
+    || payload?.supply_chain?.segments?.[0]?.id
+    || "";
+  chip.value = payload?.chip || null;
+  chipSeries.value = payload?.chip_series || null;
+  patterns.value = selectAnalysisPatternsForTimeframe(payload?.patterns, targetTf);
+  patternsTried.value = true;
+  kbResult.value = payload?.key_branches || null;
+  chooseDefaultBranch();
+}
+
+function clearStockAnalysisState() {
+  analysis.value = null;
+  valuation.value = null;
+  derivatives.value = null;
+  institutional.value = null;
+  etfExposure.value = null;
+  warrants.value = null;
+  supplyChain.value = null;
+  selectedSegmentId.value = "";
+  kbResult.value = null;
+  selectedBranchId.value = "";
+  branchMarkers = [];
+  applyChartMarkers();
+}
+
+async function fetchStockAnalysis(targetId, force = false, signal) {
+  const url = `/api/stocks/${encodeURIComponent(targetId)}/analysis`;
+  return cachedFetch(url, () => fetchJson(url, { force, signal }), { force });
+}
+
+async function loadStockAnalysis(force = false, targetId = stockId.value, expectedSeq = loadSeq, signal) {
+  const id = normalizeStockId(targetId);
   if (!id) return;
-  const url = `/api/stocks/${encodeURIComponent(id)}/analysis`;
   analysisError.value = "";
   try {
-    const payload = await cachedFetch(url, () => fetchJson(url), { force });
-    analysis.value = payload || null;
-    valuation.value = payload?.valuation || null;
-    derivatives.value = payload?.derivatives || null;
-    institutional.value = payload?.institutional || null;
-    etfExposure.value = payload?.etf || null;
-    warrants.value = payload?.warrants || null;
-    supplyChain.value = payload?.supply_chain || null;
-    selectedSegmentId.value =
-      payload?.supply_chain?.active_segment_id
-      || payload?.supply_chain?.primary_segment?.id
-      || payload?.supply_chain?.segments?.[0]?.id
-      || "";
-    chip.value = payload?.chip || null;
-    chipSeries.value = payload?.chip_series || null;
-    patterns.value = payload?.patterns?.patterns || [];
-    patternsTried.value = true;
-    kbResult.value = payload?.key_branches || null;
-    chooseDefaultBranch();
-    await nextTick();
-    buildChipMiniCharts();
+    const payload = await fetchStockAnalysis(id, force, signal);
+    if (expectedSeq !== loadSeq || unmounted) return;
+    applyStockAnalysisPayload(payload, tf.value);
   } catch (e) {
+    if (e?.name === "AbortError" || expectedSeq !== loadSeq || unmounted) return;
     analysisError.value = isStaticApiMode
       ? "本次個股延伸分析資料更新未完成"
       : (e.message || "個股延伸分析載入失敗");
-    analysis.value = null;
-    valuation.value = null;
-    derivatives.value = null;
-    institutional.value = null;
-    etfExposure.value = null;
-    warrants.value = null;
-    supplyChain.value = null;
-    selectedSegmentId.value = "";
-    kbResult.value = null;
-    selectedBranchId.value = "";
-    branchMarkers = [];
+    clearStockAnalysisState();
     if (!isStaticApiMode) await Promise.all([loadChipStrength(force), loadChipSeries(force)]);
   }
 }
@@ -1435,7 +1469,7 @@ async function loadChipStrength(force = false) {
     const key = `chip:${id}:${lastD || "x"}`;
     const q = lastD ? `?as_of=${encodeURIComponent(lastD)}` : "";
     const url = `/api/chip-strength/${encodeURIComponent(id)}${q}`;
-    const json = await cachedFetch(key, () => fetchJson(url), { force });
+    const json = await cachedFetch(key, () => fetchJson(url, { force }), { force });
     chip.value = json || null;
   } catch (e) {
     chipError.value = e.message || "籌碼資料載入失敗";
@@ -1456,7 +1490,7 @@ async function loadChipSeries(force = false) {
   try {
     const key = `chipSeries:${id}:${lastD}:20`;
     const url = `/api/chip-strength/${encodeURIComponent(id)}/series?days=20&as_of=${encodeURIComponent(lastD)}`;
-    const json = await cachedFetch(key, () => fetchJson(url), { force });
+    const json = await cachedFetch(key, () => fetchJson(url, { force }), { force });
     chipSeries.value = json || null;
   } catch (_) {
     chipSeries.value = null;
@@ -1466,7 +1500,7 @@ async function loadChipSeries(force = false) {
 }
 
 // ---------- 關鍵分點（回測）區塊 ----------
-const kbResult = ref(null);
+const kbResult = shallowRef(null);
 const kbLoading = ref(false);
 const kbError = ref("");
 const kbLookback = ref(180);
@@ -1509,7 +1543,7 @@ async function loadKeyBranches(force = false) {
     }).toString();
     const url = `/api/stocks/${encodeURIComponent(id)}/key-branches?${qs}`;
     const key = `keyBranches:${id}:${kbLookback.value}`;
-    const json = await cachedFetch(key, () => fetchJson(url), { force });
+    const json = await cachedFetch(key, () => fetchJson(url, { force }), { force });
     kbResult.value = json;
     chooseDefaultBranch();
   } catch (e) {
@@ -1838,7 +1872,7 @@ function redrawOverlays() {
 }
 
 function destroyChart() {
-  if (ro && chartEl.value) {
+  if (ro) {
     try { ro.disconnect(); } catch (_) {}
     ro = null;
   }
@@ -1848,12 +1882,15 @@ function destroyChart() {
     series = null;
     volumeSeries = null;
     overlays = [];
+    patternOverlays = [];
   }
 }
 
 function buildChart() {
   destroyChart();
   if (!chartEl.value || !bars.value.length) return;
+  const { candles, volumes } = normalizeChartBars(bars.value);
+  if (!candles.length) return;
 
   chart = createChart(chartEl.value, {
     layout: {
@@ -1878,38 +1915,21 @@ function buildChart() {
     wickDownColor: "#34c759",
   });
 
-  const data = bars.value
-    .map((b) => ({
-      time: b.date,
-      open: Number(b.open),
-      high: Number(b.high),
-      low: Number(b.low),
-      close: Number(b.close),
-    }))
-    .sort((a, b) => (a.time < b.time ? -1 : a.time > b.time ? 1 : 0));
-  // 同一日期只保留第一筆
-  const uniq = [];
-  for (const b of data) {
-    if (!uniq.length || uniq[uniq.length - 1].time !== b.time) uniq.push(b);
-  }
-  series.setData(uniq);
+  series.setData(candles);
   volumeSeries = chart.addHistogramSeries({
     priceFormat: { type: "volume" },
     priceScaleId: "volume",
     color: "rgba(0, 113, 227, 0.28)",
   });
   volumeSeries.priceScale().applyOptions({ scaleMargins: { top: 0.78, bottom: 0 } });
-  volumeSeries.setData(
-    bars.value.map((b) => ({
-      time: b.date,
-      value: Number(b.volume || 0),
-      color: Number(b.close) >= Number(b.open) ? "rgba(224, 39, 28, 0.30)" : "rgba(29, 154, 68, 0.30)",
-    }))
-  );
+  volumeSeries.setData(volumes);
   chart.timeScale().fitContent();
 
   redrawOverlays();
   refreshBranchMarkers();
+  if (activeIdx.value >= 0 && patterns.value[activeIdx.value]) {
+    drawPattern(patterns.value[activeIdx.value]);
+  }
 
   ro = new ResizeObserver(() => {
     if (!chart || !chartEl.value) return;
@@ -1920,6 +1940,11 @@ function buildChart() {
 
 let loadedStockId = "";
 let loadedTf = "";
+let activeTargetStockId = "";
+let activeTargetTf = "";
+let loadSeq = 0;
+let activeAbort = null;
+let unmounted = false;
 const LAST_VIEW_KEY = "chartAnalysis:lastView";
 
 function normalizeStockId(value) {
@@ -1949,18 +1974,44 @@ function loadLastView() {
     return null;
   }
 }
-async function loadKline(force = false) {
+
+function submitChartStock() {
+  if (normalizeStockId(stockId.value)) {
+    loadKline(false);
+    return;
+  }
+  if (chartSearch.value?.submit() === false) {
+    error.value = "請輸入完整代號或名稱，或從搜尋結果選擇股票。";
+  }
+}
+
+async function loadKline(forceOrItem = false, options = {}) {
+  const force = forceOrItem === true;
+  const { syncRoute = true } = options;
   error.value = "";
   aiError.value = "";
-  loading.value = true;
-  const id = normalizeStockId(stockId.value);
+  const explicitId = typeof forceOrItem === "object" && forceOrItem?.stock_id ? forceOrItem.stock_id : stockId.value;
+  const id = normalizeStockId(explicitId);
   if (!id) {
     error.value = "請輸入股票代號";
     loading.value = false;
     return;
   }
   if (stockId.value !== id) stockId.value = id;
-  if (id !== loadedStockId || tf.value !== loadedTf) {
+
+  activeAbort?.abort();
+  activeAbort = new AbortController();
+  const signal = activeAbort.signal;
+  const seq = ++loadSeq;
+  const targetTf = tf.value;
+  const isNewStock = id !== loadedStockId;
+  const isNewTf = targetTf !== loadedTf;
+  activeTargetStockId = id;
+  activeTargetTf = targetTf;
+  loading.value = true;
+
+  if (isNewStock) {
+    name.value = "";
     bars.value = [];
     metaLine.value = "";
     themeInfo.value = null;
@@ -1991,33 +2042,85 @@ async function loadKline(force = false) {
     supplyChain.value = null;
     selectedSegmentId.value = "";
     destroyChart();
+  } else if (isNewTf) {
+    bars.value = [];
+    patterns.value = [];
+    patternsTried.value = false;
+    patternsError.value = "";
+    clearPatternOverlays();
+    activeIdx.value = -1;
+    destroyChipMiniCharts();
+    destroyChart();
   }
+
+  if (syncRoute) {
+    const nextQuery = { stock_id: id, tf: targetTf };
+    if (!isNewStock && route.query.branch_id) nextQuery.branch_id = String(route.query.branch_id);
+    if (String(route.query.stock_id || "") !== id || String(route.query.tf || "D").toUpperCase() !== targetTf || (isNewStock && route.query.branch_id)) {
+      router.replace({ path: "/chart", query: nextQuery });
+    }
+  }
+
   try {
     // 日線預設 360 根（約 18 個月）；週線 200 根（約 4 年）；月線 120 根（約 10 年）
-    const limit = tf.value === "M" ? 120 : (tf.value === "W" ? 200 : 360);
-    const url = `/api/stocks/${encodeURIComponent(id)}/kline?limit=${limit}&tf=${tf.value}`;
-    const json = await cachedFetch(`kline:${id}:${tf.value}:${limit}`, () => fetchJson(url), { force });
+    const limit = targetTf === "M" ? 120 : (targetTf === "W" ? 200 : 360);
+    const url = `/api/stocks/${encodeURIComponent(id)}/kline?limit=${limit}&tf=${targetTf}`;
+    const klinePromise = cachedFetch(`kline:${id}:${targetTf}:${limit}`, () => fetchJson(url, { force, signal }), { force });
+    const needAnalysisFetch = (isNewStock || force || !analysis.value) && /^\d{4}$/.test(id);
+    const parallelAnalysisPromise = needAnalysisFetch
+      ? fetchStockAnalysis(id, force, signal).then(
+        (payload) => ({ ok: true, payload }),
+        (err) => ({ ok: false, err }),
+      )
+      : null;
+
+    const json = await klinePromise;
+    if (seq !== loadSeq || unmounted) return;
     bars.value = json.bars || [];
     name.value = json.name || "";
     isGlobal.value = Boolean(json.is_global);
     globalMarket.value = json.market || "";
     globalCurrency.value = json.currency || "";
     themeInfo.value = json.theme || null;
-    metaLine.value = `${json.stock_id} ${name.value ? "／" + name.value : ""}，${tfLabel(tf.value)}線，共 ${json.count} 根`;
+    metaLine.value = `${json.stock_id} ${name.value ? "／" + name.value : ""}，${tfLabel(targetTf)}線，共 ${json.count} 根`;
     loadedStockId = id;
-    loadedTf = tf.value;
+    loadedTf = targetTf;
     saveLastView();
+
     if (!isGlobal.value) {
-      await loadStockAnalysis(force);
-      await loadAiAvailability(force);
+      if (parallelAnalysisPromise) {
+        const result = await parallelAnalysisPromise;
+        if (seq !== loadSeq || unmounted) return;
+        if (result.ok) {
+          analysisError.value = "";
+          applyStockAnalysisPayload(result.payload, targetTf);
+        } else if (result.err?.name !== "AbortError") {
+          analysisError.value = isStaticApiMode
+            ? "本次個股延伸分析資料更新未完成"
+            : (result.err?.message || "個股延伸分析載入失敗");
+          clearStockAnalysisState();
+          if (!isStaticApiMode) await Promise.all([loadChipStrength(force), loadChipSeries(force)]);
+        }
+      } else if (isNewStock || force || !analysis.value) {
+        await loadStockAnalysis(force, id, seq, signal);
+      } else if (isNewTf && analysis.value) {
+        patterns.value = selectAnalysisPatternsForTimeframe(analysis.value?.patterns, targetTf);
+        patternsTried.value = true;
+      }
+      if (!isStaticApiMode && seq === loadSeq && !unmounted) {
+        await loadAiAvailability(force);
+      }
     }
+    if (seq !== loadSeq || unmounted) return;
     await nextTick();
+    if (seq !== loadSeq || unmounted) return;
     buildChart();
-    buildChipMiniCharts();
+    if (!isGlobal.value && targetTf === "D") buildChipMiniCharts();
   } catch (e) {
+    if (e?.name === "AbortError" || seq !== loadSeq || unmounted) return;
     error.value = e.message || "載入失敗";
   } finally {
-    loading.value = false;
+    if (seq === loadSeq && !unmounted) loading.value = false;
   }
 }
 
@@ -2034,7 +2137,7 @@ async function runAi(force = false) {
   loading.value = true;
   try {
     const url = `/api/stocks/${encodeURIComponent(id)}/ai-chart-analysis?limit=200&tail_for_prompt=72`;
-    const json = await cachedFetch(`ai:${id}:200`, () => fetchJson(url), { force });
+    const json = await cachedFetch(`ai:${id}:200`, () => fetchJson(url, { force }), { force });
     aiResult.value = json;
     if (json?.theme) themeInfo.value = json.theme;
   } catch (e) {
@@ -2047,7 +2150,10 @@ async function runAi(force = false) {
 // ==== 技術型態偵測 ====
 function clearPatternOverlays() {
   patternMarkers = [];
-  if (!chart) return;
+  if (!chart) {
+    patternOverlays = [];
+    return;
+  }
   for (const s of patternOverlays) {
     try { chart.removeSeries(s); } catch (_) {}
   }
@@ -2056,9 +2162,7 @@ function clearPatternOverlays() {
 }
 
 function applyChartMarkers() {
-  const markers = [...patternMarkers, ...branchMarkers].sort((a, b) => (
-    a.time < b.time ? -1 : a.time > b.time ? 1 : 0
-  ));
+  const markers = mergeChartMarkers(patternMarkers, branchMarkers);
   try { series?.setMarkers(markers); } catch (_) {}
 }
 
@@ -2303,13 +2407,22 @@ async function detectPatterns(force = false) {
   patternsError.value = "";
   const id = stockId.value || "";
   if (!id || !bars.value.length) return;
+  if (isStaticApiMode && tf.value !== "D") {
+    patternsTried.value = true;
+    patterns.value = [];
+    activeIdx.value = -1;
+    clearPatternOverlays();
+    return;
+  }
+  const seq = loadSeq;
   patternsTried.value = true;
   patternsLoading.value = true;
   patterns.value = [];
   activeIdx.value = -1;
   try {
     if (isStaticApiMode) {
-      await loadStockAnalysis(force);
+      await loadStockAnalysis(force, id, seq);
+      if (seq !== loadSeq || unmounted) return;
       if (patterns.value.length > 0) selectPattern(0);
       else clearPatternOverlays();
       return;
@@ -2318,6 +2431,7 @@ async function detectPatterns(force = false) {
     const url = `/api/stocks/${encodeURIComponent(id)}/patterns?tf=${tf.value}&bars=${n}&use_ai=true`;
     const key = `patterns:${id}:${tf.value}:${n}`;
     const json = await cachedFetch(key, () => fetchJson(url, { method: "POST" }), { force });
+    if (seq !== loadSeq || unmounted) return;
     patterns.value = json.patterns || [];
     if (patterns.value.length > 0) {
       // 自動顯示第一個（信賴度最高）
@@ -2326,9 +2440,9 @@ async function detectPatterns(force = false) {
       clearPatternOverlays();
     }
   } catch (e) {
-    patternsError.value = e.message || "型態分析失敗";
+    if (seq === loadSeq && !unmounted) patternsError.value = e.message || "型態分析失敗";
   } finally {
-    patternsLoading.value = false;
+    if (seq === loadSeq && !unmounted) patternsLoading.value = false;
   }
 }
 
@@ -2336,12 +2450,16 @@ async function applyQuery() {
   const qid = route.query.stock_id;
   const auto = route.query.auto;
   if (qid && typeof qid === "string") {
-    stockId.value = normalizeStockId(qid);
-    if (route.query.tf && typeof route.query.tf === "string") {
-      const qtf = route.query.tf.toUpperCase();
-      if (["D", "W", "M"].includes(qtf)) tf.value = qtf;
+    const normalizedId = normalizeStockId(qid);
+    const rawTf = typeof route.query.tf === "string" ? route.query.tf.toUpperCase() : "";
+    const targetTf = ["D", "W", "M"].includes(rawTf) ? rawTf : tf.value;
+    if (normalizedId === activeTargetStockId && targetTf === activeTargetTf && (loading.value || bars.value.length)) {
+      if (route.query.branch_id) chooseDefaultBranch();
+      return;
     }
-    await loadKline(false);
+    stockId.value = normalizedId;
+    tf.value = targetTf;
+    await loadKline(false, { syncRoute: false });
     if (bars.value.length && patterns.value.length) selectPattern(0);
     if (auto && bars.value.length && !isStaticApiMode) {
       await runAi(false);
@@ -2352,7 +2470,7 @@ async function applyQuery() {
   if (last) {
     stockId.value = normalizeStockId(last.stock_id);
     tf.value = last.tf;
-    await loadKline(false);
+    await loadKline(false, { syncRoute: false });
   }
 }
 
@@ -2362,6 +2480,9 @@ watch([selectedBranchId, showBranchTrades], refreshBranchMarkers);
 onMounted(() => { loadAiAvailability(false); });
 
 onUnmounted(() => {
+  unmounted = true;
+  loadSeq += 1;
+  activeAbort?.abort();
   destroyChart();
   destroyChipMiniCharts();
 });

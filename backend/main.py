@@ -137,42 +137,69 @@ from backend.services.stock_external_class_loader import enrich_from_twstock_cod
 from backend.services.stock_theme_ai_labeler import ai_label_remaining_others
 from backend.models import AlertLog
 
-app = FastAPI(title="籌碼策略選股軟體", version="0.2.0")
-app.add_middleware(GZipMiddleware, minimum_size=500)
-app.add_middleware(
-    CORSMiddleware,
-    allow_origins=["*"],
-    allow_credentials=True,
-    allow_methods=["*"],
-    allow_headers=["*"],
+from contextlib import asynccontextmanager
+import logging
+
+from backend.services.scheduled_refresh import taipei_today
+
+logger = logging.getLogger(__name__)
+
+_VALID_KLINE_WHERE = (
+    "open IS NOT NULL AND high IS NOT NULL AND low IS NOT NULL AND close IS NOT NULL "
+    "AND volume IS NOT NULL AND open > 0 AND high > 0 AND low > 0 AND close > 0 AND volume > 0"
 )
+_DEFAULT_CORS_ORIGINS = [
+    "http://localhost:5173",
+    "http://127.0.0.1:5173",
+    "http://localhost:8000",
+    "http://127.0.0.1:8000",
+]
+_MAX_TPEX_CSV_UPLOAD_BYTES = 20 * 1024 * 1024  # 20 MiB
 
 
-@app.on_event("startup")
-def startup_schema():
-    init_database_schema()
+def _resolve_cors_config() -> tuple[list[str], bool]:
+    raw = (get_settings().cors_allow_origins or "").strip()
+    if not raw:
+        return list(_DEFAULT_CORS_ORIGINS), True
+    origins = [origin.strip() for origin in raw.split(",") if origin.strip()]
+    if not origins:
+        return list(_DEFAULT_CORS_ORIGINS), True
+    if "*" in origins:
+        return ["*"], False
+    return origins, True
 
 
-def _to_date_or_today(value: date | str | None) -> date:
-    """將 DB 查詢回來的日期值（可能是 str）統一轉為 date。"""
+def _resolve_tpex_import_root() -> Path:
+    configured = (get_settings().tpex_csv_import_dir or "").strip()
+    if configured:
+        return Path(configured).expanduser().resolve()
+    return (Path(__file__).resolve().parent.parent / "data" / "tpex_csv").resolve()
+
+
+def _to_date_or_today(value: date | datetime | str | None) -> date:
+    """將 DB 查詢回來的日期值（可能是 str/datetime）統一轉為 date。"""
+    if isinstance(value, datetime):
+        return value.date()
     if isinstance(value, date):
         return value
     if isinstance(value, str):
         try:
             return datetime.strptime(value[:10], "%Y-%m-%d").date()
         except ValueError:
-            return date.today()
-    return date.today()
+            return taipei_today()
+    return taipei_today()
 
 
 def _latest_common_kline_institutional_date(db: Session) -> date:
     """
-    以 K 線最新日期為主。
+    以 K 線最新有效交易日為主（排除 NULL / 0 量佔位列）。
     先前採「K線+法人共同日期」會導致法人晚一天時，篩選頁永遠停在前一日。
     各篩選函式本身已可容忍法人缺口（會使用 <= as_of 的近幾日資料），
     因此直接用 K 線最新日可讓飆風向上/高危險出貨與 K 線同步更新。
     """
-    kline_max = db.execute(text("SELECT MAX(date) FROM kline_technical")).fetchone()
+    kline_max = db.execute(
+        text(f"SELECT MAX(date) FROM kline_technical WHERE {_VALID_KLINE_WHERE}")
+    ).fetchone()
     return _to_date_or_today(kline_max[0] if kline_max else None)
 
 
@@ -200,117 +227,114 @@ def _collect_page_stock_ids(
             if v:
                 ids.append(v)
 
-    try:
-        add(screening_rising_storm(db, as_of, min_volume=min_volume)[:limit])
-    except Exception:
-        pass
-    try:
-        add(screening_high_risk(db, as_of, min_volume=min_volume)[:limit])
-    except Exception:
-        pass
-    try:
-        add(screening_seven_factors(db, as_of, min_volume=min_volume)[:limit])
-    except Exception:
-        pass
-    try:
-        add(next_day_pressure_stocks(db, as_of, min_net_buy=300)[:limit])
-    except Exception:
-        pass
-    try:
-        add(swing_main_stocks(db, as_of, lookback=20, min_net=1500)[:limit])
-    except Exception:
-        pass
-    try:
-        add(key_branch_stocks(db, as_of, lookback=5)[:limit])
-    except Exception:
-        pass
+    for label, loader in (
+        ("rising", lambda: screening_rising_storm(db, as_of, min_volume=min_volume)[:limit]),
+        ("high_risk", lambda: screening_high_risk(db, as_of, rise_threshold_pct=10.0, min_volume=min_volume)[:limit]),
+        ("seven_factors", lambda: screening_seven_factors(db, as_of, min_volume=min_volume)[:limit]),
+        ("next_day_pressure", lambda: next_day_pressure_stocks(db, as_of, min_net_buy=500)[:limit]),
+        ("swing_main", lambda: swing_main_stocks(db, as_of, lookback=20, min_net=2000)[:limit]),
+        ("key_branch", lambda: key_branch_stocks(db, as_of, lookback=5, min_total_net=50)[:limit]),
+    ):
+        try:
+            add(loader())
+        except Exception as exc:
+            logger.warning("Failed collecting %s stock pool on %s: %s", label, as_of, exc)
 
     # 去重且保留順序
     uniq = list(dict.fromkeys(ids))
     return uniq[:limit]
 
 
-@app.on_event("startup")
-def startup_migrations_and_scheduler():
-    """啟動遷移與可選排程。"""
-    from backend.database import engine
-    from backend.services.db_migrations import run_migrations
+@asynccontextmanager
+async def lifespan(_app: FastAPI):
+    """單一啟動/關閉生命週期：執行一次遷移、可選排程與啟動同步，並在關閉時停止排程。"""
+    import threading
+    from backend.database import SessionLocal
 
-    run_migrations(engine)
-    # 首次啟動若尚無 ETF 持股，背景自動抓取（避免前端卡片全空）
-    try:
-        import threading
-        from backend.database import SessionLocal
+    init_database_schema()
+    settings = get_settings()
 
+    if settings.auto_bootstrap_etf_on_start:
         def _startup_etf_bootstrap():
             db = SessionLocal()
             try:
                 ensure_etf_history_ready(db)
-            except Exception:
-                pass
+            except Exception as exc:
+                logger.warning("Startup ETF bootstrap failed: %s", exc)
             finally:
                 db.close()
 
-        if get_settings().auto_bootstrap_etf_on_start:
-            threading.Thread(target=_startup_etf_bootstrap, daemon=True).start()
-    except Exception:
-        pass
-    try:
-        from apscheduler.schedulers.background import BackgroundScheduler
-        from backend.database import SessionLocal
-        settings = get_settings()
-        if not settings.scheduler_enabled:
-            return
+        threading.Thread(target=_startup_etf_bootstrap, daemon=True).start()
 
-        scheduler = BackgroundScheduler(timezone=settings.scheduler_timezone)
+    scheduler = None
+    if settings.scheduler_enabled:
+        try:
+            from apscheduler.schedulers.background import BackgroundScheduler
 
-        def _daily_post_close():
-            db = SessionLocal()
-            try:
-                run_refresh_pipeline(db, mode="daily")
-            except Exception:
-                pass
-            finally:
-                db.close()
+            scheduler = BackgroundScheduler(timezone=settings.scheduler_timezone)
 
-        scheduler.add_job(_daily_post_close, "cron", day_of_week="mon-fri", hour=15, minute=45, id="daily_post_close")
-        # ETF 揭露較晚，晚間再補一次；外部 GitHub Actions 可作為冷啟動平台的主要觸發器。
-        scheduler.add_job(_daily_post_close, "cron", day_of_week="mon-fri", hour=21, minute=40, id="daily_post_close_retry")
-        scheduler.start()
-    except Exception:
-        pass
+            def _daily_post_close():
+                db = SessionLocal()
+                try:
+                    run_refresh_pipeline(db, mode="daily")
+                except Exception as exc:
+                    logger.warning("Scheduled daily post-close refresh failed: %s", exc)
+                finally:
+                    db.close()
 
+            scheduler.add_job(_daily_post_close, "cron", day_of_week="mon-fri", hour=15, minute=45, id="daily_post_close")
+            # ETF 揭露較晚，晚間再補一次；外部 GitHub Actions 可作為冷啟動平台的主要觸發器。
+            scheduler.add_job(_daily_post_close, "cron", day_of_week="mon-fri", hour=21, minute=40, id="daily_post_close_retry")
+            scheduler.start()
+        except Exception as exc:
+            logger.warning("Failed to start background scheduler: %s", exc)
+            scheduler = None
 
-@app.on_event("startup")
-def startup_auto_sync():
-    """
-    啟動後自動同步永豐主力進出到最新日（可用環境變數控制）。
-    """
-    settings = get_settings()
-    if not getattr(settings, "auto_sync_sinotrade_on_start", False):
-        return
-    try:
-        db = next(get_db())
-        ids_cfg = (getattr(settings, "auto_sync_sinotrade_stock_ids", "") or "").strip()
-        if ids_cfg:
-            stock_ids = [s.strip() for s in ids_cfg.split(",") if s.strip()]
-        else:
-            stock_ids = _collect_page_stock_ids(
-                db=db,
-                min_volume=getattr(settings, "auto_sync_sinotrade_min_volume", 1000),
-                limit=getattr(settings, "auto_sync_sinotrade_limit", 200),
-            )
-            if not stock_ids:
-                stock_ids = select_active_stock_ids(
-                    db,
+    if getattr(settings, "auto_sync_sinotrade_on_start", False):
+        db = SessionLocal()
+        try:
+            ids_cfg = (getattr(settings, "auto_sync_sinotrade_stock_ids", "") or "").strip()
+            if ids_cfg:
+                stock_ids = [s.strip() for s in ids_cfg.split(",") if s.strip()]
+            else:
+                stock_ids = _collect_page_stock_ids(
+                    db=db,
                     min_volume=getattr(settings, "auto_sync_sinotrade_min_volume", 1000),
                     limit=getattr(settings, "auto_sync_sinotrade_limit", 200),
                 )
-        if stock_ids:
-            load_sinotrade_daily_chip(db, stock_ids)
-    except Exception:
-        # 啟動同步不應阻斷服務
-        pass
+                if not stock_ids:
+                    stock_ids = select_active_stock_ids(
+                        db,
+                        min_volume=getattr(settings, "auto_sync_sinotrade_min_volume", 1000),
+                        limit=getattr(settings, "auto_sync_sinotrade_limit", 200),
+                    )
+            if stock_ids:
+                load_sinotrade_daily_chip(db, stock_ids)
+        except Exception as exc:
+            logger.warning("Startup Sinotrade auto-sync failed: %s", exc)
+        finally:
+            db.close()
+
+    try:
+        yield
+    finally:
+        if scheduler is not None:
+            try:
+                scheduler.shutdown(wait=False)
+            except Exception as exc:
+                logger.warning("Scheduler shutdown failed: %s", exc)
+
+
+app = FastAPI(title="籌碼策略選股軟體", version="0.2.0", lifespan=lifespan)
+app.add_middleware(GZipMiddleware, minimum_size=500)
+_cors_origins, _cors_credentials = _resolve_cors_config()
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=_cors_origins,
+    allow_credentials=_cors_credentials,
+    allow_methods=["*"],
+    allow_headers=["*"],
+)
 
 
 @app.get("/api/health")
@@ -741,6 +765,14 @@ def _require_admin_refresh_token(x_admin_token: str | None) -> None:
         raise HTTPException(status_code=403, detail="invalid admin token")
 
 
+def _require_admin_if_configured(x_admin_token: str | None) -> None:
+    expected = (get_settings().admin_refresh_token or "").strip()
+    if not expected:
+        return
+    if not x_admin_token or not compare_digest(str(x_admin_token), expected):
+        raise HTTPException(status_code=403, detail="invalid admin token")
+
+
 @app.post("/api/admin/refresh-data")
 def api_admin_refresh_data(
     mode: str = Query("daily", description="daily | full | bootstrap | warm"),
@@ -939,16 +971,14 @@ def _catch_up_latest_impl(db: Session, end: date, max_workers: int) -> dict:
     若 K 線已最新但法人資料缺失，會自動回補近 35 日法人。
     適合每日盤後呼叫；若已經是最新則回 skipped。
     """
-    latest = db.execute(text("SELECT MAX(date) FROM kline_technical")).fetchone()
+    latest = db.execute(
+        text(f"SELECT MAX(date) FROM kline_technical WHERE {_VALID_KLINE_WHERE}")
+    ).fetchone()
     if not latest or not latest[0]:
         return {"status": "empty_db", "message": "資料庫尚未有任何 K 線，請先執行初始載入"}
-    last_d = latest[0]
-    if isinstance(last_d, str):
-        last_d = date.fromisoformat(last_d)
+    last_d = _to_date_or_today(latest[0])
     inst_max_row = db.execute(text("SELECT MAX(date) FROM institutional_daily")).fetchone()
-    inst_max = inst_max_row[0] if inst_max_row else None
-    if isinstance(inst_max, str):
-        inst_max = date.fromisoformat(inst_max)
+    inst_max = _to_date_or_today(inst_max_row[0]) if inst_max_row and inst_max_row[0] else None
     if inst_max is None:
         inst_start = last_d - timedelta(days=35)
         result = load_twse_public_data(db, inst_start, last_d, max_workers=max_workers)
@@ -984,7 +1014,7 @@ def api_catch_up_latest(
     max_workers: int = Query(6, ge=1, le=8),
     db: Session = Depends(get_db),
 ):
-    return _catch_up_latest_impl(db, until or date.today(), max_workers=max_workers)
+    return _catch_up_latest_impl(db, until or taipei_today(), max_workers=max_workers)
 
 
 @app.post("/api/data/catch-up-latest-job")
@@ -994,7 +1024,7 @@ def api_catch_up_latest_job(
 ):
     """背景補到最新交易資料，回傳 job_id 供 /api/jobs/{id} 輪詢。"""
     job_id = create_job("catch_up_latest")
-    end = until or date.today()
+    end = until or taipei_today()
 
     def _work():
         from backend.database import SessionLocal
@@ -1299,8 +1329,10 @@ def api_load_custodian_history(
 @app.post("/api/data/clear-kline-before")
 def api_clear_kline_before(
     cutoff: date = Query(..., description="刪除此日期之前的 K 線與法人"),
+    x_admin_token: str | None = Header(None),
     db: Session = Depends(get_db),
 ):
+    _require_admin_if_configured(x_admin_token)
     removed = delete_kline_before(db, cutoff)
     return {"removed": removed, "cutoff": str(cutoff)}
 
@@ -1310,13 +1342,30 @@ async def api_import_tpex_broker_csv(
     file: UploadFile = File(..., description="櫃買券商買賣日報 CSV"),
     trade_date: date = Query(..., description="該 CSV 的交易日"),
     volume_in_shares: bool = Query(True, description="True=欄位為股數會除1000轉張"),
+    x_admin_token: str | None = Header(None),
     db: Session = Depends(get_db),
 ):
     """免費分點：上傳櫃買中心下載的券商買賣日報 CSV 匯入 daily_chip（僅上櫃）。"""
+    _require_admin_if_configured(x_admin_token)
     import tempfile
+
+    chunks: list[bytes] = []
+    total = 0
+    while True:
+        chunk = await file.read(65536)
+        if not chunk:
+            break
+        total += len(chunk)
+        if total > _MAX_TPEX_CSV_UPLOAD_BYTES:
+            raise HTTPException(
+                status_code=413,
+                detail=f"CSV 檔案過大，上限為 {_MAX_TPEX_CSV_UPLOAD_BYTES // (1024 * 1024)} MiB",
+            )
+        chunks.append(chunk)
+    content = b"".join(chunks)
+
     suffix = Path(file.filename or "").suffix or ".csv"
     with tempfile.NamedTemporaryFile(delete=False, suffix=suffix) as tmp:
-        content = await file.read()
         tmp.write(content)
         tmp_path = tmp.name
     try:
@@ -1346,19 +1395,29 @@ def api_load_daily_chip_auto(
 
 @app.post("/api/data/import-tpex-broker-csv-folder")
 def api_import_tpex_broker_csv_folder(
-    folder: str = Query(..., description="本機資料夾路徑，內含櫃買分點 CSV"),
+    folder: str = Query(..., description="允許匯入根目錄內的資料夾路徑，內含櫃買分點 CSV"),
     trade_date: date | None = Query(None, description="可選，指定全部檔案同一交易日"),
     volume_in_shares: bool = Query(True, description="True=欄位為股數會除1000轉張"),
     recursive: bool = Query(False, description="是否遞迴子資料夾"),
+    x_admin_token: str | None = Header(None),
     db: Session = Depends(get_db),
 ):
-    """免費替代方案：批次匯入資料夾中的櫃買分點 CSV（免 Sponsor）。"""
+    """免費替代方案：批次匯入允許目錄中的櫃買分點 CSV（免 Sponsor）。"""
+    _require_admin_if_configured(x_admin_token)
+    allowed_root = _resolve_tpex_import_root()
+    resolved = Path(folder).expanduser().resolve()
+    if not resolved.is_relative_to(allowed_root):
+        raise HTTPException(
+            status_code=400,
+            detail=f"folder 必須位於允許的匯入目錄內：{allowed_root}",
+        )
     return import_tpex_broker_csv_folder(
         db=db,
-        folder=folder,
+        folder=resolved,
         trade_date=trade_date,
         volume_in_shares=volume_in_shares,
         recursive=recursive,
+        allowed_root=allowed_root,
     )
 
 
@@ -1461,7 +1520,7 @@ def api_screen_rising(
 def api_screen_high_risk(
     as_of: date | None = Query(None),
     lookback: int = Query(5, ge=1),
-    rise_threshold: float = Query(20.0, ge=0),
+    rise_threshold: float = Query(10.0, ge=0),
     min_volume: int = Query(1000, ge=0),
     use_branch: bool = Query(True),
     db: Session = Depends(get_db),
@@ -1582,7 +1641,7 @@ def api_screen_seven_factors(
         "min_volume": min_volume,
         "consecutive_days": consecutive_days,
         "use_branch": use_branch,
-        "min_bull": min_bull,
+        "min_bull": 0,
     }
     items = cached_screen(
         db,
@@ -1623,8 +1682,15 @@ def api_signal(
         db,
         "high_risk",
         as_of,
-        {"lookback": 5, "rise_threshold": 20.0, "min_volume": 0, "use_branch": True},
-        lambda: screening_high_risk(db, as_of, min_volume=0, use_branch_for_main=True),
+        {"lookback": 5, "rise_threshold": 10.0, "min_volume": 0, "use_branch": True},
+        lambda: screening_high_risk(
+            db,
+            as_of,
+            lookback_short=5,
+            rise_threshold_pct=10.0,
+            min_volume=0,
+            use_branch_for_main=True,
+        ),
     )
     high_risk_result = next((x for x in high_items if x["stock_id"] == stock_id), None)
     sig = generate_signal(
@@ -1695,11 +1761,14 @@ def api_stock_analysis(stock_id: str, db: Session = Depends(get_db)):
             )
             entry_item = next(iter(entry_payload.get("items") or []), None)
             decision = integrate_strategy_decision(decision, entry_item)
-        except Exception:
+        except Exception as exc:
             # The integrated card is optional; a valuation/table regression must
             # not hide the rest of a stock's already-computed analysis payload.
-            pass
-    return stock_analysis_payload(db, stock_id, strategy_decision=decision)
+            logger.warning("Entry signal integration failed for %s: %s", stock_id, exc)
+    try:
+        return stock_analysis_payload(db, stock_id, strategy_decision=decision)
+    except ValueError as exc:
+        raise HTTPException(status_code=404, detail=str(exc))
 
 
 @app.post("/api/stocks/{stock_id}/patterns")
@@ -1810,14 +1879,13 @@ def api_swing_main(
 def api_key_branch(
     as_of: date | None = Query(None),
     lookback: int = Query(10, ge=5, le=30),
-    min_total_net: int = Query(300, ge=50, description="近 lookback 日累積淨買門檻(張)"),
+    min_total_net: int = Query(50, ge=50, description="近 lookback 日累積淨買門檻(張)"),
     min_concentration: float = Query(0.25, ge=0.05, le=0.95, description="Top3 分點淨買集中度下限(0~1)"),
     limit: int = Query(80, ge=10, le=300),
     db: Session = Depends(get_db),
 ):
     if as_of is None:
-        r = db.execute(text("SELECT MAX(date) FROM daily_chip")).fetchone()
-        as_of = _to_date_or_today(r[0] if r else None)
+        as_of = _latest_common_kline_institutional_date(db)
     items = key_branch_stocks(
         db,
         as_of,
@@ -2035,7 +2103,7 @@ def api_load_sinotrade_mainforce_history_bulk(
             ids = select_active_stock_ids(db, min_volume=min_volume, limit=limit)
     if not ids:
         raise HTTPException(status_code=400, detail="找不到可抓取的股票清單")
-    end_d = date.today()
+    end_d = taipei_today()
     start_d = end_d - timedelta(days=months * 31)
     return load_sinotrade_daily_chip_history(
         db=db,
@@ -2060,17 +2128,28 @@ def api_dashboard(
     )[:20]
     high_risk = cached_screen(
         db, "high_risk", as_of,
-        {"lookback": 5, "rise_threshold": 20.0, "min_volume": 1000, "use_branch": True},
-        lambda: screening_high_risk(db, as_of, min_volume=1000, use_branch_for_main=True),
+        {"lookback": 5, "rise_threshold": 10.0, "min_volume": 1000, "use_branch": True},
+        lambda: screening_high_risk(
+            db,
+            as_of,
+            lookback_short=5,
+            rise_threshold_pct=10.0,
+            min_volume=1000,
+            use_branch_for_main=True,
+        ),
     )[:20]
     seven = cached_screen(
         db, "seven_factors", as_of,
         {"min_volume": 1000, "consecutive_days": 3, "use_branch": True, "min_bull": 0},
         lambda: screening_seven_factors(db, as_of, min_volume=1000, use_branch=True),
     )
-    seven_top = sorted(seven, key=lambda x: x.get("count_bull", 0), reverse=True)[:15]
-    pressure = next_day_pressure_stocks(db, as_of, min_net_buy=300)[:15]
-    swing = swing_main_stocks(db, as_of, lookback=20, min_net=1500)[:15]
+    seven_top = sorted(
+        [x for x in seven if x.get("count_bull", 0) > 0],
+        key=lambda x: x.get("count_bull", 0),
+        reverse=True,
+    )[:15]
+    pressure = next_day_pressure_stocks(db, as_of, min_net_buy=500)[:15]
+    swing = swing_main_stocks(db, as_of, lookback=20, min_net=2000)[:15]
     return {
         "as_of": str(as_of),
         "rising_storm": rising,
@@ -2090,7 +2169,7 @@ def api_chip_strength(
 ):
     if as_of is None:
         r = db.execute(
-            text("SELECT MAX(date) FROM kline_technical WHERE stock_id = :sid"),
+            text(f"SELECT MAX(date) FROM kline_technical WHERE stock_id = :sid AND {_VALID_KLINE_WHERE}"),
             {"sid": stock_id},
         ).fetchone()
         as_of = _to_date_or_today(r[0] if r else None)
@@ -2106,7 +2185,7 @@ def api_chip_strength_series(
 ):
     if as_of is None:
         r = db.execute(
-            text("SELECT MAX(date) FROM kline_technical WHERE stock_id = :sid"),
+            text(f"SELECT MAX(date) FROM kline_technical WHERE stock_id = :sid AND {_VALID_KLINE_WHERE}"),
             {"sid": stock_id},
         ).fetchone()
         as_of = _to_date_or_today(r[0] if r else None)
@@ -2143,8 +2222,7 @@ def api_alerts_check(
     db: Session = Depends(get_db),
 ):
     if as_of is None:
-        r = db.execute(text("SELECT MAX(date) FROM kline_technical")).fetchone()
-        as_of = _to_date_or_today(r[0] if r else None)
+        as_of = _latest_common_kline_institutional_date(db)
     n = run_alert_check(db, as_of)
     return {"as_of": str(as_of), "alerts_created": n}
 

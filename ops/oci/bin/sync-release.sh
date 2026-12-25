@@ -98,12 +98,30 @@ fi
 git -C "${REPOSITORY}" fetch --prune origin "${BRANCH}"
 SHA="$(git -C "${REPOSITORY}" rev-parse "origin/${BRANCH}")"
 RELEASE="${RELEASES}/${SHA}"
+ACTIVE_RELEASE="$(readlink -f "${BASE}/current" 2>/dev/null || true)"
+if [ "${TWN_STOCK_FORCE_SYNC:-false}" != "true" ] && \
+  [ -n "${ACTIVE_RELEASE}" ] && \
+  [ "${ACTIVE_RELEASE}" = "${RELEASE}" ] && \
+  [ -d "${RELEASE}/frontend/node_modules" ] && \
+  [ -x "${RUNTIME}/venv/bin/python" ]; then
+  echo "Release ${SHA} is already active; skipping in-place rebuild."
+  exit 0
+fi
+
+# Never mutate an already-active release directory in place (npm ci removes
+# node_modules before reinstalling). Stage forced rebuilds of the same commit
+# into a fresh timestamped worktree/runtime release instead.
+RELEASE_ID="${SHA}"
+if [ -n "${ACTIVE_RELEASE}" ] && [ "${ACTIVE_RELEASE}" = "${RELEASE}" ]; then
+  RELEASE_ID="${SHA}-$(date -u +%Y%m%dT%H%M%SZ)-$$"
+  RELEASE="${RELEASES}/${RELEASE_ID}"
+fi
 
 if [ ! -d "${RELEASE}" ]; then
   git -C "${REPOSITORY}" worktree add --detach "${RELEASE}" "${SHA}"
 fi
 
-RUNTIME_RELEASE="${RUNTIME}/releases/${SHA}"
+RUNTIME_RELEASE="${RUNTIME}/releases/${RELEASE_ID}"
 if [ ! -x "${RUNTIME_RELEASE}/venv/bin/python" ] || [ "$("${RUNTIME_RELEASE}/venv/bin/python" -c 'import platform; print(platform.python_version())' 2>/dev/null || true)" != "${PYTHON_VERSION}" ]; then
   rm -rf "${RUNTIME_RELEASE}"
   "${HOME}/.local/bin/uv" venv --python "${PYTHON_VERSION}" "${RUNTIME_RELEASE}/venv"
@@ -132,8 +150,8 @@ npm ci --prefix "${RELEASE}/frontend"
 )
 npm test --prefix "${RELEASE}/frontend"
 
-ln -sfn "releases/${SHA}/venv" "${RUNTIME}/.venv-new"
-ln -sfn "releases/${SHA}" "${BASE}/.current-new"
+ln -sfn "releases/${RELEASE_ID}/venv" "${RUNTIME}/.venv-new"
+ln -sfn "releases/${RELEASE_ID}" "${BASE}/.current-new"
 mv -Tf "${RUNTIME}/.venv-new" "${RUNTIME}/venv"
 mv -Tf "${BASE}/.current-new" "${BASE}/current"
 
@@ -145,7 +163,7 @@ mapfile -t STALE_RELEASES < <(
 )
 for stale_release in "${STALE_RELEASES[@]}"; do
   stale_sha="$(basename "${stale_release}")"
-  if [ "${stale_sha}" = "${SHA}" ]; then
+  if [ "${stale_sha}" = "${RELEASE_ID}" ]; then
     continue
   fi
   git -C "${REPOSITORY}" worktree remove --force "${stale_release}" || rm -rf -- "${stale_release}"
@@ -164,11 +182,25 @@ install -m 0644 "${RELEASE}"/ops/oci/systemd/* /etc/systemd/system/
 systemctl daemon-reload
 echo 'twnrunner ALL=(twnstock) NOPASSWD: /usr/local/sbin/twn-stock-mirror-authorities' >/etc/sudoers.d/twn-stock-mirror
 chmod 0440 /etc/sudoers.d/twn-stock-mirror
-if [ ! -e /srv/twn-stock/state/bootstrap-complete ]; then
+
+MARKER_RC=0
+"${RUNTIME_RELEASE}/venv/bin/python" \
+  "${RELEASE}/scripts/ops/oci_secure_data_dirs.py" \
+  --root /srv/twn-stock bootstrap-marker-status >/dev/null 2>&1 || MARKER_RC=$?
+if [ "${MARKER_RC}" -eq 3 ] && \
+  [ ! -L /srv/twn-stock/db/current ] && \
+  [ ! -L /srv/twn-stock/site/current ]; then
   echo 'twnrunner ALL=(root) NOPASSWD: /usr/local/sbin/twn-stock-bootstrap-authorities' >/etc/sudoers.d/twn-stock-bootstrap
   chmod 0440 /etc/sudoers.d/twn-stock-bootstrap
-else
+elif [ "${MARKER_RC}" -eq 0 ]; then
   rm -f /etc/sudoers.d/twn-stock-bootstrap
+elif [ "${MARKER_RC}" -eq 3 ]; then
+  echo "Refusing to re-grant bootstrap sudo while db/current or site/current already exists" >&2
+  rm -f /etc/sudoers.d/twn-stock-bootstrap
+else
+  echo "Unsafe /srv/twn-stock/state/bootstrap-complete marker detected" >&2
+  rm -f /etc/sudoers.d/twn-stock-bootstrap
+  exit 1
 fi
 
-echo "Activated ${SHA}"
+echo "Activated ${RELEASE_ID}"

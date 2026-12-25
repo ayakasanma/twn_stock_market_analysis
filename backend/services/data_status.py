@@ -43,17 +43,31 @@ def _table_summary(db: Session, table: str, *, date_col: str | None = None, stoc
 
 
 def _sqlite_storage_bytes(db: Session) -> dict[str, Any]:
-    if not database_url.startswith("sqlite"):
+    bind = db.get_bind()
+    url_obj = getattr(bind, "url", None)
+    url_text = str(url_obj) if url_obj is not None else str(database_url)
+    if not url_text.startswith("sqlite"):
         return {"kind": "external", "bytes": None, "path": None}
 
     page_count = int(_scalar(db, "PRAGMA page_count", default=0) or 0)
     page_size = int(_scalar(db, "PRAGMA page_size", default=0) or 0)
     db_bytes = page_count * page_size
-    path = database_url.replace("sqlite:///", "", 1)
-    if path.startswith("./"):
-        db_path = Path.cwd() / path[2:]
+    db_file = getattr(url_obj, "database", None) if url_obj is not None else None
+    if not db_file:
+        raw_path = url_text.split(":///", 1)[-1].split("?", 1)[0]
+        db_file = raw_path if raw_path else None
+    if not db_file or db_file == ":memory:":
+        return {
+            "kind": "sqlite",
+            "path": None,
+            "bytes": db_bytes,
+            "main_bytes": db_bytes,
+            "sidecar_bytes": 0,
+        }
+    if db_file.startswith("./"):
+        db_path = Path.cwd() / db_file[2:]
     else:
-        db_path = Path(path)
+        db_path = Path(db_file)
 
     sidecar_bytes = 0
     for suffix in ("-wal", "-shm"):
@@ -135,12 +149,8 @@ def database_status(db: Session) -> dict[str, Any]:
     kline_partial = max(0, int(kline["stocks"]) - kline_ready_240)
     kline_missing = max(0, tradable_total - int(kline["stocks"]))
 
-    etf_snapshot_days = int(
-        _scalar(db, "SELECT COUNT(DISTINCT date) FROM etf_holdings", default=0) or 0
-    )
-    tdcc_dates = int(
-        _scalar(db, "SELECT COUNT(DISTINCT date) FROM custodian_shareholders", default=0) or 0
-    )
+    etf_snapshot_days = int(etf_holdings["date_count"] or 0)
+    tdcc_dates = int(custodian["date_count"] or 0)
     mainforce_history_ready = int(
         _scalar(
             db,
@@ -157,7 +167,7 @@ def database_status(db: Session) -> dict[str, Any]:
     )
 
     categories = [
-        {"key": "stock_basic", "label": "股票主檔", "group": "master", **_table_summary(db, "stock_basic")},
+        {"key": "stock_basic", "label": "股票主檔", "group": "master", "table": "stock_basic", "rows": stock_total},
         {
             "key": "kline",
             "label": "K 線",

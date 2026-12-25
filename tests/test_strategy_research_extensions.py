@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import unittest
+from datetime import timedelta
 from unittest.mock import patch
 
 import numpy as np
@@ -229,7 +230,7 @@ class StrategyResearchExtensionPointInTimeTests(unittest.TestCase):
         before = _raw_kline(days=300, stock_ids=("2330",), price_base=300.0)
         after = _raw_kline(
             days=260,
-            start=pd.Timestamp(before["date"].max()) + pd.Timedelta(days=30),
+            start=pd.Timestamp(pd.Timestamp(before["date"].max()).date() + timedelta(days=30)),
             stock_ids=("2330",),
             price_base=100.0,
         )
@@ -261,7 +262,11 @@ class StrategyResearchExtensionPointInTimeTests(unittest.TestCase):
         raw = _raw_kline()
         base, _ = build_kline_features(raw)
         last_date = pd.Timestamp(raw["date"].max())
-        future = _raw_kline(days=25, start=last_date + pd.Timedelta(days=1), price_base=1000.0)
+        future = _raw_kline(
+            days=25,
+            start=pd.Timestamp(last_date.date() + timedelta(days=1)),
+            price_base=1000.0,
+        )
         expanded, _ = build_kline_features(pd.concat([raw, future], ignore_index=True))
         historical = expanded[expanded["date"] <= last_date]
         columns = ["stock_id", "date", *NEW_FEATURES]

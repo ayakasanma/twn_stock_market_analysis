@@ -24,20 +24,43 @@ def institutional_behavior_summary(
     stock_id: str,
     as_of: date,
     trading_days: int = 40,
+    *,
+    bars: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
-    kline_rows = db.execute(
-        text(
-            """
-            SELECT date, close, volume
-            FROM kline_technical
-            WHERE stock_id=:sid AND date<=:as_of
-            ORDER BY date DESC LIMIT :n
-            """
-        ),
-        {"sid": stock_id, "as_of": str(as_of), "n": max(20, min(trading_days, 80))},
-    ).fetchall()
+    window_n = max(20, min(trading_days, 80))
+    as_of_s = as_of.isoformat() if isinstance(as_of, date) else str(as_of)
+    if bars is not None:
+        filtered_bars = [
+            b
+            for b in bars
+            if str(b.get("date") or "")[:10] <= as_of_s
+            and b.get("close") is not None
+            and float(b.get("close") or 0) > 0
+            and int(b.get("volume") or 0) > 0
+        ]
+        kline_rows = [
+            (str(b["date"])[:10], b["close"], b.get("volume"))
+            for b in reversed(filtered_bars[-window_n:])
+        ]
+    else:
+        kline_rows = db.execute(
+            text(
+                """
+                SELECT date, close, volume
+                FROM kline_technical
+                WHERE stock_id=:sid AND date<=:as_of
+                  AND open IS NOT NULL AND high IS NOT NULL
+                  AND low IS NOT NULL AND close IS NOT NULL
+                  AND volume IS NOT NULL
+                  AND open > 0 AND high > 0 AND low > 0 AND close > 0
+                  AND volume > 0
+                ORDER BY date DESC LIMIT :n
+                """
+            ),
+            {"sid": stock_id, "as_of": as_of_s, "n": window_n},
+        ).fetchall()
     if not kline_rows:
-        return {"stock_id": stock_id, "as_of": str(as_of), "institutions": [], "signals": []}
+        return {"stock_id": stock_id, "as_of": as_of_s, "institutions": [], "signals": []}
 
     ordered_dates = [str(row[0]) for row in reversed(kline_rows)]
     date_set = set(ordered_dates)

@@ -266,10 +266,22 @@ def sanitize(value: Any) -> Any:
 
 def write_json(path: Path, payload: Any) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(
-        json.dumps(sanitize(payload), ensure_ascii=False, separators=(",", ":"), sort_keys=True),
-        encoding="utf-8",
-    )
+    try:
+        rendered = json.dumps(
+            payload,
+            ensure_ascii=False,
+            separators=(",", ":"),
+            sort_keys=True,
+            allow_nan=False,
+        )
+    except (TypeError, ValueError):
+        rendered = json.dumps(
+            sanitize(payload),
+            ensure_ascii=False,
+            separators=(",", ":"),
+            sort_keys=True,
+        )
+    path.write_text(rendered, encoding="utf-8")
 
 
 class StaticApiExporter:
@@ -450,7 +462,194 @@ def export_etf_static_assets(
 
 
 def latest_as_of(db) -> date:
-    return latest_kline_date(db) or date.today()
+    from backend.services.scheduled_refresh import taipei_today
+
+    return latest_kline_date(db) or taipei_today()
+
+
+def empty_etf_exposure(stock_id: str) -> dict[str, Any]:
+    return {
+        "stock_id": stock_id,
+        "holder_count": 0,
+        "items": [],
+        "total_weight_pct": 0.0,
+        "net_change_shares": 0,
+        "buying_etf_count": 0,
+        "selling_etf_count": 0,
+        "signal": "insufficient_history",
+        "top_holdings": [],
+        "top_buying": [],
+        "top_selling": [],
+    }
+
+
+def preload_etf_exposure_by_stock(db) -> dict[str, dict[str, Any]] | None:
+    """Preload reverse ETF exposure for every held stock in two bulk queries.
+
+    Matches `backend.services.etf_holdings_loader.stock_etf_exposure` exactly
+    while reducing tens of thousands of per-stock queries down to two queries.
+    Returns None when `etf_holdings` has no snapshots so callers preserve the
+    empty-database shape of `stock_etf_exposure`.
+    """
+    try:
+        date_rows = db.execute(
+            text(
+                """
+                SELECT etf_id, date
+                FROM (
+                  SELECT DISTINCT etf_id, date FROM etf_holdings
+                )
+                ORDER BY etf_id, date DESC
+                """
+            )
+        ).fetchall()
+    except Exception:
+        db.rollback()
+        return None
+    if not date_rows:
+        return None
+
+    latest_date_by_etf: dict[str, str] = {}
+    prev_date_by_etf: dict[str, str | None] = {}
+    for etf_id, d in date_rows:
+        eid = str(etf_id)
+        ds = str(d)
+        if eid not in latest_date_by_etf:
+            latest_date_by_etf[eid] = ds
+            prev_date_by_etf[eid] = None
+        elif prev_date_by_etf[eid] is None and ds < latest_date_by_etf[eid]:
+            prev_date_by_etf[eid] = ds
+
+    cur_rows = db.execute(
+        text(
+            """
+            SELECT h.stock_id, h.etf_id, b.name, b.is_active, h.date, h.weight_pct, h.shares
+            FROM etf_holdings h
+            JOIN etf_basic b ON b.etf_id = h.etf_id
+            JOIN (
+              SELECT etf_id, MAX(date) AS max_date
+              FROM etf_holdings
+              GROUP BY etf_id
+            ) m ON m.etf_id = h.etf_id AND m.max_date = h.date
+            ORDER BY h.stock_id, h.weight_pct DESC
+            """
+        )
+    ).fetchall()
+
+    prev_shares: dict[tuple[str, str], float] = {}
+    prev_pairs = [(eid, pd_s) for eid, pd_s in prev_date_by_etf.items() if pd_s is not None]
+    if prev_pairs:
+        prev_rows = db.execute(
+            text(
+                """
+                SELECT h.etf_id, h.date, h.stock_id, h.shares
+                FROM etf_holdings h
+                JOIN (
+                  SELECT etf_id, MAX(date) AS prev_date
+                  FROM etf_holdings h1
+                  WHERE date < (SELECT MAX(date) FROM etf_holdings h2 WHERE h2.etf_id = h1.etf_id)
+                  GROUP BY etf_id
+                ) p ON p.etf_id = h.etf_id AND p.prev_date = h.date
+                """
+            )
+        ).fetchall()
+        for eid, _d, sid, shares in prev_rows:
+            if shares is not None:
+                prev_shares[(str(eid), str(sid))] = float(shares)
+
+    items_by_stock: dict[str, list[dict[str, Any]]] = {}
+    for sid, eid, name, is_active, d, weight, shares in cur_rows:
+        sid_s = str(sid)
+        eid_s = str(eid)
+        prev_d = prev_date_by_etf.get(eid_s)
+        if prev_d is not None:
+            prev_sh = prev_shares.get((eid_s, sid_s), 0.0)
+            change_shares = float(shares or 0) - prev_sh
+        else:
+            change_shares = None
+        items_by_stock.setdefault(sid_s, []).append(
+            {
+                "etf_id": eid_s,
+                "etf_name": name,
+                "is_active": bool(is_active),
+                "as_of": str(d),
+                "weight_pct": weight,
+                "shares": float(shares or 0),
+                "change_shares": change_shares,
+            }
+        )
+
+    out: dict[str, dict[str, Any]] = {}
+    for sid_s, items in items_by_stock.items():
+        comparable = [row for row in items if row.get("change_shares") is not None]
+        net_change = sum(float(row.get("change_shares") or 0.0) for row in comparable)
+        buying = [row for row in comparable if float(row.get("change_shares") or 0.0) > 0]
+        selling = [row for row in comparable if float(row.get("change_shares") or 0.0) < 0]
+        ranked = sorted(items, key=lambda row: float(row.get("weight_pct") or 0.0), reverse=True)
+        top_buying = sorted(buying, key=lambda row: float(row.get("change_shares") or 0.0), reverse=True)[:5]
+        top_selling = sorted(selling, key=lambda row: float(row.get("change_shares") or 0.0))[:5]
+        if not comparable:
+            signal = "insufficient_history"
+        elif net_change > 0 and len(buying) >= len(selling):
+            signal = "net_inflow"
+        elif net_change < 0 and len(selling) > len(buying):
+            signal = "net_outflow"
+        else:
+            signal = "mixed"
+        out[sid_s] = {
+            "stock_id": sid_s,
+            "holder_count": len(items),
+            "items": items,
+            "total_weight_pct": round(sum(float(row.get("weight_pct") or 0.0) for row in items), 2),
+            "net_change_shares": round(net_change),
+            "buying_etf_count": len(buying),
+            "selling_etf_count": len(selling),
+            "signal": signal,
+            "top_holdings": ranked[:8],
+            "top_buying": top_buying,
+            "top_selling": top_selling,
+        }
+    return out
+
+
+def prepare_taiwan_export_context(db) -> dict[str, Any]:
+    """Preload compact market-wide maps once before the per-stock export loop."""
+    from backend.services.derivatives_loader import preload_derivatives_cache
+    from backend.services.stock_theme import preload_stock_themes
+    from backend.services.warrant_flow import preload_warrant_flow_cache
+
+    stock_names: dict[str, str | None] = {}
+    for row in db.execute(text("SELECT stock_id, name FROM stock_basic")).fetchall():
+        sid = str(row[0] or "").strip()
+        if sid:
+            stock_names[sid] = str(row[1]) if row[1] else None
+
+    valuation_tiers: dict[str, str | None] = {}
+    try:
+        for row in db.execute(text("SELECT stock_id, tier FROM valuation_snapshot")).fetchall():
+            sid = str(row[0] or "").strip()
+            if sid:
+                valuation_tiers[sid] = str(row[1]) if row[1] else None
+    except Exception:
+        db.rollback()
+
+    daily_chip_stock_ids: set[str] = set()
+    try:
+        for (sid,) in db.execute(text("SELECT DISTINCT stock_id FROM daily_chip")).fetchall():
+            if sid:
+                daily_chip_stock_ids.add(str(sid))
+    except Exception:
+        db.rollback()
+
+    return {
+        "stock_names": stock_names,
+        "valuation_tiers": valuation_tiers,
+        "stock_themes": preload_stock_themes(db),
+        "daily_chip_stock_ids": daily_chip_stock_ids,
+        "derivatives_cache": preload_derivatives_cache(db),
+        "warrant_cache": preload_warrant_flow_cache(db),
+        "etf_exposure_by_stock": preload_etf_exposure_by_stock(db),
+    }
 
 
 def stock_theme_or_none(db, stock_id: str) -> dict[str, Any] | None:
@@ -947,6 +1146,8 @@ def build_taiwan_stock_export_bundle(
     entry_signal: dict[str, Any] | None,
     supply_chain_export_cache,
     db_session=None,
+    *,
+    export_context: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Compute one stock's four static payloads in an isolated read session."""
 
@@ -957,30 +1158,47 @@ def build_taiwan_stock_export_bundle(
         "stock_id": stock_id,
         "klines": [],
         "analysis": None,
+        "analysis_fallback": None,
         "prefetch_error": None,
         "timings": {},
     }
-    try:
-        analysis_fallback = stock_analysis_fallback_payload(
+
+    def _build_fallback() -> dict[str, Any]:
+        return stock_analysis_fallback_payload(
             db,
             stock_id,
             {stock_id: strategy_decision} if strategy_decision else {},
             {stock_id: entry_signal} if entry_signal else {},
         )
-        result["analysis_fallback"] = analysis_fallback
+
+    try:
         prefetch_started = time.perf_counter()
         try:
-            source_daily_bars = get_kline_series(db, stock_id, limit=2880, tf="D")
-            metadata = get_kline_metadata(db, stock_id)
-            stock_name = get_stock_name(db, stock_id)
-            stock_theme = stock_theme_or_none(db, stock_id)
-            val_row = db.execute(
-                text("SELECT tier FROM valuation_snapshot WHERE stock_id=:sid"),
-                {"sid": stock_id},
-            ).fetchone()
-            valuation_tier = str(val_row[0]) if val_row and val_row[0] else None
+            source_daily_bars = get_kline_series(
+                db,
+                stock_id,
+                limit=2880,
+                tf="D",
+                is_global=False if export_context is not None else None,
+                assume_schema_ready=export_context is not None,
+            )
+            if export_context is not None:
+                metadata = {"is_global": False, "market": "TW", "currency": "TWD"}
+                stock_name = export_context["stock_names"].get(stock_id)
+                stock_theme = export_context["stock_themes"].get(stock_id)
+                valuation_tier = export_context["valuation_tiers"].get(stock_id)
+            else:
+                metadata = get_kline_metadata(db, stock_id)
+                stock_name = get_stock_name(db, stock_id)
+                stock_theme = stock_theme_or_none(db, stock_id)
+                val_row = db.execute(
+                    text("SELECT tier FROM valuation_snapshot WHERE stock_id=:sid"),
+                    {"sid": stock_id},
+                ).fetchone()
+                valuation_tier = str(val_row[0]) if val_row and val_row[0] else None
         except Exception as exc:
             result["prefetch_error"] = str(exc)
+            result["analysis_fallback"] = _build_fallback()
             return result
         finally:
             result["timings"]["prefetch"] = time.perf_counter() - prefetch_started
@@ -1013,9 +1231,11 @@ def build_taiwan_stock_export_bundle(
                 strategy_decision=integrated_decision,
                 bars=source_daily_bars[-360:],
                 supply_chain_export_cache=supply_chain_export_cache,
+                export_context=export_context,
             )
         except Exception as exc:
             result["analysis_error"] = str(exc)
+            result["analysis_fallback"] = _build_fallback()
         result["timings"]["analysis"] = time.perf_counter() - analysis_started
         return result
     finally:
@@ -1387,6 +1607,7 @@ def export_static_api(
         exported_stocks = 0
         normalized_stock_workers = max(1, min(int(stock_workers), 8))
         supply_chain_export_cache = prepare_supply_chain_export_cache(db)
+        taiwan_export_context = prepare_taiwan_export_context(db)
         # Publish schema preparation and the strategy snapshot before worker
         # sessions enter the read-only hot path.
         db.commit()
@@ -1399,6 +1620,7 @@ def export_static_api(
                 entry_signal_map.get(sid),
                 supply_chain_export_cache,
                 db_session=db if normalized_stock_workers == 1 else None,
+                export_context=taiwan_export_context,
             )
 
         stock_loop_started = time.perf_counter()

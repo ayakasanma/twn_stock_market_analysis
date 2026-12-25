@@ -1,5 +1,7 @@
+import { shiftIsoDate, taipeiDate } from "../../utils/intradayBoard.js";
+
 const finiteNumber = (value, fallback = null) => {
-  if (value === null || value === undefined || value === "") return fallback;
+  if (value === null || value === undefined || value === "" || typeof value === "boolean") return fallback;
   const parsed = Number(value);
   return Number.isFinite(parsed) ? parsed : fallback;
 };
@@ -95,6 +97,39 @@ export function isSameEtfPair(pair = {}, selectedLeft, selectedRight) {
   return (left === selectedA && right === selectedB) || (left === selectedB && right === selectedA);
 }
 
+export function resolveNormalizedHoldingWeight({ normalized, weight, raw, coverage } = {}) {
+  const directNormalized = finiteNumber(normalized);
+  if (directNormalized !== null) return directNormalized;
+  // Per contract, top_common_holdings.left/right_weight_pct are already normalized within each ETF.
+  const alreadyNormalized = finiteNumber(weight);
+  if (alreadyNormalized !== null) return alreadyNormalized;
+  const rawValue = finiteNumber(raw);
+  if (rawValue === null) return null;
+  const coverageValue = finiteNumber(coverage);
+  return coverageValue !== null && coverageValue > 0 ? rawValue / coverageValue * 100 : rawValue;
+}
+
+export function filterAndSortDividends(items = [], { query = "", range = "upcoming", now = new Date(), today } = {}) {
+  const todayIso = /^\d{4}-\d{2}-\d{2}$/.test(String(today || "")) ? String(today) : taipeiDate(now);
+  const recentStartIso = shiftIsoDate(todayIso, -90);
+  const normalizedQuery = String(query || "").trim().toLocaleLowerCase("zh-Hant");
+  const filtered = (Array.isArray(items) ? items : [])
+    .filter((item) => !normalizedQuery || [item?.etf_id, item?.etf_name, item?.name]
+      .some((value) => String(value || "").toLocaleLowerCase("zh-Hant").includes(normalizedQuery)))
+    .filter((item) => {
+      const exDate = String(item?.ex_date || "").slice(0, 10);
+      if (!/^\d{4}-\d{2}-\d{2}$/.test(exDate)) return false;
+      if (range === "all") return true;
+      if (range === "upcoming") return exDate >= todayIso;
+      return exDate >= recentStartIso && exDate < todayIso;
+    });
+  return filtered.sort((a, b) => (
+    range === "upcoming"
+      ? String(a.ex_date).localeCompare(String(b.ex_date))
+      : String(b.ex_date).localeCompare(String(a.ex_date))
+  ) || String(a.etf_id || "").localeCompare(String(b.etf_id || ""), "zh-Hant", { numeric: true }));
+}
+
 export function calculateRetirementProjection(input = {}) {
   const initialCapital = Math.max(0, finiteNumber(input.initialCapital, 0));
   const monthlyContribution = Math.max(0, finiteNumber(input.monthlyContribution, 0));
@@ -149,22 +184,36 @@ function holdingRows(diff) {
     merged.set(stockId, current);
   }
   const total = [...merged.values()].reduce((sum, row) => sum + row.weight, 0);
-  if (total <= 0) return new Map();
-  return new Map([...merged.entries()].map(([id, row]) => [id, { ...row, normalizedWeight: row.weight / total }]));
+  if (total <= 0) return { rows: new Map(), totalWeightPct: 0 };
+  return {
+    rows: new Map([...merged.entries()].map(([id, row]) => [id, { ...row, normalizedWeight: row.weight / total }])),
+    totalWeightPct: total,
+  };
 }
 
-export function calculateHoldingSimilarity(leftDiff, rightDiff) {
-  const left = holdingRows(leftDiff);
-  const right = holdingRows(rightDiff);
-  if (!left.size || !right.size) {
-    return {
-      available: false,
-      weightedOverlapPct: null,
-      cosineSimilarityPct: null,
-      holdingJaccardPct: null,
-      commonHoldingCount: 0,
-      topCommonHoldings: [],
-    };
+export function calculateHoldingSimilarity(leftDiff, rightDiff, { minWeightCoveragePct = 60 } = {}) {
+  const unavailable = {
+    available: false,
+    weightedOverlapPct: null,
+    cosineSimilarityPct: null,
+    holdingJaccardPct: null,
+    commonHoldingCount: 0,
+    topCommonHoldings: [],
+  };
+  const leftDate = String(leftDiff?.as_of || leftDiff?.latest_date || "").trim();
+  const rightDate = String(rightDiff?.as_of || rightDiff?.latest_date || "").trim();
+  if (leftDate && rightDate && leftDate !== rightDate) {
+    return unavailable;
+  }
+
+  const leftParsed = holdingRows(leftDiff);
+  const rightParsed = holdingRows(rightDiff);
+  const left = leftParsed.rows;
+  const right = rightParsed.rows;
+  if (!left.size || !right.size
+      || leftParsed.totalWeightPct < minWeightCoveragePct
+      || rightParsed.totalWeightPct < minWeightCoveragePct) {
+    return unavailable;
   }
 
   const union = new Set([...left.keys(), ...right.keys()]);

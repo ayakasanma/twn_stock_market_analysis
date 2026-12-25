@@ -146,7 +146,7 @@ def enrich_stock_profiles_from_twse_openapi(db: Session) -> dict[str, Any]:
     ]
     valid_rows = db.execute(text("SELECT stock_id FROM stock_basic")).fetchall()
     valid_ids = {str(r[0]) for r in valid_rows if r and r[0]}
-    stock_basic_columns = {str(column["name"]) for column in inspect(db.bind).get_columns("stock_basic")}
+    stock_basic_columns = {str(column["name"]) for column in inspect(db.get_bind()).get_columns("stock_basic")}
     now = datetime.now().isoformat(timespec="seconds")
     touched = 0
     source_counts = {"twse_openapi": 0, "tpex_openapi": 0}
@@ -222,6 +222,12 @@ def enrich_stock_profiles_from_twse_openapi(db: Session) -> dict[str, Any]:
                 try:
                     if len(normalized) == 8 and normalized.isdigit():
                         listing_date = datetime.strptime(normalized, "%Y%m%d").date()
+                    elif len(normalized) == 7 and normalized.isdigit():
+                        listing_date = date(
+                            int(normalized[:3]) + 1911,
+                            int(normalized[3:5]),
+                            int(normalized[5:7]),
+                        )
                     else:
                         listing_date = date.fromisoformat(normalized[:10])
                 except ValueError:
@@ -231,7 +237,7 @@ def enrich_stock_profiles_from_twse_openapi(db: Session) -> dict[str, Any]:
                     text(
                         "UPDATE stock_basic SET list_date=COALESCE(list_date, :list_date) WHERE stock_id=:sid"
                     ),
-                    {"list_date": listing_date, "sid": sid},
+                    {"list_date": listing_date.isoformat(), "sid": sid},
                 )
             touched += 1
             source_counts[source_label] += 1

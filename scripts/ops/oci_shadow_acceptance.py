@@ -32,7 +32,9 @@ if str(ROOT) not in sys.path:
 
 from backend.services.scheduled_refresh import (  # noqa: E402
     TWSE_HOLIDAY_SCHEDULE_URL,
+    TWSE_RWD_HOLIDAY_SCHEDULE_URL,
     market_session_from_calendar_rows,
+    normalize_twse_rwd_holiday_rows,
 )
 from scripts.ops.oci_pipeline import (  # noqa: E402
     EXPECTED_STRATEGY_FAMILY_IDS,
@@ -123,27 +125,49 @@ def _calendar_years(rows: list[dict[str, Any]]) -> set[int]:
     return years
 
 
+def _fetch_rwd_calendar_year(year: int, *, timeout: int) -> list[dict[str, Any]]:
+    url = f"{TWSE_RWD_HOLIDAY_SCHEDULE_URL}?date={int(year):04d}0101&response=json"
+    request = urllib.request.Request(
+        url,
+        headers={"User-Agent": "twn-stock-oci-shadow-acceptance/1"},
+    )
+    with urllib.request.urlopen(request, timeout=timeout) as response:
+        rows = normalize_twse_rwd_holiday_rows(json.loads(response.read().decode("utf-8")))
+    return _calendar_payload(rows, required_year=int(year))
+
+
 def load_official_calendar(
     cache_path: Path,
     *,
     now: datetime,
     timeout: int = 30,
 ) -> tuple[list[dict[str, Any]], dict[str, Any]]:
-    required_year = now.astimezone(TAIPEI).year
+    local_now = now.astimezone(TAIPEI)
+    required_year = local_now.year
     fetch_error: str | None = None
     try:
-        request = urllib.request.Request(
-            TWSE_HOLIDAY_SCHEDULE_URL,
-            headers={"User-Agent": "twn-stock-oci-shadow-acceptance/1"},
-        )
-        with urllib.request.urlopen(request, timeout=timeout) as response:
-            rows = _calendar_payload(
-                json.loads(response.read().decode("utf-8")),
-                required_year=required_year,
+        source_name = "twse_openapi"
+        try:
+            request = urllib.request.Request(
+                TWSE_HOLIDAY_SCHEDULE_URL,
+                headers={"User-Agent": "twn-stock-oci-shadow-acceptance/1"},
             )
-        # TWSE's endpoint normally serves only the current year.  Preserve the
-        # prior year's official rows from our own cache so early-January
-        # five-session windows never infer December holidays as weekdays.
+            with urllib.request.urlopen(request, timeout=timeout) as response:
+                rows = _calendar_payload(
+                    json.loads(response.read().decode("utf-8")),
+                    required_year=required_year,
+                )
+        except (OSError, ValueError, RuntimeError, json.JSONDecodeError, urllib.error.URLError):
+            # TWSE OpenAPI switches to next year in late December, dropping
+            # current-year entries such as Dec 25. Fall back to TWSE's official
+            # year-parameterized RWD holiday schedule for required_year.
+            rows = _fetch_rwd_calendar_year(required_year, timeout=timeout)
+            source_name = "twse_rwd_year"
+        # TWSE's endpoint normally serves only one year.  Preserve the prior
+        # year's official rows from our own cache (or fetch them directly via
+        # the official year-parameterized RWD endpoint in early Jan/Feb on a
+        # fresh host) so cross-year five-session windows never infer December
+        # holidays as weekdays.
         previous_rows: list[dict[str, Any]] = []
         with contextlib.suppress(OSError, ValueError, RuntimeError, json.JSONDecodeError):
             previous_cache = json.loads(cache_path.read_text(encoding="utf-8"))
@@ -156,6 +180,15 @@ def load_official_calendar(
                 days=740
             ):
                 previous_rows = []
+        if not previous_rows and local_now.month <= 2:
+            with contextlib.suppress(
+                OSError,
+                ValueError,
+                RuntimeError,
+                json.JSONDecodeError,
+                urllib.error.URLError,
+            ):
+                previous_rows = _fetch_rwd_calendar_year(required_year - 1, timeout=timeout)
         merged_by_date: dict[str, dict[str, Any]] = {}
         for row in previous_rows:
             raw_date = str(row.get("Date") or "").strip()
@@ -170,7 +203,7 @@ def load_official_calendar(
         cached = {"fetched_at": utc_now(), "rows": rows}
         atomic_write_json(cache_path, cached)
         return rows, {
-            "source": "twse_openapi",
+            "source": source_name,
             "fetched_at": cached["fetched_at"],
             "cached": False,
             "covered_years": sorted(_calendar_years(rows)),

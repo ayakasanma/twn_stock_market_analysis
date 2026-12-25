@@ -25,7 +25,10 @@ def _clean(value: Any, limit: int = 160) -> str:
 
 
 def build_reference_payload(source_db: Path) -> dict[str, Any]:
-    connection = sqlite3.connect(f"file:{source_db.as_posix()}?mode=ro", uri=True)
+    from urllib.parse import quote
+
+    quoted_db = quote(source_db.resolve().as_posix(), safe="/:")
+    connection = sqlite3.connect(f"file:{quoted_db}?mode=ro", uri=True)
     connection.execute("PRAGMA query_only=ON")
     connection.row_factory = sqlite3.Row
     try:

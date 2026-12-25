@@ -399,12 +399,16 @@ class ScheduledRefreshWorkflowContractTests(unittest.TestCase):
         self.assertIn("export_incremental_static.py", market_close)
         self.assertIn("--kind kline", market_close)
         self.assertIn("static-pages-dist-", market_close)
-        self.assertIn("wrangler@latest pages deploy", market_close)
+        self.assertIn('WRANGLER_VERSION: "4.112.0"', market_close)
+        self.assertIn("wrangler pages deploy", market_close)
+        self.assertIn("official_holiday", market_close)
+        self.assertIn("already_ok", market_close)
 
         mainforce_latest = (
             root / ".github" / "workflows" / "refresh-mainforce-latest.yml"
         ).read_text(encoding="utf-8")
         self.assertNotIn("wrangler", mainforce_latest)
+        self.assertIn("official_holiday", mainforce_latest)
 
         etf_refresh = (
             root / ".github" / "workflows" / "refresh-etf-holdings.yml"
@@ -417,7 +421,10 @@ class ScheduledRefreshWorkflowContractTests(unittest.TestCase):
             "refresh_etf_stage.py",
             "--kind etf",
             "static-pages-dist-",
-            "wrangler@latest pages deploy",
+            'WRANGLER_VERSION: "4.112.0"',
+            "wrangler pages deploy",
+            "official_holiday",
+            "already_ok",
         ):
             self.assertIn(expected, etf_refresh)
 
@@ -425,17 +432,20 @@ class ScheduledRefreshWorkflowContractTests(unittest.TestCase):
             encoding="utf-8"
         )
         self.assertIn('cron: "10 9 * * 1-5"', deploy)
+        self.assertIn('cron: "30 1 * * 6"', deploy)
         self.assertIn("--require-production-freshness", deploy)
         self.assertIn("run-name:", deploy)
         self.assertIn("pages:${{ inputs.project_name || 'twn-stock-market-analysis' }}", deploy)
         self.assertIn('DATA_REFRESH_MAINFORCE_BACKFILL_LIMIT: "0"', deploy)
         self.assertIn("Save successful Pages snapshot", deploy)
         self.assertIn("static-pages-dist-", deploy)
+        self.assertIn('WRANGLER_VERSION: "4.112.0"', deploy)
+        self.assertIn("tdcc_unchanged", deploy)
 
         mainforce_backfill = (
             root / ".github" / "workflows" / "backfill-mainforce.yml"
         ).read_text(encoding="utf-8")
-        self.assertIn('cron: "20 14 * * 1-5"', mainforce_backfill)
+        self.assertIn('cron: "20 14 * * 3"', mainforce_backfill)
         self.assertIn('cron: "20 18 * * 6"', mainforce_backfill)
         self.assertIn('LIMIT="60"', mainforce_backfill)
         self.assertIn('LIMIT="240"', mainforce_backfill)
@@ -444,6 +454,7 @@ class ScheduledRefreshWorkflowContractTests(unittest.TestCase):
         self.assertIn("fail-on-cache-miss: true", mainforce_backfill)
         self.assertIn("github.run_id", mainforce_backfill)
         self.assertIn("github.run_attempt", mainforce_backfill)
+        self.assertIn("database_mutated", mainforce_backfill)
         self.assertIn("continue-on-error: true", mainforce_backfill)
 
 
@@ -548,9 +559,19 @@ class ProductionExportPreflightTests(unittest.TestCase):
         body = (root / ".github" / "workflows" / "daily-refresh-watchdog.yml").read_text(
             encoding="utf-8"
         )
-        self.assertIn('cron: "5 7-15 * * 1-5"', body)
+        for cron in (
+            'cron: "35 6 * * 1-5"',
+            'cron: "55 8 * * 1-5"',
+            'cron: "35 10 * * 1-5"',
+            'cron: "5 14 * * 1-5"',
+            'cron: "5 15 * * 1-5"',
+        ):
+            self.assertIn(cron, body)
         self.assertIn("actions: write", body)
         self.assertIn("workflow_state", body)
+        self.assertIn("circuit_open", body)
+        self.assertIn("MAX_DAILY_RECOVERY_DISPATCHES", body)
+        self.assertIn("official_holiday", body)
         self.assertIn('group: daily-refresh-watchdog', body)
         self.assertIn('DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}', body)
         self.assertIn('--branch "${DEFAULT_BRANCH}"', body)
@@ -572,15 +593,15 @@ class ProductionExportPreflightTests(unittest.TestCase):
         self.assertNotIn("export_static_api.py", body)
         self.assertNotIn("wrangler", body)
 
-    def test_kline_history_backfill_runs_weekdays_until_backlog_is_cleared(self):
+    def test_kline_history_backfill_runs_weekly_with_conditional_cache_save(self):
         root = Path(__file__).resolve().parents[1]
         history_backfill = (
             root / ".github" / "workflows" / "backfill-kline-history.yml"
         ).read_text(encoding="utf-8")
-        self.assertIn('cron: "30 11 * * 1-5"', history_backfill)
         self.assertIn('cron: "0 3 * * 6"', history_backfill)
         self.assertIn("group: market-database-writer", history_backfill)
         self.assertIn('default: "240"', history_backfill)
+        self.assertIn("database_mutated", history_backfill)
 
     def test_oracle_shadow_cache_namespace_cannot_match_production_restore_prefix(self):
         root = Path(__file__).resolve().parents[1]
@@ -741,9 +762,9 @@ class ProductionExportPreflightTests(unittest.TestCase):
             root / ".github" / "workflows" / "stage-oci-cache-transfer.yml"
         ).read_text(encoding="utf-8")
 
-        self.assertIn('RUNNER_VERSION="2.336.0"', installer)
+        self.assertIn('RUNNER_VERSION="2.339.1"', installer)
         self.assertIn(
-            'RUNNER_SHA256="04cf0be1aff4c3ec3554466c39124ca250e3effd8873bb7e8d68535aa9505d5d"',
+            'RUNNER_SHA256="54f810059f43463d2caf9d57fec2fc04fab8f57fd207c6d77be57ff7f07ba11f"',
             installer,
         )
         self.assertIn("actions-runner-linux-x64-${RUNNER_VERSION}.tar.gz", installer)
@@ -818,9 +839,9 @@ class ProductionExportPreflightTests(unittest.TestCase):
         self.assertIn("UTF8_BOM=$'\\xEF\\xBB\\xBF'", installer)
         self.assertIn('TOKEN="${TOKEN#"${UTF8_BOM}"}"', installer)
         self.assertIn("tr -d '\\015'", installer)
-        self.assertIn('RUNNER_VERSION="2.336.0"', installer)
+        self.assertIn('RUNNER_VERSION="2.339.1"', installer)
         self.assertIn(
-            'RUNNER_SHA256="58b758e420b87093fbd4bfddd368074960053e2f1388f01848c82624b90f27d1"',
+            'RUNNER_SHA256="e281e58381a03c67a5f4387b0323ac57c879e24872a46e14570b1ef0690f49d0"',
             installer,
         )
         self.assertIn("curl --proto '=https' --tlsv1.2 -fL", installer)

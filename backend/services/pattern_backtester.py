@@ -106,6 +106,9 @@ def _future_bars(db: Session, stock_id: str, as_of: str, hold_days: int) -> list
             SELECT date, open, high, low, close
             FROM kline_technical
             WHERE stock_id=:sid AND date>:as_of
+              AND open IS NOT NULL AND high IS NOT NULL AND low IS NOT NULL AND close IS NOT NULL
+              AND open > 0 AND high > 0 AND low > 0 AND close > 0
+              AND volume IS NOT NULL AND volume > 0
             ORDER BY date
             LIMIT :limit
             """
@@ -113,6 +116,44 @@ def _future_bars(db: Session, stock_id: str, as_of: str, hold_days: int) -> list
         {"sid": stock_id, "as_of": as_of, "limit": max(1, hold_days)},
     ).mappings().all()
     return [dict(r) for r in rows]
+
+
+def _bulk_kline_index(
+    db: Session, stock_ids: list[str], min_as_of: str
+) -> dict[str, tuple[list[str], list[dict[str, Any]]]]:
+    if not stock_ids:
+        return {}
+    from sqlalchemy import bindparam
+
+    stmt = text(
+        """
+        SELECT stock_id, date, open, high, low, close
+        FROM kline_technical
+        WHERE stock_id IN :sids AND date > :min_date
+          AND open IS NOT NULL AND high IS NOT NULL AND low IS NOT NULL AND close IS NOT NULL
+          AND open > 0 AND high > 0 AND low > 0 AND close > 0
+          AND volume IS NOT NULL AND volume > 0
+        ORDER BY stock_id, date
+        """
+    ).bindparams(bindparam("sids", expanding=True))
+    by_stock: dict[str, tuple[list[str], list[dict[str, Any]]]] = {}
+    for i in range(0, len(stock_ids), 500):
+        chunk = stock_ids[i : i + 500]
+        for r in db.execute(stmt, {"sids": chunk, "min_date": min_as_of}).fetchall():
+            sid = str(r[0])
+            d_str = str(r[1])[:10]
+            dates_list, bars_list = by_stock.setdefault(sid, ([], []))
+            dates_list.append(d_str)
+            bars_list.append(
+                {
+                    "date": d_str,
+                    "open": float(r[2]),
+                    "high": float(r[3]),
+                    "low": float(r[4]),
+                    "close": float(r[5]),
+                }
+            )
+    return by_stock
 
 
 def _trade_return(direction: str, entry: float, exit_: float) -> float:
@@ -161,6 +202,8 @@ def run_pattern_rank_backtest(
     min_score: float = 0.0,
     rank_limit: int = 20,
 ) -> dict[str, Any]:
+    from bisect import bisect_right
+
     ensure_pattern_rank_tables(db)
     ensure_pattern_backtest_tables(db)
     hold_days = max(1, min(int(hold_days), 60))
@@ -188,6 +231,10 @@ def run_pattern_rank_backtest(
         params,
     ).mappings().all()
 
+    candidate_sids = sorted({str(r["stock_id"]) for r in rows if str(r["direction"]) != "both"})
+    min_as_of = min((str(r["as_of"])[:10] for r in rows), default="")
+    kline_index = _bulk_kline_index(db, candidate_sids, min_as_of) if candidate_sids and min_as_of else {}
+
     trades: list[dict[str, Any]] = []
     pending = 0
     skipped = 0
@@ -197,7 +244,14 @@ def run_pattern_rank_backtest(
             skipped += 1
             continue
         stock_id = str(r["stock_id"])
-        bars = _future_bars(db, stock_id, str(r["as_of"]), hold_days)
+        as_of_s = str(r["as_of"])[:10]
+        entry_idx = kline_index.get(stock_id)
+        if not entry_idx:
+            pending += 1
+            continue
+        dates_list, bars_list = entry_idx
+        pos = bisect_right(dates_list, as_of_s)
+        bars = bars_list[pos : pos + hold_days]
         if len(bars) < hold_days:
             pending += 1
             continue
@@ -246,7 +300,10 @@ def run_pattern_rank_backtest(
             }
         )
     group_summaries.sort(
-        key=lambda x: (x.get("trade_count") or 0, x.get("avg_return_pct") or -999),
+        key=lambda x: (
+            x.get("trade_count") or 0,
+            -999.0 if x.get("avg_return_pct") is None else float(x["avg_return_pct"]),
+        ),
         reverse=True,
     )
 
@@ -284,7 +341,7 @@ def run_pattern_rank_backtest(
     )
     run_id = last_insert_id(db)
 
-    for t in trades:
+    if trades:
         db.execute(
             text(
                 """
@@ -300,7 +357,7 @@ def run_pattern_rank_backtest(
                 )
                 """
             ),
-            {"run_id": run_id, **t},
+            [{"run_id": run_id, **t} for t in trades],
         )
     db.commit()
 

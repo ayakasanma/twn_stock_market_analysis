@@ -271,7 +271,7 @@
 </template>
 
 <script setup>
-import { computed, markRaw, ref, watch } from "vue";
+import { computed, markRaw, onUnmounted, ref, watch } from "vue";
 import {
   ArrowLeftRight,
   Check,
@@ -333,6 +333,7 @@ const emit = defineEmits([
 ]);
 
 const query = ref("");
+const debouncedQuery = ref("");
 const themeFilter = ref("all");
 const typeFilter = ref("all");
 const actionFilter = ref("all");
@@ -344,6 +345,7 @@ const compareIds = ref([...new Set(props.initialCompareIds.map(String))].slice(0
 const showAllHoldings = ref(false);
 const searchInput = ref(null);
 const holdingRowLimit = 8;
+let queryDebounceTimer = null;
 
 const typeOptions = [
   { label: "全部", value: "all" },
@@ -355,7 +357,7 @@ const items = computed(() => normalizeEtfWorkbenchItems(props.recommendations?.i
 const themes = computed(() => [...new Set(items.value.map((item) => item.theme).filter(Boolean))].sort((a, b) => a.localeCompare(b, "zh-Hant")));
 const actions = computed(() => [...new Set(items.value.map((item) => item.action).filter(Boolean))]);
 const filteredItems = computed(() => sortEtfWorkbenchItems(filterEtfWorkbenchItems(items.value, {
-  query: query.value,
+  query: debouncedQuery.value,
   theme: themeFilter.value,
   type: typeFilter.value,
   action: actionFilter.value,
@@ -374,7 +376,15 @@ const selectedHoldingRows = computed(() => {
 const visibleHoldingRows = computed(() => showAllHoldings.value ? selectedHoldingRows.value : selectedHoldingRows.value.slice(0, holdingRowLimit));
 const rankingWindow = computed(() => props.rankingDays === 1 ? "當日" : `${props.rankingDays} 日`);
 
-watch([query, themeFilter, typeFilter, actionFilter, sortKey, viewMode], () => { page.value = 1; });
+watch(query, (value) => {
+  if (queryDebounceTimer != null) window.clearTimeout(queryDebounceTimer);
+  queryDebounceTimer = window.setTimeout(() => {
+    debouncedQuery.value = value;
+    queryDebounceTimer = null;
+  }, 150);
+});
+
+watch([debouncedQuery, themeFilter, typeFilter, actionFilter, sortKey, viewMode], () => { page.value = 1; });
 watch(totalPages, (value) => { if (page.value > value) page.value = value; });
 watch(items, (value) => {
   if (!selectedId.value && value.length) selectItem(value[0].etfId);
@@ -387,6 +397,10 @@ watch(() => props.initialSelectedId, (value) => { if (value) selectItem(String(v
 watch(() => props.initialCompareIds, (value) => {
   compareIds.value = [...new Set((value || []).map(String))].slice(0, props.maxCompare);
 }, { deep: true });
+
+onUnmounted(() => {
+  if (queryDebounceTimer != null) window.clearTimeout(queryDebounceTimer);
+});
 
 function selectItem(id) {
   selectedId.value = String(id);
@@ -420,7 +434,9 @@ function focusSearch() {
 }
 
 function resetFilters() {
+  if (queryDebounceTimer != null) window.clearTimeout(queryDebounceTimer);
   query.value = "";
+  debouncedQuery.value = "";
   themeFilter.value = "all";
   typeFilter.value = "all";
   actionFilter.value = "all";
@@ -428,6 +444,7 @@ function resetFilters() {
 }
 
 function trendIcon(value) {
+  if (value === null || value === undefined || value === "" || typeof value === "boolean") return markRaw(Minus);
   const parsed = Number(value);
   if (!Number.isFinite(parsed) || parsed === 0) return markRaw(Minus);
   return markRaw(parsed > 0 ? TrendingUp : TrendingDown);

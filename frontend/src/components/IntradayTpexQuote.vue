@@ -17,10 +17,12 @@ const props = defineProps({ stockId: { type: String, required: true } });
 const widgetRoot = ref(null);
 const scriptError = ref(false);
 const symbolUrl = computed(() => `https://www.tradingview.com/symbols/TPEX-${encodeURIComponent(props.stockId)}/`);
+let renderGeneration = 0;
 
 function renderWidget() {
   const root = widgetRoot.value;
   if (!root) return;
+  const currentGeneration = ++renderGeneration;
   root.replaceChildren();
   scriptError.value = false;
   if (!/^\d{4}$/.test(props.stockId)) return;
@@ -48,7 +50,9 @@ function renderWidget() {
     locale: "zh_TW",
     width: "100%",
   });
-  script.onerror = () => { scriptError.value = true; };
+  script.onerror = () => {
+    if (currentGeneration === renderGeneration) scriptError.value = true;
+  };
   root.append(frame, credit, script);
 }
 
@@ -57,7 +61,10 @@ watch(() => props.stockId, async () => {
   await nextTick();
   renderWidget();
 });
-onUnmounted(() => { widgetRoot.value?.replaceChildren(); });
+onUnmounted(() => {
+  renderGeneration += 1;
+  widgetRoot.value?.replaceChildren();
+});
 </script>
 
 <style scoped>

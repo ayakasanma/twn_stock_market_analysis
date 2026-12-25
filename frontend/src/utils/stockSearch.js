@@ -8,9 +8,20 @@ export function normalizeStockQuery(value) {
     .replace(/[()（）]/g, "");
 }
 
-function scoreStock(item, rawQuery) {
-  const selectedId = String(rawQuery || "").match(/^\s*(\d{4})(?:\s|$)/)?.[1];
-  const q = normalizeStockQuery(selectedId || rawQuery);
+function extractSelectedId(items, rawQuery) {
+  const trimmed = String(rawQuery || "").trim();
+  const fourDigit = trimmed.match(/^(\d{4})(?:\s|$)/)?.[1];
+  if (fourDigit) return fourDigit;
+  const leading = trimmed.match(/^([0-9A-Za-z._-]+)\s+\S/)?.[1];
+  if (!leading || !Array.isArray(items) || !items.length) return "";
+  const normalizedLeading = normalizeStockQuery(leading);
+  if (!normalizedLeading) return "";
+  return items.some((item) => normalizeStockQuery(item?.stock_id) === normalizedLeading) ? leading : "";
+}
+
+function scoreStock(item, rawQuery, selectedId = "") {
+  const effectiveId = selectedId || String(rawQuery || "").match(/^\s*(\d{4})(?:\s|$)/)?.[1];
+  const q = normalizeStockQuery(effectiveId || rawQuery);
   if (!q) return null;
   const id = normalizeStockQuery(item.stock_id);
   const name = normalizeStockQuery(item.name);
@@ -25,8 +36,10 @@ function scoreStock(item, rawQuery) {
 }
 
 export function searchStocks(items, query, limit = 8) {
-  return (items || [])
-    .map((item) => ({ item, score: scoreStock(item, query) }))
+  const list = items || [];
+  const selectedId = extractSelectedId(list, query);
+  return list
+    .map((item) => ({ item, score: scoreStock(item, query, selectedId) }))
     .filter((row) => row.score != null)
     .sort((a, b) => a.score - b.score || String(a.item.stock_id).localeCompare(String(b.item.stock_id), "en", { numeric: true }))
     .slice(0, limit)
@@ -34,14 +47,15 @@ export function searchStocks(items, query, limit = 8) {
 }
 
 export function resolveStock(items, query) {
-  const selectedId = String(query || "").match(/^\s*(\d{4})(?:\s|$)/)?.[1];
+  const list = items || [];
+  const selectedId = extractSelectedId(list, query);
   const q = normalizeStockQuery(selectedId || query);
   if (!q) return { item: null, ambiguous: false };
-  const exact = (items || []).filter(
+  const exact = list.filter(
     (item) => normalizeStockQuery(item.stock_id) === q || normalizeStockQuery(item.name) === q
   );
   if (exact.length === 1) return { item: exact[0], ambiguous: false };
-  const matches = searchStocks(items, query, 20);
+  const matches = searchStocks(list, query, 20);
   if (matches.length === 1) return { item: matches[0], ambiguous: false };
   return { item: null, ambiguous: matches.length > 1, matches };
 }

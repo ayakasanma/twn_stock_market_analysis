@@ -2,9 +2,9 @@ name: Backfill ten-year Taiwan K-line history
 
 on:
   schedule:
-    # Weekdays 19:30 Asia/Taipei while the ten-year backlog remains, after
-    # the normal site deploy; Saturday 11:00 remains as a weekly catch-up.
-    - cron: "30 11 * * 1-5"
+    # Weekly Saturday 11:00 Asia/Taipei (UTC 03:00 Sat) maintenance pass now
+    # that the initial 10-year market backlog is cleared; sparse stocks respect
+    # a 21-day zero-progress cooldown and skip DB cache upload on no-op runs.
     - cron: "0 3 * * 6"
   workflow_dispatch:
     inputs:
@@ -24,23 +24,31 @@ concurrency:
 jobs:
   backfill:
     runs-on: ubuntu-latest
-    timeout-minutes: 180
+    timeout-minutes: 90
     env:
       DATABASE_URL: sqlite:///./chip_strategy.db
       SCHEDULER_ENABLED: "false"
+      AUTO_BOOTSTRAP_ETF_ON_START: "false"
       PYTHONUNBUFFERED: "1"
-      FINMIND_TOKEN: ${{ secrets.FINMIND_TOKEN }}
-    steps:
-      - uses: actions/checkout@v4
 
-      - uses: actions/setup-python@v5
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v6
+
+      - name: Set up Python
+        uses: actions/setup-python@v6
         with:
           python-version: "3.11"
-          cache: pip
-          cache-dependency-path: requirements.txt
+
+      - name: Restore cached Python virtualenv
+        id: venv-cache
+        uses: actions/cache@v5
+        with:
+          path: .venv
+          key: venv-${{ runner.os }}-py3.11-${{ hashFiles('requirements.txt') }}
 
       - name: Restore SQLite market cache
-        uses: actions/cache@v4
+        uses: actions/cache/restore@v5
         with:
           path: |
             chip_strategy.db
@@ -52,17 +60,41 @@ jobs:
           fail-on-cache-miss: true
 
       - name: Install backend dependencies
-        run: pip install -r requirements.txt
+        run: |
+          if [ "${{ steps.venv-cache.outputs.cache-hit }}" != "true" ]; then
+            python -m venv .venv
+            .venv/bin/pip install -r requirements.txt
+          fi
+          echo "${PWD}/.venv/bin" >> "${GITHUB_PATH}"
 
       - name: Backfill ten-year K-lines
+        id: backfill
         env:
-          INPUT_LIMIT: ${{ github.event.inputs.stock_limit }}
+          STOCK_LIMIT: ${{ inputs.stock_limit }}
+          FINMIND_TOKEN: ${{ secrets.FINMIND_TOKEN }}
         run: |
           set -euo pipefail
-          python scripts/backfill_kline_history.py --limit "${INPUT_LIMIT:-240}" --target-bars 2520 --years 10
+          LIMIT="${STOCK_LIMIT:-240}"
+          python scripts/backfill_kline_history.py \
+            --limit "${LIMIT}" \
+            --target-bars 2520 \
+            --years 10 \
+            --output artifacts/kline-backfill.json
+          mutated="$(python -c 'import json; d = json.load(open("artifacts/kline-backfill.json")); print("true" if d.get("database_mutated") else "false")')"
+          echo "database_mutated=${mutated}" >> "${GITHUB_OUTPUT}"
+
+      - name: Save updated SQLite market cache
+        if: steps.backfill.outputs.database_mutated == 'true'
+        uses: actions/cache/save@v5
+        with:
+          path: |
+            chip_strategy.db
+            chip_strategy.db-shm
+            chip_strategy.db-wal
+          key: static-market-db-${{ github.run_id }}-${{ github.run_attempt }}
 
       - name: Retain recent market database caches
-        if: success()
+        if: steps.backfill.outputs.database_mutated == 'true'
         continue-on-error: true
         env:
           GH_TOKEN: ${{ github.token }}

@@ -133,7 +133,6 @@ def refresh_warrant_flows(db: Session) -> dict[str, Any]:
     rows = list(aggregate.values())
     if rows:
         upsert_many(db, _UPSERT_SQL, rows)
-        db.commit()
     return {
         "rows_upserted": len(rows),
         "stocks": len({row["stock_id"] for row in rows}),
@@ -142,19 +141,54 @@ def refresh_warrant_flows(db: Session) -> dict[str, Any]:
     }
 
 
-def warrant_flow_snapshot(db: Session, stock_id: str) -> dict[str, Any]:
-    rows = db.execute(
-        text(
-            """
-            SELECT date, call_amount, put_amount, call_volume, put_volume,
-                   active_call_count, active_put_count, total_warrant_count
-            FROM warrant_flow_snapshot
-            WHERE stock_id=:sid
-            ORDER BY date DESC LIMIT 6
-            """
-        ),
-        {"sid": stock_id},
-    ).fetchall()
+def preload_warrant_flow_cache(db: Session) -> dict[str, list[tuple[Any, ...]]]:
+    """Preload up to 6 latest warrant snapshots per stock in one query."""
+    by_stock: dict[str, list[tuple[Any, ...]]] = {}
+    try:
+        rows = db.execute(
+            text(
+                """
+                SELECT stock_id, date, call_amount, put_amount, call_volume, put_volume,
+                       active_call_count, active_put_count, total_warrant_count
+                FROM (
+                  SELECT stock_id, date, call_amount, put_amount, call_volume, put_volume,
+                         active_call_count, active_put_count, total_warrant_count,
+                         ROW_NUMBER() OVER (PARTITION BY stock_id ORDER BY date DESC) AS rn
+                  FROM warrant_flow_snapshot
+                )
+                WHERE rn <= 6
+                ORDER BY stock_id, date DESC
+                """
+            )
+        ).fetchall()
+        for row in rows:
+            by_stock.setdefault(str(row[0]), []).append(tuple(row[1:]))
+    except Exception:
+        db.rollback()
+    return by_stock
+
+
+def warrant_flow_snapshot(
+    db: Session,
+    stock_id: str,
+    *,
+    preload: dict[str, list[tuple[Any, ...]]] | None = None,
+) -> dict[str, Any]:
+    if preload is not None:
+        rows = preload.get(stock_id, ())
+    else:
+        rows = db.execute(
+            text(
+                """
+                SELECT date, call_amount, put_amount, call_volume, put_volume,
+                       active_call_count, active_put_count, total_warrant_count
+                FROM warrant_flow_snapshot
+                WHERE stock_id=:sid
+                ORDER BY date DESC LIMIT 6
+                """
+            ),
+            {"sid": stock_id},
+        ).fetchall()
     if not rows:
         return {
             "stock_id": stock_id,
