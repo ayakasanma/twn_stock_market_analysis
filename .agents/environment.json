@@ -1,0 +1,13 @@
+{
+  "install": "set -euo pipefail; sed -i '/case \\$- in/,/esac/d' ~/.bashrc 2>/dev/null || true; [ -x venv/bin/python ] || python3 -m venv venv; ./venv/bin/python -m pip install --no-input -r requirements.txt; touch ~/.bashrc && LINE=\"export PATH=\\\"$PWD/venv/bin:\\$PATH\\\"\" && (grep -qxF \"$LINE\" ~/.bashrc || printf '%s\\n' \"$LINE\" >> ~/.bashrc); ./venv/bin/python -m backend.init_db; (cd frontend && npm ci --no-audit --no-fund)",
+  "terminals": [
+    {
+      "name": "Backend API",
+      "command": "SCHEDULER_ENABLED=false ./venv/bin/uvicorn backend.main:app --host 0.0.0.0 --port 8000 --loop asyncio"
+    },
+    {
+      "name": "Frontend Dev",
+      "command": "cd frontend && npm run dev -- --host 0.0.0.0 --port 5173"
+    }
+  ]
+}
