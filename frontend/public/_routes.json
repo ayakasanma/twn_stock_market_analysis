@@ -1,5 +1,10 @@
 {
   "version": 1,
-  "include": ["/intraday/tpex-board"],
+  "include": [
+    "/intraday/quotes",
+    "/intraday/chart",
+    "/intraday/market-board",
+    "/intraday/tpex-board"
+  ],
   "exclude": []
 }

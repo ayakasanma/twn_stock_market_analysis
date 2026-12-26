@@ -49,6 +49,7 @@ const props = defineProps({
   placeholder: { type: String, default: "輸入股票代號或名稱" },
   inputId: { type: String, default: "" },
   clearOnSubmit: { type: Boolean, default: false },
+  allowDirectCode: { type: Boolean, default: false },
 });
 const emit = defineEmits(["update:modelValue", "select", "submit"]);
 
@@ -113,6 +114,10 @@ function resolveAndSubmit() {
     return true;
   }
   const trimmed = query.value.trim();
+  if (props.allowDirectCode && /^[0-9]{4,6}[A-Za-z]?$/.test(trimmed)) {
+    choose({ stock_id: trimmed.toUpperCase(), name: "" }, true);
+    return true;
+  }
   if (!items.value.length && (/^\d{4}$/.test(trimmed) || /^[A-Za-z][A-Za-z0-9._-]{0,11}$/.test(trimmed))) {
     const fallback = { stock_id: /^\d{4}$/.test(trimmed) ? trimmed : trimmed.toUpperCase(), name: "" };
     choose(fallback, true);

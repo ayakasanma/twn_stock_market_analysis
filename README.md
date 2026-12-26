@@ -35,7 +35,7 @@ npm run dev
 
 ## 雲端部署
 
-盤後資料最快且免動態請求額度的部署路徑是 Cloudflare Pages 靜態前端，加上背景工作產生靜態 JSON cache。正式站是 <https://twn-stock-market-analysis.pages.dev/>；部署與首次建立 Pages 專案的步驟見 `docs/deployment.md`。`/intraday` 另外提供上櫃公開排行與上櫃個股延遲報價嵌件；只有其排行 API 使用 Pages Functions 免費層（有每日上限，前端配合 `max-age=60` 與 60 秒手動刷新冷卻控管額度），不參與盤後資料或策略運算。上市個股因公開轉播授權限制，提供來源網站看盤入口，不能在本站假稱即時報價。
+盤後資料最快且免動態請求額度的部署路徑是 Cloudflare Pages 靜態前端，加上背景工作產生靜態 JSON cache。正式站是 <https://twn-stock-market-analysis.pages.dev/>；部署與首次建立 Pages 專案的步驟見 `docs/deployment.md`。`/intraday` 提供完整的免費盤中速覽戰情室：加權／櫃買指數與市場廣度、上市櫃與 ETF 即時報價及五檔委託簿（TWSE／TPEx MIS，異常時小批量自動退回 Yahoo Finance）、互動式 5 分鐘走勢與 VWAP、單次批次自選股／盤後策略價位對照監控，以及上市 16 大類股強弱與上市櫃焦點排行。只有 `/intraday/quotes`、`/intraday/chart`、`/intraday/market-board`、`/intraday/tpex-board` 四條動態端點走 Pages Functions 免費層（配合邊緣快取與盤中可見時才自動輪詢控管額度，本機開發亦由 FastAPI 鏡像提供），且與盤後資料庫及策略運算嚴格隔離。
 
 背景工作正在從 GitHub-hosted Actions 遷移到 Oracle Cloud Always Free A1。Oracle 以隔離 SQLite candidate 執行每日 K 線、分點、ETF、全站 export 與歷史回補，保留既有 freshness、1,800 檔、8358 與 fallback 閘門，成功後才原子提升資料與網站快照。部署程式、Terraform、systemd 與 cache bootstrap 位於 `ops/oci/`；切換前另以官方 TWSE 日曆機械驗收連續五個 shadow 交易日、四段盤後時限、Cloudflare/Chromium、1 OCPU／6 GB資源峰值及逐日隔離還原備份，未取得 `require-ready` 不會切正式 authority。
 

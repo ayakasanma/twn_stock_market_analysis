@@ -1,17 +1,28 @@
 # backend/main.py
 from __future__ import annotations
 
-from datetime import date, datetime, timedelta
+from datetime import date, datetime, timedelta, timezone
 from hmac import compare_digest
 from typing import Any
 from fastapi import FastAPI, Depends, Query, UploadFile, File, HTTPException, BackgroundTasks, Header
 from fastapi.middleware.cors import CORSMiddleware
 from starlette.middleware.gzip import GZipMiddleware
 from fastapi.staticfiles import StaticFiles
-from fastapi.responses import FileResponse
+from fastapi.responses import FileResponse, JSONResponse
 from pathlib import Path
 from sqlalchemy import text, select
 from sqlalchemy.orm import Session
+
+from backend.services.intraday_feed import (
+    IntradayFeedError,
+    MIS_SOURCE,
+    TPEX_SOURCE,
+    YAHOO_SOURCE,
+    fetch_intraday_chart,
+    fetch_intraday_market_board,
+    fetch_intraday_quotes,
+    fetch_tpex_board,
+)
 
 from backend.database import get_db, init_database_schema
 from backend.config import get_settings
@@ -2243,6 +2254,69 @@ def api_alerts_recent(
             for r in rows
         ]
     }
+
+
+def _intraday_json(body: dict[str, Any], status_code: int, cache_control: str) -> JSONResponse:
+    return JSONResponse(
+        content=body,
+        status_code=status_code,
+        headers={
+            "Cache-Control": cache_control,
+            "X-Content-Type-Options": "nosniff",
+        },
+    )
+
+
+def _intraday_error_response(exc: IntradayFeedError, source: str) -> JSONResponse:
+    if exc.status == 400:
+        return _intraday_json({"status": "error", "code": exc.code}, 400, "no-store")
+    checked_at = datetime.now(timezone.utc).isoformat(timespec="milliseconds").replace("+00:00", "Z")
+    return _intraday_json(
+        {
+            "status": "unavailable",
+            "source": source,
+            "checked_at": checked_at,
+            "code": exc.code,
+        },
+        exc.status,
+        "no-store",
+    )
+
+
+@app.get("/intraday/quotes", include_in_schema=False)
+def api_intraday_quotes(symbols: str | None = Query(None)):
+    try:
+        payload, cache_control = fetch_intraday_quotes(symbols)
+        return _intraday_json(payload, 200, cache_control)
+    except IntradayFeedError as exc:
+        return _intraday_error_response(exc, MIS_SOURCE)
+
+
+@app.get("/intraday/chart", include_in_schema=False)
+def api_intraday_chart(symbol: str | None = Query(None)):
+    try:
+        payload, cache_control = fetch_intraday_chart(symbol)
+        return _intraday_json(payload, 200, cache_control)
+    except IntradayFeedError as exc:
+        return _intraday_error_response(exc, YAHOO_SOURCE)
+
+
+@app.get("/intraday/market-board", include_in_schema=False)
+def api_intraday_market_board():
+    try:
+        payload, cache_control = fetch_intraday_market_board()
+        return _intraday_json(payload, 200, cache_control)
+    except IntradayFeedError as exc:
+        return _intraday_error_response(exc, "TWSE / TPEx OpenAPI")
+
+
+@app.get("/intraday/tpex-board", include_in_schema=False)
+def api_intraday_tpex_board():
+    try:
+        payload, cache_control = fetch_tpex_board()
+        return _intraday_json(payload, 200, cache_control)
+    except IntradayFeedError as exc:
+        return _intraday_error_response(exc, TPEX_SOURCE)
 
 
 # --- 靜態 SPA：必須註冊在所有 /api 路由之後，避免攔截 API ---
