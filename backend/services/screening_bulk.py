@@ -1,7 +1,8 @@
 # backend/services/screening_bulk.py - bulk data loaders for screening (avoid N+1)
 from __future__ import annotations
 
-from datetime import date, timedelta
+import math
+from datetime import date, datetime, timedelta
 from typing import Any
 
 import pandas as pd
@@ -12,15 +13,32 @@ FOREIGN = "Foreign_Investor"
 TRUST = "Investment_Trust"
 
 
+def _to_date(value: date | datetime | str) -> date:
+    if isinstance(value, datetime):
+        return value.date()
+    if isinstance(value, date):
+        return value
+    return date.fromisoformat(str(value)[:10])
+
+
+def _calendar_window(trading_sessions: int) -> int:
+    # Account for weekends plus Taiwan's 9-12 calendar-day Lunar New Year closure.
+    return max(25, int(trading_sessions) * 3 + 12)
+
+
 def bulk_kline_on_date(db: Session, as_of: date) -> pd.DataFrame:
+    as_of_iso = _to_date(as_of).isoformat()
     rows = db.execute(
         text(
             """
             SELECT stock_id, volume, close, kd_k, kd_d
-            FROM kline_technical WHERE date = :d
+            FROM kline_technical
+            WHERE date = :d
+              AND close IS NOT NULL AND close > 0
+              AND volume IS NOT NULL AND volume > 0
             """
         ),
-        {"d": as_of},
+        {"d": as_of_iso},
     ).fetchall()
     if not rows:
         return pd.DataFrame(columns=["stock_id", "volume", "close", "kd_k", "kd_d"])
@@ -34,8 +52,9 @@ def bulk_kline_on_date(db: Session, as_of: date) -> pd.DataFrame:
 def bulk_institutional_nets(
     db: Session, as_of: date, lookbacks: tuple[int, ...] = (1, 5, 10)
 ) -> dict[str, dict[int, float | None]]:
+    as_of_d = _to_date(as_of)
     max_lb = max(lookbacks)
-    start = as_of - timedelta(days=max_lb * 3)
+    start = as_of_d - timedelta(days=_calendar_window(max_lb))
     rows = db.execute(
         text(
             """
@@ -45,7 +64,7 @@ def bulk_institutional_nets(
             ORDER BY stock_id, date
             """
         ),
-        {"f": FOREIGN, "t": TRUST, "ed": as_of, "sd": start},
+        {"f": FOREIGN, "t": TRUST, "ed": as_of_d.isoformat(), "sd": start.isoformat()},
     ).fetchall()
     out: dict[str, dict[int, float | None]] = {}
     if not rows:
@@ -59,7 +78,7 @@ def bulk_institutional_nets(
         - pd.to_numeric(df["sell"], errors="coerce").fillna(0)
     ) / 1000.0
     daily = df.groupby(["stock_id", "date"], as_index=False)["net"].sum()
-    for sid, g in daily.groupby("stock_id"):
+    for sid, g in daily.groupby("stock_id", sort=False):
         g = g.sort_values("date")
         nets: dict[int, float | None] = {}
         for lb in lookbacks:
@@ -76,7 +95,9 @@ def bulk_branch_nets(
 
     Missing sessions remain unavailable; they are never converted to zero.
     """
+    as_of_d = _to_date(as_of)
     max_lb = max(lookbacks)
+    start = as_of_d - timedelta(days=_calendar_window(max_lb))
     rows = db.execute(
         text(
             """
@@ -87,7 +108,7 @@ def bulk_branch_nets(
             ORDER BY stock_id, date
             """
         ),
-        {"ed": as_of, "sd": as_of - timedelta(days=max_lb * 3)},
+        {"ed": as_of_d.isoformat(), "sd": start.isoformat()},
     ).fetchall()
     if not rows:
         return {}
@@ -96,7 +117,7 @@ def bulk_branch_nets(
     df["date"] = pd.to_datetime(df["date"])
     df["net"] = pd.to_numeric(df["net"], errors="coerce")
     out: dict[str, dict[int, float | None]] = {}
-    for sid, group in df.groupby("stock_id"):
+    for sid, group in df.groupby("stock_id", sort=False):
         group = group.dropna(subset=["net"]).sort_values("date")
         out[str(sid)] = {
             lb: (float(group.tail(lb)["net"].sum()) if len(group) >= lb else None)
@@ -107,6 +128,7 @@ def bulk_branch_nets(
 
 def bulk_branch_factors(db: Session, as_of: date) -> dict[str, dict[str, Any]]:
     """Compute point-in-time top-branch concentration and top-10 balance."""
+    as_of_iso = _to_date(as_of).isoformat()
     rows = db.execute(
         text(
             """
@@ -116,15 +138,20 @@ def bulk_branch_factors(db: Session, as_of: date) -> dict[str, dict[str, Any]]:
             GROUP BY stock_id, securities_trader_id
             """
         ),
-        {"d": as_of},
+        {"d": as_of_iso},
     ).fetchall()
     if not rows:
         return {}
     volumes = {
         str(row[0]): float(row[1] or 0)
         for row in db.execute(
-            text("SELECT stock_id, volume FROM kline_technical WHERE date=:d"),
-            {"d": as_of},
+            text(
+                """
+                SELECT stock_id, volume FROM kline_technical
+                WHERE date = :d AND volume IS NOT NULL AND volume > 0
+                """
+            ),
+            {"d": as_of_iso},
         ).fetchall()
     }
     df = pd.DataFrame(rows, columns=["stock_id", "trader_id", "buy", "sell"])
@@ -133,7 +160,7 @@ def bulk_branch_factors(db: Session, as_of: date) -> dict[str, dict[str, Any]]:
     df["sell"] = pd.to_numeric(df["sell"], errors="coerce").fillna(0.0)
     df["net"] = df["buy"] - df["sell"]
     out: dict[str, dict[str, Any]] = {}
-    for sid, group in df.groupby("stock_id"):
+    for sid, group in df.groupby("stock_id", sort=False):
         ordered = group.sort_values("net", ascending=False)
         positive = ordered[ordered["net"] > 0]["net"]
         negative = ordered[ordered["net"] < 0]["net"]
@@ -168,6 +195,8 @@ def bulk_branch_factors(db: Session, as_of: date) -> dict[str, dict[str, Any]]:
 
 def bulk_trust_metrics(db: Session, as_of: date, sessions: int = 10) -> dict[str, dict[str, Any]]:
     """Return investment-trust net lots, continuity and net/volume ratios."""
+    as_of_d = _to_date(as_of)
+    start = as_of_d - timedelta(days=_calendar_window(max(10, sessions)))
     rows = db.execute(
         text(
             """
@@ -183,8 +212,8 @@ def bulk_trust_metrics(db: Session, as_of: date, sessions: int = 10) -> dict[str
         ),
         {
             "name": "Investment_Trust",
-            "ed": as_of,
-            "sd": as_of - timedelta(days=max(10, sessions) * 3),
+            "ed": as_of_d.isoformat(),
+            "sd": start.isoformat(),
         },
     ).fetchall()
     if not rows:
@@ -198,7 +227,7 @@ def bulk_trust_metrics(db: Session, as_of: date, sessions: int = 10) -> dict[str
     ) / 1000.0
     df["volume"] = pd.to_numeric(df["volume"], errors="coerce")
     out: dict[str, dict[str, Any]] = {}
-    for sid, group in df.groupby("stock_id"):
+    for sid, group in df.groupby("stock_id", sort=False):
         group = group.sort_values("date").tail(max(2, sessions))
         if group.empty:
             continue
@@ -235,16 +264,27 @@ def bulk_custodian_structure(db: Session, as_of: date) -> dict[str, dict[str, An
     Levels 1-5 are treated as small-holder accounts and levels 15-16 as large
     holdings. The exact buckets and snapshot dates are returned for disclosure.
     """
+    as_of_iso = _to_date(as_of).isoformat()
     rows = db.execute(
         text(
             """
-            SELECT stock_id, date, holding_shares_level, people, percent
-            FROM custodian_shareholders
-            WHERE date<=:ed AND holding_shares_level!='17'
-            ORDER BY stock_id, date
+            WITH ranked_dates AS (
+              SELECT stock_id, date,
+                     ROW_NUMBER() OVER (PARTITION BY stock_id ORDER BY date DESC) AS rn
+              FROM (
+                SELECT DISTINCT stock_id, date
+                FROM custodian_shareholders
+                WHERE date <= :ed AND holding_shares_level != '17'
+              ) d
+            )
+            SELECT c.stock_id, c.date, c.holding_shares_level, c.people, c.percent
+            FROM custodian_shareholders c
+            JOIN ranked_dates r ON r.stock_id = c.stock_id AND r.date = c.date
+            WHERE r.rn <= 2 AND c.holding_shares_level != '17'
+            ORDER BY c.stock_id, c.date
             """
         ),
-        {"ed": as_of},
+        {"ed": as_of_iso},
     ).fetchall()
     if not rows:
         return {}
@@ -255,19 +295,21 @@ def bulk_custodian_structure(db: Session, as_of: date) -> dict[str, dict[str, An
     df["people"] = pd.to_numeric(df["people"], errors="coerce").fillna(0.0)
     df["percent"] = pd.to_numeric(df["percent"], errors="coerce").fillna(0.0)
     out: dict[str, dict[str, Any]] = {}
-    for sid, group in df.groupby("stock_id"):
+    for sid, group in df.groupby("stock_id", sort=False):
         dates = sorted(group["date"].dropna().unique())[-2:]
         if not dates:
             continue
         snapshots: list[dict[str, Any]] = []
         for snap_date in dates:
             snap = group[group["date"] == snap_date]
+            small = snap[snap["level"].isin({"1", "2", "3", "4", "5"})]
+            large = snap[snap["level"].isin({"15", "16"})]
             snapshots.append(
                 {
                     "date": str(pd.Timestamp(snap_date).date()),
-                    "small_people": float(snap[snap["level"].isin({"1", "2", "3", "4", "5"})]["people"].sum()),
-                    "small_percent": float(snap[snap["level"].isin({"1", "2", "3", "4", "5"})]["percent"].sum()),
-                    "large_percent": float(snap[snap["level"].isin({"15", "16"})]["percent"].sum()),
+                    "small_people": float(small["people"].sum()),
+                    "small_percent": float(small["percent"].sum()),
+                    "large_percent": float(large["percent"].sum()),
                 }
             )
         current = snapshots[-1]
@@ -293,30 +335,41 @@ def bulk_custodian_structure(db: Session, as_of: date) -> dict[str, dict[str, An
 
 
 def bulk_custodian_change(db: Session, as_of: date) -> dict[str, dict[str, Any]]:
+    as_of_iso = _to_date(as_of).isoformat()
     rows = db.execute(
         text(
             """
+            WITH ranked AS (
+              SELECT stock_id, date, people,
+                     ROW_NUMBER() OVER (PARTITION BY stock_id ORDER BY date DESC) AS rn
+              FROM custodian_shareholders
+              WHERE holding_shares_level = '17' AND date <= :ed
+            )
             SELECT stock_id, date, people
-            FROM custodian_shareholders
-            WHERE holding_shares_level = '17' AND date <= :ed
+            FROM ranked
+            WHERE rn <= 3
             ORDER BY stock_id, date DESC
             """
         ),
-        {"ed": as_of},
+        {"ed": as_of_iso},
     ).fetchall()
     out: dict[str, dict[str, Any]] = {}
     if not rows:
         return out
     df = pd.DataFrame(rows, columns=["stock_id", "date", "people"])
     df["stock_id"] = df["stock_id"].astype(str)
-    for sid, g in df.groupby("stock_id"):
-        g = g.head(3)
-        if len(g) < 1:
+    df["people"] = pd.to_numeric(df["people"], errors="coerce")
+    for sid, g in df.groupby("stock_id", sort=False):
+        g = g.dropna(subset=["people"]).head(3)
+        if g.empty:
             continue
-        people = int(g.iloc[0]["people"]) if g.iloc[0]["people"] is not None else None
+        p0 = float(g.iloc[0]["people"])
+        people = int(p0) if math.isfinite(p0) else None
         delta = None
         if len(g) >= 2:
-            delta = float(g.iloc[0]["people"] - g.iloc[-1]["people"])
+            p_last = float(g.iloc[-1]["people"])
+            if math.isfinite(p0) and math.isfinite(p_last):
+                delta = float(p0 - p_last)
         out[str(sid)] = {"people": people, "delta": delta}
     return out
 
@@ -324,17 +377,20 @@ def bulk_custodian_change(db: Session, as_of: date) -> dict[str, dict[str, Any]]
 def bulk_price_change_pct(
     db: Session, as_of: date, lookback: int
 ) -> dict[str, float | None]:
-    start = as_of - timedelta(days=lookback * 3)
+    as_of_d = _to_date(as_of)
+    start = as_of_d - timedelta(days=_calendar_window(lookback))
     rows = db.execute(
         text(
             """
             SELECT stock_id, date, close
             FROM kline_technical
             WHERE date <= :ed AND date > :sd
+              AND close IS NOT NULL AND close > 0
+              AND volume IS NOT NULL AND volume > 0
             ORDER BY stock_id, date
             """
         ),
-        {"ed": as_of, "sd": start},
+        {"ed": as_of_d.isoformat(), "sd": start.isoformat()},
     ).fetchall()
     out: dict[str, float | None] = {}
     if not rows:
@@ -342,14 +398,16 @@ def bulk_price_change_pct(
     df = pd.DataFrame(rows, columns=["stock_id", "date", "close"])
     df["stock_id"] = df["stock_id"].astype(str)
     df["close"] = pd.to_numeric(df["close"], errors="coerce")
-    for sid, g in df.groupby("stock_id"):
+    df = df.dropna(subset=["close"])
+    df = df[df["close"] > 0]
+    for sid, g in df.groupby("stock_id", sort=False):
         g = g.sort_values("date").tail(lookback + 1)
         if len(g) < 2:
             out[str(sid)] = None
             continue
-        old_c, new_c = g["close"].iloc[0], g["close"].iloc[-1]
-        if old_c and old_c > 0:
-            out[str(sid)] = float((new_c - old_c) / old_c * 100)
+        old_c, new_c = float(g["close"].iloc[0]), float(g["close"].iloc[-1])
+        if math.isfinite(old_c) and math.isfinite(new_c) and old_c > 0:
+            out[str(sid)] = float((new_c - old_c) / old_c * 100.0)
         else:
             out[str(sid)] = None
     return out
@@ -358,7 +416,8 @@ def bulk_price_change_pct(
 def bulk_foreign_trust_series(
     db: Session, as_of: date, n_days: int = 15
 ) -> tuple[pd.DataFrame, pd.DataFrame]:
-    start = as_of - timedelta(days=n_days * 3)
+    as_of_d = _to_date(as_of)
+    start = as_of_d - timedelta(days=_calendar_window(n_days))
     rows = db.execute(
         text(
             """
@@ -368,7 +427,7 @@ def bulk_foreign_trust_series(
             ORDER BY stock_id, date
             """
         ),
-        {"ed": as_of, "sd": start},
+        {"ed": as_of_d.isoformat(), "sd": start.isoformat()},
     ).fetchall()
     empty = pd.DataFrame(columns=["stock_id", "date", "net"])
     if not rows:
@@ -386,24 +445,27 @@ def bulk_foreign_trust_series(
 
 
 def bulk_kd_cross(db: Session, as_of: date) -> dict[str, str | None]:
-    start = as_of - timedelta(days=30)
+    as_of_d = _to_date(as_of)
+    start = as_of_d - timedelta(days=max(30, _calendar_window(10)))
     rows = db.execute(
         text(
             """
             SELECT stock_id, date, kd_k, kd_d
             FROM kline_technical
             WHERE date <= :ed AND date > :sd
+              AND close IS NOT NULL AND close > 0
+              AND volume IS NOT NULL AND volume > 0
             ORDER BY stock_id, date
             """
         ),
-        {"ed": as_of, "sd": start},
+        {"ed": as_of_d.isoformat(), "sd": start.isoformat()},
     ).fetchall()
     out: dict[str, str | None] = {}
     if not rows:
         return out
     df = pd.DataFrame(rows, columns=["stock_id", "date", "k", "d"])
     df["stock_id"] = df["stock_id"].astype(str)
-    for sid, g in df.groupby("stock_id"):
+    for sid, g in df.groupby("stock_id", sort=False):
         g = g.dropna(subset=["k", "d"]).sort_values("date")
         if len(g) < 2:
             out[str(sid)] = None

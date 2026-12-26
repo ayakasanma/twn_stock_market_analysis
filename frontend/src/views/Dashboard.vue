@@ -114,13 +114,13 @@
 </template>
 
 <script setup>
-import { ref, onMounted } from "vue";
+import { ref, shallowRef, onMounted } from "vue";
 import { cachedFetch, fetchJson, invalidatePrefix, isStaticApiMode } from "../stores/apiCache";
 
 const loading = ref(false);
 const error = ref("");
 const asOf = ref("");
-const data = ref(null);
+const data = shallowRef(null);
 const url = "/api/dashboard";
 
 const catchingUp = ref(false);
@@ -151,7 +151,7 @@ async function fetchData(force = false) {
   loading.value = true;
   error.value = "";
   try {
-    const json = await cachedFetch(url, () => fetchJson(url), { force });
+    const json = await cachedFetch(url, () => fetchJson(url, { force }), { force });
     asOf.value = json.as_of;
     data.value = json;
   } catch (e) {

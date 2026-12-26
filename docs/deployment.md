@@ -8,7 +8,7 @@
 
 GitHub-hosted Actions 月額度用完時，正式替代架構是 Oracle Cloud A1 常駐排程主機 + 原有 Cloudflare Pages CDN。這不是把網站搬離 Pages：使用者仍讀靜態 CDN，Oracle 只負責盤後 SQLite 計算、匯出與 Direct Upload；未來低延遲 AI POST 請求應另放 Cloudflare Worker（並用 Durable Object／D1／KV 保存精簡狀態），不要開放 A1 的 FastAPI 到公網，也不要讓 AI 請求直接掃 400MB 級 SQLite。
 
-遷移目前採雙軌：Oracle 的 `TWN_STOCK_PUBLISH=shadow` 只寫 `oracle-shadow` preview；GitHub-hosted writer schedules 在交易式切換前保留作 rescue。2026-07-21 起 hosted jobs 因 Actions billing gate 在零步驟即失敗，正式站停在 2026-07-20，因此五日驗收以官方 TWSE 交易日與 Oracle 自身 freshness/coverage 為 authority，舊 production 只作非阻擋 UI／歷史 baseline；不可假裝 stale production 是同日 comparator，也不可在 Oracle bootstrap/驗收前把 rescue schedule 先刪掉。
+遷移目前採雙軌：Oracle 的 `TWN_STOCK_PUBLISH=shadow` 只寫 `oracle-shadow` preview；GitHub-hosted writer schedules 在交易式切換前保留作 rescue。2026-07 起因私有 repo 的 Actions 月額度反覆在月底觸頂（如 2026-07-21、2026-11-25、2026-12-25），五日驗收以官方 TWSE 交易日與 Oracle 自身 freshness/coverage 為 authority，舊 production 只作非阻擋 UI／歷史 baseline；不可假裝 stale production 是同日 comparator，也不可在 Oracle bootstrap/驗收前把 rescue schedule 先刪掉。2026-12 已先將 hosted workflows 導入休市日 preflight、當日已成功短跳、週六 TDCC 未變略過、watchdog 熔斷、backfill 冷卻與 `.venv`/Wrangler 快取，把月耗壓回免費額度內，並新增可選的 $0 `ops/cloudflare-scheduler/` 準點排程橋接。
 
 ### 1. 免費資源與網路配置
 
@@ -104,7 +104,7 @@ sudo bash /opt/twn-stock/current/ops/oci/bin/install-github-runner.sh
 
 installer 只能由 root 執行且不接受 positional argument；token 可由隱藏 prompt、短命 `RUNNER_TOKEN` 或非互動 stdin 傳入，環境變數會立即 unset，stdin 會清掉 PowerShell 5 的 UTF-8 BOM／CRLF。Installer 以 runner 官方支援的 `ACTIONS_RUNNER_INPUT_TOKEN` 經最小化 environment 交給 `config.sh`，不使用 `--token` argv，且註冊時要求 `twnrunner` 沒有其他程序。不要把 token 放在 command line、EnvironmentFile、unit 或 log。`/opt/actions-runner` 必須完全不存在且不是 symlink；若已有 runtime／fixed service，先到 GitHub repository Settings 明確移除舊 runner，再停用並移除本機 `twn-stock-github-runner.service` 與 runtime，不要直接重跑覆蓋。只要已開始呼叫 GitHub registration，即使 config 回傳失敗也屬遠端狀態不確定，installer 會保留 runtime 供檢查 repository runner list 與明確 deregistration；只有 registration 前失敗才清除本輪新建 runtime。
 
-runner 固定版本 2.336.0，使用獨立 `twnrunner`（不是 `twnstock` authority owner），label 是 `self-hosted,Linux,ARM64,oci-bootstrap`。它以 root-owned `twn-stock-github-runner.service` 固定降權成 `twnrunner`，不執行可被 job 改寫的 `svc.sh`；primary group 只能是 `twnrunner`，唯一 supplemental group 是讀取 bootstrap bundle 所需的 `twnstock`。設定含 `--disableupdate` 以維持 version/hash pin；依 [GitHub self-hosted runner update contract](https://docs.github.com/en/actions/reference/runners/self-hosted-runners)，新版本可用後 30 日內必須人工更新 pin 與 SHA，critical security update 則可能更早停止派 job。這是後續每日 mirror 仍會使用的 persistent runner，不可改成 ephemeral，也不可在每個 job 後刪除 credentials。相關程式合併至 default branch 後，手動 dispatch `Bootstrap OCI authorities from the last good GitHub caches`。Runner 只有兩條無參數 sudo：bootstrap 成功前的一次性 root helper，以及永久 sudo-as-`twnstock` 的固定路徑 mirror snapshot helper；不可增加任意 shell/path。Workflow 只在這台 self-hosted runner 執行，依序：
+runner 固定版本 2.339.1，使用獨立 `twnrunner`（不是 `twnstock` authority owner），label 是 `self-hosted,Linux,ARM64,oci-bootstrap`。它以 root-owned `twn-stock-github-runner.service` 固定降權成 `twnrunner`，不執行可被 job 改寫的 `svc.sh`；primary group 只能是 `twnrunner`，唯一 supplemental group 是讀取 bootstrap bundle 所需的 `twnstock`。設定含 `--disableupdate` 以維持 version/hash pin；依 [GitHub self-hosted runner update contract](https://docs.github.com/en/actions/reference/runners/self-hosted-runners)，新版本可用後 30 日內必須人工更新 pin 與 SHA，critical security update 則可能更早停止派 job。這是後續每日 mirror 仍會使用的 persistent runner，不可改成 ephemeral，也不可在每個 job 後刪除 credentials。相關程式合併至 default branch 後，手動 dispatch `Bootstrap OCI authorities from the last good GitHub caches`。Runner 只有兩條無參數 sudo：bootstrap 成功前的一次性 root helper，以及永久 sudo-as-`twnstock` 的固定路徑 mirror snapshot helper；不可增加任意 shell/path。Workflow 只在這台 self-hosted runner 執行，依序：
 
 1. 清空 persistent workspace，用 SHA-pinned `actions/cache/restore` 還原最新 default-branch `static-market-db-`。
 2. 還原最新 `static-pages-dist-`。
@@ -128,7 +128,7 @@ sudo bash /tmp/install-cache-stager-runner.sh
 # 只在隱藏 prompt 貼上短效 repository runner registration token。
 ```
 
-這是獨立的 E2 安裝器，不能改用 A1 的 ARM installer。它固定驗證官方 Actions runner `2.336.0` Linux X64 SHA-256，建立無 sudo、無 `twnstock` 群組的 system user `twnrunner`，並以 `twnrunner:twnrunner 0700` 建立 `/var/lib/twn-stock-authority-transfer`。Runner label 固定為 `oci-cache-stager`，使用 `--ephemeral --disableupdate`，systemd 只啟動這一次而不 enable；installer 以 UID-scoped iptables 只拒絕 `twnrunner` 連 OCI metadata HTTP/80，避免 job 取得 waiter instance principal，但保留同 IP 的 OCI DNS/53，不能改成封鎖整個 `169.254.169.254`。處理一個 job 後 runner 會停止並刪除本機 credentials。Registration token 不接受 positional argument、不寫 EnvironmentFile／unit／log；可從 `/dev/tty` 隱藏讀取、短命的 `RUNNER_TOKEN` shell environment，或非互動 stdin 傳入。stdin 路徑會移除 Windows PowerShell 5 自動加入的 UTF-8 BOM／CRLF；註冊時同樣透過官方 `ACTIONS_RUNNER_INPUT_TOKEN` 而非 argv，且必須沒有其他 `twnrunner` 程序。註冊後立即 unset 並刪除 configure diagnostics。註冊前失敗會清除 installer 專用 runtime root 以便安全重試；一旦開始註冊，即使 config 回傳失敗也保留 runtime 供明確 deregister，不製造無法移除的 orphan runner。
+這是獨立的 E2 安裝器，不能改用 A1 的 ARM installer。它固定驗證官方 Actions runner `2.339.1` Linux X64 SHA-256，建立無 sudo、無 `twnstock` 群組的 system user `twnrunner`，並以 `twnrunner:twnrunner 0700` 建立 `/var/lib/twn-stock-authority-transfer`。Runner label 固定為 `oci-cache-stager`，使用 `--ephemeral --disableupdate`，systemd 只啟動這一次而不 enable；installer 以 UID-scoped iptables 只拒絕 `twnrunner` 連 OCI metadata HTTP/80，避免 job 取得 waiter instance principal，但保留同 IP 的 OCI DNS/53，不能改成封鎖整個 `169.254.169.254`。處理一個 job 後 runner 會停止並刪除本機 credentials。Registration token 不接受 positional argument、不寫 EnvironmentFile／unit／log；可從 `/dev/tty` 隱藏讀取、短命的 `RUNNER_TOKEN` shell environment，或非互動 stdin 傳入。stdin 路徑會移除 Windows PowerShell 5 自動加入的 UTF-8 BOM／CRLF；註冊時同樣透過官方 `ACTIONS_RUNNER_INPUT_TOKEN` 而非 argv，且必須沒有其他 `twnrunner` 程序。註冊後立即 unset 並刪除 configure diagnostics。註冊前失敗會清除 installer 專用 runtime root 以便安全重試；一旦開始註冊，即使 config 回傳失敗也保留 runtime 供明確 deregister，不製造無法移除的 orphan runner。
 
 E2 的 `/opt/actions-runner-cache-stager` 與 fixed service 必須在安裝前完全不存在；`twnrunner` 的群組集合必須精確只有 primary `twnrunner`，不能加入 `docker`、`lxd`、`disk` 或任何 supplemental group，workflow 第一個 step 也會重驗。註冊開始後若 config/start 中斷，cleanup 會先停 fixed service，但保留 runtime 與 UID-scoped metadata deny，直到 operator 明確檢查 GitHub runner list、deregister 並 teardown；不可先移除 firewall 讓可能仍在線的 runner 取得 instance principal。
 
@@ -188,14 +188,14 @@ terraform apply oracle-a1-cleanup.tfplan
 
 | 時間 | stage | 發布／驗證 |
 | --- | --- | --- |
-| 平日 13:35、13:50、14:05、14:15 | `market-close` | K-line candidate、D/W/M incremental、目標 14:30 前 |
+| 平日 13:50（內建 3 次重試）、14:15 備援 | `market-close` | K-line candidate、D/W/M incremental、目標 14:30 前（當日已 promote 自動略過） |
 | 平日 14:25、14:35 | `verify` | authority 與當日 market-close run |
 | 平日 16:20／17:05 | `mainforce`／verify | 法人 + 最新分點 |
 | 平日 17:10／19:15；週六 09:30 | `full`／verify | 全站 authoritative export |
-| 平日 20:40、22:40／23:05 | `etf`／verify | ETF 持股、價格、配息、toolkit |
+| 平日 20:40、22:40／23:05 | `etf`／verify | ETF 持股、價格、配息、toolkit（20:40 已 promote 時 22:40 自動略過） |
 | Tue–Sat 02:30；Sat 11:00 | `kline-backfill` | 每批 240；無 token 仍硬上限 240 |
-| 平日 23:30；Sun 02:20 | `mainforce-backfill` | 平日 60、週日 240 |
-| 每日 01:30／04:30 | backup／release sync | SQLite+site 備份；reviewed main 原子 release |
+| 平日 23:30；Sun 02:20 | `mainforce-backfill` | 平日 60、週日 240（台北時區判定） |
+| 每日 01:30／04:30 | backup／release sync | SQLite+site 備份；reviewed main 原子 release（同 SHA 自動略過，不原地重建） |
 
 手動測試指令：
 
@@ -213,7 +213,7 @@ ETF report 的 `persistence_class=publishable` 才能 export；`cacheable_partia
 
 ### 5. Shadow、正式切換與回復
 
-保持 `TWN_STOCK_PUBLISH=shadow` 至少五個官方交易日，且 `TWN_STOCK_SHADOW_REQUIRED_SESSIONS` 不可設為 5 以下。`scripts/ops/oci_shadow_acceptance.py` 由 23:05 verify 與次日 01:30 restore-tested backup 自動 collect；它用 TWSE official calendar 防止整日未跑被略過，並把上一官方年度合併留在 cache，避免一月跨年窗口把未知休市日當 weekday。它驗四個 stage 時限／target／promotion、local+remote manifest hash、HTTP+Chromium、full freshness/fallback/strategy/timing、cgroup memory/swap/OOM、lock wait、磁碟與逐日備份。1 OCPU／6 GB 的硬門檻是 peak <=90%、swap <=1 GiB、zero OOM、full <=7,500 秒且仍於 19:15 前完成。每個 writer attempt 都會納入觀察；malformed/future/inverted timestamps、失敗、殘留 running、OOM、資源／磁碟／鎖異常會重置對應交易日或令整體 invalid，不能因 SQL時間篩選而消失。`kline-backfill` 與 `mainforce-backfill` 也各須在候選連續窗口內至少成功一次。尚未啟動第一個 market-close shadow 交易日前維持 `collecting`，不會讓首次可還原 backup 被誤報成五日失敗。
+保持 `TWN_STOCK_PUBLISH=shadow` 至少五個官方交易日，且 `TWN_STOCK_SHADOW_REQUIRED_SESSIONS` 不可設為 5 以下。`scripts/ops/oci_shadow_acceptance.py` 由 23:05 verify 與次日 01:30 restore-tested backup 自動 collect；它用 TWSE official calendar（OpenAPI 年底切換下年度或新主機一月跨年缺前一年快取時，自動回退官方 TWSE RWD `?date={year}0101&response=json`）防止整日未跑被略過，並把上一官方年度合併留在 cache，避免跨年窗口把未知休市日當 weekday。它驗四個 stage 時限／target／promotion、local+remote manifest hash、HTTP+Chromium、full freshness/fallback/strategy/timing、cgroup memory/swap/OOM、lock wait、磁碟與逐日備份。1 OCPU／6 GB 的硬門檻是 peak <=90%、swap <=1 GiB、zero OOM、full <=7,500 秒且仍於 19:15 前完成。每個 writer attempt 都會納入觀察；malformed/future/inverted timestamps、失敗、殘留 running、OOM、資源／磁碟／鎖異常會重置對應交易日或令整體 invalid，不能因 SQL時間篩選而消失。`kline-backfill` 與 `mainforce-backfill` 各須在候選連續窗口內至少成功一次。尚未啟動第一個 market-close shadow 交易日前維持 `collecting`，不會讓首次可還原 backup 被誤報成五日失敗。
 
 ```bash
 sudo -u twnstock /usr/local/sbin/twn-stock-run-stage acceptance collect
@@ -278,32 +278,37 @@ CLOUDFLARE_API_TOKEN=<Cloudflare API token with Pages edit permission>
 CLOUDFLARE_ACCOUNT_ID=<Cloudflare account id>
 ```
 
-可選的 `FINMIND_TOKEN` 只供十年 K 線漸進回補提高每小時額度。未設定時，`scripts/backfill_kline_history.py` 即使收到更大的 `--limit` 也會把有效批次硬上限設為 240；有 token 時才可由維運者依帳號額度調高。平日與週六排程預設仍是每批 240 檔。
+可選的 `FINMIND_TOKEN` 只供十年 K 線漸進回補提高每小時額度。未設定時，`scripts/backfill_kline_history.py` 即使收到更大的 `--limit` 也會把有效批次硬上限設為 240；有 token 時才可由維運者依帳號額度調高。週六維護排程預設仍是每批 240 檔（零進展稀疏股採 21 天冷卻，無變更時略過 DB cache 上傳）。
 
 首次部署：
 
-1. 先在 Cloudflare Dashboard 建立 Pages 專案 `twn-stock-market-analysis`，production branch 設為 `main`；也可在已登入 Wrangler 的環境執行 `npx wrangler pages project create twn-stock-market-analysis --production-branch=main`。workflow **只做 Direct Upload，不會建立專案**。
+1. 先在 Cloudflare Dashboard 建立 Pages 專案 `twn-stock-market-analysis`，production branch 設為 `main`；也可在已登入 Wrangler 的環境執行 `npx wrangler@4.112.0 pages project create twn-stock-market-analysis --production-branch=main`。workflow **只做 Direct Upload，不會建立專案**。
 2. 在 GitHub repo secrets 設定 `CLOUDFLARE_API_TOKEN` 與 `CLOUDFLARE_ACCOUNT_ID`。
 3. 到 GitHub Actions 手動執行 `Deploy static site to Cloudflare Pages`，`project_name` 保留 `twn-stock-market-analysis`。
 4. 首次完整資料建置選 `full`；若只想測部署可用 `warm`，日常盤後則用 `daily`。
 
 workflow 會自動：
 
-1. 還原上一輪 SQLite cache。
-2. 補抓/更新 K 線、三大法人、TDCC 最新集保戶數與 ETF 持股。
-3. 匯出靜態 API JSON。
-4. 用 `VITE_STATIC_API=true` build 前端。
-5. 用 Wrangler Direct Upload 部署到 Cloudflare Pages。
+1. 平日排程先以零依賴 preflight 檢查 TWSE 官方休市日（含年底 RWD 指定年度回退）；週六 09:30 在還原 DB 後若週五 deploy 已成功且 TDCC 集保日期未變即直接略過 55 分鐘全量匯出。
+2. 還原上一輪 SQLite cache、`.venv` 虛擬環境快取與固定版 `wrangler@4.112.0` 快取。
+3. 補抓/更新 K 線、三大法人、TDCC 最新集保戶數與 ETF 持股（若當日已完成市場刷新與稽核，`daily` 只抓 5 日重疊，節省重複 35 日抓檔）。
+4. 匯出靜態 API JSON。
+5. 用 `VITE_STATIC_API=true` build 前端（`frontend/.npmrc` 啟用 `ignore-scripts=true`）。
+6. 用快取的固定版 `wrangler@4.112.0` Direct Upload 部署到 Cloudflare Pages。
 
-Python/pip 與 npm 依賴均使用 Actions cache。市場 SQLite cache key 是 `static-market-db-${{ github.run_id }}-${{ github.run_attempt }}`：同一 run 重跑也會產生新的 immutable cache，並用 `static-market-db-` restore prefix 取得最近成功快照。部署、三個每日輕量 refresh 與兩個回補 workflows 成功後會先刪到只剩最近 7 份舊 DB cache，待本次 post-save 後總數最多約 8 份；五個非部署 writer 使用 `fail-on-cache-miss`，避免以空 DB 蓋掉 production cache，deploy 保留 cold bootstrap 能力。成功完整 Pages 上傳另保存 `frontend/dist` 為 immutable `static-pages-dist-...`，快速 K 線與 ETF 發布只還原已驗證的最後快照並保留最近 3 份。清理為 best-effort，GitHub cache API 暫時失敗不應讓已完成的工作被標成失敗。
+Python `.venv`、npm 與固定版 `wrangler@4.112.0` 均使用 Node 24 Actions cache（`actions/cache@v5`、`actions/checkout@v6`、`actions/setup-python@v6`、`actions/setup-node@v6`、`actions/upload-artifact@v6`）。市場 SQLite cache key 是 `static-market-db-${{ github.run_id }}-${{ github.run_attempt }}`：同一 run 重跑也會產生新的 immutable cache，並用 `static-market-db-` restore prefix 取得最近成功快照。部署、三個每日輕量 refresh 與兩個回補 workflows 成功後會先刪到只剩最近 7 份舊 DB cache，待本次 post-save 後總數最多約 8 份；兩個回補與週六 deploy 僅在實際變更資料庫（`database_mutated=true`／執行匯出）時才上傳新 DB cache。五個非部署 writer 使用 `fail-on-cache-miss`，避免以空 DB 蓋掉 production cache，deploy 保留 cold bootstrap 能力。成功完整 Pages 上傳另保存 `frontend/dist` 為 immutable `static-pages-dist-...`，快速 K 線與 ETF 發布只還原已驗證的最後快照並保留最近 3 份。清理為 best-effort，GitHub cache API 暫時失敗不應讓已完成的工作被標成失敗。
 
 正式 workflow 呼叫 exporter 時使用 `--min-stock-count 1800 --required-stock-id 8358`。少於 1,800 檔四碼台股或遺失 `8358` 會在 build／Cloudflare 上傳前直接失敗，避免把空／殘缺 SQLite cache 發布到 production。required stock 還有逐資產硬閘門：8358 的 D/W/M K 線與 `/analysis` 四個 URL 都必須是 `computed`，K 線必須 nonempty；任一 fallback／空檔都直接失敗，不能使用全市場 1% 容錯。其他台股的 analysis fallback 或 K 線空白／fallback 影響股數，各自不得超過 `max(5, ceil(匯出股票數 × 1%))`；海外 K 線異常代號不得超過 `max(1, ceil(海外代號數 × 2%))`。請查看 `_manifest.json` 的 `error` 與 coverage 欄位修根因，不要調高門檻掩蓋回歸。
 
 策略實驗室另有發布閘門：`/api/market/strategy-lab` 必須為 `ready`，九個指定 family ID 必須全數存在，至少四個 variants、四個不同家族各有 30 筆以上樣本，且至少一個多方家族通過 n≥30、扣成本淨期望 >0、PF>1。`stock_decisions` 缺口與無效 `market_view`（非 bullish/bearish、分數超出 -100..100 或 coverage 超出 0..1）的缺口，各自都不得超過 `max(5, ceil(匯出台股數 × 1%))`。新增兩個研究假說不能降低可執行門檻，收盤後訊號在未知隔日開盤前只能 `wait_entry_open`，不得輸出虛構的價位。重複／insufficient 家族不可湊數；匯出器先建立這個單一市場資產，再將對應決策嵌入 entry signals 與既有每股 `/analysis`。K 線研究品質隔離不算 fallback：被隔離股票仍須有偏多／偏空方向，但只能低信心、不得有 entry／stop／target；寬版匯出發現違規就直接失敗。
 
-`.github/workflows/validate-strategy-research.yml` 是部署前的唯讀研究閘門。策略相關 PR 或手動執行時，它先以 Actions API 找出 repository default branch 最新 `static-market-db-` key，再用 `actions/cache/restore@v4` 精確還原該 production cache；不使用可能優先命中特性分支 cache 的模糊 restore。接著立即複製 DB／WAL／SHM 到 runner 暫存目錄，對副本執行 `scripts/export_strategy_research.py --min-stock-count 1800`，並上傳 `strategy-research-summary.json` 與 `strategy-research-full.json`（保留 14 日）。腳本使用 SQLite `mode=ro` 與 `PRAGMA query_only=ON`，直接重算而不寫 `strategy_lab_snapshot`，再套用正式 exporter 的同一個策略 coverage validator。workflow 權限只有 `contents: read`／`actions: read`，不讀 Cloudflare 或市場資料 secrets、不跑 Node／Wrangler、不部署、不保存 `static-market-db-`／SQLite cache，也不加入 `market-database-writer` concurrency group；Python dependency cache 可照常使用。
+`.github/workflows/validate-strategy-research.yml` 是部署前的唯讀研究閘門。策略相關 PR 或手動執行時，它先以 Actions API 找出 repository default branch 最新 `static-market-db-` key，再用 `actions/cache/restore@v5` 精確還原該 production cache；不使用可能優先命中特性分支 cache 的模糊 restore。接著立即複製 DB／WAL／SHM 到 runner 暫存目錄，對副本執行 `scripts/export_strategy_research.py --min-stock-count 1800`，並上傳 `strategy-research-summary.json` 與 `strategy-research-full.json`（保留 14 日）。腳本使用 SQLite `mode=ro` 與 `PRAGMA query_only=ON`，直接重算而不寫 `strategy_lab_snapshot`，再套用正式 exporter 的同一個策略 coverage validator。workflow 權限只有 `contents: read`／`actions: read`，不讀 Cloudflare 或市場資料 secrets、不跑 Node／Wrangler、不部署、不保存 `static-market-db-`／SQLite cache，也不加入 `market-database-writer` concurrency group；Python `.venv` dependency cache 可照常使用。
 
-平日排程分四個發布／維護階段：13:45、14:05、14:20 由 `refresh-market-close` 重複嘗試股票主檔、K 線／法人與品質稽核，成功後還原最近完整 `static-pages-dist-`，只重算全台股 D/W/M K 線，驗證 1,800 檔與 8358 後直接發布，正常啟動時以 14:30 前可見為操作目標；16:20 再確認當日行情／上市上櫃法人後抓全市場最新分點；17:10 保留原 `daily` 完整 refresh、static export 與 Pages deployment；20:40、22:40 由 `refresh-etf-holdings` 更新全部國內主動式與規模前 30 的國內被動式 ETF，再把 ETF 市場資產 patch 到同一可信 Pages 快照。正式 deploy 設 `DATA_REFRESH_MAINFORCE_BACKFILL_LIMIT=0`，不在發布 critical path 逐日補分點歷史；該工作由 `backfill-mainforce` 平日 22:20 每批 60 檔、週日 02:20 每批 240 檔另行處理。GitHub cron 是 best-effort，實際可能延遲；13:45/14:05/14:20 多次嘗試和 14:25/14:35 watchdog 降低延遲風險，但不是 SLA。腳本以台北 13:30／16:00 cutoff 與 TWSE 官方休市表解析最近應有交易日，跨夜、週末或休市不會誤驗尚未公布的今天。另有不寫 SQLite 的 `.github/workflows/daily-refresh-watchdog.yml` 在平日 14:25／14:35 與 15:05–23:05 檢查 default branch 各階段；它每輪只 dispatch 最早缺失或失敗的前置階段，23:05 先守 ETF，再以 `stock_limit=60` 補派缺失的分點回補。deploy 的 run name 帶 `pages:<project>`，守門員只把 `pages:twn-stock-market-analysis` 視為正式站健康。守門員同樣受 GitHub schedule 延遲影響，且不取代資料 freshness gate。
+平日排程分四個發布／維護階段：13:45、14:05、14:20 由 `refresh-market-close` 嘗試股票主檔、K 線／法人與品質稽核，成功後還原最近完整 `static-pages-dist-`，只重算全台股 D/W/M K 線，驗證 1,800 檔與 8358 後直接發布，正常啟動時以 14:30 前可見為操作目標；一旦當日已有成功 run（或官方休市），其餘觸發在 preflight 數秒內略過；16:20 再確認當日行情／上市上櫃法人後抓全市場最新分點（若 0 網路失敗且全為當日資料但仍未達覆蓋率則跳過無效 10 分鐘重試，暫時錯誤只 delta 補抓缺檔）；17:10 保留原 `daily` 完整 refresh、static export 與 Pages deployment；20:40、22:40 由 `refresh-etf-holdings` 更新全部國內主動式與規模前 30 的國內被動式 ETF（20:40 已成功時 22:40 短跳），再把 ETF 市場資產 patch 到同一可信 Pages 快照。正式 deploy 設 `DATA_REFRESH_MAINFORCE_BACKFILL_LIMIT=0`，不在發布 critical path 逐日補分點歷史；該工作由 `backfill-mainforce` 週三 22:20 每批 60 檔、週日 02:20 每批 240 檔另行處理（含 30 天無歷史表日期冷卻與零變更略過上傳）。腳本以台北 13:30／16:00 cutoff 與 TWSE 官方休市表（含年底 RWD 指定年度回退）解析最近應有交易日，跨夜、週末或休市不會誤驗尚未公布的今天。另有不寫 SQLite 的 `.github/workflows/daily-refresh-watchdog.yml` 在平日 14:35、16:55、18:35、22:05、23:05 檢查 default branch 各階段，具官方休市日略過與每階段單日最多 2 次補派／3 次失敗的熔斷保護；它每輪只 dispatch 最早缺失或失敗的前置階段，23:05 先守 ETF，再以 `stock_limit=60` 補派缺失的分點回補。deploy 的 run name 帶 `pages:<project>`，守門員只把 `pages:twn-stock-market-analysis` 視為正式站健康。
+
+### 可選 $0 準點排程橋接（`ops/cloudflare-scheduler/`）
+
+GitHub Actions 免費 `schedule:` 在熱門時段可能延遲 6–8 小時。若在 Oracle A1 取得前想消除延遲，可部署 `ops/cloudflare-scheduler/`（Cloudflare Workers Free：5 個 Cron Triggers、100,000 req/day、$0）：它在台北 13:55、16:25、17:15、22:15 與週六 09:30 準點執行，先查 TWSE 官方休市日（含 RWD 年度回退），僅在交易日以 fine-grained PAT 呼叫 GitHub `workflow_dispatch`，且 `workers_dev = false`、`fetch()` 固定回 404 不開公開觸發入口。詳見 `ops/cloudflare-scheduler/README.md`；切往 Oracle A1 `production` 後停用此 Worker。
 
 增量發布由 `scripts/export_incremental_static.py` 執行。`--kind kline` 必須驗證 market-close target 與股票 universe，逐檔從 SQLite 一次讀最多 2,880 根日線後衍生 D360/W200/M120，只替換對應 static URL；`--kind etf` 從快照內既有 `/api/market/strategy-lab` 讀取盤面觀點，再輸出 ETF recommendations、單一 `/api/etf/toolkit`、overview、daily changes、1/5/20/60 日 flow rankings、top holdings 與逐 ETF diff。`toolkit` 集中週頻績效、完整持股相似度組合、官方配息日曆與退休試算輸入，不拆成 per-pair／per-period 靜態檔。兩者都合併 `_manifest.json.incremental_updates`，不刪除其他資產。K 線 patch 不更新 `/analysis`，ETF patch 不重算策略，因此 17:10 完整 deploy 仍是全站權威；Pages snapshot cache miss、基底不足 1,800 檔、8358 四資產不完整或既有 fallback 超標時一律 fail closed。
 
@@ -311,13 +316,13 @@ Python/pip 與 npm 依賴均使用 Actions cache。市場 SQLite cache key 是 `
 
 ### 背景抓取資料來源
 
-- K 線：14:20 與 `daily` 先用 TWSE/TPEx OpenAPI upsert 股票主檔，讓新上市／更名不必等 cold bootstrap；接著公開行情會重抓最近 35 日，漏跑一日仍可 catch up。`full` / `bootstrap` 另補齊低於 1,280 根日 K 的全市場台股。十年 backlog 尚未清空期間，`.github/workflows/backfill-kline-history.yml` 平日 19:30（台北）及每週六 11:00 各取 240 檔 FinMind `TaiwanStockPrice` 十年區間，目標約 2,520 根；候選先跑未嘗試股票，首次輪替內依較早 `list_date` 優先（缺值退到最早已有 K 線），再重試最舊的 partial/failed。`kline_history_backfill` 記錄完成、完整區間、近期上市、部分重試與失敗；已有完整區間或可證明近期上市時，本輪 `loaded=0` 仍可標成相應 complete。FinMind 成交量在寫入時由股除以 1,000 轉張。產業地圖的海外上市領先股另存 `global_indicator_kline` 完整 OHLCV；首次或少於 240 根時抓五年，既有代號每日重疊更新近六個月，`full/bootstrap` 強制回補五年。發布時以 `industry_chain.json` 上市 leaders（排除台股重複與 COMEX 期貨）為完整母體，不以 cache 現有代號縮小範圍；cold/partial cache 超過 2% 容錯會阻止部署。
-- EPS/估值：排程先同步版控核准的法人共識與題材情境，從公開新聞 RSS 發現待覆核候選，並由 TWSE/TPEx MOPS OpenAPI 同步股本。正 EPS 依自身／同業 PE，虧損股依同業 P/S；題材情境永遠不影響自動推薦。
-- 公司介紹／主題：排程會重建 `stock_theme_cache`、taxonomy 與 `company_profile_cache`。公司網址由 TWSE OpenAPI `t187ap03_L`、`t187ap03_P` 及 TPEx OpenAPI `mopsfin_t187ap03_O` 取得，再抓公司官網的 title／description metadata；解析器支援一般、OG、Twitter、JSON-LD 描述與 UTF-8／Big5／CP950，拒絕明顯亂碼，且不足 24 字的 description 仍留在漸進重試佇列。Profile precedence 固定為 `curated` → `official_website` → 使用者提供的 AI Stock Map 離線 `reference` → Yahoo `reference` → `taxonomy_fallback`；AI/Yahoo 共用既有 `reference` status，AI 另帶未逐檔覆核 notice。Curated／official 勝出時，AI 摘要與分類只放在分開的 `external_reference_*` 欄位，TPEx 階層只放 `tpex_reference_*`。官網失敗要保留既有內容或明示分類暫補，不得回空。`daily` 優先補尚未嘗試者並以最多 400 家漸進輪替，`full/bootstrap` 掃完整清單。兩個離線 JSON 由人工 read-only 產生器建立並版控，不在 Actions 抓來源網站；名稱衝突、目標價、EPS、營收／獲利預估、年份／季度與百分比等時效句會隔離。AI core memberships 永遠 `is_primary=0`，curated stocks 不插 AI core rows，既有 curated／keyword primary 優先且 AI 不得改 `precise_group`。沒有正式 primary 時 per-stock active primary 保持 unknown／taxonomy fallback；AI 候選 view 不帶 metrics、events、global leaders、transmission 或 chokepoint。AI／TPEx reference 不得進 themes、策略／回測、估值、資金流、segment signal、瓶頸或證據覆蓋。
+- K 線：14:20 與 `daily` 先用 TWSE/TPEx OpenAPI upsert 股票主檔，讓新上市／更名不必等 cold bootstrap；接著公開行情在 `market-close` 重抓最近 35 日（同時零額外請求順帶寫入 `MI_INDEX` 中的追蹤 TWSE ETF），若當日已完成刷新與稽核，`17:10 daily` 可縮成 5 日重疊。`full` / `bootstrap` 另補齊低於 1,280 根日 K 的全市場台股。`.github/workflows/backfill-kline-history.yml` 每週六 11:00（台北）取 240 檔 FinMind `TaiwanStockPrice` 十年區間，目標約 2,520 根；候選先跑未嘗試股票，首次輪替內依較早 `list_date` 優先（缺值退到最早已有 K 線），再重試最舊的 partial/failed，且對零進展 `partial_retry` 設 21 天冷卻。`kline_history_backfill` 記錄完成、完整區間、近期上市、部分重試與失敗；已有完整區間或可證明近期上市時，本輪 `loaded=0` 仍可標成相應 complete。FinMind 成交量在寫入時由股除以 1,000 轉張。產業地圖的海外上市領先股另存 `global_indicator_kline` 完整 OHLCV；首次或少於 240 根時抓五年，既有代號每日重疊更新近六個月，`full/bootstrap` 強制回補五年。發布時以 `industry_chain.json` 上市 leaders（排除台股重複與 COMEX 期貨）為完整母體，不以 cache 現有代號縮小範圍；cold/partial cache 超過 2% 容錯會阻止部署。
+- EPS/估值：排程先同步版控核准的法人共識與題材情境，從公開新聞 RSS 發現待覆核候選（排除「2027年」等年份數字誤歸戶至同號股票），並由 TWSE/TPEx MOPS OpenAPI 同步股本。正 EPS 依自身／同業 PE（跨斷面同業池全量統計，不裁切最後 60 檔），虧損股依同業 P/S；題材情境永遠不影響自動推薦。
+- 公司介紹／主題：排程會重建 `stock_theme_cache`、taxonomy 與 `company_profile_cache`。公司網址由 TWSE OpenAPI `t187ap03_L`、`t187ap03_P` 及 TPEx OpenAPI `mopsfin_t187ap03_O` 取得，再抓公司官網的 title／description metadata（阻擋私網／loopback／link-local `169.254.169.254` SSRF 且限制回應上限 1 MiB）；解析器支援一般、OG、Twitter、JSON-LD 描述與 UTF-8／Big5／CP950，拒絕明顯亂碼，且不足 24 字的 description 仍留在漸進重試佇列。Profile precedence 固定為 `curated` → `official_website` → 使用者提供的 AI Stock Map 離線 `reference` → Yahoo `reference` → `taxonomy_fallback`；AI/Yahoo 共用既有 `reference` status，AI 另帶未逐檔覆核 notice。Curated／official 勝出時，AI 摘要與分類只放在分開的 `external_reference_*` 欄位，TPEx 階層只放 `tpex_reference_*`。官網失敗要保留既有內容或明示分類暫補，不得回空。`daily` 優先補尚未嘗試者並以最多 400 家漸進輪替，`full/bootstrap` 掃完整清單。兩個離線 JSON 由人工 read-only 產生器建立並版控，不在 Actions 抓來源網站；名稱衝突、目標價、EPS、營收／獲利預估、年份／季度與百分比等時效句會隔離。AI core memberships 永遠 `is_primary=0`，curated stocks 不插 AI core rows，既有 curated／keyword primary 優先且 AI 不得改 `precise_group`。沒有正式 primary 時 per-stock active primary 保持 unknown／taxonomy fallback；AI 候選 view 不帶 metrics、events、global leaders、transmission 或 chokepoint。AI／TPEx reference 不得進 themes、策略／回測、估值、資金流、segment signal、瓶頸或證據覆蓋。
 - 三大法人：排程從 TWSE/TPEx 公開資料補齊。
 - 集保戶數：排程從 TDCC/政府開放資料的「集保戶股權分散表」抓最新全市場 CSV，寫入 SQLite cache 後再匯出 static API。
 - ETF 工作台：完整 daily 與獨立 20:40／22:40 排程抓 TWSE ETF 清單、MoneyDJ ETF 最新持股，追蹤全部國內主動式與規模前 30 的國內被動式；cache 不足兩期時可搭配公開 GitHub CSV 主動式歷史快照。TWSE master 先要求至少 100 筆且保留前次 80%，官方配息來源冷啟動要求至少 500 筆／50 檔，後續不得跌破前次 80%；驗證失敗一律保留舊 cache。排程另以證交所 `STOCK_DAY` 補主動式尾碼 ETF 的官方 OHLCV：先以低並行抓全部 ETF 的精確 target session、只重試缺檔並通過 90% freshness gate，之後才 best-effort 回補 target 前的歷史，避免多年 cold fetch 失敗連帶丟掉當日 K 線。它並從證交所 ETF e添富同步近五年到次年的除息、基準日、發放日與每單位現金收益分配。價格或配息來源失敗會保留既有 cache 並在 `/api/etf/toolkit.availability` 顯示缺口，不以參考站、成分股動能或推估日期補值；production full/incremental export 同時拒絕 fallback、空白、價格過期或配息不完整的 toolkit。獨立排程要求至少 20 檔、loaded/requested ≥80%，且至少 80% ETF 的最新揭露距 target 不超過三日；MoneyDJ 尚未發布同日資料時保留真實日期並在推薦降分，不偽造日期。`/api/etf/recommendations` 依成分股多空 35%、20 日動能 25%、偏多廣度 15%、分散度 15%、新鮮度 10% 排序，顯示主題與盤面建議；持股增減不等同投資人申購資金流。
-- 關鍵分點：16:20 與必要時的 17:10 fallback 會從 `stock_basic` 內「target 日完整正 OHLCV、volume>0」四碼股票抓永豐最新排行；可信非空 snapshot 以同股同日 replace，空白／錯誤不刪舊資料。16:20 另補緊鄰前一有效交易日完全缺 snapshot 的股票；更早缺口由獨立 workflow 在平日 22:20 每批 60 檔、週日 02:20 每批 240 檔，以 60 個有效 K 線交易日為目標漸進補足。GitHub 若整日未觸發，不能宣稱當天分點永不缺漏，應以 diagnostics 與回補 coverage 為準。
+- 關鍵分點：16:20 與必要時的 17:10 fallback 會從 `stock_basic` 內「target 日完整正 OHLCV、volume>0」四碼股票抓永豐最新排行；可信非空 snapshot 以同股同日 replace，空白／錯誤不刪舊資料。16:20 另補緊鄰前一有效交易日完全缺 snapshot 的股票；更早缺口由獨立 workflow 在週三 22:20 每批 60 檔、週日 02:20 每批 240 檔（含 `mainforce_history_miss` 30 天冷卻），以 60 個有效 K 線交易日為目標漸進補足。GitHub 若整日未觸發，不能宣稱當天分點永不缺漏，應以 diagnostics 與回補 coverage 為準。
 - 策略回測：Actions 以 `kline_technical` OHLCV 預算九個技術策略家族、年度／景氣與 walk-forward 結果；上升趨勢短線超跌和年度高點附近趨勢是新研究假說。頁面另顯示已選測試折的每筆額外 0.20 個百分點往返成本壓力、不同股票數與逐年一致性；不能把壓力測試當成可保證的獲利。研究序列在相鄰日曆間隔超過 14 日或單棒未調整絕對報酬超過 35% 時切段；界線後不足 20 根或最新 K 棒落後七日就隔離該股研究輸出，但不改寫原始圖表。每股另有偏多／偏空方向層，未實現但有來源的題材只作小幅現況機會加權，不進歷史績效、也不繞過樣本外交易閘門；被隔離者則不套題材加權或進出價。公開文章只定義規則，TWSE／財政部官方頁用來確認成本；文章頁不是每日市場資料來源，分點短歷史也不會冒充多年證據。
 - 產業地圖：排程重建跨產業 taxonomy（電子／AI、金融、運輸、生技醫療、綠能環工、機械自動化、資訊服務、基礎材料等）、海外指標、族群動能與價格／供需事件，再匯出單一 v2 地圖 JSON。目前為 83 個 segment、170 條明列 relation；CPO 細分 III-V／InP 磊晶、光主動元件、矽光子 PIC、光引擎封裝四節點，並有 12 檔第一方修正。自動化來源限開放資料；財報狗、櫃買產業價值鏈頁與 AI Stock Map 不得由排程爬取。使用者提供的離線 AI／TPEx 快照只可顯示為 `external_unverified`，不構成 signal 或 evidence。
 - 股票搜尋：全市場台股及已有 K 線的海外上市領先股預先匯出成單一 `/api/market/stock-index`，K 線、分點、自選、估值與 ETF 查詢都在瀏覽器本地比對，不增加即時後端負擔。海外代號使用相同 `/api/stocks/{symbol}/kline?limit=...&tf=D|W|M` 契約，但不匯出台股專用 `/analysis`、籌碼與 ETF 檔案。
@@ -370,11 +375,14 @@ Python/pip 與 npm 依賴均使用 Actions cache。市場 SQLite cache key 是 `
 python -m backend.init_db
 python scripts/export_static_api.py --refresh-mode warm --out frontend/public/static-api --min-stock-count 1800 --required-stock-id 8358 --stock-workers 1
 cd frontend
+npm test
 VITE_STATIC_API=true npm run build
 npm run preview
+# Optional Cloudflare precision scheduler tests:
+node --test ../ops/cloudflare-scheduler/test/scheduler.test.js
 ```
 
-首次導入策略回測或 cache 中仍有低於 1,280 根的舊股時，先手動執行一次 `refresh_mode=bootstrap` 或 `full`；成功後日常排程回到 `daily`。十年 K 線由獨立 workflow 每批 240 檔累積；分點 60 日目標由另一 workflow 平日每批 60 檔、週日每批 240 檔累積。不要把任何長歷史補抓放回單次 Pages deploy critical path。
+首次導入策略回測或 cache 中仍有低於 1,280 根的舊股時，先手動執行一次 `refresh_mode=bootstrap` 或 `full`；成功後日常排程回到 `daily`。十年 K 線由獨立 workflow 週六每批 240 檔維護；分點 60 日目標由另一 workflow 週三每批 60 檔、週日每批 240 檔累積。不要把任何長歷史補抓放回單次 Pages deploy critical path。
 
 ## 官方參考
 

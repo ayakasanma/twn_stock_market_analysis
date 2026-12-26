@@ -67,6 +67,12 @@ variable "arm_image_ocid" {
   default     = null
 }
 
+variable "x86_image_ocid" {
+  description = "Optional immutable Ubuntu x86_64 image OCID for the temporary E2 capacity waiter so newer Canonical image lookups do not propose replacement."
+  type        = string
+  default     = null
+}
+
 variable "capacity_waiter_enabled" {
   description = "Create a temporary Always Free E2.1.Micro instance-principal controller instead of directly launching A1. It retries A1 capacity and must be removed after import."
   type        = bool

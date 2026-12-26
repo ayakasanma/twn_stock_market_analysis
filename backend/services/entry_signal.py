@@ -2,11 +2,12 @@
 from __future__ import annotations
 
 import json
+import math
 from collections import defaultdict
 from datetime import date, datetime, timedelta
 from typing import Any
 
-from sqlalchemy import text
+from sqlalchemy import bindparam, text
 from sqlalchemy.orm import Session
 
 from backend.services.branch_classifier import key_branch_stocks
@@ -34,6 +35,8 @@ _NON_ACTIONABLE_PRICE_DECISIONS = {
 
 
 def _to_date(value: Any) -> date | None:
+    if isinstance(value, datetime):
+        return value.date()
     if isinstance(value, date):
         return value
     if value:
@@ -45,7 +48,17 @@ def _to_date(value: Any) -> date | None:
 
 
 def _latest_kline_date(db: Session) -> date | None:
-    row = db.execute(text("SELECT MAX(date) FROM kline_technical")).fetchone()
+    row = db.execute(
+        text(
+            """
+            SELECT MAX(date) FROM kline_technical
+            WHERE close IS NOT NULL AND close > 0
+              AND volume IS NOT NULL AND volume > 0
+            """
+        )
+    ).fetchone()
+    if not row or not row[0]:
+        row = db.execute(text("SELECT MAX(date) FROM kline_technical")).fetchone()
     return _to_date(row[0] if row else None)
 
 
@@ -84,6 +97,26 @@ def _entry_plan(close: float, ma20: float | None, score: float, day_chg: float |
     }
 
 
+def _reconcile_tranches(plan: dict[str, Any]) -> None:
+    """Keep tranche limit prices coherent with overridden buy_range and above risk_stop."""
+    buy_range = plan.get("buy_range") or []
+    tranches = plan.get("tranches") or []
+    if len(buy_range) != 2 or len(tranches) < 3:
+        return
+    low = float(min(buy_range))
+    high = float(max(buy_range))
+    stop = plan.get("risk_stop")
+    floor = round(float(stop) * 1.005, 2) if stop is not None and float(stop) > 0 else 0.0
+    first = round(max(high, floor), 2)
+    second = round(min(first, max(low, floor)), 2)
+    third = round(min(second, max(low * 0.98, floor)), 2)
+    plan["tranches"] = [
+        {**tranches[0], "limit_price": first},
+        {**tranches[1], "limit_price": second},
+        {**tranches[2], "limit_price": third},
+    ]
+
+
 def _apply_evidence_veto_to_plan(
     plan: dict[str, Any],
     exit_plan: dict[str, Any],
@@ -104,6 +137,25 @@ def _apply_evidence_veto_to_plan(
     )
 
 
+def _query_optional_ids(
+    db: Session,
+    sql_template: str,
+    ids: list[str] | None,
+    params: dict[str, Any],
+    *,
+    col: str = "stock_id",
+) -> list[Any]:
+    if not ids:
+        return db.execute(text(sql_template.format(id_filter="")), params).fetchall()
+    stmt = text(sql_template.format(id_filter=f" AND {col} IN :sids ")).bindparams(
+        bindparam("sids", expanding=True)
+    )
+    rows: list[Any] = []
+    for i in range(0, len(ids), 500):
+        rows.extend(db.execute(stmt, {**params, "sids": ids[i : i + 500]}).fetchall())
+    return rows
+
+
 def build_entry_signals(
     db: Session,
     *,
@@ -120,16 +172,12 @@ def build_entry_signals(
     as_of = as_of or _latest_kline_date(db) or date.today()
     requested = list(dict.fromkeys(str(x).strip() for x in (stock_ids or []) if str(x).strip()))
     if requested:
-        placeholders = ",".join(f":sid{i}" for i in range(len(requested)))
-        base_rows = db.execute(
-            text(
-                f"""
-                SELECT stock_id, name, industry FROM stock_basic
-                WHERE stock_id IN ({placeholders})
-                """
-            ),
-            {f"sid{i}": sid for i, sid in enumerate(requested)},
-        ).fetchall()
+        stmt = text(
+            "SELECT stock_id, name, industry FROM stock_basic WHERE stock_id IN :sids"
+        ).bindparams(bindparam("sids", expanding=True))
+        base_rows: list[Any] = []
+        for i in range(0, len(requested), 500):
+            base_rows.extend(db.execute(stmt, {"sids": requested[i : i + 500]}).fetchall())
     else:
         base_rows = db.execute(
             text(
@@ -147,89 +195,128 @@ def build_entry_signals(
     }
     ids = list(stock_map)
     if not ids:
-        return {"as_of": str(as_of), "count": 0, "items": []}
+        return {"as_of": as_of.isoformat(), "count": 0, "items": []}
 
-    start = as_of - timedelta(days=70)
-    k_rows = db.execute(
-        text(
-            """
-            SELECT date, stock_id, close, volume, ma20, ma20_slope_pct
-            FROM kline_technical
-            WHERE date >= :start AND date <= :as_of
-            ORDER BY stock_id, date
-            """
-        ),
-        {"start": str(start), "as_of": str(as_of)},
-    ).fetchall()
+    scoped = ids if requested else None
+    as_of_iso = as_of.isoformat()
+    start = as_of - timedelta(days=75)
+    k_rows = _query_optional_ids(
+        db,
+        """
+        SELECT date, stock_id, close, volume, ma20, ma20_slope_pct
+        FROM kline_technical
+        WHERE date >= :start AND date <= :as_of
+          AND close IS NOT NULL AND close > 0
+          AND volume IS NOT NULL AND volume > 0
+          {id_filter}
+        ORDER BY stock_id, date
+        """,
+        scoped,
+        {"start": start.isoformat(), "as_of": as_of_iso},
+    )
     kline_map: dict[str, list[dict[str, Any]]] = defaultdict(list)
     allowed = set(ids)
     for row in k_rows:
         sid = str(row[1])
         if sid not in allowed or row[2] is None:
             continue
+        close_val = float(row[2])
+        vol_val = int(row[3] or 0)
+        if not math.isfinite(close_val) or close_val <= 0 or vol_val <= 0:
+            continue
         kline_map[sid].append(
             {
                 "date": str(row[0]),
-                "close": float(row[2]),
-                "volume": int(row[3] or 0),
+                "close": close_val,
+                "volume": vol_val,
                 "ma20": float(row[4]) if row[4] is not None else None,
                 "ma20_slope_pct": float(row[5]) if row[5] is not None else None,
             }
         )
 
-    theme_rows = db.execute(
-        text("SELECT stock_id, precise_group, hot_tags FROM stock_theme_cache")
-    ).fetchall()
+    theme_rows = _query_optional_ids(
+        db,
+        "SELECT stock_id, precise_group, hot_tags FROM stock_theme_cache WHERE 1=1 {id_filter}",
+        scoped,
+        {},
+    )
     theme_map = {
         str(r[0]): {"precise_group": str(r[1] or ""), "hot_tags": _parse_tags(r[2])}
         for r in theme_rows
         if r and r[0]
     }
-    valuation_rows = db.execute(text("SELECT * FROM valuation_snapshot")).fetchall()
+    valuation_rows = _query_optional_ids(
+        db,
+        "SELECT * FROM valuation_snapshot WHERE 1=1 {id_filter}",
+        scoped,
+        {},
+    )
     valuation_map = {str(r._mapping["stock_id"]): dict(r._mapping) for r in valuation_rows}
 
-    inst_rows = db.execute(
-        text(
-            """
-            SELECT stock_id, SUM(buy) - SUM(sell) AS net
-            FROM institutional_daily
-            WHERE date > :start AND date <= :as_of
-            GROUP BY stock_id
-            """
-        ),
-        {"start": str(as_of - timedelta(days=8)), "as_of": str(as_of)},
-    ).fetchall()
-    # institutional_daily is stored in shares; decision payloads use board lots.
-    institution_map = {str(r[0]): float(r[1] or 0) / 1000.0 for r in inst_rows}
+    inst_rows = _query_optional_ids(
+        db,
+        """
+        SELECT stock_id, date, SUM(COALESCE(buy, 0)) - SUM(COALESCE(sell, 0)) AS net
+        FROM institutional_daily
+        WHERE date > :start AND date <= :as_of {id_filter}
+        GROUP BY stock_id, date
+        ORDER BY stock_id, date
+        """,
+        scoped,
+        {"start": (as_of - timedelta(days=20)).isoformat(), "as_of": as_of_iso},
+    )
+    # institutional_daily is stored in shares; decision payloads use board lots (last 6 trading sessions ~ 8 cal days).
+    inst_daily: dict[str, list[float]] = defaultdict(list)
+    for r in inst_rows:
+        if r and r[0]:
+            inst_daily[str(r[0])].append(float(r[2] or 0) / 1000.0)
+    institution_map = {sid: sum(vals[-6:]) for sid, vals in inst_daily.items()}
 
-    etf_rows = db.execute(
-        text(
-            """
-            SELECT stock_id, COUNT(DISTINCT etf_id)
-            FROM etf_holdings
-            WHERE date = (SELECT MAX(date) FROM etf_holdings)
-            GROUP BY stock_id
-            """
-        )
-    ).fetchall()
+    # Use each ETF's latest disclosure <= as_of (ETFs disclose on staggered dates).
+    etf_rows = _query_optional_ids(
+        db,
+        """
+        SELECT h.stock_id, COUNT(DISTINCT h.etf_id)
+        FROM etf_holdings h
+        JOIN (
+          SELECT etf_id, MAX(date) AS max_date
+          FROM etf_holdings
+          WHERE date <= :as_of
+          GROUP BY etf_id
+        ) latest ON latest.etf_id = h.etf_id AND latest.max_date = h.date
+        WHERE 1=1 {id_filter}
+        GROUP BY h.stock_id
+        """,
+        scoped,
+        {"as_of": as_of_iso},
+        col="h.stock_id",
+    )
     etf_map = {str(r[0]): int(r[1] or 0) for r in etf_rows}
 
-    branch_days_rows = db.execute(
-        text(
-            """
-            SELECT stock_id, COUNT(DISTINCT date)
-            FROM daily_chip
-            WHERE date >= :start AND date <= :as_of
-            GROUP BY stock_id
-            """
-        ),
-        {"start": str(as_of - timedelta(days=90)), "as_of": str(as_of)},
-    ).fetchall()
+    branch_days_rows = _query_optional_ids(
+        db,
+        """
+        SELECT stock_id, COUNT(DISTINCT date)
+        FROM daily_chip
+        WHERE date >= :start AND date <= :as_of {id_filter}
+        GROUP BY stock_id
+        """,
+        scoped,
+        {"start": (as_of - timedelta(days=90)).isoformat(), "as_of": as_of_iso},
+    )
     branch_days = {str(r[0]): int(r[1] or 0) for r in branch_days_rows}
     try:
         branch_map = {
             str(row["stock_id"]): row
-            for row in key_branch_stocks(db, as_of, lookback=10, min_total_net=50, min_concentration=0.25, limit=5000)
+            for row in key_branch_stocks(
+                db,
+                as_of,
+                lookback=10,
+                min_total_net=50,
+                min_concentration=0.25,
+                limit=max(len(ids), 5000) if scoped else 5000,
+                stock_ids=scoped,
+            )
         }
     except Exception:
         branch_map = {}
@@ -366,6 +453,8 @@ def build_entry_signals(
                 plan["buy_range"] = validated_entry
             if validated_exit.get("stop") is not None:
                 plan["risk_stop"] = validated_exit.get("stop")
+            if len(validated_entry) == 2 or validated_exit.get("stop") is not None:
+                _reconcile_tranches(plan)
             exit_plan = {
                 "stop": validated_exit.get("stop"),
                 "targets": validated_exit.get("targets") or [],

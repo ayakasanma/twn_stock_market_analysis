@@ -8,6 +8,7 @@ const stocks = [
   { stock_id: "2330", name: "台積電", precise_group: "晶圓代工" },
   { stock_id: "4958", name: "臻鼎-KY", precise_group: "PCB" },
   { stock_id: "3093", name: "港建*", precise_group: "設備" },
+  { stock_id: "00981A", name: "主動統一台股增長", precise_group: "主動ETF" },
   { stock_id: "NVDA", name: "NVIDIA", precise_group: "海外產業指標" },
 ];
 
@@ -28,7 +29,9 @@ test("ranking prefers code and name prefixes", () => {
   assert.deepEqual(searchStocks(stocks, "南亞").map((item) => item.stock_id), ["1303", "2408"]);
 });
 
-test("overseas ticker and company name resolve", () => {
+test("overseas ticker, suffix ETF, and selected display values resolve", () => {
   assert.equal(resolveStock(stocks, "nvda").item?.name, "NVIDIA");
   assert.equal(resolveStock(stocks, "NVIDIA").item?.stock_id, "NVDA");
+  assert.equal(resolveStock(stocks, "NVDA NVIDIA").item?.stock_id, "NVDA");
+  assert.equal(resolveStock(stocks, "00981A 主動統一台股增長").item?.stock_id, "00981A");
 });

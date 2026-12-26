@@ -3,6 +3,7 @@ from __future__ import annotations
 from datetime import date, datetime, timedelta
 import csv
 import io
+import math
 from typing import Any
 
 import pandas as pd
@@ -10,6 +11,7 @@ import requests
 from sqlalchemy import text
 from sqlalchemy.orm import Session
 
+from backend.services.bulk_write import upsert_many
 from backend.services.sql_compat import FOUR_DIGIT_STOCK_SQL
 
 
@@ -22,7 +24,7 @@ def _safe_float(v: Any) -> float | None:
         return None
     try:
         f = float(v)
-        if pd.isna(f):
+        if not math.isfinite(f):
             return None
         return f
     except Exception:
@@ -278,42 +280,39 @@ def _fetch_mops_monthly_revenue_via_browser(
 
 
 def _upsert_monthly_revenue_rows(db: Session, rows: list[dict[str, Any]]) -> int:
-    n = 0
+    if not rows:
+        return 0
     now_s = datetime.now().isoformat(timespec="seconds")
-    for r in rows:
-        db.execute(
-            text(
-                """
-                INSERT INTO monthly_revenue(date, stock_id, revenue, revenue_year, revenue_month, yoy_pct, updated_at)
-                VALUES(:d, :sid, :rev, :y, :m, :yoy, :u)
-                ON CONFLICT(date, stock_id) DO UPDATE SET
-                  revenue=excluded.revenue,
-                  revenue_year=excluded.revenue_year,
-                  revenue_month=excluded.revenue_month,
-                  yoy_pct=COALESCE(excluded.yoy_pct, monthly_revenue.yoy_pct),
-                  updated_at=excluded.updated_at
-                """
-            ),
-            {
-                "d": r["date"],
-                "sid": r["stock_id"],
-                "rev": r["revenue"],
-                "y": r["revenue_year"],
-                "m": r["revenue_month"],
-                "yoy": _safe_float(r.get("yoy_pct")),
-                "u": now_s,
-            },
-        )
-        n += 1
-    db.commit()
-    return n
+    payload = [
+        {
+            "d": r["date"],
+            "sid": r["stock_id"],
+            "rev": r["revenue"],
+            "y": r["revenue_year"],
+            "m": r["revenue_month"],
+            "yoy": _safe_float(r.get("yoy_pct")),
+            "u": now_s,
+        }
+        for r in rows
+    ]
+    sql = """
+    INSERT INTO monthly_revenue(date, stock_id, revenue, revenue_year, revenue_month, yoy_pct, updated_at)
+    VALUES(:d, :sid, :rev, :y, :m, :yoy, :u)
+    ON CONFLICT(date, stock_id) DO UPDATE SET
+      revenue=excluded.revenue,
+      revenue_year=excluded.revenue_year,
+      revenue_month=excluded.revenue_month,
+      yoy_pct=COALESCE(excluded.yoy_pct, monthly_revenue.yoy_pct),
+      updated_at=excluded.updated_at
+    """
+    return upsert_many(db, sql, payload, commit=True)
 
 
 def _recalc_monthly_revenue_yoy(db: Session) -> int:
     rows = db.execute(
         text(
             """
-            SELECT date, stock_id, revenue
+            SELECT date, stock_id, revenue, revenue_year, revenue_month
             FROM monthly_revenue
             ORDER BY stock_id, date
             """
@@ -321,34 +320,42 @@ def _recalc_monthly_revenue_yoy(db: Session) -> int:
     ).fetchall()
     if not rows:
         return 0
-    df = pd.DataFrame(rows, columns=["date", "stock_id", "revenue"])
-    df["date"] = pd.to_datetime(df["date"], errors="coerce")
-    df["stock_id"] = df["stock_id"].astype(str)
-    df["revenue"] = pd.to_numeric(df["revenue"], errors="coerce")
-    df = df.dropna(subset=["date", "revenue"])
-    df = df.sort_values(["stock_id", "date"])
-    df["yoy_pct"] = df.groupby("stock_id")["revenue"].pct_change(12) * 100.0
+    rev_lookup: dict[tuple[str, int, int], float] = {}
+    parsed_rows: list[tuple[str, str, float, int, int]] = []
+    for d_raw, sid_raw, rev_raw, ry_raw, rm_raw in rows:
+        rev = _safe_float(rev_raw)
+        if rev is None:
+            continue
+        sid = str(sid_raw)
+        d_s = str(d_raw)[:10]
+        try:
+            d_obj = date.fromisoformat(d_s)
+        except ValueError:
+            continue
+        ry = int(ry_raw) if ry_raw is not None else d_obj.year
+        rm = int(rm_raw) if rm_raw is not None else d_obj.month
+        rev_lookup[(sid, ry, rm)] = rev
+        parsed_rows.append((d_obj.isoformat(), sid, rev, ry, rm))
+
     now_s = datetime.now().isoformat(timespec="seconds")
-    n = 0
-    for _, r in df.iterrows():
-        db.execute(
-            text(
-                """
-                UPDATE monthly_revenue
-                SET yoy_pct=COALESCE(:yoy, yoy_pct), updated_at=:u
-                WHERE date=:d AND stock_id=:sid
-                """
-            ),
-            {
-                "yoy": _safe_float(r.get("yoy_pct")),
-                "u": now_s,
-                "d": pd.Timestamp(r["date"]).date().isoformat(),
-                "sid": str(r["stock_id"]),
-            },
-        )
-        n += 1
-    db.commit()
-    return n
+    updates: list[dict[str, Any]] = []
+    for d_iso, sid, rev, ry, rm in parsed_rows:
+        prev_rev = rev_lookup.get((sid, ry - 1, rm))
+        if prev_rev is None or prev_rev <= 0:
+            continue
+        yoy = _safe_float((rev - prev_rev) / prev_rev * 100.0)
+        if yoy is None:
+            continue
+        updates.append({"yoy": yoy, "u": now_s, "d": d_iso, "sid": sid})
+
+    if not updates:
+        return 0
+    update_sql = """
+    UPDATE monthly_revenue
+    SET yoy_pct=COALESCE(:yoy, yoy_pct), updated_at=:u
+    WHERE date=:d AND stock_id=:sid
+    """
+    return upsert_many(db, update_sql, updates, commit=True)
 
 
 def _load_monthly_revenue_from_twse_openapi_latest(db: Session, sid_set: set[str]) -> int:
@@ -502,11 +509,13 @@ def _latest_close_on_or_before(db: Session, stock_id: str, d: date) -> float | N
             SELECT close
             FROM kline_technical
             WHERE stock_id=:sid AND date<=:d
+              AND close IS NOT NULL AND close > 0
+              AND (volume IS NULL OR volume > 0)
             ORDER BY date DESC
             LIMIT 1
             """
         ),
-        {"sid": stock_id, "d": d},
+        {"sid": stock_id, "d": d.isoformat()},
     ).fetchone()
     return float(row[0]) if row and row[0] is not None else None
 
@@ -576,43 +585,63 @@ def _fetch_tpex_per_map(d: date) -> dict[str, float]:
 def _load_eps_by_per_quarter(db: Session, start: date, end: date) -> int:
     """
     以公開本益比 + 收盤價推估 EPS（EPS ~= close / PE），按季度基準日寫入 quarterly_eps。
-    主要作為財報資料不可用時的穩定 fallback。
+    主要作為財報資料不可用時的穩定 fallback，絕不覆寫真實財報 EPS。
     """
     rows_written = 0
+    upsert_sql = """
+    INSERT INTO quarterly_eps(date, stock_id, eps_basic, eps_diluted, source, year, quarter, updated_at)
+    VALUES(:d, :sid, :b, :di, 'pe_implied', :year, :quarter, :u)
+    ON CONFLICT(date, stock_id) DO UPDATE SET
+      eps_basic=CASE
+        WHEN COALESCE(quarterly_eps.source, 'pe_implied')='pe_implied' THEN excluded.eps_basic
+        ELSE quarterly_eps.eps_basic
+      END,
+      eps_diluted=CASE
+        WHEN COALESCE(quarterly_eps.source, 'pe_implied')='pe_implied' THEN excluded.eps_diluted
+        ELSE quarterly_eps.eps_diluted
+      END,
+      source=CASE
+        WHEN COALESCE(quarterly_eps.source, 'pe_implied')='pe_implied' THEN 'pe_implied'
+        ELSE quarterly_eps.source
+      END,
+      year=COALESCE(quarterly_eps.year, excluded.year),
+      quarter=COALESCE(quarterly_eps.quarter, excluded.quarter),
+      updated_at=CASE
+        WHEN COALESCE(quarterly_eps.source, 'pe_implied')='pe_implied' THEN excluded.updated_at
+        ELSE quarterly_eps.updated_at
+      END
+    """
     for qd in _quarter_marks(start, end):
         pe_map = {}
         pe_map.update(_fetch_twse_per_map(qd))
         pe_map.update(_fetch_tpex_per_map(qd))
         if not pe_map:
             continue
+        now_s = datetime.now().isoformat(timespec="seconds")
+        quarter = (qd.month - 1) // 3 + 1
+        batch: list[dict[str, Any]] = []
         for sid, pe in pe_map.items():
             if pe <= 0:
                 continue
             close = _latest_close_on_or_before(db, sid, qd)
             if close is None or close <= 0:
                 continue
-            eps = close / pe
-            db.execute(
-                text(
-                    """
-                    INSERT INTO quarterly_eps(date, stock_id, eps_basic, eps_diluted, updated_at)
-                    VALUES(:d, :sid, :b, :di, :u)
-                    ON CONFLICT(date, stock_id) DO UPDATE SET
-                      eps_basic=excluded.eps_basic,
-                      eps_diluted=excluded.eps_diluted,
-                      updated_at=excluded.updated_at
-                    """
-                ),
+            eps = _safe_float(close / pe)
+            if eps is None:
+                continue
+            batch.append(
                 {
                     "d": qd.isoformat(),
                     "sid": sid,
-                    "b": float(eps),
+                    "b": eps,
                     "di": None,
-                    "u": datetime.now().isoformat(timespec="seconds"),
-                },
+                    "year": qd.year,
+                    "quarter": quarter,
+                    "u": now_s,
+                }
             )
-            rows_written += 1
-        db.commit()
+        if batch:
+            rows_written += upsert_many(db, upsert_sql, batch, commit=True)
     return rows_written
 
 
@@ -626,9 +655,11 @@ def load_financial_two_years(
     - monthly_revenue
     - quarterly_eps
     """
+    from backend.services.scheduled_refresh import taipei_today
+
     ensure_financial_tables(db)
 
-    end = date.today()
+    end = taipei_today()
     start = end - timedelta(days=365 * max(1, years) + 45)
     start_s = start.strftime("%Y-%m-%d")
     end_s = end.strftime("%Y-%m-%d")

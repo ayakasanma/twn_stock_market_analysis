@@ -110,7 +110,7 @@ def invalidate_range(db: Session, start: date, end: date) -> int:
 def has_institutional_on_date(db: Session, as_of: date) -> bool:
     row = db.execute(
         text("SELECT 1 FROM institutional_daily WHERE date = :d LIMIT 1"),
-        {"d": as_of},
+        {"d": as_of.isoformat() if isinstance(as_of, date) else str(as_of)},
     ).fetchone()
     return row is not None
 

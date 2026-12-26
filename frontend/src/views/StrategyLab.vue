@@ -38,8 +38,17 @@
     </section>
 
     <template v-if="ready">
-      <nav class="lab-tabs" aria-label="策略實驗室分頁">
-        <button v-for="item in tabs" :key="item.id" class="secondary" :class="{ active: tab === item.id }" @click="tab = item.id">
+      <nav class="lab-tabs" aria-label="策略實驗室分頁" role="tablist">
+        <button
+          v-for="item in tabs"
+          :key="item.id"
+          type="button"
+          role="tab"
+          :aria-selected="tab === item.id"
+          class="secondary"
+          :class="{ active: tab === item.id }"
+          @click="tab = item.id"
+        >
           {{ item.label }}
         </button>
       </nav>
@@ -282,16 +291,16 @@
 </template>
 
 <script setup>
-import { computed, onMounted, ref } from "vue";
+import { computed, onMounted, ref, shallowRef } from "vue";
 import { useRoute } from "vue-router";
 import { cachedFetch, fetchJson, isStaticApiMode } from "../stores/apiCache";
 import FactorStateBadges from "../components/FactorStateBadges.vue";
-import { buildStrategyEvidence, strategyFamilyLabel } from "../models/strategyEvidenceModel.js";
+import { buildStrategyEvidence, evidenceNumber, formatProfitFactor, strategyFamilyLabel } from "../models/strategyEvidenceModel.js";
 
 const route = useRoute();
 const loading = ref(false);
 const error = ref("");
-const payload = ref(null);
+const payload = shallowRef(null);
 const tab = ref("signals");
 const signalFamily = ref("");
 const signalDecision = ref("");
@@ -339,8 +348,7 @@ const selectedVariant = computed(() =>
 );
 
 function finite(value) {
-  const n = Number(value);
-  return value != null && Number.isFinite(n) ? n : null;
+  return evidenceNumber(value);
 }
 function pct(value) { const n = finite(value); return n == null ? "-" : `${n.toFixed(2)}%`; }
 function ratioPct(value) { const n = finite(value); return n == null ? "-" : `${(n * 100).toFixed(1)}%`; }
@@ -349,7 +357,7 @@ function integer(value) { const n = finite(value); return n == null ? "-" : Math
 function money(value) { const n = finite(value); return n == null ? "-" : n.toLocaleString("zh-TW", { minimumFractionDigits: 2, maximumFractionDigits: 2 }); }
 function range(values) { return Array.isArray(values) && values.length === 2 ? `${money(values[0])}–${money(values[1])}` : "等待條件"; }
 function targets(values) { return Array.isArray(values) && values.length ? values.map(money).join(" / ") : "-"; }
-function interval(values) { return Array.isArray(values) && values.length === 2 && values.every((v) => finite(v) != null) ? `${Number(values[0]).toFixed(1)}–${Number(values[1]).toFixed(1)}%` : "-"; }
+function interval(values) { return Array.isArray(values) && values.length === 2 && values.every((v) => finite(v) != null) ? `${finite(values[0]).toFixed(1)}–${finite(values[1]).toFixed(1)}%` : "-"; }
 function metricTone(value) { const n = finite(value); return n == null ? "muted" : n > 0 ? "positive" : n < 0 ? "negative" : ""; }
 function familyLabel(value) { return familyNames[value] || strategyFamilyLabel(value); }
 function regimeLabel(value) {
@@ -374,31 +382,31 @@ function marketViewLabel(value) { return value === "bullish" ? "偏多研究觀�
 function marketConfidenceLabel(value) { return ({ high: "高信心", medium: "中等信心", low: "低信心" })[value] || "信心待補"; }
 function marketViewDrivers(view) {
   return (view?.drivers || [])
-    .filter((driver) => !["theme_opportunity", "data_quality"].includes(String(driver?.id || "")) && driver?.score != null && Number.isFinite(Number(driver.score)))
+    .filter((driver) => !["theme_opportunity", "data_quality"].includes(String(driver?.id || "")) && finite(driver?.score) != null)
     .sort((left, right) => marketDriverImpact(right) - marketDriverImpact(left))
     .slice(0, 3);
 }
 function marketDriverImpact(driver) {
-  const weight = driver?.weight != null && Number.isFinite(Number(driver.weight)) ? Number(driver.weight) : 1;
-  return Math.abs(Number(driver.score) * weight);
+  const weight = finite(driver?.weight) ?? 1;
+  return Math.abs((finite(driver?.score) ?? 0) * weight);
 }
 function marketDriverLabel(value) {
   return ({ trend: "趨勢", signed_volume: "量價延續", industry_relative_strength: "產業相對強弱", chip: "籌碼", valuation: "估值" })[value] || value || "方向因子";
 }
 function marketDriverSummary(driver) {
-  const score = Number(driver?.score);
+  const score = finite(driver?.score) ?? 0;
   const direction = score > 0 ? "偏多" : score < 0 ? "偏空" : "中性";
   return `${marketDriverLabel(driver?.id)} ${direction} ${score > 0 ? "+" : ""}${score.toFixed(0)}`;
 }
 function marketDriverClass(driver) {
-  const score = Number(driver?.score);
+  const score = finite(driver?.score) ?? 0;
   return score > 0 ? "bullish" : score < 0 ? "bearish" : "neutral";
 }
 function marketThemeOpportunity(view) {
   const driver = (view?.drivers || []).find((item) => item?.id === "theme_opportunity");
-  if (!driver || Number(driver.weight || 0) <= 0 || String(driver.note || "").includes("suppressed")) return null;
+  if (!driver || (finite(driver.weight) ?? 0) <= 0 || String(driver.note || "").includes("suppressed")) return null;
   const themes = Array.isArray(driver?.themes) ? [...driver.themes] : [];
-  return themes.sort((left, right) => Number(right?.score || 0) - Number(left?.score || 0))[0] || null;
+  return themes.sort((left, right) => (finite(right?.score) ?? 0) - (finite(left?.score) ?? 0))[0] || null;
 }
 function usesTimeExit(item) { return item?.exit?.policy === "time_or_emergency_stop"; }
 function exitPolicyLabel(value) {
@@ -429,9 +437,8 @@ function familyEvidenceActionable(family) {
   return gate?.actionable === true;
 }
 function profitFactor(metrics) {
-  const pf = finite(metrics?.profit_factor);
-  if (pf != null) return pf.toFixed(2);
-  return finite(metrics?.win_rate_pct) >= 100 && Number(metrics?.sample_count || 0) > 0 ? "∞（無虧損）" : "-";
+  const label = formatProfitFactor(metrics);
+  return label === "未知" ? "-" : label;
 }
 function metricStatus(value) { return value === "ready" ? "樣本可用" : "樣本不足"; }
 function sourceRole(value) { return ({ pocket: "基礎籌碼條件", main_trust: "主力＋投信", branch: "關鍵分點", system: "多訊號／進出場", bollinger: "布林策略", floor: "地板股", regime: "盤勢方法", persistent_momentum_research: "台股報酬持續性研究", signed_volume_research: "台股方向成交量研究", finlab_momentum: "FinLab 台股動能公開研究", finlab_exit_timing: "FinLab 公開出場研究", short_term_reversal_research: "短期反轉原始研究", liquidity_reversal_research: "流動性與短期反轉研究", annual_high_research: "年度高點錨定研究", commission: "官方手續費依據", transaction_tax: "官方證交稅依據", backtest_overfitting: "回測過度擬合研究", anomaly_trading_costs: "交易成本與異象研究" })[value] || value || "方法來源"; }
@@ -441,7 +448,7 @@ async function load(force = false) {
   error.value = "";
   try {
     const url = !isStaticApiMode && force ? "/api/market/strategy-lab?force=true" : "/api/market/strategy-lab";
-    payload.value = await cachedFetch("/api/market/strategy-lab", () => fetchJson(url), { force });
+    payload.value = await cachedFetch("/api/market/strategy-lab", () => fetchJson(url, { force }), { force });
     const requestedFamily = String(route.query.family || "");
     if (requestedFamily && availableFamilies.value.includes(requestedFamily)) {
       signalFamily.value = requestedFamily;

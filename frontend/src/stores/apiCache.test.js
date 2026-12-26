@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { cachedFetch, invalidate, invalidatePrefix, peek, MAX_CACHE_ENTRIES } from "./apiCache.js";
+import { cachedFetch, fetchJson, invalidate, invalidatePrefix, peek, MAX_CACHE_ENTRIES } from "./apiCache.js";
 
 function deferred() {
   let resolve;
@@ -49,4 +49,37 @@ test("invalidating an in-flight request keeps the cache invalid", async () => {
   old.resolve("old");
   await first;
   assert.equal(peek("invalidated"), undefined);
+});
+
+test("failed initial fetch does not retain an empty LRU slot", async () => {
+  for (let i = 0; i < MAX_CACHE_ENTRIES; i++) {
+    await cachedFetch(`slot/${i}`, () => i);
+  }
+  await assert.rejects(() => cachedFetch("slot/fail", () => Promise.reject(new Error("boom"))));
+  assert.equal(peek("slot/fail"), undefined);
+  // slot/0 would be evicted if the failed entry were kept; after cleanup all 64 slots stay usable.
+  await cachedFetch("slot/after", () => "ok");
+  assert.equal(peek("slot/after"), "ok");
+  invalidatePrefix("slot/");
+});
+
+test("cachedFetch default fetcher forwards force reload and fetchJson rejects corrupt HTTP 200 JSON", async () => {
+  const originalFetch = globalThis.fetch;
+  const calls = [];
+  globalThis.fetch = async (url, init) => {
+    calls.push({ url, init });
+    if (String(url).includes("corrupt")) {
+      return new Response("{broken", { status: 200, headers: { "Content-Type": "application/json" } });
+    }
+    return new Response(JSON.stringify({ ok: true }), { status: 200, headers: { "Content-Type": "application/json" } });
+  };
+  try {
+    const data = await cachedFetch("/api/health", { force: true });
+    assert.deepEqual(data, { ok: true });
+    assert.equal(calls[0].init.cache, "reload");
+    await assert.rejects(() => fetchJson("/api/corrupt"), /資料格式解析失敗/);
+  } finally {
+    globalThis.fetch = originalFetch;
+    invalidate("/api/health");
+  }
 });

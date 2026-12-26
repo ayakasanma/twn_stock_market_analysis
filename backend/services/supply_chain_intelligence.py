@@ -519,16 +519,169 @@ def _segment_groups(segment_ids: list[str]) -> list[dict[str, str]]:
 
 
 class SupplyChainExportCache:
-    """Per-export cache for segment data shared by every stock analysis.
+    """Per-export cache for segment & stock metadata shared across all stock analyses.
 
     The dynamic API keeps its defensive lazy-schema checks.  A static export,
-    however, prepares the schema once and may reuse market-wide segment peers,
-    leaders, metrics, and events across roughly two thousand stock payloads.
+    however, prepares the schema once and preloads market-wide themes, segment
+    memberships, company profiles, peers, leaders, metrics, news, events,
+    chokepoints, and upstream transmission conclusions so the per-stock hot
+    path executes zero redundant supply-chain SQL queries.
     """
 
-    def __init__(self) -> None:
+    def __init__(
+        self,
+        *,
+        themes_by_stock: dict[str, dict[str, Any]] | None = None,
+        segments_by_stock: dict[str, list[dict[str, Any]]] | None = None,
+        company_profiles: dict[str, dict[str, Any]] | None = None,
+    ) -> None:
         self._segment_common: dict[str, dict[str, Any]] = {}
+        self._segment_metric: dict[str, dict[str, Any]] = {}
+        self._segment_news: dict[str, dict[str, Any]] = {}
+        self._segment_events: dict[str, list[dict[str, Any]]] = {}
+        self._segment_chokepoint: dict[str, dict[str, Any]] = {}
+        self._transmission_by_key: dict[tuple[str, str, str], list[dict[str, Any]]] = {}
+        self._themes_by_stock = themes_by_stock
+        self._segments_by_stock = segments_by_stock
+        self._company_profiles = company_profiles
         self._lock = Lock()
+
+    def theme_row(self, db: Session, stock_id: str) -> dict[str, Any]:
+        if self._themes_by_stock is not None:
+            row = self._themes_by_stock.get(str(stock_id))
+            if row is not None:
+                return row
+            return {"name": "", "industry": "", "precise_group": "", "tags": []}
+        return _theme_row(db, stock_id)
+
+    def stock_segments(self, db: Session, stock_id: str) -> list[dict[str, Any]]:
+        if self._segments_by_stock is not None:
+            return list(self._segments_by_stock.get(str(stock_id), ()))
+        return get_stock_segments(db, stock_id, ensure_schema=False)
+
+    def company_profile(
+        self,
+        db: Session,
+        stock_id: str,
+        *,
+        name: str = "",
+        industry: str = "",
+        precise_group: str = "",
+    ) -> dict[str, Any]:
+        if self._company_profiles is not None:
+            cached = self._company_profiles.get(str(stock_id))
+            if cached is not None:
+                return cached
+        return company_profile_for_stock(
+            db,
+            stock_id,
+            name=name,
+            industry=industry,
+            precise_group=precise_group,
+        )
+
+    def segment_metric(self, db: Session, segment_id: str) -> dict[str, Any]:
+        cached = self._segment_metric.get(segment_id)
+        if cached is not None:
+            return cached
+        from backend.services.price_transmission import _latest_segment_metric
+
+        with self._lock:
+            cached = self._segment_metric.get(segment_id)
+            if cached is not None:
+                return cached
+            cached = _latest_segment_metric(db, segment_id) if segment_id and segment_id != "unknown" else {}
+            self._segment_metric[segment_id] = cached
+            return cached
+
+    def segment_news(self, db: Session, segment_id: str) -> dict[str, Any]:
+        cached = self._segment_news.get(segment_id)
+        if cached is not None:
+            return cached
+        from backend.services.price_transmission import _latest_segment_news
+
+        with self._lock:
+            cached = self._segment_news.get(segment_id)
+            if cached is not None:
+                return cached
+            cached = (
+                _latest_segment_news(db, segment_id)
+                if segment_id and segment_id != "unknown"
+                else {"hit_count": 0, "headlines": []}
+            )
+            self._segment_news[segment_id] = cached
+            return cached
+
+    def segment_events(self, db: Session, segment_id: str, *, limit: int = 8) -> list[dict[str, Any]]:
+        cached = self._segment_events.get(segment_id)
+        if cached is None:
+            with self._lock:
+                cached = self._segment_events.get(segment_id)
+                if cached is None:
+                    cached = (
+                        latest_industry_events(db, segment_id, limit=8, ensure_schema=False)
+                        if segment_id and segment_id != "unknown"
+                        else []
+                    )
+                    self._segment_events[segment_id] = cached
+        return cached[: max(1, int(limit))]
+
+    def segment_chokepoint(self, db: Session, segment_id: str) -> dict[str, Any]:
+        cached = self._segment_chokepoint.get(segment_id)
+        if cached is not None:
+            return cached
+        from backend.services.price_transmission import _compute_segment_chokepoint_uncached
+
+        with self._lock:
+            cached = self._segment_chokepoint.get(segment_id)
+            if cached is not None:
+                return cached
+            # Release lock? No: all helpers below acquire self._lock only if uncached.
+            # Pre-populate metric/events before calling uncached to avoid nested lock re-entry.
+            metric_needed = segment_id not in self._segment_metric
+            events_needed = segment_id not in self._segment_events
+        if metric_needed:
+            self.segment_metric(db, segment_id)
+        if events_needed:
+            self.segment_events(db, segment_id, limit=8)
+        with self._lock:
+            cached = self._segment_chokepoint.get(segment_id)
+            if cached is not None:
+                return cached
+            cached = _compute_segment_chokepoint_uncached(
+                db,
+                segment_id,
+                assume_schema_ready=True,
+                segment_data_cache=self,
+            )
+            self._segment_chokepoint[segment_id] = cached
+            return cached
+
+    def transmission_for_primary(
+        self,
+        db: Session,
+        primary_id: str,
+        pricing_power: str,
+        pricing_level: str,
+    ) -> list[dict[str, Any]]:
+        key = (primary_id, pricing_power, pricing_level)
+        cached = self._transmission_by_key.get(key)
+        if cached is not None:
+            return cached
+        from backend.services.price_transmission import _compute_transmission_for_primary
+
+        # Compute outside lock so nested metric/news/events lookups can acquire _lock safely.
+        computed = _compute_transmission_for_primary(
+            db,
+            primary_id,
+            pricing_power,
+            pricing_level,
+            assume_schema_ready=True,
+            segment_data_cache=self,
+        )
+        with self._lock:
+            self._transmission_by_key[key] = computed
+            return computed
 
     def segment_common(self, db: Session, segment_id: str) -> dict[str, Any]:
         cached = self._segment_common.get(segment_id)
@@ -540,6 +693,25 @@ class SupplyChainExportCache:
             cached = self._segment_common.get(segment_id)
             if cached is not None:
                 return cached
+            metrics = (
+                latest_segment_observation(
+                    db,
+                    segment_id,
+                    ensure_schema=False,
+                )
+                if segment_id and segment_id != "unknown"
+                else {}
+            )
+            events = (
+                latest_industry_events(
+                    db,
+                    segment_id,
+                    limit=4,
+                    ensure_schema=False,
+                )
+                if segment_id and segment_id != "unknown"
+                else []
+            )
             cached = {
                 # Fetch one spare row so excluding the current stock still
                 # preserves the historical 12-peer contract.
@@ -555,33 +727,102 @@ class SupplyChainExportCache:
                     [segment_id] if segment_id else [],
                     ensure_schema=False,
                 ),
-                "metrics": latest_segment_observation(
-                    db,
-                    segment_id,
-                    ensure_schema=False,
-                )
-                if segment_id and segment_id != "unknown"
-                else {},
-                "events": latest_industry_events(
-                    db,
-                    segment_id,
-                    limit=4,
-                    ensure_schema=False,
-                )
-                if segment_id and segment_id != "unknown"
-                else [],
+                "metrics": metrics,
+                "events": events,
             }
             self._segment_common[segment_id] = cached
             return cached
 
 
 def prepare_supply_chain_export_cache(db: Session) -> SupplyChainExportCache:
-    """Prepare mutable schemas once before read-only per-stock worker sessions."""
+    """Prepare mutable schemas and preload market-wide metadata once before export."""
+    from backend.services.company_profile import load_company_profile_cache
 
     ensure_stock_segment_map_table(db)
     ensure_transmission_tables(db)
     ensure_global_indicator_kline_table(db)
-    return SupplyChainExportCache()
+
+    themes_by_stock: dict[str, dict[str, Any]] = {}
+    try:
+        for row in db.execute(text("SELECT stock_id, name, industry FROM stock_basic")).fetchall():
+            sid = str(row[0] or "")
+            if sid:
+                themes_by_stock[sid] = {
+                    "name": str(row[1] or ""),
+                    "industry": str(row[2] or ""),
+                    "precise_group": str(row[2] or ""),
+                    "tags": [],
+                }
+        for row in db.execute(
+            text("SELECT stock_id, name, industry, precise_group, hot_tags FROM stock_theme_cache")
+        ).fetchall():
+            sid = str(row[0] or "")
+            if not sid:
+                continue
+            try:
+                tags = json.loads(row[4] or "[]")
+            except Exception:
+                tags = []
+            themes_by_stock[sid] = {
+                "name": str(row[1] or ""),
+                "industry": str(row[2] or ""),
+                "precise_group": str(row[3] or ""),
+                "tags": tags if isinstance(tags, list) else [],
+            }
+    except Exception:
+        db.rollback()
+        themes_by_stock = None  # type: ignore[assignment]
+
+    seg_map = segment_by_id()
+    segments_by_stock: dict[str, list[dict[str, Any]]] = {}
+    try:
+        seg_rows = db.execute(
+            text(
+                """
+                SELECT stock_id, segment_id, is_primary, source, product_role,
+                       confidence, review_status, sources_json
+                FROM stock_segment_map
+                ORDER BY stock_id, is_primary DESC, segment_id
+                """
+            )
+        ).fetchall()
+        for stock_id, segment_id, is_primary, source, product_role, confidence, review_status, sources_json in seg_rows:
+            seg = seg_map.get(str(segment_id or ""), {})
+            try:
+                sources = json.loads(sources_json or "[]")
+            except Exception:
+                sources = []
+            segments_by_stock.setdefault(str(stock_id), []).append(
+                {
+                    "id": str(segment_id),
+                    "name": str(seg.get("name") or segment_id),
+                    "is_primary": bool(is_primary),
+                    "stage": str(seg.get("stage") or ""),
+                    "pricing_power": str(seg.get("pricing_power") or ""),
+                    "pricing_power_level": str(seg.get("pricing_power_level") or "medium"),
+                    "pricing_logic": str(seg.get("pricing_logic") or ""),
+                    "source": str(source or ""),
+                    "product_role": str(product_role or ""),
+                    "confidence": float(confidence or 0),
+                    "review_status": str(review_status or ""),
+                    "sources": sources if isinstance(sources, list) else [],
+                }
+            )
+    except Exception:
+        db.rollback()
+        segments_by_stock = None  # type: ignore[assignment]
+
+    try:
+        company_profiles = load_company_profile_cache(db)
+    except Exception:
+        db.rollback()
+        company_profiles = None
+
+    return SupplyChainExportCache(
+        themes_by_stock=themes_by_stock,
+        segments_by_stock=segments_by_stock,
+        company_profiles=company_profiles,
+    )
 
 
 def _build_segment_view(
@@ -641,12 +882,13 @@ def supply_chain_snapshot(
     *,
     export_cache: SupplyChainExportCache | None = None,
 ) -> dict[str, Any]:
-    theme = _theme_row(db, stock_id)
-    segments = get_stock_segments(
-        db,
-        stock_id,
-        ensure_schema=export_cache is None,
+    theme = export_cache.theme_row(db, stock_id) if export_cache is not None else _theme_row(db, stock_id)
+    raw_segments = (
+        export_cache.stock_segments(db, stock_id)
+        if export_cache is not None
+        else get_stock_segments(db, stock_id, ensure_schema=True)
     )
+    segments = list(raw_segments)
     seg_map = segment_by_id()
 
     if not segments:
@@ -720,23 +962,42 @@ def supply_chain_snapshot(
         if tag and tag not in segment_names
     ][:8]
 
-    transmission, chokepoint = transmission_for_stock(
-        db,
-        stock_id,
-        assume_schema_ready=export_cache is not None,
-    )
+    if export_cache is not None:
+        transmission, chokepoint = transmission_for_stock(
+            db,
+            stock_id,
+            assume_schema_ready=True,
+            segments=raw_segments,
+            segment_data_cache=export_cache,
+        )
+    else:
+        transmission, chokepoint = transmission_for_stock(
+            db,
+            stock_id,
+            assume_schema_ready=False,
+        )
     path_ids = (
         (relation_paths_to(primary_id, max_hops=2) or [[primary_id]])[0]
         if primary_id and primary_id != "unknown"
         else []
     )
     primary_topic_id = str(((seg_map.get(primary_id, {}).get("topic_ids") or [""])[0]))
-    company = company_profile_for_stock(
-        db,
-        stock_id,
-        name=theme.get("name") or "",
-        industry=theme.get("industry") or "",
-        precise_group=primary.get("name") or theme.get("precise_group") or "",
+    company = (
+        export_cache.company_profile(
+            db,
+            stock_id,
+            name=theme.get("name") or "",
+            industry=theme.get("industry") or "",
+            precise_group=primary.get("name") or theme.get("precise_group") or "",
+        )
+        if export_cache is not None
+        else company_profile_for_stock(
+            db,
+            stock_id,
+            name=theme.get("name") or "",
+            industry=theme.get("industry") or "",
+            precise_group=primary.get("name") or theme.get("precise_group") or "",
+        )
     )
     active_path = [
         {"id": sid, "name": str(seg_map.get(sid, {}).get("name") or sid)}

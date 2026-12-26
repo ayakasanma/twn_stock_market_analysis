@@ -60,32 +60,18 @@
         <div class="graph-legend">
           <template v-if="mapMode === 'structure'"><span><i class="up"></i>上游</span><span><i class="mid"></i>中游</span><span><i class="down"></i>下游</span></template>
           <template v-else><span><i class="flow-out"></i>流出</span><span><i class="flow-flat"></i>中性</span><span><i class="flow-in"></i>流入</span></template>
-          <span class="muted">節點 {{ visibleSegments.length }} · 關係 {{ graphEdges.length }}</span>
+          <span class="muted">節點 {{ visibleSegments.length }} · 關係 {{ visibleRelations.length }}</span>
         </div>
-        <VueFlow
-          v-if="graphNodes.length && !isMobile"
-          class="industry-flow"
-          :nodes="graphNodes"
-          :edges="graphEdges"
-          :fit-view-on-init="true"
-          :min-zoom="0.25"
-          :max-zoom="1.6"
-          @node-click="onNodeClick"
-          @edge-click="onEdgeClick"
-        >
-          <Background pattern-color="#d8d8de" :gap="24" />
-          <Controls position="bottom-left" />
-          <template #node-default="{ data }">
-            <div :class="['segment-node', mapMode === 'structure' ? stageClass(data.segment.stage) : 'capital-node', { selected: data.segment.id === selectedSegmentId }]" :style="mapMode === 'capital' ? nodeFlowStyle(data.segment) : undefined">
-              <span>{{ data.segment.stage }}</span>
-              <strong>{{ data.segment.name }}</strong>
-              <small v-if="mapMode === 'structure'">{{ data.segment.verified_stock_count || 0 }} 檔已覆核 · {{ chokeShort(data.segment.chokepoint) }}</small>
-              <small v-else>{{ data.segment.stock_count || 0 }} 檔 · 強度 {{ fmtPct(data.segment.capital_flow?.flow_intensity_pct, 2) }}</small>
-              <em v-if="mapMode === 'capital'" :class="tone(data.segment.capital_flow?.institutional_net_million)">{{ money(data.segment.capital_flow?.institutional_net_million) }}</em>
-              <em v-else :class="['signal-badge', signalClass(data.segment.signal?.direction)]">{{ signalLabel(data.segment.signal?.direction) }}</em>
-            </div>
-          </template>
-        </VueFlow>
+        <IndustryFlowGraph
+          v-if="visibleSegments.length && !isMobile"
+          :segments="visibleSegments"
+          :relations="visibleRelations"
+          :segment-index="segmentIndex"
+          :map-mode="mapMode"
+          :selected-segment-id="selectedSegmentId"
+          @select-segment="selectSegment"
+          @select-edge="onEdgeSelect"
+        />
         <div v-else class="empty-graph">目前篩選沒有相符環節。</div>
       </div>
 
@@ -125,7 +111,7 @@
             </div>
             <div v-if="selectedSegment.chokepoint?.factors?.length" class="factor-list">
               <div v-for="factor in selectedSegment.chokepoint.factors" :key="factor.id">
-                <span>{{ factor.label }}</span><i><b :style="{ width: `${Math.round(Number(factor.value || 0) * 100)}%` }"></b></i><strong>{{ Math.round(Number(factor.value || 0) * 100) }}</strong>
+                <span>{{ factor.label }}</span><i><b :style="{ width: `${Math.round(Number(factor.value || 0) * 100)}%` }"></b></i><strong>{{ factor.value == null ? "-" : Math.round(Number(factor.value) * 100) }}</strong>
               </div>
             </div>
             <p v-if="selectedSegment.chokepoint?.factor_count" class="evidence-coverage">第一方證據覆蓋 {{ selectedSegment.chokepoint.supported_factor_count }}/{{ selectedSegment.chokepoint.factor_count }} 項結構因子</p>
@@ -236,37 +222,36 @@
     </section>
 
     <section v-if="!loading && !error" class="mobile-stage-list">
-      <div v-for="stage in ['上游', '中游', '下游']" :key="stage" class="stage-band">
-        <h3>{{ stage }}</h3>
-        <button v-for="segment in visibleSegments.filter((row) => row.stage === stage)" :key="segment.id" type="button" :class="{ active: segment.id === selectedSegmentId }" @click="selectSegment(segment.id)">
-          <strong>{{ segment.name }}</strong><span>{{ mapMode === "capital" ? money(segment.capital_flow?.institutional_net_million) : signalLabel(segment.signal?.direction) }}</span>
-        </button>
-      </div>
+      <p v-if="!visibleSegments.length" class="muted">目前篩選沒有相符環節。</p>
+      <template v-else>
+        <div v-for="stage in ['上游', '中游', '下游']" :key="stage" class="stage-band">
+          <h3>{{ stage }}</h3>
+          <button v-for="segment in visibleSegments.filter((row) => row.stage === stage)" :key="segment.id" type="button" :class="{ active: segment.id === selectedSegmentId }" @click="selectSegment(segment.id)">
+            <strong>{{ segment.name }}</strong><span>{{ mapMode === "capital" ? money(segment.capital_flow?.institutional_net_million) : signalLabel(segment.signal?.direction) }}</span>
+          </button>
+        </div>
+      </template>
     </section>
 
   </div>
 </template>
 
 <script setup>
-import { computed, onBeforeUnmount, onMounted, ref, watch } from "vue";
+import { computed, defineAsyncComponent, onBeforeUnmount, onMounted, ref, shallowRef, watch } from "vue";
 import { useRoute, useRouter } from "vue-router";
-import dagre from "@dagrejs/dagre";
-import { MarkerType, VueFlow } from "@vue-flow/core";
-import { Background } from "@vue-flow/background";
-import { Controls } from "@vue-flow/controls";
 import { Clock, ExternalLink, Landmark, LineChart, Network, Search, X } from "@lucide/vue";
-import "@vue-flow/core/dist/style.css";
-import "@vue-flow/core/dist/theme-default.css";
-import "@vue-flow/controls/dist/style.css";
 import { cachedFetch, fetchJson } from "../stores/apiCache";
+
+const IndustryFlowGraph = defineAsyncComponent(() => import("../components/IndustryFlowGraph.vue"));
 
 const route = useRoute();
 const router = useRouter();
 const loading = ref(true);
 const error = ref("");
-const mapData = ref(null);
+const mapData = shallowRef(null);
 const topicId = ref(String(route.query.topic || "networking-equipment"));
 const query = ref("");
+const debouncedQuery = ref("");
 const stageFilter = ref("all");
 const signalFilter = ref("all");
 const freshOnly = ref(false);
@@ -275,6 +260,7 @@ const selectedStockId = ref(String(route.query.stock_id || ""));
 const selectedEdge = ref(null);
 const mapMode = ref("structure");
 const isMobile = ref(false);
+let queryDebounceTimer = null;
 
 const topics = computed(() => mapData.value?.topics || []);
 const activeTopic = computed(() => topics.value.find((item) => item.id === topicId.value) || topics.value[0] || null);
@@ -294,7 +280,7 @@ function freshEvents(segment) {
 
 const visibleSegments = computed(() => {
   const topic = activeTopic.value;
-  const q = query.value.toLowerCase();
+  const q = debouncedQuery.value.toLowerCase();
   return segments.value.filter((segment) => {
     if (segment.is_abstract) return false;
     if (!q && topic && !(segment.topic_ids || []).includes(topic.id)) return false;
@@ -311,40 +297,10 @@ const visibleSegments = computed(() => {
   });
 });
 
-function layoutGraph(nodes, edges) {
-  const graph = new dagre.graphlib.Graph().setDefaultEdgeLabel(() => ({}));
-  graph.setGraph({ rankdir: "LR", ranksep: 105, nodesep: 38, marginx: 30, marginy: 30 });
-  nodes.forEach((node) => graph.setNode(node.id, { width: 190, height: 92 }));
-  edges.forEach((edge) => graph.setEdge(edge.source, edge.target));
-  dagre.layout(graph);
-  return nodes.map((node) => {
-    const position = graph.node(node.id);
-    return { ...node, position: { x: position.x - 95, y: position.y - 46 } };
-  });
-}
-
-const graphEdges = computed(() => {
+const visibleRelations = computed(() => {
   const allowed = new Set(visibleSegments.value.map((item) => item.id));
-  return (mapData.value?.relations || [])
-    .filter((relation) => allowed.has(relation.source) && allowed.has(relation.target))
-    .map((relation) => {
-      const event = freshEvents(segmentIndex.value[relation.source])[0];
-      const stroke = event?.direction === "up" ? "#c86b18" : event?.direction === "down" ? "#268b55" : "#9a9aa1";
-      return {
-        id: relation.id || `${relation.source}-${relation.target}`,
-        source: relation.source,
-        target: relation.target,
-        data: { relation, event },
-        markerEnd: { type: MarkerType.ArrowClosed, color: stroke },
-        animated: Boolean(event),
-        style: { stroke, strokeWidth: event ? 2.2 : 1.5 },
-      };
-    });
+  return (mapData.value?.relations || []).filter((relation) => allowed.has(relation.source) && allowed.has(relation.target));
 });
-const graphNodes = computed(() => layoutGraph(
-  visibleSegments.value.map((segment) => ({ id: segment.id, data: { segment }, position: { x: 0, y: 0 } })),
-  graphEdges.value
-));
 
 function selectSegment(id) {
   selectedSegmentId.value = String(id || "");
@@ -352,8 +308,7 @@ function selectSegment(id) {
   selectedEdge.value = null;
   router.replace({ query: { ...route.query, topic: topicId.value, segment: selectedSegmentId.value || undefined } });
 }
-function onNodeClick({ node }) { selectSegment(node.id); }
-function onEdgeClick({ edge }) { selectedEdge.value = edge; }
+function onEdgeSelect(edge) { selectedEdge.value = edge; }
 function applyTopic() {
   const roots = activeTopic.value?.root_segment_ids || [];
   selectedSegmentId.value = roots.find((id) => segmentIndex.value[id]) || "";
@@ -361,7 +316,28 @@ function applyTopic() {
   router.replace({ query: { topic: topicId.value, segment: selectedSegmentId.value || undefined } });
 }
 
-function stageClass(stage) { return stage === "上游" ? "upstream" : stage === "下游" ? "downstream" : "midstream"; }
+function applyRouteSelection() {
+  if (!mapData.value) return;
+  if (route.query.topic && topics.value.some((topic) => topic.id === String(route.query.topic))) {
+    topicId.value = String(route.query.topic);
+  } else if (!topics.value.some((topic) => topic.id === topicId.value)) {
+    topicId.value = topics.value[0]?.id || "";
+  }
+  if (route.query.stock_id) selectedStockId.value = String(route.query.stock_id);
+  if (route.query.segment) {
+    selectedSegmentId.value = String(route.query.segment);
+  } else if (!selectedSegmentId.value && route.query.stock_id) {
+    selectedSegmentId.value = segments.value.find((segment) =>
+      (segment.stocks || []).some((stock) => String(stock.stock_id) === String(route.query.stock_id))
+    )?.id || "";
+  }
+  const requestedSegment = segmentIndex.value[selectedSegmentId.value];
+  if (requestedSegment && !(requestedSegment.topic_ids || []).includes(topicId.value)) {
+    topicId.value = requestedSegment.topic_ids?.[0] || topicId.value;
+  }
+  if (!selectedSegmentId.value) applyTopic();
+}
+
 function pricingLabel(value) { return ({ strong: "議價力強", medium: "議價力中", weak: "議價力弱" }[value] || "議價力待觀察"); }
 function relationTypeLabel(value) {
   return ({
@@ -380,9 +356,13 @@ function signalLabel(value) { return ({ bullish: "綜合偏多", bearish: "綜�
 function signalClass(value) { return `signal-${value || "insufficient"}`; }
 function chokeLabel(value) { return ({ critical: "關鍵瓶頸", high: "高瓶頸", watch: "持續觀察", low: "低瓶頸", insufficient: "證據不足" }[value] || "證據不足"); }
 function priceOutlookLabel(value) { return ({ rising: "價格壓力升高", easing: "供應壓力緩解", latent: "結構瓶頸潛伏", balanced: "供需大致平衡", insufficient: "價格證據不足" }[value] || "價格證據不足"); }
-function scoreText(value) { return value == null ? "-" : String(Math.round(Number(value))); }
-function signedScore(value) { return value == null ? "-" : `${Number(value) > 0 ? "+" : ""}${Number(value).toFixed(1)}`; }
-function chokeShort(value) { return value?.score == null ? "瓶頸待證" : `瓶頸 ${Math.round(Number(value.score))}`; }
+function finite(value) {
+  if (value == null || value === "" || typeof value === "boolean") return null;
+  const n = Number(value);
+  return Number.isFinite(n) ? n : null;
+}
+function scoreText(value) { const n = finite(value); return n == null ? "-" : String(Math.round(n)); }
+function signedScore(value) { const n = finite(value); return n == null ? "-" : `${n > 0 ? "+" : ""}${n.toFixed(1)}`; }
 function stockVerified(stock) {
   return Number(stock?.confidence || 0) >= 0.8
     && String(stock?.review_status || "").startsWith("verified")
@@ -395,30 +375,23 @@ function stockReviewLabel(stock) {
   return "待補證據";
 }
 function segmentName(id) { return segmentIndex.value[id]?.name || id || ""; }
-function tone(value) { return Number(value) > 0 ? "positive" : Number(value) < 0 ? "negative" : ""; }
+function tone(value) { const n = finite(value); return n == null || n === 0 ? "" : n > 0 ? "positive" : "negative"; }
 function globalLeaderChartLink(leader) {
   const symbol = String(leader?.symbol || "").trim();
   const market = String(leader?.market || "").toUpperCase();
   if (!symbol || market === "TW" || market === "COMEX") return "";
   return `/chart?stock_id=${encodeURIComponent(symbol)}&auto=1`;
 }
-function fmtPct(value, digits = 1) { return value == null ? "-" : `${Number(value) >= 0 ? "+" : ""}${Number(value).toFixed(digits)}%`; }
-function pct(value) { return `${Math.round(Number(value || 0) * 100)}%`; }
+function fmtPct(value, digits = 1) { const n = finite(value); return n == null ? "-" : `${n >= 0 ? "+" : ""}${n.toFixed(digits)}%`; }
+function pct(value) { const n = finite(value); return n == null ? "-" : `${Math.round(n * 100)}%`; }
 function formatDate(value) { return String(value || "").slice(0, 10) || "-"; }
 function money(value) {
-  if (value == null) return "-";
-  const n = Number(value);
+  const n = finite(value);
+  if (n == null) return "-";
   const sign = n > 0 ? "+" : "";
   return Math.abs(n) >= 100
     ? `${sign}${(n / 100).toFixed(1)} 億`
     : `${sign}${n.toLocaleString("zh-TW", { maximumFractionDigits: 1 })} 百萬`;
-}
-function nodeFlowStyle(segment) {
-  const score = Number(segment.capital_flow?.heat_score || 0);
-  const strength = Math.min(1, Math.abs(score) / 80);
-  if (score > 0) return { "--node-flow-bg": `rgba(207, 65, 57, ${0.07 + strength * 0.2})`, "--node-flow-border": `rgba(184, 52, 48, ${0.3 + strength * 0.45})` };
-  if (score < 0) return { "--node-flow-bg": `rgba(31, 134, 112, ${0.06 + strength * 0.18})`, "--node-flow-border": `rgba(24, 118, 99, ${0.28 + strength * 0.42})` };
-  return { "--node-flow-bg": "#f5f5f2", "--node-flow-border": "#cfd1ce" };
 }
 function themeStatusLabel(value) {
   return ({
@@ -437,6 +410,13 @@ function driverValue(driver) {
   return String(value ?? "-");
 }
 
+watch(query, (value) => {
+  if (queryDebounceTimer != null) window.clearTimeout(queryDebounceTimer);
+  queryDebounceTimer = window.setTimeout(() => {
+    debouncedQuery.value = value;
+    queryDebounceTimer = null;
+  }, 150);
+});
 watch(visibleSegments, (rows) => {
   if (!rows.some((row) => row.id === selectedSegmentId.value)) selectedSegmentId.value = rows[0]?.id || "";
 });
@@ -445,6 +425,7 @@ watch(selectedSegment, (segment) => {
     selectedStockId.value = segment?.stocks?.[0]?.stock_id || "";
   }
 });
+watch(() => [route.query.topic, route.query.segment, route.query.stock_id], applyRouteSelection);
 
 function syncViewport() { isMobile.value = window.innerWidth <= 760; }
 
@@ -453,24 +434,17 @@ onMounted(async () => {
   window.addEventListener("resize", syncViewport);
   try {
     mapData.value = await cachedFetch("/api/market/supply-chain-map", () => fetchJson("/api/market/supply-chain-map"));
-    if (!topics.value.some((topic) => topic.id === topicId.value)) topicId.value = topics.value[0]?.id || "";
-    if (!selectedSegmentId.value && route.query.stock_id) {
-      selectedSegmentId.value = segments.value.find((segment) =>
-        (segment.stocks || []).some((stock) => String(stock.stock_id) === String(route.query.stock_id))
-      )?.id || "";
-    }
-    const requestedSegment = segmentIndex.value[selectedSegmentId.value];
-    if (requestedSegment && !(requestedSegment.topic_ids || []).includes(topicId.value)) {
-      topicId.value = requestedSegment.topic_ids?.[0] || topicId.value;
-    }
-    if (!selectedSegmentId.value) applyTopic();
+    applyRouteSelection();
   } catch (event) {
     error.value = event?.message || "產業地圖載入失敗";
   } finally {
     loading.value = false;
   }
 });
-onBeforeUnmount(() => window.removeEventListener("resize", syncViewport));
+onBeforeUnmount(() => {
+  window.removeEventListener("resize", syncViewport);
+  if (queryDebounceTimer != null) window.clearTimeout(queryDebounceTimer);
+});
 </script>
 
 <style scoped>
@@ -498,15 +472,6 @@ onBeforeUnmount(() => window.removeEventListener("resize", syncViewport));
 .graph-legend i { width: 9px; height: 9px; border-radius: 2px; }
 .graph-legend .up { background: #168a4a; }.graph-legend .mid { background: #2875c7; }.graph-legend .down { background: #b96818; }
 .graph-legend .flow-out { background: #4f9d8a; }.graph-legend .flow-flat { background: #d8d9d5; }.graph-legend .flow-in { background: #d35a53; }
-.industry-flow { height: 680px; background: #fbfbfc; }
-.segment-node { width: 190px; min-height: 88px; display: grid; gap: 0.24rem; padding: 0.65rem; border: 1px solid; border-radius: 6px; background: #fff; box-shadow: 0 2px 9px rgba(0,0,0,0.06); }
-.segment-node span { font-size: 0.62rem; font-weight: 800; }.segment-node strong { font-size: 0.86rem; }.segment-node small { color: var(--muted); font-size: 0.66rem; }
-.segment-node em { justify-self: start; padding: 0.1rem 0.3rem; border-radius: 3px; background: var(--warn-weak); color: var(--warn); font-size: 0.6rem; font-style: normal; }
-.segment-node em.signal-badge.signal-bullish { background: #f8dedb; color: #a82e2a; }.segment-node em.signal-badge.signal-bearish { background: #dceee9; color: #187663; }.segment-node em.signal-badge.signal-mixed { background: #faead0; color: #8f570d; }.segment-node em.signal-badge.signal-neutral, .segment-node em.signal-badge.signal-insufficient { background: #ececea; color: #707276; }
-.segment-node.upstream { border-color: #52a875; }.segment-node.midstream { border-color: #669bd2; }.segment-node.downstream { border-color: #ce985f; }
-.segment-node.capital-node { border-color: var(--node-flow-border); background: var(--node-flow-bg); }
-.segment-node.capital-node em { background: rgba(255,255,255,0.62); color: var(--text-2); }.segment-node.capital-node em.positive { color: #ad322d; }.segment-node.capital-node em.negative { color: #187862; }
-.segment-node.selected { outline: 3px solid var(--accent-weak); border-color: var(--accent); }
 .detail-pane { position: relative; overflow: auto; max-height: 680px; padding: 1.1rem; }
 .detail-pane h3 { margin: 0.15rem 0 0.55rem; font-size: 1.25rem; letter-spacing: 0; }
 .close-detail { position: absolute; right: 0.7rem; top: 0.7rem; width: 1.7rem; height: 1.7rem; padding: 0; border-radius: 4px; background: var(--panel); color: var(--text); }

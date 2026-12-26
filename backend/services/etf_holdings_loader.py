@@ -311,11 +311,33 @@ def load_etf_holdings(
 # ---------------------------------------------------------------------------
 
 def _close_price_map(db: Session, d: str) -> dict[str, float]:
+    try:
+        floor_d = (date.fromisoformat(str(d)[:10]) - timedelta(days=10)).isoformat()
+    except ValueError:
+        floor_d = str(d)[:10]
     rows = db.execute(
-        text("SELECT stock_id, close FROM kline_technical WHERE date = :d"),
-        {"d": d},
+        text(
+            """
+            SELECT k.stock_id, k.close
+            FROM kline_technical k
+            JOIN (
+              SELECT stock_id, MAX(date) AS max_date
+              FROM kline_technical
+              WHERE date BETWEEN :sd AND :ed
+                AND close IS NOT NULL AND close > 0
+                AND volume IS NOT NULL AND volume > 0
+              GROUP BY stock_id
+            ) latest ON latest.stock_id = k.stock_id AND latest.max_date = k.date
+            WHERE k.close IS NOT NULL AND k.close > 0
+            """
+        ),
+        {"sd": floor_d, "ed": str(d)[:10]},
     ).fetchall()
-    return {str(r[0]): float(r[1]) for r in rows if r[1] is not None}
+    return {
+        str(r[0]): float(r[1])
+        for r in rows
+        if r and r[0] and r[1] is not None and math.isfinite(float(r[1])) and float(r[1]) > 0
+    }
 
 
 def _prev_holding_date(db: Session, etf_id: str, d: str) -> str | None:
@@ -336,7 +358,13 @@ def latest_holding_date(db: Session, etf_id: str | None = None) -> str | None:
     return str(row[0]) if row and row[0] else None
 
 
-def etf_holdings_diff(db: Session, etf_id: str, as_of: str | None = None) -> dict[str, Any]:
+def etf_holdings_diff(
+    db: Session,
+    etf_id: str,
+    as_of: str | None = None,
+    *,
+    closes_cache: dict[str, dict[str, float]] | None = None,
+) -> dict[str, Any]:
     """單一 ETF 最新快照 vs 前一快照的持股增減，含估值（增減股數 × 收盤價）。"""
     d = as_of or latest_holding_date(db, etf_id)
     if not d:
@@ -364,7 +392,13 @@ def etf_holdings_diff(db: Session, etf_id: str, as_of: str | None = None) -> dic
             {"e": etf_id, "d": prev_d},
         ).fetchall()
         prev = {str(r[0]): {"name": r[1], "weight": r[2], "shares": float(r[3] or 0)} for r in prev_rows}
-    closes = _close_price_map(db, d)
+    if closes_cache is not None:
+        closes = closes_cache.get(d)
+        if closes is None:
+            closes = _close_price_map(db, d)
+            closes_cache[d] = closes
+    else:
+        closes = _close_price_map(db, d)
 
     # 首個快照無前一日可比：全部標記 baseline，不計進出估值
     baseline = prev_d is None
@@ -449,20 +483,25 @@ def etf_overview(db: Session, only_active: bool | None = None) -> list[dict[str,
             """
         )
     ).fetchall()
+    closes_cache: dict[str, dict[str, float]] = {}
     out: list[dict[str, Any]] = []
     for eid, name, issuer, is_active in etfs:
-        diff = etf_holdings_diff(db, str(eid))
+        diff = etf_holdings_diff(db, str(eid), closes_cache=closes_cache)
         baseline = bool(diff.get("is_baseline"))
         top_in = [x for x in diff["items"] if (x["change_value"] or 0) > 0][:3]
         top_out = [x for x in diff["items"] if (x["change_value"] or 0) < 0][:3]
+        current_holdings = [x for x in diff["items"] if x.get("status") != "removed"]
+        weighted_holdings = sorted(
+            (x for x in current_holdings if x.get("cur_weight_pct") is not None),
+            key=lambda x: (-float(x["cur_weight_pct"] or 0.0), str(x["stock_id"])),
+        )
         top_holdings = [
             {
                 "stock_id": x["stock_id"],
                 "stock_name": x["stock_name"],
                 "weight_pct": x["cur_weight_pct"],
             }
-            for x in diff["items"][:3]
-            if x.get("cur_weight_pct") is not None
+            for x in weighted_holdings[:3]
         ]
         out.append({
             "etf_id": str(eid),
@@ -473,7 +512,7 @@ def etf_overview(db: Session, only_active: bool | None = None) -> list[dict[str,
             "is_baseline": baseline,
             "net_buy_value": diff.get("net_buy_value"),
             "changed_count": diff.get("changed_count"),
-            "holdings_count": len(diff["items"]),
+            "holdings_count": len(current_holdings),
             "top_holdings": top_holdings,
             "top_buys": [
                 {"stock_id": x["stock_id"], "stock_name": x["stock_name"], "value": x["change_value"]}
@@ -681,7 +720,9 @@ def etf_recommendations(
     recommendation_items: list[dict[str, Any]] = []
     for bucket in by_etf.values():
         rows = bucket.pop("holdings")
-        total_weight = sum(row["weight_pct"] for row in rows) or float(len(rows) or 1)
+        raw_weight_sum = sum(row["weight_pct"] for row in rows)
+        has_weights = raw_weight_sum > 0.0
+        total_weight = raw_weight_sum if has_weights else float(len(rows) or 1)
         decision_weight = 0.0
         decision_score_sum = 0.0
         bullish_weight = 0.0
@@ -689,7 +730,7 @@ def etf_recommendations(
         momentum_sum = 0.0
         weighted_groups: dict[str, float] = {}
         for row in rows:
-            weight = row["weight_pct"] if total_weight > 0 else 1.0
+            weight = row["weight_pct"] if has_weights else 1.0
             stock_id = row["stock_id"]
             view = decision_views.get(stock_id)
             if _usable_market_view(view) and str(
@@ -812,19 +853,27 @@ def stock_flow_ranking(
     """
     跨 ETF 個股買賣超排行：近 N 個快照日內所有 ETF 對每檔個股的增減股數估值合計。
     """
-    latest = latest_holding_date(db)
-    if not latest:
-        return {"as_of": None, "buys": [], "sells": [], "message": "尚無 ETF 持股資料"}
+    cond = "AND b.is_active=1" if only_active else ""
     dates = db.execute(
-        text("SELECT DISTINCT date FROM etf_holdings ORDER BY date DESC LIMIT :n"),
+        text(
+            f"""
+            SELECT DISTINCT h.date
+            FROM etf_holdings h
+            JOIN etf_basic b ON b.etf_id = h.etf_id
+            WHERE 1=1 {cond}
+            ORDER BY h.date DESC
+            LIMIT :n
+            """
+        ),
         {"n": days + 1},
     ).fetchall()
-    dlist = sorted(str(r[0]) for r in dates)
+    dlist = sorted(str(r[0]) for r in dates if r and r[0])
+    if not dlist:
+        return {"as_of": None, "buys": [], "sells": [], "message": "尚無 ETF 持股資料"}
     if len(dlist) < 2:
-        return {"as_of": latest, "buys": [], "sells": [], "message": "快照不足兩日，尚無法計算進出"}
+        return {"as_of": dlist[-1], "buys": [], "sells": [], "message": "快照不足兩日，尚無法計算進出"}
     start_d, end_d = dlist[0], dlist[-1]
 
-    cond = "AND b.is_active=1" if only_active else ""
     rows = db.execute(
         text(
             f"""
@@ -888,49 +937,53 @@ def stock_flow_ranking(
 
 
 def stock_etf_reverse_lookup(db: Session, stock_id: str) -> dict[str, Any]:
-    """用個股反查：哪些 ETF 持有它、權重、最近一次增減。"""
-    latest = latest_holding_date(db)
-    if not latest:
-        return {"stock_id": stock_id, "items": []}
+    """用個股反查：哪些 ETF 持有它、權重、最近一次增減（單次 SQL CTE 避免 2N 查詢）。"""
     rows = db.execute(
         text(
             """
-            SELECT h.etf_id, b.name, b.is_active, h.date, h.weight_pct, h.shares
-            FROM etf_holdings h
+            WITH etf_dates AS (
+              SELECT etf_id, date,
+                     ROW_NUMBER() OVER (PARTITION BY etf_id ORDER BY date DESC) AS rn
+              FROM (SELECT DISTINCT etf_id, date FROM etf_holdings) d
+            ), latest_pair AS (
+              SELECT etf_id,
+                     MAX(CASE WHEN rn = 1 THEN date END) AS cur_date,
+                     MAX(CASE WHEN rn = 2 THEN date END) AS prev_date
+              FROM etf_dates
+              WHERE rn <= 2
+              GROUP BY etf_id
+            )
+            SELECT h.etf_id, b.name, b.is_active, lp.cur_date, h.weight_pct, h.shares,
+                   lp.prev_date, p.shares AS prev_shares
+            FROM latest_pair lp
+            JOIN etf_holdings h
+              ON h.etf_id = lp.etf_id AND h.date = lp.cur_date AND h.stock_id = :sid
             JOIN etf_basic b ON b.etf_id = h.etf_id
-            WHERE h.stock_id = :sid
-              AND h.date = (SELECT MAX(date) FROM etf_holdings h2 WHERE h2.etf_id = h.etf_id)
-            ORDER BY h.weight_pct DESC
+            LEFT JOIN etf_holdings p
+              ON p.etf_id = lp.etf_id AND p.date = lp.prev_date AND p.stock_id = :sid
+            ORDER BY h.weight_pct DESC, h.etf_id
             """
         ),
         {"sid": stock_id},
     ).fetchall()
     items: list[dict[str, Any]] = []
-    for eid, name, is_active, d, weight, shares in rows:
-        prev_d = _prev_holding_date(db, str(eid), str(d))
-        prev_sh = None
-        if prev_d:
-            r2 = db.execute(
-                text(
-                    """
-                    SELECT shares FROM etf_holdings
-                    WHERE etf_id=:e AND date=:d AND stock_id=:sid
-                    """
-                ),
-                {"e": str(eid), "d": prev_d, "sid": stock_id},
-            ).fetchone()
-            prev_sh = float(r2[0]) if r2 and r2[0] is not None else 0.0
+    for eid, name, is_active, cur_d, weight, shares, prev_d, prev_sh_raw in rows:
+        cur_sh = float(shares or 0.0)
+        if prev_d is not None:
+            prev_sh = float(prev_sh_raw) if prev_sh_raw is not None else 0.0
+            change_shares: float | None = cur_sh - prev_sh
+        else:
+            change_shares = None
         items.append({
             "etf_id": str(eid),
             "etf_name": name,
             "is_active": bool(is_active),
-            "as_of": str(d),
+            "as_of": str(cur_d),
             "weight_pct": weight,
-            "shares": float(shares or 0),
-            "change_shares": (float(shares or 0) - prev_sh) if prev_sh is not None else None,
+            "shares": cur_sh,
+            "change_shares": change_shares,
         })
-    holder_count = len(items)
-    return {"stock_id": stock_id, "holder_count": holder_count, "items": items}
+    return {"stock_id": stock_id, "holder_count": len(items), "items": items}
 
 
 def stock_etf_exposure(db: Session, stock_id: str) -> dict[str, Any]:
@@ -974,7 +1027,7 @@ def etf_top_holdings_ranking(db: Session, only_active: bool = True, limit: int =
     rows = db.execute(
         text(
             f"""
-            SELECT h.stock_id, h.stock_name,
+            SELECT h.stock_id, MAX(h.stock_name) AS stock_name,
                    COUNT(DISTINCT h.etf_id) AS etf_count,
                    SUM(h.weight_pct) AS total_weight,
                    AVG(h.weight_pct) AS avg_weight
@@ -982,7 +1035,7 @@ def etf_top_holdings_ranking(db: Session, only_active: bool = True, limit: int =
             JOIN etf_basic b ON b.etf_id = h.etf_id
             WHERE h.date = (SELECT MAX(date) FROM etf_holdings h2 WHERE h2.etf_id = h.etf_id)
               {cond}
-            GROUP BY h.stock_id, h.stock_name
+            GROUP BY h.stock_id
             ORDER BY etf_count DESC, total_weight DESC
             LIMIT :n
             """
@@ -1114,11 +1167,12 @@ def daily_etf_changes(
             """
         )
     ).fetchall()
+    closes_cache: dict[str, dict[str, float]] = {}
     items: list[dict[str, Any]] = []
     as_of_used: str | None = None
     prev_used: str | None = None
     for eid, ename in etfs:
-        diff = etf_holdings_diff(db, str(eid), as_of=as_of)
+        diff = etf_holdings_diff(db, str(eid), as_of=as_of, closes_cache=closes_cache)
         if diff.get("is_baseline") or not diff.get("items"):
             continue
         as_of_used = as_of_used or diff.get("as_of")

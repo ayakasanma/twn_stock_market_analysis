@@ -36,20 +36,20 @@
         <label>最低成交量(張)
           <input type="number" min="0" step="100" v-model.number="minVolume" />
         </label>
-        <button v-if="!isStaticApiMode" :disabled="loading" @click="load(true)">{{ loading ? "重算中…" : "強制重算排行" }}</button>
-        <button class="secondary" :disabled="loading" @click="load(false)">重新載入</button>
+        <button v-if="!isStaticApiMode" :disabled="loading" @click="load({ recompute: true, refreshCache: true })">{{ loading ? "重算中…" : "強制重算排行" }}</button>
+        <button class="secondary" :disabled="loading" @click="load({ recompute: false, refreshCache: true })">重新載入</button>
       </div>
 
       <p v-if="error" class="error">{{ error }}</p>
       <div v-if="meta" class="status-grid">
-        <span>今天：<b>{{ meta.today }}</b></span>
-        <span>是否交易日：<b>{{ meta.is_trading_day ? "是" : "否" }}</b></span>
+        <span>今天：<b>{{ displayToday }}</b></span>
+        <span v-if="!isStaticApiMode">是否交易日：<b>{{ meta.is_trading_day ? "是" : "否" }}</b></span>
         <span>排行基準日：<b>{{ meta.as_of || "-" }}</b></span>
-        <span>資料是否當日：<b :class="meta.data_is_today ? 'positive' : 'negative'">{{ meta.data_is_today ? "是" : "否" }}</b></span>
-        <span>本次是否重算：<b>{{ meta.rebuilt ? "是" : "否（使用快取）" }}</b></span>
+        <span>資料是否當日：<b :class="displayDataIsToday ? 'positive' : 'negative'">{{ displayDataIsToday ? "是" : "否" }}</b></span>
+        <span v-if="!isStaticApiMode">本次是否重算：<b>{{ meta.rebuilt ? "是" : "否（使用快取）" }}</b></span>
       </div>
-      <p v-if="meta && meta.is_trading_day && !meta.data_is_today" class="warn">
-        今天是交易日，但 K 線資料尚未更新到今天；排行先以資料庫最新日 {{ meta.as_of }} 為準。
+      <p v-if="meta && !displayDataIsToday && (!isStaticApiMode ? meta.is_trading_day : true)" class="warn">
+        {{ isStaticApiMode ? `排行基準日為 ${meta.as_of || "-"}（台北今日 ${displayToday}），尚未更新至今日盤後。` : `今天是交易日，但 K 線資料尚未更新到今天；排行先以資料庫最新日 ${meta.as_of} 為準。` }}
       </p>
       <p v-if="isStaticApiMode && meta" class="cache-note">
         正式站載入資料庫前 200 名母排行；成交量、週期與方向在瀏覽器即時篩選重排，不需等待伺服器重算。
@@ -161,6 +161,9 @@
           </table>
         </div>
       </div>
+      <div v-if="!loading && meta && !filteredWeightedSections.length" class="card">
+        <p class="muted">目前沒有符合篩選條件的總加權排行。</p>
+      </div>
     </template>
 
     <template v-else>
@@ -218,8 +221,9 @@
 </template>
 
 <script setup>
-import { computed, ref, watch } from "vue";
-import { cachedFetch, fetchJson, isStaticApiMode } from "../stores/apiCache";
+import { computed, ref, shallowRef, watch } from "vue";
+import { cachedFetch, fetchJson, invalidatePrefix, isStaticApiMode } from "../stores/apiCache";
+import { taipeiDate } from "../utils/intradayBoard";
 import FactorStateBadges from "../components/FactorStateBadges.vue";
 import StrategyEvidence from "../components/StrategyEvidence.vue";
 
@@ -227,8 +231,8 @@ const FILTER_KEY = "patternRankings:filters";
 const loading = ref(false);
 const error = ref("");
 const meta = ref(null);
-const sections = ref([]);
-const weightedRankings = ref([]);
+const sections = shallowRef([]);
+const weightedRankings = shallowRef([]);
 const rankMode = ref("pattern");
 const tfFilter = ref("");
 const dirFilter = ref("");
@@ -240,7 +244,13 @@ const btMinScore = ref(0);
 const btRankLimit = ref(20);
 const btLoading = ref(false);
 const btError = ref("");
-const btResult = ref(null);
+const btResult = shallowRef(null);
+
+const displayToday = computed(() => (isStaticApiMode ? taipeiDate() : (meta.value?.today || taipeiDate())));
+const displayDataIsToday = computed(() => {
+  if (!meta.value?.as_of) return false;
+  return isStaticApiMode ? String(meta.value.as_of) === displayToday.value : Boolean(meta.value.data_is_today);
+});
 
 function tfLabel(tf) {
   return tf === "D" ? "日線" : tf === "W" ? "週線" : tf;
@@ -259,23 +269,27 @@ function sectionKey(s) {
 }
 
 function pct(v) {
-  if (v == null) return "-";
-  return `${(Number(v) * 100).toFixed(1)}%`;
+  if (v == null || v === "") return "-";
+  const n = Number(v);
+  return Number.isFinite(n) ? `${(n * 100).toFixed(1)}%` : "-";
 }
 
 function pctRaw(v) {
-  if (v == null) return "-";
-  return `${Number(v).toFixed(2)}%`;
+  if (v == null || v === "") return "-";
+  const n = Number(v);
+  return Number.isFinite(n) ? `${n.toFixed(2)}%` : "-";
 }
 
 function fmt(v) {
-  if (v == null) return "-";
-  return Number(v).toFixed(2);
+  if (v == null || v === "") return "-";
+  const n = Number(v);
+  return Number.isFinite(n) ? n.toFixed(2) : "-";
 }
 
 function fmtInt(v) {
-  if (v == null) return "-";
-  return Number(v).toLocaleString();
+  if (v == null || v === "") return "-";
+  const n = Number(v);
+  return Number.isFinite(n) ? n.toLocaleString() : "-";
 }
 
 function targetClass(direction) {
@@ -283,8 +297,9 @@ function targetClass(direction) {
 }
 
 function scoreFmt(v) {
-  if (v == null) return "-";
-  return Number(v).toFixed(3);
+  if (v == null || v === "") return "-";
+  const n = Number(v);
+  return Number.isFinite(n) ? n.toFixed(3) : "-";
 }
 
 function chartTf(tf) {
@@ -355,21 +370,26 @@ const filteredWeightedSections = computed(() => {
   })).filter((s) => s.items.length);
 });
 
-async function load(force = false) {
+async function load(options = {}) {
+  const { recompute = false, refreshCache = false } = typeof options === "boolean"
+    ? { recompute: options, refreshCache: options }
+    : options;
   loading.value = true;
   error.value = "";
   try {
+    if (recompute) invalidatePrefix("/api/screen/pattern-rankings");
     const q = new URLSearchParams(isStaticApiMode ? {
       top_n: "200",
       force: "false",
       min_volume: "0",
     } : {
       top_n: "20",
-      force: force ? "true" : "false",
+      force: recompute ? "true" : "false",
       min_volume: String(minVolume.value || 0),
     });
     const url = `/api/screen/pattern-rankings?${q.toString()}`;
-    const json = await cachedFetch(url, () => fetchJson(url), { force });
+    const cacheKey = isStaticApiMode ? url : `/api/screen/pattern-rankings?top_n=20&min_volume=${minVolume.value || 0}`;
+    const json = await cachedFetch(cacheKey, () => fetchJson(url, { force: refreshCache }), { force: refreshCache });
     meta.value = {
       as_of: json.as_of,
       today: json.today,
@@ -415,7 +435,7 @@ watch([rankMode, tfFilter, dirFilter, minVolume], () => {
 });
 
 loadSavedFilters();
-load(false);
+load({ recompute: false, refreshCache: false });
 </script>
 
 <style scoped>

@@ -13,13 +13,20 @@ ROOT = Path(__file__).resolve().parent.parent
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
+from sqlalchemy import text
+
 from backend.database import SessionLocal, init_database_schema
 from backend.config import get_settings
 from backend.services.data_quality import audit_and_repair_kline_data
 from backend.services.public_data_loader import load_twse_public_data
 from backend.services.refresh_pipeline import catch_up_market_data, refresh_mainforce_latest
 from backend.services.sinotrade_market_loader import load_stock_list_free
-from backend.services.sinotrade_chip_loader import load_sinotrade_daily_chip_history
+from backend.services.sinotrade_chip_loader import (
+    LATEST_SNAPSHOT_MIN_ROWS,
+    SNAPSHOT_ROW_FLOOR_POLICY,
+    load_sinotrade_daily_chip,
+    load_sinotrade_daily_chip_history,
+)
 from backend.services.scheduled_refresh import (
     TAIPEI_TZ,
     missing_mainforce_stock_ids,
@@ -32,6 +39,121 @@ from backend.services.scheduled_refresh import (
 
 def _progress(message: str, pct: int) -> None:
     print(f"[{pct:3d}%] {message}", flush=True)
+
+
+def _format_stock_list_error(stock_list: dict[str, Any], listed_total: int, minimum: int) -> str:
+    details: list[str] = []
+    if stock_list.get("error"):
+        details.append(f"error={stock_list['error']}")
+    source_errors = stock_list.get("source_errors")
+    if source_errors:
+        details.append(f"source_errors={source_errors}")
+    suffix = f" ({'; '.join(details)})" if details else ""
+    return f"official stock list returned {listed_total} < {minimum}{suffix}"
+
+
+def should_retry_mainforce_attempt(
+    latest_summary: dict[str, Any] | None,
+    target_iso: str,
+) -> tuple[bool, str]:
+    """Decide whether a failed mainforce attempt is worth sleeping and retrying.
+
+    When Sinotrade already returned HTTP 200 for every stock (`failed_count == 0`)
+    and every loaded stock carried `target_iso` (no lagged prior-day pages), the
+    remaining shortfall is deterministic density/empty filtering rather than a
+    transient outage or publication lag. Sleeping 10 billed minutes and rescanning
+    1,950+ stocks would return the exact same count.
+    """
+    if not isinstance(latest_summary, dict):
+        return True, "missing_attempt_summary"
+    requested = int(latest_summary.get("stocks_requested") or 0)
+    loaded = int(latest_summary.get("stocks_loaded") or 0)
+    failed = int(latest_summary.get("failed_count") or 0)
+    source_counts = latest_summary.get("source_date_counts") or {}
+    if requested <= 0 or loaded <= 0:
+        return True, "upstream_not_published"
+    if failed > 0:
+        return True, "transient_network_failures"
+    other_dates = [
+        str(day)[:10]
+        for day, count in source_counts.items()
+        if str(day)[:10] != target_iso and int(count or 0) > 0
+    ]
+    if other_dates:
+        return True, "upstream_source_date_lag"
+    if int(source_counts.get(target_iso) or 0) < loaded:
+        return True, "incomplete_target_date_counts"
+    return False, "deterministic_same_date_shortfall_without_network_errors"
+
+
+def _volume_row_floors(db, stock_ids: list[str], target_iso: str) -> dict[str, int]:
+    if not stock_ids:
+        return {}
+    floors: dict[str, int] = {}
+    chunk_size = 500
+    for idx in range(0, len(stock_ids), chunk_size):
+        chunk = stock_ids[idx : idx + chunk_size]
+        placeholders = ",".join(f":s{n}" for n in range(len(chunk)))
+        params: dict[str, Any] = {"d": target_iso}
+        for n, sid in enumerate(chunk):
+            params[f"s{n}"] = sid
+        rows = db.execute(
+            text(
+                f"""
+                SELECT stock_id, volume
+                FROM kline_technical
+                WHERE date=:d AND stock_id IN ({placeholders})
+                  AND open>0 AND high>0 AND low>0 AND close>0 AND volume>0
+                """
+            ),
+            params,
+        ).fetchall()
+        for sid, vol in rows:
+            vol_int = int(float(vol or 0))
+            floors[str(sid)] = (
+                LATEST_SNAPSHOT_MIN_ROWS
+                if vol_int >= LATEST_SNAPSHOT_MIN_ROWS
+                else max(1, vol_int)
+            )
+    return {sid: floors.get(sid, LATEST_SNAPSHOT_MIN_ROWS) for sid in stock_ids}
+
+
+def _merge_delta_mainforce_summary(
+    base_summary: dict[str, Any],
+    delta_summary: dict[str, Any],
+    *,
+    target_iso: str,
+) -> dict[str, Any]:
+    base_target = int((base_summary.get("source_date_counts") or {}).get(target_iso) or 0)
+    delta_target = int((delta_summary.get("source_date_counts") or {}).get(target_iso) or 0)
+    combined_target = base_target + delta_target
+    merged_source_counts: dict[str, int] = {}
+    for day, count in (delta_summary.get("source_date_counts") or {}).items():
+        day_key = str(day)[:10]
+        if day_key != target_iso:
+            merged_source_counts[day_key] = int(count or 0)
+    if combined_target > 0:
+        merged_source_counts[target_iso] = combined_target
+    return {
+        **base_summary,
+        "stocks_requested": int(base_summary.get("stocks_requested") or 0),
+        "stocks_loaded": combined_target,
+        "failed_count": int(delta_summary.get("failed_count") or 0),
+        "stocks_empty_or_untrusted": int(delta_summary.get("stocks_empty_or_untrusted") or 0),
+        "stocks_below_required_rows": max(
+            int(base_summary.get("stocks_below_required_rows") or 0),
+            int(delta_summary.get("stocks_below_required_rows") or 0),
+        ),
+        "row_floor_policy": str(
+            delta_summary.get("row_floor_policy")
+            or base_summary.get("row_floor_policy")
+            or SNAPSHOT_ROW_FLOOR_POLICY
+        ),
+        "source_date_counts": merged_source_counts,
+        "delta_retry": True,
+        "delta_stocks_requested": int(delta_summary.get("stocks_requested") or 0),
+        "delta_stocks_loaded": delta_target,
+    }
 
 
 def _write_report(report: dict[str, Any], output: Path) -> None:
@@ -67,10 +189,11 @@ def _write_report(report: dict[str, Any], output: Path) -> None:
 
 def run_stage(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
     target, session_status = resolve_scheduled_target(args.stage)
+    target_iso = target.isoformat()
     started_at = datetime.now(TAIPEI_TZ).isoformat(timespec="seconds")
     report: dict[str, Any] = {
         "stage": args.stage,
-        "target_date": target.isoformat(),
+        "target_date": target_iso,
         "started_at": started_at,
         "market_session": session_status,
         "attempts": [],
@@ -79,7 +202,49 @@ def run_stage(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
     init_database_schema()
     db = SessionLocal()
     try:
-        report["before"] = scheduled_data_snapshot(db, target)
+        before_snapshot = scheduled_data_snapshot(db, target)
+        report["before"] = before_snapshot
+        if getattr(args, "skip_if_already_valid", False):
+            if args.stage == "market-close":
+                pre_validation = validate_market_close_snapshot(
+                    before_snapshot,
+                    min_stock_count=args.min_stock_count,
+                    min_kline_ratio=args.min_kline_ratio,
+                    min_institutional_ratio=args.min_institutional_ratio,
+                    min_kline_stocks=args.min_kline_stocks,
+                    min_institutional_stocks=args.min_institutional_stocks,
+                    require_institutional=False,
+                )
+            elif args.stage == "mainforce":
+                pre_market = validate_market_close_snapshot(
+                    before_snapshot,
+                    min_stock_count=args.min_stock_count,
+                    min_kline_ratio=args.min_kline_ratio,
+                    min_institutional_ratio=args.min_institutional_ratio,
+                    min_kline_stocks=args.min_kline_stocks,
+                    min_institutional_stocks=args.min_institutional_stocks,
+                    require_institutional=True,
+                )
+                pre_mainforce = validate_mainforce_snapshot(
+                    before_snapshot,
+                    min_stock_count=args.min_stock_count,
+                    min_mainforce_ratio=args.min_mainforce_ratio,
+                    min_mainforce_stocks=args.min_mainforce_stocks,
+                )
+                pre_validation = {
+                    "ok": pre_market["ok"] and pre_mainforce["ok"],
+                    "errors": [*pre_market["errors"], *pre_mainforce["errors"]],
+                }
+            else:
+                pre_validation = {"ok": False, "errors": []}
+            if pre_validation["ok"]:
+                report["after"] = before_snapshot
+                report["validation"] = pre_validation
+                report["skipped_refresh"] = True
+                report["status"] = "success"
+                return 0, report
+
+        first_mainforce_summary: dict[str, Any] | None = None
         for attempt in range(1, args.attempts + 1):
             attempt_result: dict[str, Any] = {"attempt": attempt}
             try:
@@ -89,7 +254,11 @@ def run_stage(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
                     listed_total = int(stock_list.get("twse_tpex_total") or 0)
                     if listed_total < args.min_stock_count:
                         raise RuntimeError(
-                            f"official stock list returned {listed_total} < {args.min_stock_count}"
+                            _format_stock_list_error(
+                                stock_list,
+                                listed_total,
+                                args.min_stock_count,
+                            )
                         )
                 if args.stage == "market-close":
                     attempt_result["market"] = catch_up_market_data(db, progress_cb=_progress)
@@ -125,11 +294,50 @@ def run_stage(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
                             "market prerequisite failed: "
                             + "; ".join(prerequisite_validation["errors"])
                         )
-                    mainforce = refresh_mainforce_latest(db, progress_cb=_progress, as_of=target)
-                    # The selected IDs are reused by the full pipeline but are noisy
-                    # diagnostic output for a scheduled all-market refresh.
-                    mainforce.pop("stock_ids", None)
-                    attempt_result["mainforce"] = mainforce
+
+                    active_count = int(prerequisite_snapshot.get("target_kline_stocks") or 0)
+                    missing_target = (
+                        missing_mainforce_stock_ids(db, target)
+                        if attempt > 1 and first_mainforce_summary is not None
+                        else []
+                    )
+                    can_delta_retry = bool(
+                        attempt > 1
+                        and first_mainforce_summary is not None
+                        and 0 < len(missing_target) < active_count
+                        and int(first_mainforce_summary.get("stocks_requested") or 0) >= active_count
+                        and str(first_mainforce_summary.get("row_floor_policy") or "")
+                        == SNAPSHOT_ROW_FLOOR_POLICY
+                        and int(first_mainforce_summary.get("stocks_below_required_rows") or 0) == 0
+                    )
+                    if can_delta_retry:
+                        workers = max(1, min(6, int(get_settings().data_refresh_max_workers or 4)))
+                        row_floors = _volume_row_floors(db, missing_target, target_iso)
+                        delta_latest = load_sinotrade_daily_chip(
+                            db,
+                            missing_target,
+                            max_workers=workers,
+                            minimum_rows_by_stock=row_floors,
+                            expected_trade_date=target,
+                        )
+                        combined_latest = _merge_delta_mainforce_summary(
+                            first_mainforce_summary,
+                            delta_latest,
+                            target_iso=target_iso,
+                        )
+                        attempt_result["mainforce"] = {
+                            "latest": combined_latest,
+                            "delta": delta_latest,
+                        }
+                        first_mainforce_summary = combined_latest
+                    else:
+                        mainforce = refresh_mainforce_latest(db, progress_cb=_progress, as_of=target)
+                        # The selected IDs are reused by the full pipeline but are noisy
+                        # diagnostic output for a scheduled all-market refresh.
+                        mainforce.pop("stock_ids", None)
+                        attempt_result["mainforce"] = mainforce
+                        if isinstance(mainforce.get("latest"), dict):
+                            first_mainforce_summary = dict(mainforce["latest"])
 
                     # A delayed/missed cron should not leave yesterday empty
                     # until its stock reaches the weekly rotation. Repair only
@@ -217,13 +425,27 @@ def run_stage(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
                 report["attempts"].append(attempt_result)
                 report["validation"] = {"ok": False, "errors": [attempt_result["error"]]}
 
-            if attempt < args.attempts and args.retry_seconds > 0:
-                print(
-                    f"Stage validation failed; retrying in {args.retry_seconds} seconds "
-                    f"({attempt}/{args.attempts})",
-                    flush=True,
-                )
-                time.sleep(args.retry_seconds)
+            if attempt < args.attempts:
+                if args.stage == "mainforce":
+                    retry_ok, retry_reason = should_retry_mainforce_attempt(
+                        (attempt_result.get("mainforce") or {}).get("latest"),
+                        target_iso,
+                    )
+                    attempt_result["retry_decision"] = retry_reason
+                    if not retry_ok:
+                        print(
+                            f"Skipping remaining mainforce retry ({retry_reason}) to avoid "
+                            "redundant full-market scans.",
+                            flush=True,
+                        )
+                        break
+                if args.retry_seconds > 0:
+                    print(
+                        f"Stage validation failed; retrying in {args.retry_seconds} seconds "
+                        f"({attempt}/{args.attempts})",
+                        flush=True,
+                    )
+                    time.sleep(args.retry_seconds)
 
         report["status"] = "failed"
         return 1, report
@@ -243,6 +465,7 @@ def main() -> int:
     )
     parser.add_argument("--attempts", type=int, default=1)
     parser.add_argument("--retry-seconds", type=int, default=0)
+    parser.add_argument("--skip-if-already-valid", action="store_true")
     parser.add_argument("--min-stock-count", type=int, default=1800)
     parser.add_argument("--min-kline-ratio", type=float, default=0.95)
     parser.add_argument("--min-institutional-ratio", type=float, default=0.90)

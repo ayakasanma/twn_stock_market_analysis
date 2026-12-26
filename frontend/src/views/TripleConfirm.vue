@@ -65,10 +65,10 @@
             <td :class="r.trust_prior7_net > 0 ? 'negative' : 'muted'">
               {{ r.trust_prior7_net != null ? Number(r.trust_prior7_net).toLocaleString() : "-" }}
             </td>
-            <td :class="r.fundamental_revenue_yoy > 0 ? 'positive' : 'negative'">
+            <td :class="signedTone(r.fundamental_revenue_yoy)">
               {{ r.fundamental_revenue_yoy == null ? "-" : Number(r.fundamental_revenue_yoy).toFixed(1) }}
             </td>
-            <td :class="r.fundamental_eps_basic > 0 ? 'positive' : 'negative'">
+            <td :class="signedTone(r.fundamental_eps_basic)">
               {{ r.fundamental_eps_basic == null ? "-" : Number(r.fundamental_eps_basic).toFixed(2) }}
             </td>
             <td>{{ r.industry_hot_count }}/{{ r.industry_total_count }}（{{ pct(r.industry_breadth) }}）</td>
@@ -82,7 +82,7 @@
 </template>
 
 <script setup>
-import { ref } from "vue";
+import { ref, shallowRef } from "vue";
 import { cachedFetch, fetchJson, isStaticApiMode } from "../stores/apiCache";
 import FactorStateBadges from "../components/FactorStateBadges.vue";
 import StrategyEvidence from "../components/StrategyEvidence.vue";
@@ -90,15 +90,23 @@ import StrategyEvidence from "../components/StrategyEvidence.vue";
 const loading = ref(false);
 const error = ref("");
 const asOf = ref("");
-const items = ref([]);
+const items = shallowRef([]);
 
 const minVolume = ref(1500);
 const breakoutLookback = ref(100);
 const minIndustryBreadth = ref(0.35);
 
+function signedTone(value) {
+  if (value == null || value === "" || typeof value === "boolean") return "muted";
+  const n = Number(value);
+  if (!Number.isFinite(n) || n === 0) return "muted";
+  return n > 0 ? "positive" : "negative";
+}
+
 function pct(v) {
-  if (v == null) return "-";
-  return `${(Number(v) * 100).toFixed(1)}%`;
+  if (v == null || v === "") return "-";
+  const n = Number(v);
+  return Number.isFinite(n) ? `${(n * 100).toFixed(1)}%` : "-";
 }
 
 function tripleStates(row) {
@@ -129,7 +137,7 @@ async function fetchData(force = false) {
   error.value = "";
   try {
     const url = apiUrl();
-    const data = await cachedFetch(`triple-confirm:${url}`, () => fetchJson(url), { force });
+    const data = await cachedFetch(`triple-confirm:${url}`, () => fetchJson(url, { force }), { force });
     asOf.value = data.as_of;
     items.value = data.items || [];
   } catch (e) {

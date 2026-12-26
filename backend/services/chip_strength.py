@@ -1,8 +1,27 @@
 # backend/services/chip_strength.py - 籌碼強弱評估（集中度、動能、健康度）
-from datetime import date, timedelta
+from __future__ import annotations
+
+from datetime import date, datetime
 from typing import Any, Optional
+
 from sqlalchemy import text
 from sqlalchemy.orm import Session
+
+
+def _to_iso(value: date | datetime | str) -> str:
+    if isinstance(value, datetime):
+        return value.date().isoformat()
+    if isinstance(value, date):
+        return value.isoformat()
+    return str(value)[:10]
+
+
+def _to_date(value: date | datetime | str) -> date:
+    if isinstance(value, datetime):
+        return value.date()
+    if isinstance(value, date):
+        return value
+    return date.fromisoformat(str(value)[:10])
 
 
 def _kline_dates_desc(db: Session, stock_id: str, end: date, limit: int) -> list[date]:
@@ -10,30 +29,34 @@ def _kline_dates_desc(db: Session, stock_id: str, end: date, limit: int) -> list
         text("""
             SELECT date FROM kline_technical
             WHERE stock_id = :sid AND date <= :ed
+              AND close IS NOT NULL AND close > 0
+              AND volume IS NOT NULL AND volume > 0
             ORDER BY date DESC
             LIMIT :n
         """),
-        {"sid": stock_id, "ed": end, "n": limit},
+        {"sid": stock_id, "ed": _to_iso(end), "n": limit},
     ).fetchall()
-    return [r[0] for r in rows]
+    return [_to_date(r[0]) for r in rows if r and r[0] is not None]
 
 
-def _ratio_from_net_and_volume(net: float, vol: int) -> Optional[float]:
-    """將淨額/成交量轉成百分比；若資料疑似股數單位，自動換算為張。"""
-    if vol <= 0:
+def _ratio_from_lots_and_volume(net_lots: float, vol_lots: int) -> Optional[float]:
+    """將已統一為張的淨額與成交量轉成百分比。"""
+    if vol_lots <= 0:
         return None
-    ratio = net / vol * 100
-    # 法人資料常為股數，成交量為張；比值過大時視為單位不一致，轉成張再算。
-    if abs(ratio) > 100:
-        ratio = (net / 1000.0) / vol * 100
-    return ratio
+    return float(net_lots) / float(vol_lots) * 100.0
 
 
 def main_force_ratio_institutional(db: Session, stock_id: str, as_of: date) -> Optional[float]:
-    """主力買賣超比（法人代理）：當日法人淨買超 / 總成交量 * 100%"""
+    """主力買賣超比（法人代理）：當日法人淨買超（股÷1000轉張）/ 總成交量（張）* 100%"""
+    d_iso = _to_iso(as_of)
     vol_row = db.execute(
-        text("SELECT volume FROM kline_technical WHERE stock_id = :sid AND date = :d"),
-        {"sid": stock_id, "d": as_of},
+        text("""
+            SELECT volume FROM kline_technical
+            WHERE stock_id = :sid AND date = :d
+              AND close IS NOT NULL AND close > 0
+              AND volume IS NOT NULL AND volume > 0
+        """),
+        {"sid": stock_id, "d": d_iso},
     ).fetchone()
     if not vol_row or not vol_row[0]:
         return None
@@ -43,56 +66,99 @@ def main_force_ratio_institutional(db: Session, stock_id: str, as_of: date) -> O
             SELECT name, buy, sell FROM institutional_daily
             WHERE stock_id = :sid AND date = :d
         """),
-        {"sid": stock_id, "d": as_of},
+        {"sid": stock_id, "d": d_iso},
     ).fetchall()
     if not rows:
         return None
-    net = sum((r[1] - r[2] for r in rows))
-    return _ratio_from_net_and_volume(net, vol)
+    # institutional_daily stores shares; kline_technical.volume is in board lots.
+    net_lots = sum((float(r[1] or 0) - float(r[2] or 0) for r in rows)) / 1000.0
+    return _ratio_from_lots_and_volume(net_lots, vol)
 
 
 def main_force_ratio_branch(db: Session, stock_id: str, as_of: date) -> Optional[float]:
-    """分點淨額佔比：各券商 (買-賣) 合計 / 當日總成交量 * 100%（櫃買 CSV / 永豐匯入）"""
+    """分點淨額佔比：各券商 (買-賣) 合計（張）/ 當日總成交量（張）* 100%"""
+    d_iso = _to_iso(as_of)
     vol_row = db.execute(
-        text("SELECT volume FROM kline_technical WHERE stock_id = :sid AND date = :d"),
-        {"sid": stock_id, "d": as_of},
+        text("""
+            SELECT volume FROM kline_technical
+            WHERE stock_id = :sid AND date = :d
+              AND close IS NOT NULL AND close > 0
+              AND volume IS NOT NULL AND volume > 0
+        """),
+        {"sid": stock_id, "d": d_iso},
     ).fetchone()
     if not vol_row or not vol_row[0]:
         return None
     vol = int(vol_row[0])
-    n_row = db.execute(
-        text("SELECT COUNT(*) FROM daily_chip WHERE stock_id = :sid AND date = :d"),
-        {"sid": stock_id, "d": as_of},
-    ).fetchone()
-    if not n_row or int(n_row[0] or 0) <= 0:
-        return None
     row = db.execute(
         text("""
-            SELECT COALESCE(SUM(buy),0) - COALESCE(SUM(sell),0) AS net
+            SELECT COUNT(*), COALESCE(SUM(buy),0) - COALESCE(SUM(sell),0) AS net
             FROM daily_chip
             WHERE stock_id = :sid AND date = :d
         """),
-        {"sid": stock_id, "d": as_of},
+        {"sid": stock_id, "d": d_iso},
     ).fetchone()
-    if not row or row[0] is None or vol <= 0:
+    if not row or int(row[0] or 0) <= 0 or row[1] is None or vol <= 0:
         return None
-    net = int(row[0])
-    return _ratio_from_net_and_volume(net, vol)
+    # daily_chip.buy/sell is already stored in board lots; never divide by 1000.
+    net_lots = float(row[1])
+    return _ratio_from_lots_and_volume(net_lots, vol)
 
 
 def resolve_main_force_ratio(
     db: Session, stock_id: str, as_of: date, lookback_trading_days: int = 15
 ) -> tuple[Optional[float], Optional[date], Optional[str]]:
     """優先當日法人；否則分點；再向前若干交易日內找第一筆有值者。"""
-    dates = _kline_dates_desc(db, stock_id, as_of, lookback_trading_days)
-    for d in dates:
-        v = main_force_ratio_institutional(db, stock_id, d)
-        if v is not None:
-            return v, d, "institutional"
-    for d in dates:
-        v = main_force_ratio_branch(db, stock_id, d)
-        if v is not None:
-            return v, d, "branch"
+    krows = db.execute(
+        text("""
+            SELECT date, volume FROM kline_technical
+            WHERE stock_id = :sid AND date <= :ed
+              AND close IS NOT NULL AND close > 0
+              AND volume IS NOT NULL AND volume > 0
+            ORDER BY date DESC
+            LIMIT :n
+        """),
+        {"sid": stock_id, "ed": _to_iso(as_of), "n": max(1, int(lookback_trading_days))},
+    ).fetchall()
+    if not krows:
+        return None, None, None
+    ordered_dates = [(_to_iso(r[0]), _to_date(r[0]), int(r[1])) for r in krows if r and r[0] is not None and r[1]]
+    if not ordered_dates:
+        return None, None, None
+    min_d = ordered_dates[-1][0]
+    max_d = ordered_dates[0][0]
+
+    inst_rows = db.execute(
+        text("""
+            SELECT date, SUM(COALESCE(buy, 0) - COALESCE(sell, 0)) AS net
+            FROM institutional_daily
+            WHERE stock_id = :sid AND date BETWEEN :sd AND :ed
+            GROUP BY date
+        """),
+        {"sid": stock_id, "sd": min_d, "ed": max_d},
+    ).fetchall()
+    inst_map = {_to_iso(r[0]): float(r[1] or 0.0) / 1000.0 for r in inst_rows if r and r[0] is not None}
+    for d_iso, d_obj, vol in ordered_dates:
+        if d_iso in inst_map:
+            ratio = _ratio_from_lots_and_volume(inst_map[d_iso], vol)
+            if ratio is not None:
+                return ratio, d_obj, "institutional"
+
+    branch_rows = db.execute(
+        text("""
+            SELECT date, SUM(COALESCE(buy, 0) - COALESCE(sell, 0)) AS net
+            FROM daily_chip
+            WHERE stock_id = :sid AND date BETWEEN :sd AND :ed
+            GROUP BY date
+        """),
+        {"sid": stock_id, "sd": min_d, "ed": max_d},
+    ).fetchall()
+    branch_map = {_to_iso(r[0]): float(r[1] or 0.0) for r in branch_rows if r and r[0] is not None}
+    for d_iso, d_obj, vol in ordered_dates:
+        if d_iso in branch_map:
+            ratio = _ratio_from_lots_and_volume(branch_map[d_iso], vol)
+            if ratio is not None:
+                return ratio, d_obj, "branch"
     return None, None, None
 
 
@@ -115,7 +181,7 @@ def custodian_change_summary(db: Session, stock_id: str, as_of: date) -> dict[st
             WHERE stock_id = :sid AND holding_shares_level = '17' AND date <= :ed
             ORDER BY date DESC LIMIT 2
         """),
-        {"sid": stock_id, "ed": as_of},
+        {"sid": stock_id, "ed": _to_iso(as_of)},
     ).fetchall()
     current_date = str(rows[0][0]) if rows else None
     current_people = int(rows[0][1]) if rows and rows[0][1] is not None else None
@@ -141,34 +207,44 @@ def custodian_change_summary(db: Session, stock_id: str, as_of: date) -> dict[st
 
 def profit_ratio(db: Session, stock_id: str, as_of: date, lookback: int = 20) -> Optional[float]:
     """獲利比率：(當前價 - 主力成本) / 主力成本 * 100%。主力成本用近 lookback 日成交量加權均價近似。"""
+    d_iso = _to_iso(as_of)
     rows = db.execute(
         text("""
             SELECT date, open, high, low, close, volume FROM kline_technical
             WHERE stock_id = :sid AND date <= :ed
               AND high IS NOT NULL AND low IS NOT NULL AND close IS NOT NULL
+              AND high > 0 AND low > 0 AND close > 0
+              AND volume IS NOT NULL AND volume > 0
             ORDER BY date DESC LIMIT :n
         """),
-        {"sid": stock_id, "ed": as_of, "n": lookback},
+        {"sid": stock_id, "ed": d_iso, "n": lookback},
     ).fetchall()
     if not rows:
         return None
-    vwap = 0
+    vwap = 0.0
     total_v = 0
     for r in rows:
-        typical = (r[2] + r[3] + r[4]) / 3 if (r[2] and r[3] and r[4]) else r[4]
+        typical = (float(r[2]) + float(r[3]) + float(r[4])) / 3.0 if (r[2] and r[3] and r[4]) else float(r[4])
         vol = int(r[5] or 0)
         vwap += typical * vol
         total_v += vol
     if total_v <= 0:
         return None
     cost = vwap / total_v
+    if cost <= 0:
+        return None
     close_row = db.execute(
-        text("SELECT close FROM kline_technical WHERE stock_id = :sid AND date = :d"),
-        {"sid": stock_id, "d": as_of},
+        text("""
+            SELECT close FROM kline_technical
+            WHERE stock_id = :sid AND date = :d
+              AND close IS NOT NULL AND close > 0
+              AND volume IS NOT NULL AND volume > 0
+        """),
+        {"sid": stock_id, "d": d_iso},
     ).fetchone()
     if not close_row or not close_row[0]:
         return None
-    return (close_row[0] - cost) / cost * 100
+    return (float(close_row[0]) - cost) / cost * 100.0
 
 
 def chip_strength_summary(db: Session, stock_id: str, as_of: date) -> dict:
@@ -177,7 +253,7 @@ def chip_strength_summary(db: Session, stock_id: str, as_of: date) -> dict:
     custodian = custodian_change_summary(db, stock_id, as_of)
     return {
         "stock_id": stock_id,
-        "as_of": str(as_of),
+        "as_of": _to_iso(as_of),
         "main_force_ratio_pct": m_pct,
         "main_force_ratio_date": str(m_date) if m_date else None,
         "main_force_ratio_source": m_src,
@@ -190,30 +266,141 @@ def chip_strength_summary(db: Session, stock_id: str, as_of: date) -> dict:
 def chip_strength_series(
     db: Session, stock_id: str, end_date: date, days: int = 20
 ) -> dict[str, Any]:
-    """近 N 個交易日的籌碼指標走勢（用於圖表）。當日無法人則以分點淨額佔比。"""
-    kdesc = _kline_dates_desc(db, stock_id, end_date, max(5, min(days, 120)))
-    kdesc = kdesc[:days]
-    kdates = list(reversed(kdesc))
-    items: list[dict] = []
-    for d in kdates:
-        inst = main_force_ratio_institutional(db, stock_id, d)
-        if inst is not None:
-            m_pct, m_src = inst, "institutional"
+    """近 N 個交易日的籌碼指標走勢（用於圖表）。當日無法人則以分點淨額佔比。
+
+    以 4 次範圍查詢取代逐日 N+1 查詢，維持與逐日計算完全相同的數值結果。
+    """
+    target_days = max(1, min(int(days), 120))
+    fetch_kline = target_days + 25
+    end_iso = _to_iso(end_date)
+
+    krows = db.execute(
+        text("""
+            SELECT date, high, low, close, volume
+            FROM kline_technical
+            WHERE stock_id = :sid AND date <= :ed
+              AND high IS NOT NULL AND low IS NOT NULL AND close IS NOT NULL
+              AND high > 0 AND low > 0 AND close > 0
+              AND volume IS NOT NULL AND volume > 0
+            ORDER BY date DESC
+            LIMIT :n
+        """),
+        {"sid": stock_id, "ed": end_iso, "n": fetch_kline},
+    ).fetchall()
+    if not krows:
+        return {
+            "stock_id": stock_id,
+            "end_date": end_iso,
+            "count": 0,
+            "items": [],
+        }
+
+    # Chronological ascending order for rolling VWAP and date slicing.
+    bars = [
+        (
+            _to_iso(r[0]),
+            float(r[1]),
+            float(r[2]),
+            float(r[3]),
+            int(r[4]),
+        )
+        for r in reversed(krows)
+        if r and r[0] is not None
+    ]
+    start_idx = max(0, len(bars) - target_days)
+    target_bars = bars[start_idx:]
+    min_d = target_bars[0][0]
+    max_d = target_bars[-1][0]
+
+    inst_rows = db.execute(
+        text("""
+            SELECT date, SUM(COALESCE(buy, 0) - COALESCE(sell, 0)) AS net
+            FROM institutional_daily
+            WHERE stock_id = :sid AND date BETWEEN :sd AND :ed
+            GROUP BY date
+        """),
+        {"sid": stock_id, "sd": min_d, "ed": max_d},
+    ).fetchall()
+    inst_map = {_to_iso(r[0]): float(r[1] or 0.0) / 1000.0 for r in inst_rows if r and r[0] is not None}
+
+    branch_rows = db.execute(
+        text("""
+            SELECT date, SUM(COALESCE(buy, 0) - COALESCE(sell, 0)) AS net
+            FROM daily_chip
+            WHERE stock_id = :sid AND date BETWEEN :sd AND :ed
+            GROUP BY date
+        """),
+        {"sid": stock_id, "sd": min_d, "ed": max_d},
+    ).fetchall()
+    branch_map = {_to_iso(r[0]): float(r[1] or 0.0) for r in branch_rows if r and r[0] is not None}
+
+    cust_rows = db.execute(
+        text("""
+            SELECT date, people
+            FROM custodian_shareholders
+            WHERE stock_id = :sid AND holding_shares_level = '17' AND date <= :ed
+            ORDER BY date ASC
+        """),
+        {"sid": stock_id, "ed": max_d},
+    ).fetchall()
+    cust_points = [
+        (_to_iso(r[0]), int(r[1]) if r[1] is not None else None)
+        for r in cust_rows
+        if r and r[0] is not None
+    ]
+
+    # Precompute typical*vol and vol prefix sums for O(1) 20-day VWAP per bar.
+    n_bars = len(bars)
+    pv_prefix = [0.0] * (n_bars + 1)
+    v_prefix = [0] * (n_bars + 1)
+    for idx, (_d, h, lo, c, v) in enumerate(bars):
+        typical = (h + lo + c) / 3.0
+        pv_prefix[idx + 1] = pv_prefix[idx] + typical * v
+        v_prefix[idx + 1] = v_prefix[idx] + v
+
+    items: list[dict[str, Any]] = []
+    cust_ptr = -1
+    cust_len = len(cust_points)
+    for offset, (d_iso, _h, _lo, close_val, vol) in enumerate(target_bars):
+        bar_idx = start_idx + offset
+        if d_iso in inst_map:
+            m_pct = _ratio_from_lots_and_volume(inst_map[d_iso], vol)
+            m_src = "institutional" if m_pct is not None else None
+        elif d_iso in branch_map:
+            m_pct = _ratio_from_lots_and_volume(branch_map[d_iso], vol)
+            m_src = "branch" if m_pct is not None else None
         else:
-            br = main_force_ratio_branch(db, stock_id, d)
-            m_pct, m_src = (br, "branch") if br is not None else (None, None)
+            m_pct, m_src = None, None
+
+        win_start = max(0, bar_idx - 19)
+        total_v = v_prefix[bar_idx + 1] - v_prefix[win_start]
+        if total_v > 0:
+            cost = (pv_prefix[bar_idx + 1] - pv_prefix[win_start]) / total_v
+            p_ratio = ((close_val - cost) / cost * 100.0) if cost > 0 else None
+        else:
+            p_ratio = None
+
+        while cust_ptr + 1 < cust_len and cust_points[cust_ptr + 1][0] <= d_iso:
+            cust_ptr += 1
+        cust_rate = None
+        if cust_ptr >= 1:
+            cur_p = cust_points[cust_ptr][1]
+            prev_p = cust_points[cust_ptr - 1][1]
+            if cur_p is not None and prev_p and prev_p > 0:
+                cust_rate = (cur_p - prev_p) / prev_p * 100.0
+
         items.append(
             {
-                "date": str(d),
+                "date": d_iso,
                 "main_force_ratio_pct": m_pct,
                 "main_force_source": m_src,
-                "profit_ratio_pct": profit_ratio(db, stock_id, d),
-                "custodian_change_rate_pct": custodian_change_rate(db, stock_id, d),
+                "profit_ratio_pct": p_ratio,
+                "custodian_change_rate_pct": cust_rate,
             }
         )
     return {
         "stock_id": stock_id,
-        "end_date": str(end_date),
+        "end_date": end_iso,
         "count": len(items),
         "items": items,
     }

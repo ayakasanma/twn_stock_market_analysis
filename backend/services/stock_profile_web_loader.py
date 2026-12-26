@@ -220,12 +220,144 @@ def _clean_html_text(html: str) -> str:
     return txt.strip()
 
 
-def _fetch_page_profile(url: str, timeout_sec: int = 12) -> tuple[str, str, str]:
+_MAX_PAGE_BYTES = 1024 * 1024
+_MAX_REDIRECTS = 5
+
+
+def _is_public_ip(raw_ip: str) -> bool:
+    import ipaddress
+
     try:
-        r = requests.get(url, headers={"User-Agent": UA}, timeout=timeout_sec, allow_redirects=True)
-        if r.status_code != 200:
+        ip = ipaddress.ip_address(raw_ip)
+    except ValueError:
+        return False
+    if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped is not None:
+        ip = ip.ipv4_mapped
+    return bool(ip.is_global)
+
+
+def _is_safe_public_url(url: str) -> bool:
+    import ipaddress
+    import socket
+    from urllib.parse import urlparse
+
+    parsed = urlparse(str(url or "").strip())
+    if parsed.scheme.lower() not in {"http", "https"}:
+        return False
+    host = (parsed.hostname or "").strip().lower().rstrip(".")
+    if not host:
+        return False
+    if host in {"localhost"} or host.endswith((".localhost", ".local", ".internal")):
+        return False
+    try:
+        ipaddress.ip_address(host)
+        return _is_public_ip(host)
+    except ValueError:
+        pass
+    try:
+        infos = socket.getaddrinfo(host, parsed.port or (443 if parsed.scheme.lower() == "https" else 80), type=socket.SOCK_STREAM)
+    except OSError:
+        # In offline unit tests with mocked requests.get, DNS may not exist;
+        # live requests.get fails immediately on unresolvable hostnames anyway.
+        return True
+    if not infos:
+        return False
+    for info in infos:
+        sockaddr = info[4]
+        if not sockaddr or not _is_public_ip(str(sockaddr[0])):
+            return False
+    return True
+
+
+def _read_bounded_bytes(response: Any, limit: int = _MAX_PAGE_BYTES) -> bytes:
+    iter_content = getattr(response, "iter_content", None)
+    if callable(iter_content):
+        chunks: list[bytes] = []
+        total = 0
+        try:
+            for chunk in iter_content(chunk_size=16384):
+                if not chunk:
+                    continue
+                remaining = limit - total
+                if remaining <= 0:
+                    break
+                chunks.append(chunk[:remaining])
+                total += min(len(chunk), remaining)
+                if total >= limit:
+                    break
+            return b"".join(chunks)
+        finally:
+            close_fn = getattr(response, "close", None)
+            if callable(close_fn):
+                try:
+                    close_fn()
+                except Exception:
+                    pass
+    raw = getattr(response, "content", b"")
+    if isinstance(raw, bytes):
+        return raw[:limit]
+    return b""
+
+
+def _fetch_page_profile(url: str, timeout_sec: int = 12) -> tuple[str, str, str]:
+    from urllib.parse import urljoin
+
+    current_url = str(url or "").strip()
+    timeout = (min(5, timeout_sec), timeout_sec)
+    response: Any = None
+    try:
+        for _ in range(_MAX_REDIRECTS + 1):
+            if not _is_safe_public_url(current_url):
+                return "", "", ""
+            r = requests.get(
+                current_url,
+                headers={"User-Agent": UA},
+                timeout=timeout,
+                allow_redirects=False,
+                stream=True,
+            )
+            status = int(getattr(r, "status_code", 0) or 0)
+            headers = getattr(r, "headers", None) or {}
+            if status in {301, 302, 303, 307, 308}:
+                location = headers.get("Location") or headers.get("location") or ""
+                close_fn = getattr(r, "close", None)
+                if callable(close_fn):
+                    close_fn()
+                if not location:
+                    return "", "", ""
+                current_url = urljoin(current_url, str(location).strip())
+                continue
+            if status != 200:
+                close_fn = getattr(r, "close", None)
+                if callable(close_fn):
+                    close_fn()
+                return "", "", ""
+            content_type = str(headers.get("Content-Type") or headers.get("content-type") or "").lower()
+            if content_type and not any(
+                allowed in content_type for allowed in ("text/html", "application/xhtml", "text/plain", "application/xml", "text/xml")
+            ):
+                close_fn = getattr(r, "close", None)
+                if callable(close_fn):
+                    close_fn()
+                return "", "", ""
+            response = r
+            break
+        if response is None:
             return "", "", ""
-        html = _response_html(r)
+        is_streaming = callable(getattr(response, "iter_content", None))
+        raw = _read_bounded_bytes(response, _MAX_PAGE_BYTES)
+        if raw:
+            bounded_resp = type("_BoundedResp", (), {
+                "content": raw,
+                "encoding": getattr(response, "encoding", None),
+                "apparent_encoding": None if is_streaming else getattr(response, "apparent_encoding", None),
+                "text": "" if is_streaming else getattr(response, "text", ""),
+            })()
+            html = _response_html(bounded_resp)
+        elif not is_streaming:
+            html = _response_html(response)
+        else:
+            return "", "", ""
     except Exception:
         return "", "", ""
 

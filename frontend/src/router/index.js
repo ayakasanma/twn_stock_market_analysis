@@ -18,6 +18,7 @@ const routes = [
   { path: "/intraday", name: "Intraday", component: () => import("../views/Intraday.vue") },
   { path: "/chart", name: "ChartAnalysis", component: () => import("../views/ChartAnalysis.vue") },
   { path: "/industry-map", name: "IndustryMap", component: () => import("../views/IndustryMap.vue") },
+  { path: "/:pathMatch(.*)*", name: "NotFound", component: () => import("../views/NotFound.vue") },
 ];
 
 const router = createRouter({

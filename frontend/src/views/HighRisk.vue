@@ -66,7 +66,7 @@
 </template>
 
 <script setup>
-import { ref, onMounted } from "vue";
+import { ref, shallowRef, onMounted } from "vue";
 import { cachedFetch, fetchJson } from "../stores/apiCache";
 import FactorStateBadges from "../components/FactorStateBadges.vue";
 import StrategyEvidence from "../components/StrategyEvidence.vue";
@@ -74,7 +74,7 @@ import StrategyEvidence from "../components/StrategyEvidence.vue";
 const loading = ref(false);
 const error = ref("");
 const asOf = ref("");
-const items = ref([]);
+const items = shallowRef([]);
 const lookback = 5;
 const riseThreshold = 10;
 const url = `/api/screen/high-risk?lookback=${lookback}&rise_threshold=${riseThreshold}&min_volume=1000`;
@@ -84,6 +84,7 @@ function sourceLabel(value) {
 }
 
 function signed(value) {
+  if (value == null || value === "" || typeof value === "boolean") return "-";
   const n = Number(value);
   return Number.isFinite(n) ? `${n > 0 ? "+" : ""}${n.toLocaleString(undefined, { maximumFractionDigits: 2 })}` : "-";
 }
@@ -92,7 +93,7 @@ async function fetchData(force = false) {
   loading.value = true;
   error.value = "";
   try {
-    const data = await cachedFetch(url, () => fetchJson(url), { force });
+    const data = await cachedFetch(url, () => fetchJson(url, { force }), { force });
     asOf.value = data.as_of;
     items.value = data.items || [];
   } catch (e) {

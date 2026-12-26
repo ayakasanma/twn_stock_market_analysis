@@ -131,6 +131,8 @@ def load_stock_futures(db: Session) -> dict[str, Any]:
                 """
                 SELECT close FROM kline_technical
                 WHERE stock_id=:sid AND date<=:date
+                  AND close IS NOT NULL AND close > 0
+                  AND (volume IS NULL OR volume > 0)
                 ORDER BY date DESC LIMIT 1
                 """
             ),
@@ -185,33 +187,136 @@ def refresh_derivatives(db: Session) -> dict[str, Any]:
     try:
         result["convertible_bonds"] = load_convertible_bonds(db)
     except Exception as exc:
+        db.rollback()
         result["convertible_bonds"] = {"status": "failed", "error": str(exc)[:300]}
     try:
         result["stock_futures"] = load_stock_futures(db)
     except Exception as exc:
+        db.rollback()
         result["stock_futures"] = {"status": "failed", "error": str(exc)[:300]}
     return result
 
 
-def derivative_snapshot(db: Session, stock_id: str) -> dict[str, Any]:
-    close_row = db.execute(
-        text("SELECT close FROM kline_technical WHERE stock_id=:sid ORDER BY date DESC LIMIT 1"),
-        {"sid": stock_id},
-    ).fetchone()
-    close = float(close_row[0]) if close_row and close_row[0] is not None else None
-    cb_rows = db.execute(
-        text(
-            """
-            SELECT date, bond_code, short_name, issue_date, maturity_date, issue_amount,
-                   outstanding_amount, conversion_price, listing_status
-            FROM convertible_bond_snapshot
-            WHERE stock_id=:sid
-              AND date=(SELECT MAX(date) FROM convertible_bond_snapshot WHERE stock_id=:sid)
-            ORDER BY bond_code
-            """
-        ),
-        {"sid": stock_id},
-    ).fetchall()
+def preload_derivatives_cache(db: Session) -> dict[str, Any]:
+    """Preload latest CB and futures snapshots for all stocks in two bulk queries."""
+    cb_by_stock: dict[str, list[tuple[Any, ...]]] = {}
+    try:
+        cb_rows = db.execute(
+            text(
+                """
+                SELECT c.stock_id, c.date, c.bond_code, c.short_name, c.issue_date, c.maturity_date,
+                       c.issue_amount, c.outstanding_amount, c.conversion_price, c.listing_status
+                FROM convertible_bond_snapshot c
+                JOIN (
+                  SELECT stock_id, MAX(date) AS max_date
+                  FROM convertible_bond_snapshot
+                  GROUP BY stock_id
+                ) m ON m.stock_id = c.stock_id AND m.max_date = c.date
+                ORDER BY c.stock_id, c.bond_code
+                """
+            )
+        ).fetchall()
+        for row in cb_rows:
+            cb_by_stock.setdefault(str(row[0]), []).append(tuple(row[1:]))
+    except Exception:
+        db.rollback()
+
+    futures_by_stock: dict[str, list[tuple[Any, ...]]] = {}
+    try:
+        fut_rows = db.execute(
+            text(
+                """
+                SELECT f.stock_id, f.date, f.contract, f.contract_month, f.settlement_price,
+                       f.last_price, f.volume, f.open_interest, f.spot_close, f.basis_pct
+                FROM stock_futures_snapshot f
+                JOIN (
+                  SELECT stock_id, MAX(date) AS max_date
+                  FROM stock_futures_snapshot
+                  GROUP BY stock_id
+                ) m ON m.stock_id = f.stock_id AND m.max_date = f.date
+                WHERE LENGTH(f.contract_month) = 6
+                ORDER BY f.stock_id, f.contract, f.contract_month
+                """
+            )
+        ).fetchall()
+        grouped: dict[str, list[tuple[Any, ...]]] = {}
+        for row in fut_rows:
+            grouped.setdefault(str(row[0]), []).append(tuple(row[1:]))
+        for sid, rows in grouped.items():
+            best_row = max(rows, key=lambda r: int(r[5] or 0))
+            best_contract = best_row[1]
+            selected = [r for r in rows if r[1] == best_contract]
+            selected.sort(key=lambda r: str(r[2] or ""))
+            futures_by_stock[sid] = selected[:3]
+    except Exception:
+        db.rollback()
+
+    return {"cb_by_stock": cb_by_stock, "futures_by_stock": futures_by_stock}
+
+
+def derivative_snapshot(
+    db: Session,
+    stock_id: str,
+    *,
+    close_override: float | None = None,
+    preload: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    if close_override is not None:
+        close = float(close_override)
+    else:
+        close_row = db.execute(
+            text(
+                """
+                SELECT close FROM kline_technical
+                WHERE stock_id=:sid
+                  AND close IS NOT NULL AND close > 0
+                  AND (volume IS NULL OR volume > 0)
+                ORDER BY date DESC LIMIT 1
+                """
+            ),
+            {"sid": stock_id},
+        ).fetchone()
+        close = float(close_row[0]) if close_row and close_row[0] is not None else None
+
+    if preload is not None:
+        cb_rows = preload.get("cb_by_stock", {}).get(stock_id, ())
+        futures_rows = preload.get("futures_by_stock", {}).get(stock_id, ())
+    else:
+        cb_rows = db.execute(
+            text(
+                """
+                SELECT date, bond_code, short_name, issue_date, maturity_date, issue_amount,
+                       outstanding_amount, conversion_price, listing_status
+                FROM convertible_bond_snapshot
+                WHERE stock_id=:sid
+                  AND date=(SELECT MAX(date) FROM convertible_bond_snapshot WHERE stock_id=:sid)
+                ORDER BY bond_code
+                """
+            ),
+            {"sid": stock_id},
+        ).fetchall()
+        futures_rows = db.execute(
+            text(
+                """
+                SELECT date, contract, contract_month, settlement_price, last_price, volume,
+                       open_interest, spot_close, basis_pct
+                FROM stock_futures_snapshot
+                WHERE stock_id=:sid
+                  AND date=(SELECT MAX(date) FROM stock_futures_snapshot WHERE stock_id=:sid)
+                  AND LENGTH(contract_month)=6
+                  AND contract=(
+                    SELECT contract FROM stock_futures_snapshot
+                    WHERE stock_id=:sid
+                      AND date=(SELECT MAX(date) FROM stock_futures_snapshot WHERE stock_id=:sid)
+                      AND LENGTH(contract_month)=6
+                    ORDER BY volume DESC LIMIT 1
+                  )
+                ORDER BY contract_month LIMIT 3
+                """
+            ),
+            {"sid": stock_id},
+        ).fetchall()
+
     convertible_bonds = []
     for row in cb_rows:
         issue = float(row[5]) if row[5] is not None else None
@@ -241,27 +346,6 @@ def derivative_snapshot(db: Session, stock_id: str) -> dict[str, Any]:
             }
         )
 
-    futures_rows = db.execute(
-        text(
-            """
-            SELECT date, contract, contract_month, settlement_price, last_price, volume,
-                   open_interest, spot_close, basis_pct
-            FROM stock_futures_snapshot
-            WHERE stock_id=:sid
-              AND date=(SELECT MAX(date) FROM stock_futures_snapshot WHERE stock_id=:sid)
-              AND LENGTH(contract_month)=6
-              AND contract=(
-                SELECT contract FROM stock_futures_snapshot
-                WHERE stock_id=:sid
-                  AND date=(SELECT MAX(date) FROM stock_futures_snapshot WHERE stock_id=:sid)
-                  AND LENGTH(contract_month)=6
-                ORDER BY volume DESC LIMIT 1
-              )
-            ORDER BY contract_month LIMIT 3
-            """
-        ),
-        {"sid": stock_id},
-    ).fetchall()
     futures = [
         {
             "date": row[0],

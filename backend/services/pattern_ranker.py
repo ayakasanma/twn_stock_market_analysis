@@ -4,19 +4,21 @@ from datetime import date, datetime
 import json
 import re
 from typing import Any
+from zoneinfo import ZoneInfo
 
 from sqlalchemy import text
 from sqlalchemy.orm import Session
 
-from backend.services.kline_read import get_kline_series
+from backend.services.kline_read import aggregate_kline_bars, get_kline_series
 from backend.services.pattern_detector import detect_all_rule
 from backend.services.sql_compat import FOUR_DIGIT_STOCK_SQL, table_columns
 
 MASTER_CACHE_TOP_N = 200
+_TAIPEI_TZ = ZoneInfo("Asia/Taipei")
 
 
 def _today() -> date:
-    return date.today()
+    return datetime.now(_TAIPEI_TZ).date()
 
 
 def is_trading_day(d: date | None = None) -> bool:
@@ -127,10 +129,21 @@ def ensure_pattern_rank_tables(db: Session) -> None:
 
 
 def _latest_kline_date(db: Session) -> date | None:
-    row = db.execute(text("SELECT MAX(date) FROM kline_technical")).fetchone()
+    row = db.execute(
+        text(
+            """
+            SELECT MAX(date) FROM kline_technical
+            WHERE open IS NOT NULL AND high IS NOT NULL AND low IS NOT NULL AND close IS NOT NULL
+              AND open > 0 AND high > 0 AND low > 0 AND close > 0
+              AND volume IS NOT NULL AND volume > 0
+            """
+        )
+    ).fetchone()
+    if not row or not row[0]:
+        row = db.execute(text("SELECT MAX(date) FROM kline_technical")).fetchone()
     if not row or not row[0]:
         return None
-    return datetime.fromisoformat(str(row[0])).date()
+    return datetime.fromisoformat(str(row[0])[:10]).date()
 
 
 def _stock_universe(db: Session) -> list[tuple[str, str]]:
@@ -228,23 +241,32 @@ def rebuild_pattern_rank_cache(
     buckets: dict[tuple[str, str, str], list[dict[str, Any]]] = {}
     processed = 0
     skipped = 0
+    as_of_iso = as_of.isoformat()
 
     for sid, name in universe:
         processed += 1
-        for tf, bars_limit in (("D", 240), ("W", 200)):
-            try:
-                bars = get_kline_series(db, sid, limit=bars_limit, tf=tf)  # type: ignore[arg-type]
-            except Exception:
-                skipped += 1
-                continue
+        try:
+            daily_all = get_kline_series(db, sid, limit=1050, tf="D")
+        except Exception:
+            skipped += 1
+            continue
+        if not daily_all or len(daily_all) < 40:
+            skipped += 1
+            continue
+        # 日線與週線皆要求最新有效日與全市場 as_of 一致，避免停牌/下市舊股混入排行。
+        if str(daily_all[-1].get("date")) != as_of_iso:
+            continue
+        daily_bars = daily_all[-240:]
+        weekly_bars = aggregate_kline_bars(daily_all, "W")[-200:]
+        daily_volume = _last_volume(daily_bars)
+
+        for tf, bars in (("D", daily_bars), ("W", weekly_bars)):
             if not bars or len(bars) < 40:
                 skipped += 1
                 continue
-            # 只用和全市場最新日一致的股票，避免停牌/舊資料混入今日排行。
-            if tf == "D" and str(bars[-1].get("date")) != as_of.isoformat():
-                continue
             volume = _last_volume(bars)
-            if volume < float(min_volume or 0):
+            min_vol_gate = float(min_volume or 0) * (5.0 if tf == "W" else 1.0)
+            if volume < min_vol_gate:
                 continue
             close = _close_price(bars)
             try:
@@ -268,7 +290,7 @@ def rebuild_pattern_rank_cache(
                     "score": _score_pattern(p),
                     "last_anchor_date": _last_anchor_date(p),
                     "close_price": close,
-                    "volume": volume,
+                    "volume": daily_volume if tf == "D" else volume,
                     "entry_price": p.get("entry_price"),
                     "target_price": p.get("target_price"),
                     "stop_loss": p.get("stop_loss"),
@@ -279,7 +301,8 @@ def rebuild_pattern_rank_cache(
                 }
                 buckets.setdefault((tf, direction, pattern_id), []).append(item)
 
-    db.execute(text("DELETE FROM pattern_rank_cache WHERE as_of=:as_of"), {"as_of": as_of.isoformat()})
+    db.execute(text("DELETE FROM pattern_rank_cache WHERE as_of=:as_of"), {"as_of": as_of_iso})
+    db.execute(text("DELETE FROM pattern_rank_history WHERE as_of=:as_of"), {"as_of": as_of_iso})
     computed_at = datetime.now().isoformat(timespec="seconds")
     written = 0
     history_written = 0
@@ -446,6 +469,8 @@ def _build_weighted_rankings(rows: list[Any], top_n: int) -> list[dict[str, Any]
         signal_score = _weighted_signal_score(r, pattern)
         for tf_key in (str(r["timeframe"]), "ALL"):
             item = ensure(tf_key, r)
+            if tf_key == "ALL" and str(r["timeframe"]) == "D" and r.get("volume") is not None:
+                item["volume"] = r.get("volume")
             if direction == "bullish":
                 item["bullish_score"] += signal_score
                 item["bullish_count"] += 1
@@ -564,9 +589,10 @@ def get_pattern_rankings(
         ),
         {"as_of": latest.isoformat(), "pool_n": pool_n},
     ).mappings().all()
+    min_vol = float(min_volume or 0.0)
     filtered_rows = [
         row for row in rows
-        if float(row.get("volume") or 0.0) >= float(min_volume or 0.0)
+        if float(row.get("volume") or 0.0) >= (min_vol * 5.0 if str(row.get("timeframe")) == "W" else min_vol)
     ]
 
     section_map: dict[tuple[str, str, str], dict[str, Any]] = {}

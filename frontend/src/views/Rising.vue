@@ -48,7 +48,7 @@
             <td class="reason">{{ r.ranking_reason || "-" }}</td>
             <td>{{ r.precise_group || r.industry || "-" }}</td>
             <td class="reason">{{ (r.hot_tags && r.hot_tags.length) ? r.hot_tags.join(" / ") : "-" }}</td>
-            <td>{{ r.volume?.toLocaleString() }}</td>
+            <td>{{ r.volume != null ? r.volume.toLocaleString() : "-" }}</td>
             <td class="positive">{{ r.main_1 != null ? r.main_1.toLocaleString() : "-" }}</td>
             <td class="positive">{{ r.main_5 != null ? r.main_5.toLocaleString() : "-" }}</td>
             <td class="positive">{{ r.main_10 != null ? r.main_10.toLocaleString() : "-" }}</td>
@@ -65,7 +65,7 @@
 </template>
 
 <script setup>
-import { ref, onMounted } from "vue";
+import { ref, shallowRef, onMounted } from "vue";
 import { cachedFetch, fetchJson } from "../stores/apiCache";
 import FactorStateBadges from "../components/FactorStateBadges.vue";
 import StrategyEvidence from "../components/StrategyEvidence.vue";
@@ -73,7 +73,7 @@ import StrategyEvidence from "../components/StrategyEvidence.vue";
 const loading = ref(false);
 const error = ref("");
 const asOf = ref("");
-const items = ref([]);
+const items = shallowRef([]);
 const minVolume = 1000;
 const cacheKey = `rising?min_volume=${minVolume}`;
 
@@ -87,7 +87,7 @@ async function fetchData(force = false) {
   try {
     const data = await cachedFetch(
       cacheKey,
-      () => fetchJson("/api/screen/rising?min_volume=" + minVolume),
+      () => fetchJson("/api/screen/rising?min_volume=" + minVolume, { force }),
       { force }
     );
     asOf.value = data.as_of;

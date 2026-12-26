@@ -18,6 +18,9 @@ from backend.services.sinotrade_chip_loader import (
 
 TAIPEI_TZ = ZoneInfo("Asia/Taipei")
 TWSE_HOLIDAY_SCHEDULE_URL = "https://openapi.twse.com.tw/v1/holidaySchedule/holidaySchedule"
+TWSE_RWD_HOLIDAY_SCHEDULE_URL = (
+    "https://www.twse.com.tw/rwd/zh/holidaySchedule/holidaySchedule"
+)
 _CLOSED_MARKERS = ("休市", "無交易", "放假", "補假", "停止交易")
 _MAINFORCE_ROW_FLOOR_SQL = f"""
     CASE
@@ -47,12 +50,114 @@ def taipei_today(now: datetime | None = None) -> date:
 
 def _parse_roc_calendar_date(raw: Any) -> date | None:
     value = str(raw or "").strip()
-    if len(value) != 7 or not value.isdigit():
-        return None
+    if len(value) == 7 and value.isdigit():
+        try:
+            return date(int(value[:3]) + 1911, int(value[3:5]), int(value[5:7]))
+        except ValueError:
+            return None
+    if len(value) == 10 and value[4] == "-" and value[7] == "-":
+        try:
+            return date.fromisoformat(value)
+        except ValueError:
+            return None
+    if len(value) == 8 and value.isdigit():
+        try:
+            return date(int(value[:4]), int(value[4:6]), int(value[6:8]))
+        except ValueError:
+            return None
+    return None
+
+
+def calendar_rows_years(rows: Iterable[dict[str, Any]]) -> set[int]:
+    years: set[int] = set()
+    for row in rows:
+        if not isinstance(row, dict):
+            continue
+        parsed = _parse_roc_calendar_date(row.get("Date"))
+        if parsed is not None:
+            years.add(parsed.year)
+    return years
+
+
+def normalize_twse_rwd_holiday_rows(payload: Any) -> list[dict[str, Any]]:
+    """Normalize TWSE RWD year-parameterized holiday rows into OpenAPI format."""
+    if not isinstance(payload, dict) or str(payload.get("stat") or "").lower() != "ok":
+        raise ValueError("TWSE RWD holiday calendar response is not ok")
+    raw_rows = payload.get("data")
+    if not isinstance(raw_rows, list) or not raw_rows:
+        raise ValueError("TWSE RWD holiday calendar payload has no data rows")
+    normalized: list[dict[str, Any]] = []
+    for entry in raw_rows:
+        if not isinstance(entry, (list, tuple)) or len(entry) < 2:
+            continue
+        parsed = _parse_roc_calendar_date(entry[0])
+        if parsed is None:
+            continue
+        roc_date = f"{parsed.year - 1911:03d}{parsed.month:02d}{parsed.day:02d}"
+        name = str(entry[1] or "").strip()
+        description = str(entry[2] or "").strip() if len(entry) > 2 else ""
+        normalized.append(
+            {
+                "Date": roc_date,
+                "Name": name,
+                "Description": description,
+            }
+        )
+    if not normalized:
+        raise ValueError("TWSE RWD holiday calendar contained no parseable dates")
+    return normalized
+
+
+def fetch_twse_rwd_holiday_rows(year: int, *, timeout: int = 30) -> list[dict[str, Any]]:
+    """Fetch official TWSE holiday rows for a specific AD year."""
+    response = requests.get(
+        TWSE_RWD_HOLIDAY_SCHEDULE_URL,
+        params={"date": f"{int(year):04d}0101", "response": "json"},
+        headers={"User-Agent": "Mozilla/5.0 stock-analysis-scheduled-refresh"},
+        timeout=timeout,
+    )
+    response.raise_for_status()
+    rows = normalize_twse_rwd_holiday_rows(response.json())
+    if int(year) not in calendar_rows_years(rows):
+        raise ValueError(f"TWSE RWD holiday calendar does not cover {year}")
+    return rows
+
+
+def fetch_twse_holiday_rows_for_year(
+    year: int,
+    *,
+    timeout: int = 30,
+) -> tuple[list[dict[str, Any]], str]:
+    """Fetch official TWSE holiday rows covering ``year``.
+
+    TWSE's OpenAPI endpoint switches to the upcoming year in late December,
+    dropping current-year holidays such as Dec 25.  Verify that ``year`` is
+    actually covered and fall back to TWSE's official year-parameterized RWD
+    endpoint whenever OpenAPI has rolled over or is unavailable.
+    """
+    openapi_error: Exception | None = None
     try:
-        return date(int(value[:3]) + 1911, int(value[3:5]), int(value[5:7]))
-    except ValueError:
-        return None
+        response = requests.get(
+            TWSE_HOLIDAY_SCHEDULE_URL,
+            headers={"User-Agent": "Mozilla/5.0 stock-analysis-scheduled-refresh"},
+            timeout=timeout,
+        )
+        response.raise_for_status()
+        rows = response.json()
+        if not isinstance(rows, list):
+            raise ValueError("TWSE holiday calendar payload is not a list")
+        if int(year) in calendar_rows_years(rows):
+            return rows, "twse_openapi"
+        openapi_error = ValueError(f"TWSE OpenAPI holiday calendar does not cover {year}")
+    except Exception as exc:
+        openapi_error = exc
+
+    try:
+        return fetch_twse_rwd_holiday_rows(int(year), timeout=timeout), "twse_rwd_year"
+    except Exception as rwd_exc:
+        raise RuntimeError(
+            f"TWSE calendar failed for {year}: openapi={openapi_error}; rwd={rwd_exc}"
+        ) from rwd_exc
 
 
 def market_session_from_calendar_rows(reference: date, rows: Iterable[dict[str, Any]]) -> dict[str, Any]:
@@ -87,20 +192,22 @@ def market_session_from_calendar_rows(reference: date, rows: Iterable[dict[str, 
     }
 
 
-def twse_market_session(reference: date, *, timeout: int = 30) -> dict[str, Any]:
-    """Fetch the official TWSE calendar, retaining a deterministic weekday fallback."""
+def twse_market_session(
+    reference: date,
+    *,
+    timeout: int = 30,
+    _year_cache: dict[int, tuple[list[dict[str, Any]], str]] | None = None,
+) -> dict[str, Any]:
+    """Fetch the official TWSE calendar for reference.year with weekday fallback."""
     try:
-        response = requests.get(
-            TWSE_HOLIDAY_SCHEDULE_URL,
-            headers={"User-Agent": "Mozilla/5.0 stock-analysis-scheduled-refresh"},
-            timeout=timeout,
-        )
-        response.raise_for_status()
-        rows = response.json()
-        if not isinstance(rows, list):
-            raise ValueError("TWSE holiday calendar payload is not a list")
+        if _year_cache is not None and reference.year in _year_cache:
+            rows, source = _year_cache[reference.year]
+        else:
+            rows, source = fetch_twse_holiday_rows_for_year(reference.year, timeout=timeout)
+            if _year_cache is not None:
+                _year_cache[reference.year] = (rows, source)
         result = market_session_from_calendar_rows(reference, rows)
-        result.update({"calendar_source": "twse_openapi", "calendar_fetch_ok": True})
+        result.update({"calendar_source": source, "calendar_fetch_ok": True})
         return result
     except Exception as exc:
         result = market_session_from_calendar_rows(reference, [])
@@ -130,8 +237,12 @@ def resolve_scheduled_target(
     if current.time().replace(tzinfo=None) < cutoff:
         candidate -= timedelta(days=1)
 
+    year_cache: dict[int, tuple[list[dict[str, Any]], str]] = {}
     for _ in range(14):
-        status = session_resolver(candidate)
+        if session_resolver is twse_market_session:
+            status = twse_market_session(candidate, _year_cache=year_cache)
+        else:
+            status = session_resolver(candidate)
         if status.get("is_trading_day"):
             status = dict(status)
             status["stage_cutoff"] = cutoff.isoformat(timespec="minutes")
@@ -215,6 +326,82 @@ def scheduled_data_snapshot(db: Session, reference: date) -> dict[str, Any]:
     baseline_institutional_counts = coverage_by_dates("institutional_daily")
     baseline_mainforce_counts = coverage_by_dates("daily_chip", minimum_rows=8)
 
+    def latest_trusted_mainforce_date() -> Any:
+        recent_dates = [
+            row[0]
+            for row in db.execute(
+                text("SELECT DISTINCT date FROM daily_chip ORDER BY date DESC LIMIT 20")
+            ).fetchall()
+            if row[0] is not None
+        ]
+        for candidate_date in recent_dates:
+            hit = _scalar(
+                db,
+                f"""
+                SELECT 1
+                FROM daily_chip d
+                JOIN kline_technical k ON k.stock_id=d.stock_id AND k.date=d.date
+                JOIN stock_basic s ON s.stock_id=d.stock_id
+                WHERE d.date=:d
+                  AND LENGTH(s.stock_id)=4
+                  AND s.stock_id GLOB '[0-9][0-9][0-9][0-9]'
+                  AND {valid_candle}
+                GROUP BY d.stock_id, k.volume
+                HAVING {_meaningful_branch_count_sql("d")} >= {_MAINFORCE_ROW_FLOOR_SQL}
+                LIMIT 1
+                """,
+                {"d": str(candidate_date)[:10]},
+            )
+            if hit is not None:
+                return candidate_date
+        if len(recent_dates) < 20:
+            return None
+        return _scalar(
+            db,
+            f"""
+            SELECT MAX(trusted.date)
+            FROM (
+              SELECT d.date, d.stock_id
+              FROM daily_chip d
+              JOIN kline_technical k ON k.stock_id=d.stock_id AND k.date=d.date
+              JOIN stock_basic s ON s.stock_id=d.stock_id
+              WHERE LENGTH(s.stock_id)=4
+                AND s.stock_id GLOB '[0-9][0-9][0-9][0-9]'
+                AND {valid_candle}
+              GROUP BY d.date, d.stock_id, k.volume
+              HAVING {_meaningful_branch_count_sql("d")} >= {_MAINFORCE_ROW_FLOOR_SQL}
+            ) trusted
+            """,
+        )
+
+    mainforce_row = db.execute(
+        text(
+            f"""
+            SELECT
+              COALESCE(SUM(CASE WHEN per_stock.rows_n >= per_stock.req_n THEN 1 ELSE 0 END), 0),
+              COALESCE(SUM(CASE WHEN per_stock.rows_n >= per_stock.req_n THEN per_stock.rows_n ELSE 0 END), 0),
+              COALESCE(SUM(CASE WHEN per_stock.rows_n >= :default_floor THEN 1 ELSE 0 END), 0),
+              COALESCE(SUM(CASE WHEN per_stock.rows_n >= per_stock.req_n AND per_stock.rows_n < :default_floor THEN 1 ELSE 0 END), 0),
+              COALESCE(SUM(CASE WHEN per_stock.rows_n < per_stock.req_n THEN 1 ELSE 0 END), 0)
+            FROM (
+              SELECT
+                d.stock_id,
+                {_meaningful_branch_count_sql("d")} AS rows_n,
+                {_MAINFORCE_ROW_FLOOR_SQL} AS req_n
+              FROM daily_chip d
+              JOIN kline_technical k ON k.stock_id=d.stock_id AND k.date=d.date
+              JOIN stock_basic s ON s.stock_id=d.stock_id
+              WHERE d.date=:d
+                AND LENGTH(s.stock_id)=4
+                AND s.stock_id GLOB '[0-9][0-9][0-9][0-9]'
+                AND {valid_candle}
+              GROUP BY d.stock_id, k.volume
+            ) per_stock
+            """
+        ),
+        {"d": target, "default_floor": LATEST_SNAPSHOT_MIN_ROWS},
+    ).fetchone() or (0, 0, 0, 0, 0)
+
     snapshot = {
         "target_date": target,
         "stock_count": int(
@@ -223,12 +410,14 @@ def scheduled_data_snapshot(db: Session, reference: date) -> dict[str, Any]:
         "latest_valid_kline_date": _scalar(
             db,
             f"""
-            SELECT MAX(k.date)
+            SELECT k.date
             FROM kline_technical k
             JOIN stock_basic s ON s.stock_id=k.stock_id
             WHERE LENGTH(s.stock_id)=4
               AND s.stock_id GLOB '[0-9][0-9][0-9][0-9]'
               AND {valid_candle}
+            ORDER BY k.date DESC
+            LIMIT 1
             """,
         ),
         "target_kline_stocks": int(
@@ -249,185 +438,41 @@ def scheduled_data_snapshot(db: Session, reference: date) -> dict[str, Any]:
         ),
         "latest_institutional_date": _scalar(
             db,
-            """
-            SELECT MAX(i.date)
+            f"""
+            SELECT i.date
             FROM institutional_daily i
             JOIN kline_technical k ON k.stock_id=i.stock_id AND k.date=i.date
             JOIN stock_basic s ON s.stock_id=i.stock_id
             WHERE LENGTH(s.stock_id)=4
               AND s.stock_id GLOB '[0-9][0-9][0-9][0-9]'
-              AND k.open IS NOT NULL AND k.high IS NOT NULL
-              AND k.low IS NOT NULL AND k.close IS NOT NULL
-              AND k.volume IS NOT NULL
-              AND k.open>0 AND k.high>0 AND k.low>0 AND k.close>0 AND k.volume>0
+              AND {valid_candle}
+            ORDER BY i.date DESC
+            LIMIT 1
             """,
         ),
         "target_institutional_stocks": int(
             _scalar(
                 db,
                 f"""
-            SELECT COUNT(DISTINCT i.stock_id)
-            FROM institutional_daily i
-            JOIN kline_technical k ON k.stock_id=i.stock_id AND k.date=i.date
-            JOIN stock_basic s ON s.stock_id=i.stock_id
-            WHERE i.date=:d
-              AND LENGTH(s.stock_id)=4
-              AND s.stock_id GLOB '[0-9][0-9][0-9][0-9]'
-                  AND k.open IS NOT NULL AND k.high IS NOT NULL
-                  AND k.low IS NOT NULL AND k.close IS NOT NULL
-                  AND k.volume IS NOT NULL
-                  AND k.open>0 AND k.high>0 AND k.low>0 AND k.close>0 AND k.volume>0
+                SELECT COUNT(DISTINCT i.stock_id)
+                FROM institutional_daily i
+                JOIN kline_technical k ON k.stock_id=i.stock_id AND k.date=i.date
+                JOIN stock_basic s ON s.stock_id=i.stock_id
+                WHERE i.date=:d
+                  AND LENGTH(s.stock_id)=4
+                  AND s.stock_id GLOB '[0-9][0-9][0-9][0-9]'
+                  AND {valid_candle}
                 """,
                 {"d": target},
             )
             or 0
         ),
-        "latest_mainforce_date": _scalar(
-            db,
-            f"""
-            SELECT MAX(trusted.date)
-            FROM (
-              SELECT d.date, d.stock_id
-              FROM daily_chip d
-              JOIN kline_technical k ON k.stock_id=d.stock_id AND k.date=d.date
-              JOIN stock_basic s ON s.stock_id=d.stock_id
-              WHERE LENGTH(s.stock_id)=4
-                AND s.stock_id GLOB '[0-9][0-9][0-9][0-9]'
-                AND k.open IS NOT NULL AND k.high IS NOT NULL
-                AND k.low IS NOT NULL AND k.close IS NOT NULL
-                AND k.volume IS NOT NULL
-                AND k.open>0 AND k.high>0 AND k.low>0 AND k.close>0 AND k.volume>0
-              GROUP BY d.date, d.stock_id, k.volume
-              HAVING {_meaningful_branch_count_sql("d")} >= {_MAINFORCE_ROW_FLOOR_SQL}
-            ) trusted
-            """,
-        ),
-        "target_mainforce_stocks": int(
-            _scalar(
-                db,
-                f"""
-                SELECT COUNT(*)
-                FROM (
-                  SELECT d.stock_id
-                  FROM daily_chip d
-                  JOIN kline_technical k ON k.stock_id=d.stock_id AND k.date=d.date
-                  JOIN stock_basic s ON s.stock_id=d.stock_id
-                  WHERE d.date=:d
-                    AND LENGTH(s.stock_id)=4
-                    AND s.stock_id GLOB '[0-9][0-9][0-9][0-9]'
-                    AND k.open IS NOT NULL AND k.high IS NOT NULL
-                    AND k.low IS NOT NULL AND k.close IS NOT NULL
-                    AND k.volume IS NOT NULL
-                    AND k.open>0 AND k.high>0 AND k.low>0 AND k.close>0 AND k.volume>0
-                  GROUP BY d.stock_id, k.volume
-                  HAVING {_meaningful_branch_count_sql("d")} >= {_MAINFORCE_ROW_FLOOR_SQL}
-                ) trusted
-                """,
-                {"d": target},
-            )
-            or 0
-        ),
-        "target_mainforce_rows": int(
-            _scalar(
-                db,
-                f"""
-                SELECT COALESCE(SUM(trusted.rows_n), 0)
-                FROM (
-                  SELECT d.stock_id, {_meaningful_branch_count_sql("d")} AS rows_n
-                  FROM daily_chip d
-                  JOIN kline_technical k ON k.stock_id=d.stock_id AND k.date=d.date
-                  JOIN stock_basic s ON s.stock_id=d.stock_id
-                  WHERE d.date=:d
-                    AND LENGTH(s.stock_id)=4
-                    AND s.stock_id GLOB '[0-9][0-9][0-9][0-9]'
-                    AND k.open IS NOT NULL AND k.high IS NOT NULL
-                    AND k.low IS NOT NULL AND k.close IS NOT NULL
-                    AND k.volume IS NOT NULL
-                    AND k.open>0 AND k.high>0 AND k.low>0 AND k.close>0 AND k.volume>0
-                  GROUP BY d.stock_id, k.volume
-                  HAVING {_meaningful_branch_count_sql("d")} >= {_MAINFORCE_ROW_FLOOR_SQL}
-                ) trusted
-                """,
-                {"d": target},
-            )
-            or 0
-        ),
-        "target_mainforce_full_density_stocks": int(
-            _scalar(
-                db,
-                f"""
-                SELECT COUNT(*)
-                FROM (
-                  SELECT d.stock_id
-                  FROM daily_chip d
-                  JOIN kline_technical k ON k.stock_id=d.stock_id AND k.date=d.date
-                  JOIN stock_basic s ON s.stock_id=d.stock_id
-                  WHERE d.date=:d
-                    AND LENGTH(s.stock_id)=4
-                    AND s.stock_id GLOB '[0-9][0-9][0-9][0-9]'
-                    AND k.open IS NOT NULL AND k.high IS NOT NULL
-                    AND k.low IS NOT NULL AND k.close IS NOT NULL
-                    AND k.volume IS NOT NULL
-                    AND k.open>0 AND k.high>0 AND k.low>0 AND k.close>0 AND k.volume>0
-                  GROUP BY d.stock_id, k.volume
-                  HAVING {_meaningful_branch_count_sql("d")} >= {LATEST_SNAPSHOT_MIN_ROWS}
-                ) full_density
-                """,
-                {"d": target},
-            )
-            or 0
-        ),
-        "target_mainforce_sparse_valid_stocks": int(
-            _scalar(
-                db,
-                f"""
-                SELECT COUNT(*)
-                FROM (
-                  SELECT d.stock_id
-                  FROM daily_chip d
-                  JOIN kline_technical k ON k.stock_id=d.stock_id AND k.date=d.date
-                  JOIN stock_basic s ON s.stock_id=d.stock_id
-                  WHERE d.date=:d
-                    AND LENGTH(s.stock_id)=4
-                    AND s.stock_id GLOB '[0-9][0-9][0-9][0-9]'
-                    AND k.open IS NOT NULL AND k.high IS NOT NULL
-                    AND k.low IS NOT NULL AND k.close IS NOT NULL
-                    AND k.volume IS NOT NULL
-                    AND k.open>0 AND k.high>0 AND k.low>0 AND k.close>0 AND k.volume>0
-                  GROUP BY d.stock_id, k.volume
-                  HAVING {_meaningful_branch_count_sql("d")} >= {_MAINFORCE_ROW_FLOOR_SQL}
-                     AND {_meaningful_branch_count_sql("d")} < {LATEST_SNAPSHOT_MIN_ROWS}
-                ) sparse_valid
-                """,
-                {"d": target},
-            )
-            or 0
-        ),
-        "target_mainforce_low_density_stocks": int(
-            _scalar(
-                db,
-                f"""
-                SELECT COUNT(*)
-                FROM (
-                  SELECT d.stock_id
-                  FROM daily_chip d
-                  JOIN kline_technical k ON k.stock_id=d.stock_id AND k.date=d.date
-                  JOIN stock_basic s ON s.stock_id=d.stock_id
-                  WHERE d.date=:d
-                    AND LENGTH(s.stock_id)=4
-                    AND s.stock_id GLOB '[0-9][0-9][0-9][0-9]'
-                    AND k.open IS NOT NULL AND k.high IS NOT NULL
-                    AND k.low IS NOT NULL AND k.close IS NOT NULL
-                    AND k.volume IS NOT NULL
-                    AND k.open>0 AND k.high>0 AND k.low>0 AND k.close>0 AND k.volume>0
-                  GROUP BY d.stock_id, k.volume
-                  HAVING {_meaningful_branch_count_sql("d")} < {_MAINFORCE_ROW_FLOOR_SQL}
-                ) low_density
-                """,
-                {"d": target},
-            )
-            or 0
-        ),
+        "latest_mainforce_date": latest_trusted_mainforce_date(),
+        "target_mainforce_stocks": int(mainforce_row[0] or 0),
+        "target_mainforce_rows": int(mainforce_row[1] or 0),
+        "target_mainforce_full_density_stocks": int(mainforce_row[2] or 0),
+        "target_mainforce_sparse_valid_stocks": int(mainforce_row[3] or 0),
+        "target_mainforce_low_density_stocks": int(mainforce_row[4] or 0),
         "baseline_dates": baseline_dates,
         "baseline_kline_counts": baseline_kline_counts,
         "baseline_institutional_counts": baseline_institutional_counts,

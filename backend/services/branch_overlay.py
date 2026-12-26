@@ -42,7 +42,15 @@ def _resolve_as_of(db: Session, stock_id: str, as_of: Optional[date]) -> date:
     if as_of:
         return as_of
     row = db.execute(
-        text("SELECT MAX(date) FROM kline_technical WHERE stock_id = :sid"),
+        text(
+            """
+            SELECT MAX(date) FROM kline_technical
+            WHERE stock_id = :sid
+              AND open IS NOT NULL AND high IS NOT NULL AND low IS NOT NULL AND close IS NOT NULL
+              AND open > 0 AND high > 0 AND low > 0 AND close > 0
+              AND volume IS NOT NULL AND volume > 0
+            """
+        ),
         {"sid": stock_id},
     ).fetchone()
     if row and row[0]:
@@ -83,10 +91,13 @@ def get_stock_branch_overlay(
             SELECT date, open, high, low, close, volume
             FROM kline_technical
             WHERE stock_id = :sid AND date >= :sd AND date <= :ed
+              AND open IS NOT NULL AND high IS NOT NULL AND low IS NOT NULL AND close IS NOT NULL
+              AND open > 0 AND high > 0 AND low > 0 AND close > 0
+              AND volume IS NOT NULL AND volume > 0
             ORDER BY date
             """
         ),
-        {"sid": stock_id, "sd": start, "ed": as_of},
+        {"sid": stock_id, "sd": start.isoformat(), "ed": as_of.isoformat()},
     ).fetchall()
 
     empty_response = {
@@ -116,22 +127,26 @@ def get_stock_branch_overlay(
     kdf["date"] = pd.to_datetime(kdf["date"])
     for c in ["open", "high", "low", "close", "volume"]:
         kdf[c] = pd.to_numeric(kdf[c], errors="coerce")
-    kdf = kdf.dropna(subset=["open", "high", "low", "close"]).sort_values("date").reset_index(drop=True)
+    kdf = kdf.dropna(subset=["open", "high", "low", "close", "volume"])
+    kdf = kdf[(kdf["close"] > 0) & (kdf["volume"] > 0)].sort_values("date").reset_index(drop=True)
+    if kdf.empty:
+        return empty_response
 
     brows = db.execute(
         text(
             """
-            SELECT date, securities_trader, SUM(buy) AS buy, SUM(sell) AS sell, AVG(price) AS avg_price
+            SELECT date, MAX(securities_trader) AS securities_trader,
+                   SUM(buy) AS buy, SUM(sell) AS sell, AVG(price) AS avg_price
             FROM daily_chip
             WHERE stock_id = :sid
               AND securities_trader_id = :tid
               AND date >= :sd
               AND date <= :ed
-            GROUP BY date, securities_trader
+            GROUP BY date
             ORDER BY date
             """
         ),
-        {"sid": stock_id, "tid": securities_trader_id, "sd": start, "ed": as_of},
+        {"sid": stock_id, "tid": securities_trader_id, "sd": start.isoformat(), "ed": as_of.isoformat()},
     ).fetchall()
 
     bdf = pd.DataFrame(brows, columns=["date", "securities_trader", "buy", "sell", "avg_price"])
@@ -163,9 +178,9 @@ def get_stock_branch_overlay(
         net = float(r["net"])
         vol = float(r["volume"] or 0.0)
         net_abs = abs(net)
-        if net_abs < 120:
+        if net_abs < 120 or vol <= 0:
             continue
-        if vol > 0 and net_abs / vol < 0.025:
+        if net_abs / vol < 0.025:
             continue
 
         ma20 = _f(r, "ma20")

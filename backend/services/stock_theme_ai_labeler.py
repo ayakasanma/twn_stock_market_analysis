@@ -68,13 +68,18 @@ def _call_gemini(system_prompt: str, user_prompt: str) -> tuple[dict[str, Any] |
         "generationConfig": {"temperature": 0.1, "responseMimeType": "application/json"},
     }
     try:
-        r = requests.post(url, params={"key": key}, json=payload, timeout=120)
+        r = requests.post(
+            url,
+            headers={"x-goog-api-key": key, "Content-Type": "application/json"},
+            json=payload,
+            timeout=120,
+        )
         r.raise_for_status()
         parts = ((r.json().get("candidates") or [{}])[0].get("content") or {}).get("parts") or []
         content = "".join(p.get("text", "") for p in parts)
         return _parse_json_obj(content), None
     except Exception as e:
-        return None, str(e)
+        return None, type(e).__name__
 
 
 def ai_label_remaining_others(db: Session, max_items: int = 100) -> dict[str, Any]:

@@ -2,9 +2,9 @@
 Description=Refresh and publish Taiwan market-close K-lines before 14:30
 
 [Timer]
-OnCalendar=Mon..Fri *-*-* 13:35:00
+# Start at 13:50 once TWSE/TPEx post-close bundles publish, using in-process
+# retries inside oci_pipeline.py, with one 14:15 fallback if 13:50 did not run.
 OnCalendar=Mon..Fri *-*-* 13:50:00
-OnCalendar=Mon..Fri *-*-* 14:05:00
 OnCalendar=Mon..Fri *-*-* 14:15:00
 Unit=twn-stock@market-close.service
 AccuracySec=15s

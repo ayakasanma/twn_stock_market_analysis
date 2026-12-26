@@ -20,12 +20,17 @@ def _check_gemini() -> dict[str, Any]:
         "generationConfig": {"temperature": 0, "responseMimeType": "application/json"},
     }
     try:
-        r = requests.post(url, params={"key": key}, json=payload, timeout=20)
+        r = requests.post(
+            url,
+            headers={"x-goog-api-key": key, "Content-Type": "application/json"},
+            json=payload,
+            timeout=20,
+        )
         if r.status_code == 200:
             return {"enabled": True, "ok": True, "model": model}
         return {"enabled": True, "ok": False, "model": model, "reason": f"http_{r.status_code}"}
     except Exception as e:
-        return {"enabled": True, "ok": False, "model": model, "reason": str(e)}
+        return {"enabled": True, "ok": False, "model": model, "reason": type(e).__name__}
 
 
 def _is_openrouter(base: str) -> bool:

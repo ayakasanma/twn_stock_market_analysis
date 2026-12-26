@@ -22,8 +22,10 @@
 # ---------------------------------------------------------------------------
 from __future__ import annotations
 
-from datetime import date, timedelta
+import math
+from datetime import date, datetime, timedelta
 from typing import Any, Optional
+from zoneinfo import ZoneInfo
 
 import pandas as pd
 from sqlalchemy import text
@@ -32,8 +34,11 @@ from sqlalchemy.orm import Session
 from backend.services.branch_classifier import (
     NATURE_NEXT_DAY,
     classify_branch_from_history,
+    load_branch_nature_cache,
 )
 from backend.services.entry_signal import build_entry_signals
+
+_TAIPEI_TZ = ZoneInfo("Asia/Taipei")
 
 # --- 文件建議的預設閾值 --------------------------------------------------------
 OVERNIGHT_FLIP_STRONG = 0.70       # >= 視為隔日沖分點（docs）
@@ -43,6 +48,18 @@ DEFAULT_FWD_DAYS = (5, 10)         # T+5, T+10 前瞻
 MIN_BRANCH_EVENTS = 8              # 至少 8 次有效事件才可標成關鍵
 RECENT_WINDOW_DAYS = 20            # 「近期」動能視窗
 NEAR_COST_RANGE_PCT = 0.08         # 偏離分點均價 8% 內視為仍具有效成本參考
+
+
+def _taipei_today() -> date:
+    return datetime.now(_TAIPEI_TZ).date()
+
+
+def _to_date(value: Any) -> date:
+    if isinstance(value, datetime):
+        return value.date()
+    if isinstance(value, date):
+        return value
+    return datetime.strptime(str(value)[:10], "%Y-%m-%d").date()
 
 
 def _load_stock_branch_df(
@@ -60,7 +77,7 @@ def _load_stock_branch_df(
             ORDER BY date
             """
         ),
-        {"sid": stock_id, "sd": start, "ed": end},
+        {"sid": stock_id, "sd": start.isoformat(), "ed": end.isoformat()},
     ).fetchall()
     if not rows:
         return pd.DataFrame(
@@ -70,8 +87,8 @@ def _load_stock_branch_df(
         rows, columns=["date", "tid", "trader", "price", "buy", "sell"]
     )
     df["date"] = pd.to_datetime(df["date"])
-    df["buy"] = df["buy"].astype(float).fillna(0)
-    df["sell"] = df["sell"].astype(float).fillna(0)
+    df["buy"] = pd.to_numeric(df["buy"], errors="coerce").fillna(0.0)
+    df["sell"] = pd.to_numeric(df["sell"], errors="coerce").fillna(0.0)
     df["net"] = df["buy"] - df["sell"]
     df["tid"] = df["tid"].astype(str)
     df["trader"] = df["trader"].astype(str).fillna("")
@@ -90,18 +107,25 @@ def _load_kline_df(
             SELECT date, open, high, low, close, volume
             FROM kline_technical
             WHERE stock_id = :sid AND date BETWEEN :sd AND :ed
+              AND open IS NOT NULL AND high IS NOT NULL AND low IS NOT NULL AND close IS NOT NULL
+              AND open > 0 AND high > 0 AND low > 0 AND close > 0
+              AND volume IS NOT NULL AND volume > 0
             ORDER BY date
             """
         ),
-        {"sid": stock_id, "sd": start, "ed": end},
+        {"sid": stock_id, "sd": start.isoformat(), "ed": end.isoformat()},
     ).fetchall()
     if not rows:
-        return pd.DataFrame(columns=["date", "open", "high", "low", "close", "volume"])
+        return pd.DataFrame(columns=["open", "high", "low", "close", "volume"])
     df = pd.DataFrame(rows, columns=["date", "open", "high", "low", "close", "volume"])
     df["date"] = pd.to_datetime(df["date"])
-    for col in ("open", "high", "low", "close"):
-        df[col] = df[col].astype(float)
-    df["volume"] = df["volume"].astype(float).fillna(0)
+    for col in ("open", "high", "low", "close", "volume"):
+        df[col] = pd.to_numeric(df[col], errors="coerce")
+    df = df.dropna(subset=["open", "high", "low", "close", "volume"])
+    df = df[(df["close"] > 0) & (df["volume"] > 0)]
+    if df.empty:
+        return pd.DataFrame(columns=["open", "high", "low", "close", "volume"])
+    df = df.drop_duplicates(subset=["date"], keep="last")
     return df.set_index("date").sort_index()
 
 
@@ -110,15 +134,15 @@ def _overnight_flip_rate(branch_df: pd.DataFrame) -> tuple[Optional[float], int]
     if branch_df.empty:
         return None, 0
     g = branch_df.sort_values("date").reset_index(drop=True)
-    buys = g["buy"].values
-    sells = g["sell"].values
-    dates = g["date"].values
+    buys = g["buy"].to_numpy(dtype=float)
+    sells = g["sell"].to_numpy(dtype=float)
+    dates = g["date"].dt.date.tolist()
     flip_sum = 0.0
     buy_sum = 0.0
     sample = 0
-    for i in range(len(g) - 1):
-        # 僅接受相隔不超過 7 個日曆日的連續資料（避免長缺口）
-        if (dates[i + 1] - dates[i]).astype("timedelta64[D]").astype(int) > 7:
+    for i in range(len(dates) - 1):
+        # 僅接受相隔不超過 4 個日曆日（含週末/連假之相鄰交易日），避免把 5 日波段誤判成隔日沖。
+        if (dates[i + 1] - dates[i]).days > 4:
             continue
         if buys[i] <= 0:
             continue
@@ -134,24 +158,33 @@ def _branch_vwap(branch_df: pd.DataFrame, kline: pd.DataFrame) -> Optional[float
     """以 daily_chip.price（若有）或當日 K 線中價，依該分點買超量加權算均價。"""
     if branch_df.empty:
         return None
-    g = branch_df[branch_df["buy"] > branch_df["sell"]].copy()
+    g = branch_df[branch_df["buy"] > branch_df["sell"]]
     if g.empty:
         return None
     prices: list[float] = []
     weights: list[float] = []
+    k_index = kline.index
     for _, row in g.iterrows():
-        p = row["price"]
-        if p is None or (isinstance(p, float) and (p <= 0 or p != p)):
-            k = kline.loc[kline.index == row["date"]]
-            if not k.empty:
-                r = k.iloc[0]
-                p = (float(r["high"]) + float(r["low"]) + float(r["close"])) / 3.0
-            else:
+        raw_p = row["price"]
+        p: float | None = None
+        if raw_p is not None:
+            try:
+                cand = float(raw_p)
+                if math.isfinite(cand) and cand > 0:
+                    p = cand
+            except (TypeError, ValueError):
                 p = None
-        if p is None or p <= 0:
+        if p is None and row["date"] in k_index:
+            r = kline.loc[row["date"]]
+            if isinstance(r, pd.DataFrame):
+                r = r.iloc[-1]
+            cand = (float(r["high"]) + float(r["low"]) + float(r["close"])) / 3.0
+            if math.isfinite(cand) and cand > 0:
+                p = cand
+        if p is None or not math.isfinite(p) or p <= 0:
             continue
         net = float(row["buy"] - row["sell"])
-        if net <= 0:
+        if not math.isfinite(net) or net <= 0:
             continue
         prices.append(p)
         weights.append(net)
@@ -160,7 +193,8 @@ def _branch_vwap(branch_df: pd.DataFrame, kline: pd.DataFrame) -> Optional[float
     total_w = sum(weights)
     if total_w <= 0:
         return None
-    return sum(p * w for p, w in zip(prices, weights)) / total_w
+    vwap = sum(p * w for p, w in zip(prices, weights)) / total_w
+    return vwap if math.isfinite(vwap) and vwap > 0 else None
 
 
 def _forward_return(
@@ -170,18 +204,14 @@ def _forward_return(
     if kline.empty:
         return None
     idx = kline.index
-    if event_date not in idx:
-        loc = idx.searchsorted(event_date)
-    else:
-        loc = idx.get_loc(event_date)
-    entry = loc + 1
-    exit_ = loc + 1 + days
-    if exit_ >= len(idx):
+    entry = int(idx.searchsorted(event_date, side="right"))
+    exit_ = entry + int(days)
+    if entry < 0 or exit_ >= len(idx):
         return None
     try:
         e_close = float(kline.iloc[entry]["close"])
         x_close = float(kline.iloc[exit_]["close"])
-        if e_close <= 0:
+        if not (math.isfinite(e_close) and math.isfinite(x_close)) or e_close <= 0 or x_close <= 0:
             return None
         return (x_close - e_close) / e_close
     except Exception:
@@ -202,19 +232,22 @@ def _evaluate_branch_events(
         return {"events": 0}
     returns: dict[int, list[float]] = {d: [] for d in fwd_days}
     event_count = 0
+    k_index = kline.index
     for _, row in branch_df.iterrows():
         if row["buy"] <= 0 or row["net"] <= 0:
             continue
         d = row["date"]
-        # 成交量門檻
-        if d in kline.index:
-            vol = float(kline.loc[d, "volume"])
+        if d in k_index:
+            vol_entry = kline.loc[d, "volume"]
+            if isinstance(vol_entry, pd.Series):
+                vol_entry = vol_entry.iloc[-1]
+            vol = float(vol_entry)
             if vol > 0 and row["net"] < vol * min_net_ratio:
                 continue
         event_count += 1
         for L in fwd_days:
             r = _forward_return(d, kline, L)
-            if r is not None:
+            if r is not None and math.isfinite(r):
                 returns[L].append(r)
     out: dict[str, Any] = {"events": event_count}
     for L in fwd_days:
@@ -252,11 +285,11 @@ def _recent_activity(
     if recent_5_dates:
         recent_5 = ordered[ordered["date"].isin(recent_5_dates)]
     else:
-        recent_5 = ordered[ordered["date"] > pd.Timestamp(as_of) - pd.Timedelta(days=9)]
+        recent_5 = ordered[ordered["date"] > pd.Timestamp(as_of - timedelta(days=9))]
     if recent_20_dates:
         recent_20 = ordered[ordered["date"].isin(recent_20_dates)]
     else:
-        recent_20 = ordered[ordered["date"] > pd.Timestamp(as_of) - pd.Timedelta(days=32)]
+        recent_20 = ordered[ordered["date"] > pd.Timestamp(as_of - timedelta(days=32))]
     streak = 0
     streak_side = None
     for value in reversed(ordered["net"].tolist()):
@@ -414,12 +447,12 @@ def _compose_key_score(stats: dict[str, Any]) -> tuple[float, list[str]]:
     stats["reliability"] = reliability
 
     # Bayesian-style shrinkage: small samples cannot dominate key score.
-    if e5 is not None:
+    if e5 is not None and math.isfinite(float(e5)):
         effective_e5 = float(e5) * reliability
         score += max(min(effective_e5 * 1.0, 12.0), -12.0)
         if e5 >= 2.0 and ev >= MIN_BRANCH_EVENTS:
             reasons.append(f"T+5 平均報酬 {e5:.2f}%")
-    if e10 is not None:
+    if e10 is not None and math.isfinite(float(e10)):
         effective_e10 = float(e10) * reliability
         score += max(min(effective_e10 * 0.65, 10.0), -10.0)
         if e10 >= 3.0 and ev >= MIN_BRANCH_EVENTS:
@@ -482,39 +515,33 @@ def analyze_stock_key_branches(
     fwd_days: tuple[int, ...] = DEFAULT_FWD_DAYS,
     limit: int = 20,
     min_total_net_shares: int = 1,
+    *,
+    nature_cache: dict[str, str | None] | None = None,
 ) -> dict[str, Any]:
     """
     核心介面：對單一股票回測歷史分點，萃取「真正關鍵的分點」。
-
-    回傳：
-        {
-          "stock_id": ..., "name": ..., "as_of": "...",
-          "lookback_days": ..., "branches_total": N,
-          "branches": [
-            {
-              "securities_trader_id", "securities_trader",
-              "total_net", "recent_net", "top3_conc",
-              "events", "edge_t5", "edge_t10", "win_rate_t5", "win_rate_t10",
-              "overnight_flip_rate", "branch_vwap", "near_cost_score",
-              "nature_tag", "key_score", "reasons", "is_key",
-            }, ...
-          ]
-        }
     """
     if as_of is None:
         row = db.execute(
-            text("SELECT MAX(date) FROM kline_technical WHERE stock_id = :sid"),
+            text(
+                """
+                SELECT MAX(date) FROM kline_technical
+                WHERE stock_id = :sid
+                  AND open IS NOT NULL AND high IS NOT NULL AND low IS NOT NULL AND close IS NOT NULL
+                  AND open > 0 AND high > 0 AND low > 0 AND close > 0
+                  AND volume IS NOT NULL AND volume > 0
+                """
+            ),
             {"sid": stock_id},
         ).fetchone()
-        as_of = row[0] if row and row[0] else date.today()
-        if isinstance(as_of, str):
-            from datetime import datetime as _dt
-
-            as_of = _dt.strptime(as_of[:10], "%Y-%m-%d").date()
+        as_of = _to_date(row[0]) if row and row[0] else _taipei_today()
+    else:
+        as_of = _to_date(as_of)
 
     start = as_of - timedelta(days=lookback_days)
     df = _load_stock_branch_df(db, stock_id, start, as_of)
-    kline = _load_kline_df(db, stock_id, start, as_of + timedelta(days=30))
+    # Point-in-time bound: never load K-lines after as_of (prevents lookahead bias).
+    kline = _load_kline_df(db, stock_id, start, as_of)
 
     name_row = db.execute(
         text("SELECT name FROM stock_basic WHERE stock_id = :sid"), {"sid": stock_id}
@@ -525,13 +552,15 @@ def analyze_stock_key_branches(
     if not kline.empty:
         kk = kline[kline.index <= pd.Timestamp(as_of)]
         if not kk.empty:
-            current_close = float(kk.iloc[-1]["close"])
+            cand = float(kk.iloc[-1]["close"])
+            if math.isfinite(cand) and cand > 0:
+                current_close = cand
 
     if df.empty:
         return {
             "stock_id": stock_id,
             "name": name,
-            "as_of": str(as_of),
+            "as_of": as_of.isoformat(),
             "lookback_days": lookback_days,
             "current_close": current_close,
             "branches_total": 0,
@@ -543,22 +572,21 @@ def analyze_stock_key_branches(
         }
 
     total_stock_activity = float(df["net"].abs().sum()) or 1.0
-    top3_stock_net = float(
-        df.groupby("tid")["net"].sum().sort_values(ascending=False).head(3).sum()
-    )
-
-    recent_cutoff = pd.Timestamp(as_of) - pd.Timedelta(days=RECENT_WINDOW_DAYS * 1.6)
+    recent_cutoff = pd.Timestamp(as_of - timedelta(days=int(round(RECENT_WINDOW_DAYS * 1.6))))
     available_kline = kline[kline.index <= pd.Timestamp(as_of)]
     recent_5_dates = set(available_kline.tail(5).index)
     recent_20_dates = set(available_kline.tail(20).index)
     market_volume_5d = float(available_kline.tail(5)["volume"].sum()) if not available_kline.empty else 0.0
     branch_coverage_5d = int(df[df["date"].isin(recent_5_dates)]["date"].nunique()) if recent_5_dates else 0
 
+    local_nature_cache: dict[str, str | None] = (
+        nature_cache if nature_cache is not None else dict(load_branch_nature_cache(db))
+    )
+
     results: list[dict[str, Any]] = []
-    for tid, g in df.groupby("tid"):
+    for tid, g in df.groupby("tid", sort=False):
         g = g.sort_values("date")
         total_net = float(g["net"].sum())
-        # Both accumulation and active selling matter to the workbench.
         if abs(total_net) < min_total_net_shares:
             continue
 
@@ -570,15 +598,23 @@ def analyze_stock_key_branches(
         share_conc = side_activity / total_stock_activity if total_stock_activity > 0 else 0.0
 
         flip_rate, flip_samples = _overnight_flip_rate(g)
-        vwap = _branch_vwap(g, kline)
+        vwap = _branch_vwap(g, available_kline)
         near_cost = None
         if vwap and current_close:
             deviation = abs(current_close - vwap) / vwap
             near_cost = max(0.0, 1.0 - deviation)
 
-        stats = _evaluate_branch_events(g, kline, fwd_days=fwd_days)
+        stats = _evaluate_branch_events(g, available_kline, fwd_days=fwd_days)
 
-        nature = classify_branch_from_history(db, str(tid), lookback_days=90)
+        nature = classify_branch_from_history(
+            db,
+            str(tid),
+            lookback_days=90,
+            persist=False,
+            nature_cache=local_nature_cache,
+            trader_name=trader,
+            as_of=as_of,
+        )
         activity = _recent_activity(g, as_of, recent_5_dates, recent_20_dates)
         behavior = nature or "retail"
         if nature != "foreign":
@@ -633,17 +669,15 @@ def analyze_stock_key_branches(
 
         results.append(entry)
 
-    # 排序：先按 key_score，再按事件數與 T+10 報酬
     results.sort(
         key=lambda r: (
             r["key_score"],
-            r.get("edge_t10") or -999,
+            -999.0 if r.get("edge_t10") is None else float(r["edge_t10"]),
             r.get("events") or 0,
         ),
         reverse=True,
     )
 
-    # 產生摘要統計（多頭 vs 隔日沖占比）
     key_count = sum(1 for r in results if r["is_key"])
     flip_count = sum(
         1
@@ -665,7 +699,7 @@ def analyze_stock_key_branches(
     return {
         "stock_id": stock_id,
         "name": name,
-        "as_of": str(as_of),
+        "as_of": as_of.isoformat(),
         "lookback_days": lookback_days,
         "fwd_days": list(fwd_days),
         "current_close": current_close,
@@ -687,7 +721,7 @@ def history_coverage(
     db: Session, stock_id: str, lookback_days: int = DEFAULT_LOOKBACK_DAYS
 ) -> dict[str, Any]:
     """查該股在 daily_chip 的實際天數覆蓋，供前端提示是否要補抓歷史。"""
-    today = date.today()
+    today = _taipei_today()
     start = today - timedelta(days=lookback_days)
     row = db.execute(
         text(
@@ -697,7 +731,7 @@ def history_coverage(
             WHERE stock_id = :sid AND date >= :sd
             """
         ),
-        {"sid": stock_id, "sd": start},
+        {"sid": stock_id, "sd": start.isoformat()},
     ).fetchone()
     if not row or not row[0]:
         return {
@@ -717,17 +751,20 @@ def history_coverage(
 
 
 def _latest_kline_snapshot(db: Session, stock_id: str, as_of: date | None = None) -> dict[str, Any] | None:
-    params = {"sid": stock_id}
+    params: dict[str, Any] = {"sid": stock_id}
     where_as_of = ""
     if as_of is not None:
         where_as_of = " AND date <= :as_of "
-        params["as_of"] = as_of
+        params["as_of"] = _to_date(as_of).isoformat()
     row = db.execute(
         text(
             f"""
             SELECT date, open, high, low, close, volume, ma20
             FROM kline_technical
             WHERE stock_id=:sid {where_as_of}
+              AND open IS NOT NULL AND high IS NOT NULL AND low IS NOT NULL AND close IS NOT NULL
+              AND open > 0 AND high > 0 AND low > 0 AND close > 0
+              AND volume IS NOT NULL AND volume > 0
             ORDER BY date DESC
             LIMIT 1
             """
@@ -737,26 +774,27 @@ def _latest_kline_snapshot(db: Session, stock_id: str, as_of: date | None = None
     if not row:
         return None
     d, o, h, l, c, v, ma20 = row
-    if isinstance(d, str):
-        d = pd.Timestamp(d).date()
+    d_obj = _to_date(d)
     prev = db.execute(
         text(
             """
             SELECT close
             FROM kline_technical
             WHERE stock_id=:sid AND date < :d
+              AND close IS NOT NULL AND close > 0
+              AND volume IS NOT NULL AND volume > 0
             ORDER BY date DESC
             LIMIT 1
             """
         ),
-        {"sid": stock_id, "d": d},
+        {"sid": stock_id, "d": d_obj.isoformat()},
     ).fetchone()
     prev_close = float(prev[0]) if prev and prev[0] else None
     day_chg_pct = None
     if prev_close and prev_close > 0:
         day_chg_pct = (float(c) - prev_close) / prev_close * 100.0
     return {
-        "date": d,
+        "date": d_obj,
         "open": float(o),
         "high": float(h),
         "low": float(l),
@@ -784,7 +822,7 @@ def scan_watchlist_build_candidates(
     cleaned = [str(x).strip() for x in stock_ids if str(x).strip()]
     cleaned = list(dict.fromkeys(cleaned))
     if not cleaned:
-        return {"as_of": str(as_of or date.today()), "count": 0, "items": []}
+        return {"as_of": str(as_of or _taipei_today()), "count": 0, "items": []}
     return build_entry_signals(
         db,
         stock_ids=cleaned,

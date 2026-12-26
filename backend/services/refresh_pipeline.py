@@ -103,6 +103,8 @@ def _require_complete_stock_list(result: dict[str, Any]) -> None:
 def _to_date(value: Any) -> date | None:
     if value is None:
         return None
+    if isinstance(value, datetime):
+        return value.date()
     if isinstance(value, date):
         return value
     try:
@@ -112,7 +114,19 @@ def _to_date(value: Any) -> date | None:
 
 
 def latest_kline_date(db: Session) -> date | None:
-    row = db.execute(text("SELECT MAX(date) FROM kline_technical")).fetchone()
+    row = db.execute(
+        text(
+            """
+            SELECT MAX(date)
+            FROM kline_technical
+            WHERE open IS NOT NULL AND high IS NOT NULL
+              AND low IS NOT NULL AND close IS NOT NULL
+              AND volume IS NOT NULL
+              AND open > 0 AND high > 0 AND low > 0 AND close > 0
+              AND volume > 0
+            """
+        )
+    ).fetchone()
     return _to_date(row[0] if row else None)
 
 
@@ -265,20 +279,66 @@ def ensure_base_dataset(
     return result
 
 
-def catch_up_market_data(db: Session, progress_cb: Progress | None = None) -> dict[str, Any]:
+def _today_market_already_audited(db: Session, latest: date, today: date) -> bool:
+    if latest < today:
+        return False
+    try:
+        kline_n = int(
+            db.execute(
+                text(
+                    f"""
+                    SELECT COUNT(DISTINCT k.stock_id)
+                    FROM kline_technical k
+                    JOIN stock_basic s ON s.stock_id = k.stock_id
+                    WHERE {FOUR_DIGIT_STOCK_SQL.replace("stock_id", "s.stock_id")}
+                      AND k.date = :d
+                      AND k.open IS NOT NULL AND k.high IS NOT NULL
+                      AND k.low IS NOT NULL AND k.close IS NOT NULL
+                      AND k.open > 0 AND k.high > 0 AND k.low > 0 AND k.close > 0
+                      AND k.volume IS NOT NULL AND k.volume > 0
+                    """
+                ),
+                {"d": latest.isoformat()},
+            ).scalar()
+            or 0
+        )
+        if kline_n < PRODUCTION_MIN_STOCK_COUNT:
+            return False
+        audit_row = db.execute(text("SELECT MAX(run_at) FROM data_quality_audit")).fetchone()
+        latest_audit = str(audit_row[0] or "")[:10] if audit_row and audit_row[0] else ""
+        return latest_audit >= today.isoformat()
+    except Exception:
+        db.rollback()
+        return False
+
+
+def catch_up_market_data(
+    db: Session,
+    progress_cb: Progress | None = None,
+    *,
+    prefer_short_overlap: bool = False,
+) -> dict[str, Any]:
+    from backend.services.scheduled_refresh import taipei_today
+
     settings = get_settings()
     latest = latest_kline_date(db)
     if latest is None:
         return {"status": "empty_db"}
 
-    today = date.today()
+    today = taipei_today()
     target = max(latest, today)
     gap_days = max(0, (today - latest).days)
     if gap_days <= 35:
-        # Re-fetch a recent overlap so stale rows imported in shares are overwritten in lots.
-        start = latest - timedelta(days=35)
-        status = "market_overlap_refresh"
+        if prefer_short_overlap and _today_market_already_audited(db, latest, today):
+            overlap = 5
+            status = "market_short_overlap_refresh"
+        else:
+            # Re-fetch a recent overlap so stale rows imported in shares are overwritten in lots.
+            overlap = 35
+            status = "market_overlap_refresh"
+        start = latest - timedelta(days=overlap)
     else:
+        overlap = 0
         start = latest + timedelta(days=1)
         status = "market_catch_up"
     _report(progress_cb, f"補齊並校正行情 {start} 至 {target}", 65)
@@ -286,7 +346,7 @@ def catch_up_market_data(db: Session, progress_cb: Progress | None = None) -> di
     result["status"] = status
     result["latest_before"] = str(latest)
     result["target"] = str(target)
-    result["overlap_days"] = 35 if gap_days <= 35 else 0
+    result["overlap_days"] = overlap
     return result
 
 
@@ -419,7 +479,9 @@ def refresh_mainforce(
     latest = latest_result["latest"]
     low_density_cleanup = latest_result.get("low_density_cleanup")
 
-    as_of = reuse_target or latest_kline_date(db) or date.today()
+    from backend.services.scheduled_refresh import taipei_today
+
+    as_of = reuse_target or latest_kline_date(db) or taipei_today()
     min_days = max(5, int(settings.data_refresh_mainforce_min_history_days or 60))
     history_days = max(min_days, int(settings.data_refresh_mainforce_history_days or 60))
     history_start = as_of - timedelta(days=history_days * 2)
@@ -472,6 +534,8 @@ def refresh_mainforce_latest(
     as_of: date | None = None,
 ) -> dict[str, Any]:
     """Refresh the latest broker snapshot only, without the historical backfill."""
+    from backend.services.scheduled_refresh import taipei_today
+
     settings = get_settings()
     _report(progress_cb, "更新關鍵分點最新資料", 73)
     ids = select_active_stock_ids(
@@ -482,7 +546,7 @@ def refresh_mainforce_latest(
     )
     if not ids:
         return {"status": "skipped", "reason": "no_active_stock_ids"}
-    target_date = as_of or latest_kline_date(db) or date.today()
+    target_date = as_of or latest_kline_date(db) or taipei_today()
     id_set = set(ids)
     volume_rows = db.execute(
         text(
@@ -492,7 +556,7 @@ def refresh_mainforce_latest(
             WHERE date=:target_date AND volume IS NOT NULL AND volume>0
             """
         ),
-        {"target_date": target_date},
+        {"target_date": target_date.isoformat()},
     ).fetchall()
     minimum_rows_by_stock = {
         str(row[0]): minimum_snapshot_rows_for_volume(row[1])
@@ -523,6 +587,8 @@ def refresh_mainforce_latest(
 
 
 def refresh_etf_holdings(db: Session, progress_cb: Progress | None = None) -> dict[str, Any]:
+    from backend.services.scheduled_refresh import taipei_today
+
     _report(progress_cb, "更新 ETF 持股", 82)
     try:
         out: dict[str, Any] = {"status_before": etf_data_status(db)}
@@ -541,7 +607,7 @@ def refresh_etf_holdings(db: Session, progress_cb: Progress | None = None) -> di
             max_workers=min(get_settings().data_refresh_max_workers, 4),
         )
         tracked_ids = select_tracked_etf_ids(db, include_passive=True, passive_limit=30)
-        price_target = latest_kline_date(db) or date.today()
+        price_target = latest_kline_date(db) or taipei_today()
         try:
             out["price_history"] = refresh_etf_price_history(
                 db,
@@ -626,6 +692,7 @@ def refresh_custodian_data(db: Session, progress_cb: Progress | None = None) -> 
         result["status"] = "tdcc_latest"
         return result
     except Exception as exc:
+        db.rollback()
         return {"status": "failed", "error": str(exc)[:300]}
 
 
@@ -669,6 +736,8 @@ def refresh_stock_themes(
 
 
 def ensure_valuation_inputs(db: Session, progress_cb: Progress | None = None) -> dict[str, Any]:
+    from backend.services.scheduled_refresh import taipei_today
+
     settings = get_settings()
     curated_result = sync_curated_valuation_inputs(db)
     discovery_result = discover_forward_eps_candidates(db)
@@ -678,6 +747,7 @@ def ensure_valuation_inputs(db: Session, progress_cb: Progress | None = None) ->
     try:
         revenue_result: dict[str, Any] = load_latest_monthly_revenue(db)
     except Exception as exc:
+        db.rollback()
         revenue_result = {"status": "failed", "error": str(exc)[:300]}
     rows = db.execute(
         text(
@@ -696,7 +766,7 @@ def ensure_valuation_inputs(db: Session, progress_cb: Progress | None = None) ->
             """
         )
     ).fetchall()
-    expected_eps_date = _latest_reported_quarter_cutoff(date.today())
+    expected_eps_date = _latest_reported_quarter_cutoff(taipei_today())
     missing_eps = [
         str(r[0])
         for r in rows
@@ -756,8 +826,15 @@ def warm_screen_cache(db: Session, progress_cb: Progress | None = None) -> dict[
         db,
         "high_risk",
         as_of,
-        {"lookback": 5, "rise_threshold": 20.0, "min_volume": 1000, "use_branch": True},
-        lambda: screening_high_risk(db, as_of, min_volume=1000, use_branch_for_main=True),
+        {"lookback": 5, "rise_threshold": 10.0, "min_volume": 1000, "use_branch": True},
+        lambda: screening_high_risk(
+            db,
+            as_of,
+            lookback_short=5,
+            rise_threshold_pct=10.0,
+            min_volume=1000,
+            use_branch_for_main=True,
+        ),
     )
     warmed["high_risk"] = len(high_risk)
 
@@ -771,18 +848,26 @@ def warm_screen_cache(db: Session, progress_cb: Progress | None = None) -> dict[
     warmed["seven_factors"] = len(seven)
 
     try:
-        warmed["next_day_pressure"] = len(next_day_pressure_stocks(db, as_of, min_net_buy=300))
+        warmed["next_day_pressure"] = len(next_day_pressure_stocks(db, as_of, min_net_buy=500))
     except Exception as exc:
+        db.rollback()
         warmed["next_day_pressure_error"] = str(exc)[:200]
 
     try:
-        warmed["swing_main"] = len(swing_main_stocks(db, as_of, lookback=20, min_net=1500))
+        warmed["swing_main"] = len(swing_main_stocks(db, as_of, lookback=20, min_net=2000))
     except Exception as exc:
+        db.rollback()
         warmed["swing_main_error"] = str(exc)[:200]
 
     try:
-        warmed["pattern_rankings"] = get_pattern_rankings(db, force=False, top_n=20, min_volume=1000)
+        pr = get_pattern_rankings(db, force=False, top_n=20, min_volume=1000)
+        warmed["pattern_rankings"] = {
+            "as_of": pr.get("as_of") if isinstance(pr, dict) else None,
+            "count": len((pr or {}).get("items") or []) if isinstance(pr, dict) else 0,
+            "sections": len((pr or {}).get("sections") or []) if isinstance(pr, dict) else 0,
+        }
     except Exception as exc:
+        db.rollback()
         warmed["pattern_rankings_error"] = str(exc)[:200]
 
     return warmed
@@ -813,7 +898,11 @@ def run_refresh_pipeline(
         _require_complete_stock_list(result["stock_list_refresh"])
 
     if mode in {"daily", "full", "bootstrap"}:
-        result["market"] = catch_up_market_data(db, progress_cb=progress_cb)
+        result["market"] = catch_up_market_data(
+            db,
+            progress_cb=progress_cb,
+            prefer_short_overlap=(mode == "daily"),
+        )
 
     if mode in {"daily", "full", "bootstrap"}:
         _report(progress_cb, "稽核 K 線成交量與價格欄位", 70)
@@ -853,6 +942,7 @@ def run_refresh_pipeline(
         try:
             result["warrants"] = refresh_warrant_flows(db)
         except Exception as exc:
+            db.rollback()
             result["warrants"] = {"status": "failed", "error": str(exc)[:300]}
 
     if mode in {"daily", "full", "bootstrap", "warm"}:
@@ -875,17 +965,20 @@ def run_refresh_pipeline(
                     full_history=mode in {"full", "bootstrap"},
                 )
             except Exception as exc:
+                db.rollback()
                 result["global_indicators"] = {"status": "failed", "error": str(exc)[:300]}
             _report(progress_cb, "重算族群價格傳導指標", 89)
             try:
                 result["segment_transmission"] = refresh_segment_metrics(db)
             except Exception as exc:
+                db.rollback()
                 result["segment_transmission"] = {"status": "failed", "error": str(exc)[:300]}
         else:
             _report(progress_cb, "重算產業指標與資料庫訊號", 89)
             try:
                 result["segment_transmission"] = refresh_segment_metrics(db, scan_news=False)
             except Exception as exc:
+                db.rollback()
                 result["segment_transmission"] = {"status": "failed", "error": str(exc)[:300]}
         if mode in {"daily", "full", "bootstrap"}:
             result["valuation_inputs"] = ensure_valuation_inputs(db, progress_cb=progress_cb)
@@ -893,6 +986,7 @@ def run_refresh_pipeline(
         try:
             result["valuation"] = rebuild_valuation_snapshot(db)
         except Exception as exc:
+            db.rollback()
             result["valuation"] = {"status": "failed", "error": str(exc)[:300]}
         result["cache"] = warm_screen_cache(db, progress_cb=progress_cb)
 

@@ -961,15 +961,24 @@ def _performance_payload(
         and dividend_coverage_start <= continuous[0][0]
         and dividend_coverage_end >= continuous[-1][0]
     )
+    sorted_dividends = sorted((ex_d, max(0.0, float(cash))) for ex_d, cash in dividends.items())
+    div_idx = 0
+    div_len = len(sorted_dividends)
     total_indices: list[float | None] = []
     running_total: float | None = 100.0 if coverage_ready else None
     for index, (bar_date, close) in enumerate(continuous):
         if index == 0:
+            while div_idx < div_len and sorted_dividends[div_idx][0] <= bar_date:
+                div_idx += 1
             total_indices.append(running_total)
             continue
         prev_close = continuous[index - 1][1]
+        period_div = 0.0
+        while div_idx < div_len and sorted_dividends[div_idx][0] <= bar_date:
+            period_div += sorted_dividends[div_idx][1]
+            div_idx += 1
         if running_total is not None and prev_close > 0:
-            running_total *= (close + max(0.0, dividends.get(bar_date, 0.0))) / prev_close
+            running_total *= (close + period_div) / prev_close
         total_indices.append(running_total)
 
     weekly: dict[tuple[int, int], list[Any]] = {}
@@ -1470,25 +1479,31 @@ def etf_toolkit_payload(db: Session, *, as_of: date | None = None, max_years: in
                 }
             )
 
+    normalized_holdings: dict[str, tuple[dict[str, float], dict[str, float], float, float]] = {}
+    for etf_id in ids:
+        raw_weights = holdings.get(etf_id, {}).get("weights") or {}
+        total_w = sum(raw_weights.values())
+        if total_w <= 0:
+            continue
+        norm_w = {key: value / total_w for key, value in raw_weights.items()}
+        l2_norm = math.sqrt(sum(value * value for value in norm_w.values()))
+        normalized_holdings[etf_id] = (raw_weights, norm_w, total_w, l2_norm)
+
     pairs: list[dict[str, Any]] = []
     for left_index, left_id in enumerate(ids):
-        left_raw = holdings.get(left_id, {}).get("weights") or {}
-        left_total = sum(left_raw.values())
-        if left_total <= 0:
+        left_entry = normalized_holdings.get(left_id)
+        if left_entry is None:
             continue
-        left = {key: value / left_total for key, value in left_raw.items()}
+        left_raw, left, left_total, left_norm = left_entry
         for right_id in ids[left_index + 1 :]:
-            right_raw = holdings.get(right_id, {}).get("weights") or {}
-            right_total = sum(right_raw.values())
-            if right_total <= 0:
+            right_entry = normalized_holdings.get(right_id)
+            if right_entry is None:
                 continue
-            right = {key: value / right_total for key, value in right_raw.items()}
+            right_raw, right, right_total, right_norm = right_entry
             common = set(left) & set(right)
             union = set(left) | set(right)
             weighted_overlap = sum(min(left[key], right[key]) for key in common) * 100.0
-            dot = sum(left.get(key, 0.0) * right.get(key, 0.0) for key in union)
-            left_norm = math.sqrt(sum(value * value for value in left.values()))
-            right_norm = math.sqrt(sum(value * value for value in right.values()))
+            dot = sum(left[key] * right[key] for key in common)
             cosine = dot / (left_norm * right_norm) * 100.0 if left_norm and right_norm else None
             common_rows = sorted(
                 (

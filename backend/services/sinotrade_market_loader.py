@@ -70,6 +70,43 @@ def _to_float(v: Any) -> float | None:
         return None
 
 
+_ORIGINAL_REQUESTS_GET = requests.get
+_HTTP_LOCAL = __import__("threading").local()
+
+
+def _dj_http_get(url: str, *, timeout: int = 30) -> requests.Response:
+    if requests.get is not _ORIGINAL_REQUESTS_GET:
+        return requests.get(url, timeout=timeout, verify=False, headers=_HEADERS)
+    sess = getattr(_HTTP_LOCAL, "session", None)
+    if sess is None:
+        sess = requests.Session()
+        sess.headers.update(_HEADERS)
+        _HTTP_LOCAL.session = sess
+    return sess.get(url, timeout=timeout, verify=False)
+
+
+def _parse_listing_date(raw: Any) -> str | None:
+    text_val = str(raw or "").strip()
+    if not text_val:
+        return None
+    normalized = text_val.replace("/", "-").replace(".", "-")
+    try:
+        if len(normalized) == 8 and normalized.isdigit():
+            return datetime.strptime(normalized, "%Y%m%d").date().isoformat()
+        if len(normalized) == 7 and normalized.isdigit():
+            ad_y = int(normalized[:3]) + 1911
+            return date(ad_y, int(normalized[3:5]), int(normalized[5:7])).isoformat()
+        parts = normalized.split("-")
+        if len(parts) == 3 and all(p.isdigit() for p in parts):
+            y = int(parts[0])
+            if y < 1911:
+                y += 1911
+            return date(y, int(parts[1]), int(parts[2])).isoformat()
+        return date.fromisoformat(normalized[:10]).isoformat()
+    except ValueError:
+        return None
+
+
 # ---------------------------------------------------------------------------
 # 1) 股票清單：TWSE / TPEx OpenAPI（免 FinMind）
 # ---------------------------------------------------------------------------
@@ -115,6 +152,7 @@ def load_stock_list_free(
                 "name": str(r.get("公司簡稱") or "").strip(),
                 "industry": str(r.get("產業別") or "").strip(),
                 "type": "twse",
+                "list_date": _parse_listing_date(r.get("上市日期") or r.get("DateOfListing")),
                 "updated_at": now_s,
             })
     except (requests.RequestException, ValueError) as exc:
@@ -133,6 +171,7 @@ def load_stock_list_free(
                 "name": str(r.get("CompanyAbbreviation") or r.get("公司簡稱") or "").strip(),
                 "industry": str(r.get("SecuritiesIndustryCode") or r.get("產業別") or "").strip(),
                 "type": "tpex",
+                "list_date": _parse_listing_date(r.get("DateOfListing") or r.get("上櫃日期")),
                 "updated_at": now_s,
             })
     except (requests.RequestException, ValueError) as exc:
@@ -160,12 +199,13 @@ def load_stock_list_free(
         }
 
     sql = """
-    INSERT INTO stock_basic(stock_id, name, industry, type, updated_at)
-    VALUES(:stock_id, :name, :industry, :type, :updated_at)
+    INSERT INTO stock_basic(stock_id, name, industry, type, list_date, updated_at)
+    VALUES(:stock_id, :name, :industry, :type, :list_date, :updated_at)
     ON CONFLICT(stock_id) DO UPDATE SET
       name=excluded.name,
       industry=excluded.industry,
       type=excluded.type,
+      list_date=COALESCE(excluded.list_date, stock_basic.list_date),
       updated_at=excluded.updated_at
     """
     n = upsert_many(db, sql, list(dedup.values()))
@@ -178,7 +218,7 @@ def load_stock_list_free(
 
 def _fetch_dj_kline(stock_id: str, bars: int = 1280) -> list[dict[str, Any]]:
     url = SINO_BCD_KLINE_URL.format(stock_id=stock_id, bars=bars)
-    r = requests.get(url, timeout=30, verify=False, headers=_HEADERS)
+    r = _dj_http_get(url, timeout=30)
     r.raise_for_status()
     raw = r.text.strip()
     if not raw or "/" not in raw:
@@ -273,7 +313,7 @@ def load_sinotrade_kline(
 
 def _fetch_dj_quarterly_eps(stock_id: str) -> list[dict[str, Any]]:
     url = SINO_ZCD_EPS_URL.format(stock_id=stock_id)
-    r = requests.get(url, timeout=30, verify=False, headers=_HEADERS)
+    r = _dj_http_get(url, timeout=30)
     r.raise_for_status()
     text_html = r.content.decode("big5", errors="ignore")
     tree = lxml_html.fromstring(text_html)

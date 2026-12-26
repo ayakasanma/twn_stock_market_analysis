@@ -1205,7 +1205,14 @@ def deploy_candidate_with_rollback(
 def stage_command(stage: str, python: str, run_dir: Path) -> tuple[list[str], Path | None]:
     report = run_dir / f"{stage}.json"
     if stage == "market-close":
-        return [python, "scripts/refresh_daily_stage.py", "--stage", "market-close", "--output", str(report)], report
+        return [
+            python,
+            "scripts/refresh_daily_stage.py",
+            "--stage", "market-close",
+            "--attempts", "3",
+            "--retry-seconds", "300",
+            "--output", str(report),
+        ], report
     if stage == "mainforce":
         return [
             python,
@@ -1227,9 +1234,58 @@ def stage_command(stage: str, python: str, run_dir: Path) -> tuple[list[str], Pa
     if stage == "kline-backfill":
         return [python, "scripts/backfill_kline_history.py", "--limit", "240", "--target-bars", "2520", "--years", "10"], None
     if stage == "mainforce-backfill":
-        limit = "240" if datetime.now().weekday() == 6 else "60"
+        limit = "240" if datetime.now(ZoneInfo("Asia/Taipei")).weekday() == 6 else "60"
         return [python, "scripts/backfill_mainforce.py", "--limit", limit, "--history-days", "60", "--min-days", "60"], None
     raise ValueError(f"unsupported stage: {stage}")
+
+
+def _stage_already_promoted_today(
+    root: Path,
+    *,
+    stage: str,
+    publish_target: str,
+    now: datetime | None = None,
+) -> dict[str, str] | None:
+    """Return today's promoted run for retry-polled incremental stages.
+
+    ``market-close`` and ``etf`` timers have multiple fire times so an initial
+    delayed upstream release can be retried before its deadline. Once a run for
+    that stage has already succeeded and promoted both DB and site for today's
+    Taipei date on the same publish target, later fallback timer fires exit
+    cleanly without creating duplicate Cloudflare deploys or extra ops.db rows.
+    """
+    if stage not in {"market-close", "etf"}:
+        return None
+    state_path = root / "state" / "ops.db"
+    if not state_path.is_file():
+        return None
+    today = (now or datetime.now(ZoneInfo("Asia/Taipei"))).astimezone(ZoneInfo("Asia/Taipei")).date()
+    try:
+        uri = f"file:{state_path.resolve().as_posix()}?mode=ro"
+        with contextlib.closing(sqlite3.connect(uri, uri=True)) as db:
+            rows = db.execute(
+                """
+                SELECT run_id, finished_at, status, database_promoted, site_promoted, publish_target
+                FROM pipeline_runs
+                WHERE stage=? AND publish_target=? AND status='success'
+                  AND database_promoted=1 AND site_promoted=1
+                ORDER BY finished_at DESC
+                LIMIT 10
+                """,
+                (stage, publish_target),
+            ).fetchall()
+    except sqlite3.Error:
+        return None
+    for run_id, finished_at, *_rest in rows:
+        if not finished_at:
+            continue
+        try:
+            finished = datetime.fromisoformat(str(finished_at).replace("Z", "+00:00"))
+        except ValueError:
+            continue
+        if finished.astimezone(ZoneInfo("Asia/Taipei")).date() == today:
+            return {"run_id": str(run_id), "finished_at": str(finished_at)}
+    return None
 
 
 def run_pipeline(args: argparse.Namespace) -> int:
@@ -1237,6 +1293,27 @@ def run_pipeline(args: argparse.Namespace) -> int:
     root = args.root.resolve()
     repo = args.repo.resolve()
     storage_before = validate_data_root(root)
+    if not getattr(args, "force", False):
+        existing = _stage_already_promoted_today(
+            root,
+            stage=args.stage,
+            publish_target=args.publish,
+        )
+        if existing is not None:
+            print(
+                json.dumps(
+                    {
+                        "status": "skipped_already_promoted",
+                        "stage": args.stage,
+                        "publish_target": args.publish,
+                        "existing_run_id": existing["run_id"],
+                        "existing_finished_at": existing["finished_at"],
+                    },
+                    ensure_ascii=False,
+                ),
+                flush=True,
+            )
+            return 0
     run_id = f"{datetime.now().strftime('%Y%m%dT%H%M%S')}-{args.stage}-{os.getpid()}"
     run_dir = root / "runs" / run_id
     run_dir.mkdir(parents=True, exist_ok=False)
@@ -1612,6 +1689,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     run.add_argument("--shadow-branch", default=os.getenv("CLOUDFLARE_SHADOW_BRANCH", "oracle-shadow"))
     run.add_argument("--shadow-url", default=os.getenv("CLOUDFLARE_SHADOW_URL", "https://oracle-shadow.twn-stock-market-analysis.pages.dev"))
     run.add_argument("--production-url", default=os.getenv("CLOUDFLARE_PRODUCTION_URL", "https://twn-stock-market-analysis.pages.dev"))
+    run.add_argument("--force", action="store_true", help="run even if today's retry-polled stage already succeeded")
     verify = subparsers.add_parser("verify")
     verify.add_argument(
         "--required-stage",

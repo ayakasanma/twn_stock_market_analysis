@@ -78,16 +78,24 @@ def _load_theme_cache_map(db: Session) -> dict[str, dict[str, Any]]:
     return out
 
 
+def _to_iso(value: date) -> str:
+    return value.isoformat() if hasattr(value, "isoformat") else str(value)[:10]
+
+
+def _holiday_window(lookback: int) -> int:
+    return max(25, int(lookback) * 3 + 12)
+
+
 def _get_institutional_net(db: Session, stock_id: str, as_of: date, lookback: int) -> Optional[float]:
     """外資+投信 淨買超合計（張數），lookback 日累計。"""
-    start = as_of - timedelta(days=lookback * 2)
+    start = as_of - timedelta(days=_holiday_window(lookback))
     rows = db.execute(
         text("""
             SELECT date, name, buy, sell FROM institutional_daily
             WHERE stock_id = :sid AND date <= :ed AND date > :sd
             ORDER BY date
         """),
-        {"sid": stock_id, "ed": as_of, "sd": start},
+        {"sid": stock_id, "ed": _to_iso(as_of), "sd": _to_iso(start)},
     ).fetchall()
     if not rows:
         return None
@@ -106,8 +114,13 @@ def _get_institutional_net(db: Session, stock_id: str, as_of: date, lookback: in
 
 def _get_volume(db: Session, stock_id: str, d: date) -> Optional[int]:
     row = db.execute(
-        text("SELECT volume FROM kline_technical WHERE stock_id = :sid AND date = :d"),
-        {"sid": stock_id, "d": d},
+        text("""
+            SELECT volume FROM kline_technical
+            WHERE stock_id = :sid AND date = :d
+              AND close IS NOT NULL AND close > 0
+              AND volume IS NOT NULL AND volume > 0
+        """),
+        {"sid": stock_id, "d": _to_iso(d)},
     ).fetchone()
     return int(row[0]) if row and row[0] is not None else None
 
@@ -121,7 +134,7 @@ def _get_custodian_change(db: Session, stock_id: str, as_of: date, lookback_week
             ORDER BY date DESC
             LIMIT :n
         """),
-        {"sid": stock_id, "ed": as_of, "n": lookback_weeks + 2},
+        {"sid": stock_id, "ed": _to_iso(as_of), "n": lookback_weeks + 2},
     ).fetchall()
     if len(rows) < 2:
         return None
@@ -136,21 +149,23 @@ def _get_custodian_people(db: Session, stock_id: str, as_of: date) -> Optional[i
             WHERE stock_id = :sid AND holding_shares_level = '17' AND date <= :ed
             ORDER BY date DESC LIMIT 1
         """),
-        {"sid": stock_id, "ed": as_of},
+        {"sid": stock_id, "ed": _to_iso(as_of)},
     ).fetchone()
     return int(row[0]) if row and row[0] is not None else None
 
 
 def _get_price_change_pct(db: Session, stock_id: str, as_of: date, lookback: int) -> Optional[float]:
     """近 lookback 日漲跌幅 %。"""
-    start = as_of - timedelta(days=lookback * 3)
+    start = as_of - timedelta(days=_holiday_window(lookback))
     rows = db.execute(
         text("""
             SELECT date, close FROM kline_technical
             WHERE stock_id = :sid AND date <= :ed AND date > :sd
+              AND close IS NOT NULL AND close > 0
+              AND volume IS NOT NULL AND volume > 0
             ORDER BY date
         """),
-        {"sid": stock_id, "ed": as_of, "sd": start},
+        {"sid": stock_id, "ed": _to_iso(as_of), "sd": _to_iso(start)},
     ).fetchall()
     if len(rows) < lookback:
         return None
@@ -158,22 +173,22 @@ def _get_price_change_pct(db: Session, stock_id: str, as_of: date, lookback: int
     df = df.sort_values("date").tail(lookback + 1)
     if len(df) < 2:
         return None
-    old_c = df["close"].iloc[0]
-    new_c = df["close"].iloc[-1]
+    old_c = float(df["close"].iloc[0])
+    new_c = float(df["close"].iloc[-1])
     if old_c and old_c > 0:
-        return (new_c - old_c) / old_c * 100
+        return (new_c - old_c) / old_c * 100.0
     return None
 
 
 def _main_force_net_from_chips(db: Session, stock_id: str, as_of: date, lookback: int) -> Optional[float]:
     """從分點資料計算主力淨買超：前十大買超分點淨買超 - 前十大賣超分點淨賣超（lookback 日累計）。"""
-    start = as_of - timedelta(days=lookback * 2)
+    start = as_of - timedelta(days=_holiday_window(lookback))
     rows = db.execute(
         text("""
             SELECT date, securities_trader_id, buy, sell FROM daily_chip
             WHERE stock_id = :sid AND date <= :ed AND date > :sd
         """),
-        {"sid": stock_id, "ed": as_of, "sd": start},
+        {"sid": stock_id, "ed": _to_iso(as_of), "sd": _to_iso(start)},
     ).fetchall()
     if not rows:
         return None
@@ -254,8 +269,10 @@ def screening_rising_storm(
             stock_name=name,
             industry=industry,
             precise_group=precise_group,
-            trust_recent3_net=main_1,
+            trust_recent3_net=trust.get("net_2d_lots"),
         )
+        top1_avail = branch_factor.get("max_ratio") is not None
+        top10_avail = top10_ratio is not None
         confirmation_values = [
             top1_ok,
             top10_ok,
@@ -266,7 +283,8 @@ def screening_rising_storm(
         ]
         confirmation_pass = sum(1 for value in confirmation_values if value)
         available_confirmation = (
-            int(bool(branch_factor)) * 2
+            int(top1_avail)
+            + int(top10_avail)
             + int(trust_ratio is not None)
             + int(bool(trust.get("available")))
             + int(retail_people_change is not None)
@@ -311,8 +329,8 @@ def screening_rising_storm(
                 {"id": "main_1d_buy", "state": "pass", "value": main_1, "source": main_source},
                 {"id": "main_5d_buy", "state": "pass", "value": main_5, "source": main_source},
                 {"id": "main_10d_buy", "state": "pass", "value": main_10, "source": main_source},
-                {"id": "top_branch_20pct", "state": "pass" if top1_ok else ("fail" if branch_factor else "unknown"), "value": branch_factor.get("max_ratio")},
-                {"id": "top10_buy_balance", "state": "pass" if top10_ok else ("fail" if branch_factor else "unknown"), "value": top10_ratio},
+                {"id": "top_branch_20pct", "state": "pass" if top1_ok else ("fail" if top1_avail else "unknown"), "value": branch_factor.get("max_ratio")},
+                {"id": "top10_buy_balance", "state": "pass" if top10_ok else ("fail" if top10_avail else "unknown"), "value": top10_ratio},
                 {"id": "trust_volume_ratio_10pct", "state": "pass" if trust_ratio_ok else ("fail" if trust_ratio is not None else "unknown"), "value": trust_ratio},
                 {"id": "trust_two_day_buy", "state": "pass" if trust_two_day_ok else ("fail" if trust.get("available") else "unknown"), "value": trust.get("consecutive_buy_days")},
                 {"id": "retail_selling", "state": "pass" if retail_sell_ok else ("fail" if retail_people_change is not None else "unknown"), "value": retail_people_change},
@@ -338,7 +356,7 @@ def screening_high_risk(
     db: Session,
     as_of: date,
     lookback_short: int = 5,
-    rise_threshold_pct: float = 20.0,
+    rise_threshold_pct: float = 10.0,
     min_volume: int = 1000,
     use_branch_for_main: bool = True,
 ) -> List[dict]:
@@ -420,7 +438,7 @@ def screening_high_risk(
                 stock_name=name,
                 industry=industry,
                 precise_group=precise_group,
-                trust_recent3_net=main_1,
+                trust_recent3_net=None,
             )
             result.append({
                 "stock_id": stock_id,
@@ -473,13 +491,13 @@ def screening_high_risk(
 # --- 七因子：1 最大主力 2 前十大主力 3 外資連續 4 投信連續 5 外資轉向 6 投信轉向 7 KD 交叉 ---
 def _foreign_trust_series(db: Session, stock_id: str, as_of: date, n_days: int) -> Tuple[Optional[pd.Series], Optional[pd.Series]]:
     """外資、投信 每日淨買超（張）序列。"""
-    start = as_of - timedelta(days=n_days * 3)
+    start = as_of - timedelta(days=_holiday_window(n_days))
     rows = db.execute(
         text("""
             SELECT date, name, buy, sell FROM institutional_daily
             WHERE stock_id = :sid AND date <= :ed AND date > :sd ORDER BY date
         """),
-        {"sid": stock_id, "ed": as_of, "sd": start},
+        {"sid": stock_id, "ed": _to_iso(as_of), "sd": _to_iso(start)},
     ).fetchall()
     if not rows:
         return None, None
@@ -492,13 +510,16 @@ def _foreign_trust_series(db: Session, stock_id: str, as_of: date, n_days: int) 
 
 def _kd_cross(db: Session, stock_id: str, as_of: date) -> Optional[str]:
     """黃金交叉=golden, 死亡交叉=death, 無=neutral。"""
-    start = as_of - timedelta(days=30)
+    start = as_of - timedelta(days=max(30, _holiday_window(10)))
     rows = db.execute(
         text("""
             SELECT date, kd_k, kd_d FROM kline_technical
-            WHERE stock_id = :sid AND date <= :ed AND date > :sd ORDER BY date
+            WHERE stock_id = :sid AND date <= :ed AND date > :sd
+              AND close IS NOT NULL AND close > 0
+              AND volume IS NOT NULL AND volume > 0
+            ORDER BY date
         """),
-        {"sid": stock_id, "ed": as_of, "sd": start},
+        {"sid": stock_id, "ed": _to_iso(as_of), "sd": _to_iso(start)},
     ).fetchall()
     if len(rows) < 3:
         return None
@@ -521,7 +542,7 @@ def _max_branch_ratio(db: Session, stock_id: str, d: date) -> Optional[Tuple[flo
             SELECT securities_trader_id, buy, sell FROM daily_chip
             WHERE stock_id = :sid AND date = :d
         """),
-        {"sid": stock_id, "d": d},
+        {"sid": stock_id, "d": _to_iso(d)},
     ).fetchall()
     if not rows:
         return None
@@ -548,7 +569,7 @@ def _top10_main_force(db: Session, stock_id: str, d: date) -> Optional[Tuple[flo
         text("""
             SELECT buy, sell FROM daily_chip WHERE stock_id = :sid AND date = :d
         """),
-        {"sid": stock_id, "d": d},
+        {"sid": stock_id, "d": _to_iso(d)},
     ).fetchall()
     if not rows:
         return None
@@ -575,6 +596,16 @@ def screening_seven_factors(
         return []
     stock_meta = _load_stock_meta(db)
     fdf, tdf = bulk_foreign_trust_series(db, as_of, 15)
+    f_by_sid = (
+        {str(sid): grp.sort_values("date")["net"] for sid, grp in fdf.groupby("stock_id", sort=False)}
+        if not fdf.empty
+        else {}
+    )
+    t_by_sid = (
+        {str(sid): grp.sort_values("date")["net"] for sid, grp in tdf.groupby("stock_id", sort=False)}
+        if not tdf.empty
+        else {}
+    )
     kd_map = bulk_kd_cross(db, as_of)
     branch_factor_map = bulk_branch_factors(db, as_of) if use_branch else {}
     result = []
@@ -584,10 +615,10 @@ def screening_seven_factors(
         if vol is None or pd.isna(vol) or int(vol) < min_volume:
             continue
         vol = int(vol)
-        f_sub = fdf[fdf["stock_id"] == stock_id].sort_values("date")["net"] if not fdf.empty else pd.Series(dtype=float)
-        t_sub = tdf[tdf["stock_id"] == stock_id].sort_values("date")["net"] if not tdf.empty else pd.Series(dtype=float)
-        f_series = f_sub if len(f_sub) else None
-        t_series = t_sub if len(t_sub) else None
+        f_sub = f_by_sid.get(stock_id)
+        t_sub = t_by_sid.get(stock_id)
+        f_series = f_sub if f_sub is not None and len(f_sub) else None
+        t_series = t_sub if t_sub is not None and len(t_sub) else None
         f_consec_buy = 0
         f_consec_sell = 0
         if f_series is not None and len(f_series) >= consecutive_days:
@@ -709,8 +740,15 @@ def generate_signal(
     name_row = db.execute(text("SELECT name FROM stock_basic WHERE stock_id = :sid"), {"sid": stock_id}).fetchone()
     name = name_row[0] if name_row else ""
     close_row = db.execute(
-        text("SELECT close FROM kline_technical WHERE stock_id = :sid AND date = :d"),
-        {"sid": stock_id, "d": as_of},
+        text(
+            """
+            SELECT close FROM kline_technical
+            WHERE stock_id = :sid AND date = :d
+              AND close IS NOT NULL AND close > 0
+              AND volume IS NOT NULL AND volume > 0
+            """
+        ),
+        {"sid": stock_id, "d": _to_iso(as_of)},
     ).fetchone()
     close = float(close_row[0]) if close_row and close_row[0] is not None else None
     # 預設
@@ -772,7 +810,7 @@ def generate_signal(
         out["position_pct_min"] = 0
         out["position_pct_max"] = 20
         out["reason"].append("部分條件符合")
-        out["stop_loss_price"] = round(close * (1 - 5 / 100), 2)
+        out["stop_loss_price"] = round(close * (1 - stop_loss_pct / 100), 2)
         return out
     if main_1 is not None and main_5 is not None and main_1 < 0 and main_5 < 0 and kd == "death":
         out["signal_type"] = "normal_sell"
@@ -794,12 +832,9 @@ def screening_triple_confirmation(
     1) 技術面領先表態：長區間壓力突破 + 趨勢轉強 + 量能放大
     2) 投信剛介入：最近 3 日有連續買超，且此前 7 日尚未大幅連買
     3) 族群共識：所屬產業同日「熱度」達門檻
-
-    註：目前資料庫無月營收表，fundamental 欄位先保留為 None，
-    等月營收資料源接上後可直接升級為「營收年增 > 0」條件。
     """
     k_start = as_of - timedelta(days=260)
-    inst_start = as_of - timedelta(days=40)
+    inst_start = as_of - timedelta(days=45)
 
     k_rows = db.execute(
         text(
@@ -807,10 +842,13 @@ def screening_triple_confirmation(
             SELECT stock_id, date, open, high, low, close, volume, ma20, ma20_slope_pct
             FROM kline_technical
             WHERE date BETWEEN :sd AND :ed
+              AND open IS NOT NULL AND high IS NOT NULL AND low IS NOT NULL AND close IS NOT NULL
+              AND open > 0 AND high > 0 AND low > 0 AND close > 0
+              AND volume IS NOT NULL AND volume > 0
             ORDER BY stock_id, date
             """
         ),
-        {"sd": k_start, "ed": as_of},
+        {"sd": _to_iso(k_start), "ed": _to_iso(as_of)},
     ).fetchall()
     if not k_rows:
         return []
@@ -840,7 +878,7 @@ def screening_triple_confirmation(
                 FROM x WHERE rn = 1
                 """
             ),
-            {"as_of": str(as_of)},
+            {"as_of": _to_iso(as_of)},
         ).fetchall()
     except Exception:
         rev_rows = []
@@ -866,7 +904,7 @@ def screening_triple_confirmation(
                 FROM x WHERE rn = 1
                 """
             ),
-            {"as_of": str(as_of)},
+            {"as_of": _to_iso(as_of)},
         ).fetchall()
     except Exception:
         eps_rows = []
@@ -889,7 +927,7 @@ def screening_triple_confirmation(
             ORDER BY stock_id, date
             """
         ),
-        {"n": TRUST, "sd": inst_start, "ed": as_of},
+        {"n": TRUST, "sd": _to_iso(inst_start), "ed": _to_iso(as_of)},
     ).fetchall()
 
     kdf = pd.DataFrame(
@@ -901,21 +939,24 @@ def screening_triple_confirmation(
     for c in ["open", "high", "low", "close", "volume", "ma20", "ma20_slope_pct"]:
         kdf[c] = pd.to_numeric(kdf[c], errors="coerce")
 
-    idf = pd.DataFrame(inst_rows, columns=["stock_id", "date", "buy", "sell"]) if inst_rows else pd.DataFrame(
-        columns=["stock_id", "date", "buy", "sell"]
-    )
-    if not idf.empty:
+    trust_by_sid: dict[str, pd.Series] = {}
+    if inst_rows:
+        idf = pd.DataFrame(inst_rows, columns=["stock_id", "date", "buy", "sell"])
         idf["stock_id"] = idf["stock_id"].astype(str)
         idf["date"] = pd.to_datetime(idf["date"])
         idf["buy"] = pd.to_numeric(idf["buy"], errors="coerce").fillna(0.0)
         idf["sell"] = pd.to_numeric(idf["sell"], errors="coerce").fillna(0.0)
         # institutional_daily uses shares; the strategy and UI use board lots.
         idf["net"] = (idf["buy"] - idf["sell"]) / 1000.0
+        daily_trust = idf.groupby(["stock_id", "date"], as_index=False)["net"].sum()
+        for sid, grp in daily_trust.groupby("stock_id", sort=False):
+            s = grp.sort_values("date").set_index("date")["net"]
+            trust_by_sid[str(sid)] = s
 
     # 先算每檔「技術熱度」供產業廣度使用
     stock_hot: dict[str, bool] = {}
     stock_signal: dict[str, dict[str, Any]] = {}
-    for sid, g in kdf.groupby("stock_id"):
+    for sid, g in kdf.groupby("stock_id", sort=False):
         g = g.sort_values("date").tail(170).reset_index(drop=True)
         if len(g) < 80:
             continue
@@ -947,6 +988,7 @@ def screening_triple_confirmation(
             "ma20_slope_pct": slope,
             "pressure_break_price": round(pressure, 2),
             "volume_ratio": round(vol_ratio, 2),
+            "breakout_ok": bool(breakout_ok),
             "tech_breakout_ok": bool((breakout_ok and vol_ratio >= 0.9) or (trend_ok and vol_ratio >= 1.2)),
             "tech_hot": bool(hot),
         }
@@ -956,11 +998,8 @@ def screening_triple_confirmation(
     industry_hot: dict[str, int] = {}
     sid_group_map: dict[str, str] = {}
     for sid, hot in stock_hot.items():
-        coarse = stock_meta.get(sid, {}).get("industry", "未知")
-        nm = stock_meta.get(sid, {}).get("name", "")
         precise = str(theme_cache.get(sid, {}).get("precise_group") or "").strip()
         if not precise:
-            # 嚴格同族群比較：沒有精細族群就不納入群組比較分母
             continue
         sid_group_map[sid] = precise
         industry_total[precise] = industry_total.get(precise, 0) + 1
@@ -968,6 +1007,7 @@ def screening_triple_confirmation(
             industry_hot[precise] = industry_hot.get(precise, 0) + 1
 
     # 投信剛介入 + 三重交集
+    trust_recency_floor = pd.Timestamp(as_of - timedelta(days=12))
     out: list[dict[str, Any]] = []
     for sid, sig in stock_signal.items():
         if sig["volume"] < min_volume:
@@ -976,27 +1016,27 @@ def screening_triple_confirmation(
         trust_ok = False
         trust_recent3 = 0.0
         trust_prior7 = 0.0
-        if not idf.empty:
-            t = idf[idf["stock_id"] == sid].sort_values("date")
-            if not t.empty:
-                by_d = t.groupby("date")["net"].sum().tail(12)
-                recent3 = by_d.tail(3)
-                recent5 = by_d.tail(5)
-                prior7 = by_d.iloc[max(0, len(by_d) - 10): max(0, len(by_d) - 3)]
-                trust_recent3 = float(recent3.sum()) if len(recent3) else 0.0
-                trust_prior7 = float(prior7.sum()) if len(prior7) else 0.0
-                trust_ok = (
-                    len(recent3) >= 2
-                    and (recent3 > 0).sum() >= 1
-                    and float(recent5.sum()) > 0
-                    and (trust_prior7 <= 0 or float(recent5.sum()) >= trust_prior7 * 0.2)
-                )
+        by_d_full = trust_by_sid.get(sid)
+        if by_d_full is not None and not by_d_full.empty:
+            by_d = by_d_full.tail(12)
+            latest_trust_ts = pd.Timestamp(by_d.index[-1])
+            recent3 = by_d.tail(3)
+            recent5 = by_d.tail(5)
+            prior7 = by_d.iloc[max(0, len(by_d) - 10): max(0, len(by_d) - 3)]
+            trust_recent3 = float(recent3.sum()) if len(recent3) else 0.0
+            trust_prior7 = float(prior7.sum()) if len(prior7) else 0.0
+            trust_ok = (
+                latest_trust_ts >= trust_recency_floor
+                and len(recent3) >= 2
+                and (recent3 > 0).sum() >= 1
+                and float(recent5.sum()) > 0
+                and (trust_prior7 <= 0 or float(recent5.sum()) >= trust_prior7 * 0.2)
+            )
 
         coarse_industry = stock_meta.get(sid, {}).get("industry", "未知")
         stock_name = stock_meta.get(sid, {}).get("name", "")
         precise_group = sid_group_map.get(sid) or str(theme_cache.get(sid, {}).get("precise_group") or "").strip()
         if not precise_group:
-            # 未有精細族群者不納入，避免族群熱度失真
             continue
         total_n = industry_total.get(precise_group, 0)
         hot_n = industry_hot.get(precise_group, 0)
@@ -1021,8 +1061,13 @@ def screening_triple_confirmation(
         fundamental_score = 10.0 + min(max((yoy or 0.0) / 10.0, 0.0), 12.0) + min(max((eps_basic or 0.0), 0.0), 8.0)
         ranking_score = round(min(100.0, tech_score + trust_score + group_score + fundamental_score), 2)
 
+        tech_reason = (
+            f"壓力突破：收盤 {sig['close']:.2f} 逼近／突破壓力 {sig['pressure_break_price']:.2f}"
+            if sig.get("breakout_ok")
+            else f"均線轉強放量：收盤 {sig['close']:.2f} 站穩月線（區間壓力 {sig['pressure_break_price']:.2f}）"
+        )
         reasons = [
-            f"壓力突破：收盤 {sig['close']:.2f} > 壓力 {sig['pressure_break_price']:.2f}",
+            tech_reason,
             f"量能放大：量比 {sig['volume_ratio']:.2f}",
             f"投信剛介入：近3日淨買 {int(trust_recent3)} 張（前7日 {int(trust_prior7)} 張）",
             f"族群熱度：{precise_group} {hot_n}/{total_n}（{breadth*100:.1f}%）",

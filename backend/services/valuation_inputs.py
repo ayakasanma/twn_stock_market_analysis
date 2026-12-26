@@ -52,10 +52,59 @@ def _load_json(path: Path) -> dict[str, Any]:
 
 
 def _roc_date(value: Any) -> str:
-    raw = "".join(ch for ch in str(value or "") if ch.isdigit())
-    if len(raw) != 7:
-        return str(value or "")
-    return f"{int(raw[:3]) + 1911:04d}-{raw[3:5]}-{raw[5:7]}"
+    text_val = str(value or "").strip()
+    if not text_val:
+        return ""
+    sep = re.search(r"(\d{2,3})\s*[./-年]\s*(\d{1,2})\s*[./-月]\s*(\d{1,2})", text_val)
+    if sep:
+        try:
+            y = int(sep.group(1))
+            year = y + 1911 if y < 1911 else y
+            return date(year, int(sep.group(2)), int(sep.group(3))).isoformat()
+        except ValueError:
+            pass
+    raw = "".join(ch for ch in text_val if ch.isdigit())
+    if len(raw) == 7:
+        try:
+            return date(int(raw[:3]) + 1911, int(raw[3:5]), int(raw[5:7])).isoformat()
+        except ValueError:
+            pass
+    if len(raw) == 8:
+        try:
+            return date(int(raw[:4]), int(raw[4:6]), int(raw[6:8])).isoformat()
+        except ValueError:
+            pass
+    return text_val
+
+
+def _extract_candidate_stock_id(
+    content: str,
+    stock_names: list[tuple[str, str]],
+) -> str:
+    """Extract a Taiwan stock ID from headline text without mistaking calendar years (e.g. 2027年) for stock IDs."""
+    valid_ids = {sid for sid, _ in stock_names}
+    # 1. Explicit parenthesized stock code, e.g. 台積電(2330) or 大成鋼（2027）.
+    for match in re.finditer(r"[(\（]\s*(\d{4})(?:\.TW|\.TWO)?\s*[)\）]", content, re.I):
+        cand = match.group(1)
+        if cand in valid_ids:
+            return cand
+    # 2. Exact company name match (length >= 3 avoids noisy 2-char collisions).
+    by_name = next((sid for sid, name in stock_names if len(name) >= 3 and name in content), "")
+    if by_name:
+        return by_name
+    # 3. Bare 4-digit token excluding calendar years (2000-2049) or date/year tokens.
+    for match in re.finditer(r"(?<!\d)(\d{4})(?!\d)", content):
+        cand = match.group(1)
+        if cand not in valid_ids:
+            continue
+        end_pos = match.end()
+        trailing = content[end_pos : end_pos + 3].lstrip()
+        if trailing.startswith(("年", "/", "-", ".", "Q", "q")):
+            continue
+        if 2000 <= int(cand) <= 2049:
+            continue
+        return cand
+    return ""
 
 
 def sync_curated_valuation_inputs(db: Session) -> dict[str, int]:
@@ -228,12 +277,7 @@ def discover_forward_eps_candidates(db: Session, timeout: int = 20) -> dict[str,
             if not institution:
                 skipped += 1
                 continue
-            stock_id = ""
-            code_match = re.search(r"(?<!\d)(\d{4})(?!\d)", content)
-            if code_match and any(sid == code_match.group(1) for sid, _ in stock_names):
-                stock_id = code_match.group(1)
-            if not stock_id:
-                stock_id = next((sid for sid, name in stock_names if len(name) >= 3 and name in content), "")
+            stock_id = _extract_candidate_stock_id(content, stock_names)
             year_match = re.search(r"(20\d{2})\s*年?[^。；;]{0,35}?EPS[^\d-]{0,8}(-?\d+(?:\.\d+)?)", content, re.I)
             if not stock_id or not year_match:
                 skipped += 1
@@ -292,28 +336,7 @@ def discover_forward_eps_candidates(db: Session, timeout: int = 20) -> dict[str,
     return {"discovered": discovered, "skipped": skipped, "errors": errors, "review_status": "pending"}
 
 
-def approved_consensus(db: Session, stock_id: str, as_of: date | None = None) -> dict[str, Any] | None:
-    as_of = as_of or date.today()
-    target_year = as_of.year + 1
-    cutoff = as_of - timedelta(days=180)
-    rows = db.execute(
-        text(
-            """
-            SELECT estimate_id, target_year, eps, institution, source_url, source_title,
-                   published_at, notes
-            FROM forward_eps_estimate
-            WHERE stock_id=:sid AND target_year=:target_year
-              AND review_status='approved' AND published_at BETWEEN :cutoff AND :as_of
-            ORDER BY institution, published_at DESC
-            """
-        ),
-        {
-            "sid": stock_id,
-            "target_year": target_year,
-            "cutoff": str(cutoff),
-            "as_of": str(as_of),
-        },
-    ).fetchall()
+def _build_consensus_payload(target_year: int, rows: list[Any]) -> dict[str, Any] | None:
     latest_by_institution: dict[str, Any] = {}
     for row in rows:
         institution = str(row[3] or "").strip()
@@ -352,6 +375,67 @@ def approved_consensus(db: Session, stock_id: str, as_of: date | None = None) ->
     }
 
 
+def approved_consensus_map(db: Session, as_of: date | None = None) -> dict[str, dict[str, Any]]:
+    """Preload all approved forward-EPS consensus payloads in one query for batch snapshots."""
+    as_of = as_of or date.today()
+    target_year = as_of.year + 1
+    cutoff = as_of - timedelta(days=180)
+    rows = db.execute(
+        text(
+            """
+            SELECT stock_id, estimate_id, target_year, eps, institution, source_url, source_title,
+                   published_at, notes
+            FROM forward_eps_estimate
+            WHERE target_year=:target_year
+              AND review_status='approved'
+              AND substr(published_at, 1, 10) BETWEEN :cutoff AND :as_of
+            ORDER BY stock_id, institution, published_at DESC
+            """
+        ),
+        {
+            "target_year": target_year,
+            "cutoff": cutoff.isoformat(),
+            "as_of": as_of.isoformat(),
+        },
+    ).fetchall()
+    grouped: dict[str, list[Any]] = {}
+    for row in rows:
+        if row and row[0]:
+            grouped.setdefault(str(row[0]), []).append(row[1:])
+    out: dict[str, dict[str, Any]] = {}
+    for sid, group_rows in grouped.items():
+        payload = _build_consensus_payload(target_year, group_rows)
+        if payload is not None:
+            out[sid] = payload
+    return out
+
+
+def approved_consensus(db: Session, stock_id: str, as_of: date | None = None) -> dict[str, Any] | None:
+    as_of = as_of or date.today()
+    target_year = as_of.year + 1
+    cutoff = as_of - timedelta(days=180)
+    rows = db.execute(
+        text(
+            """
+            SELECT estimate_id, target_year, eps, institution, source_url, source_title,
+                   published_at, notes
+            FROM forward_eps_estimate
+            WHERE stock_id=:sid AND target_year=:target_year
+              AND review_status='approved'
+              AND substr(published_at, 1, 10) BETWEEN :cutoff AND :as_of
+            ORDER BY institution, published_at DESC
+            """
+        ),
+        {
+            "sid": stock_id,
+            "target_year": target_year,
+            "cutoff": cutoff.isoformat(),
+            "as_of": as_of.isoformat(),
+        },
+    ).fetchall()
+    return _build_consensus_payload(target_year, rows)
+
+
 def latest_capital(db: Session, stock_id: str) -> dict[str, Any] | None:
     row = db.execute(
         text(
@@ -365,10 +449,15 @@ def latest_capital(db: Session, stock_id: str) -> dict[str, Any] | None:
     ).fetchone()
     if not row:
         return None
+    issued = float(row[1]) if row[1] is not None else None
+    diluted_raw = row[2] if row[2] is not None else row[1]
+    diluted = float(diluted_raw) if diluted_raw is not None else None
+    if issued is None and diluted is None:
+        return None
     return {
         "date": row[0],
-        "issued_common_shares": float(row[1]),
-        "diluted_shares": float(row[2] or row[1]),
+        "issued_common_shares": issued if issued is not None else diluted,
+        "diluted_shares": diluted if diluted is not None else issued,
         "source_name": row[3],
         "source_url": row[4],
     }

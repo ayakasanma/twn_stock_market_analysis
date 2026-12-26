@@ -696,9 +696,10 @@ class StrategyPointInTimeTests(unittest.TestCase):
         base_masks = strategy_masks(base_features)
 
         last_date = pd.Timestamp(raw["date"].max())
+        future_start = pd.Timestamp(last_date.date() + timedelta(days=1))
         future_rows = []
         for stock_id in ("2330", "2317"):
-            for idx, trade_date in enumerate(pd.bdate_range(last_date + pd.Timedelta(days=1), periods=25)):
+            for idx, trade_date in enumerate(pd.bdate_range(future_start, periods=25)):
                 # Deliberately extreme future observations make leakage easy to detect.
                 close = 1000.0 + idx * 100.0 if stock_id == "2330" else 1.0 + idx * 0.01
                 future_rows.append(

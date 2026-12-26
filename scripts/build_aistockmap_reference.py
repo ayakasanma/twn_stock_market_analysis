@@ -197,7 +197,10 @@ def build_reference_payload(source_db: Path, structures_path: Path) -> dict[str,
     if not isinstance(structures, dict):
         raise ValueError("structures JSON must be an object keyed by topic id")
 
-    connection = sqlite3.connect(f"file:{source_db.as_posix()}?mode=ro", uri=True)
+    from urllib.parse import quote
+
+    quoted_db = quote(source_db.resolve().as_posix(), safe="/:")
+    connection = sqlite3.connect(f"file:{quoted_db}?mode=ro", uri=True)
     connection.execute("PRAGMA query_only=ON")
     connection.row_factory = sqlite3.Row
     try:

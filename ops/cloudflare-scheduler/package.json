@@ -1,0 +1,8 @@
+{
+  "name": "twn-stock-precision-scheduler",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "test": "node --test test/scheduler.test.js"
+  }
+}

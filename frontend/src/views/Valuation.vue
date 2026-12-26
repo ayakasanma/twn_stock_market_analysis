@@ -6,10 +6,10 @@
         <h2>台股價值估值總表</h2>
         <p class="muted">自身歷史 PE、同業 PE 與虧損股 P/S 分層估值；前瞻 EPS 優先採用經覆核法人共識。</p>
       </div>
-      <form class="quick-search" @submit.prevent="loadStock">
-        <StockSearch v-model="searchId" placeholder="輸入股票代號或名稱" @submit="loadStock" />
+      <form class="quick-search" @submit.prevent="submitValuationSearch">
+        <StockSearch ref="valuationSearch" v-model="searchId" placeholder="輸入股票代號或名稱" @submit="loadStock" />
         <button type="submit" :disabled="loading">查估值</button>
-        <button type="button" class="secondary" :disabled="listLoading" @click="loadValuations(true)">
+        <button type="button" class="secondary" :disabled="listLoading" @click="refreshAllValuations">
           重新整理
         </button>
         <button v-if="!isStaticApiMode" type="button" class="secondary" :disabled="rebuildLoading" @click="rebuildAll">
@@ -97,8 +97,8 @@
       <div class="headline-metrics">
         <div><span>{{ activeBandMetric === "ps" ? "估值方法" : "選用前瞻 EPS" }}</span><strong class="accent-number">{{ activeBandMetric === "ps" ? "同業 P/S" : fmt(activeValuation?.eps, 2) }}</strong></div>
         <div><span>近四季 EPS（TTM）</span><strong>{{ fmt(detail.estimates?.ttm, 2) }}</strong></div>
-        <div><span>目前本益比</span><strong>{{ activeBandMetric === "pe" ? `${fmt(activeValuation?.current_pe, 1)}x` : "不適用" }}</strong></div>
-        <div><span>歷史 PE 百分位</span><strong>{{ fmt(detail.snapshot?.pe_percentile, 1) }}%</strong></div>
+        <div><span>{{ activeBandMetric === "ps" ? "估值倍數基準" : "目前本益比" }}</span><strong>{{ activeBandMetric === "pe" ? `${fmt(activeValuation?.current_pe, 1)}x` : "同業 P/S（不適用 PE）" }}</strong></div>
+        <div><span>{{ activeBandMetric === "ps" ? "同業樣本數" : "歷史 PE 百分位" }}</span><strong>{{ activeBandMetric === "ps" ? `${detail.primary_valuation?.peer_count || detail.snapshot?.peer_count || 0} 檔` : `${fmt(detail.snapshot?.pe_percentile, 1)}%` }}</strong></div>
         <div><span>近月營收 YoY</span><strong :class="metricClass(detail.estimates?.revenue_avg_yoy)">{{ fmtSigned(detail.estimates?.revenue_avg_yoy, 1) }}</strong></div>
         <div><span>最新單季 EPS</span><strong>{{ fmt(detail.estimates?.latest_quarter_eps, 2) }}</strong></div>
       </div>
@@ -113,7 +113,7 @@
           <span class="tier-label">{{ t }}</span>
           <span class="tier-price">{{ tierRangeLabel(i, scenarioBounds) }}</span>
         </div>
-        <div v-if="detail.snapshot.current_close" class="price-marker" :style="{ left: markerLeft + '%' }">
+        <div v-if="detail.snapshot?.current_close" class="price-marker" :style="{ left: markerLeft + '%' }">
           <span>目前 {{ fmt(detail.snapshot.current_close, 1) }}</span>
         </div>
       </div>
@@ -271,13 +271,13 @@
         <table>
           <thead>
             <tr>
-              <th @click="setSort('stock_id')">代碼</th>
+              <th :aria-sort="ariaSort('stock_id')"><button type="button" class="th-sort" @click="setSort('stock_id')">代碼</button></th>
               <th>名稱 / 題材</th>
-              <th @click="setSort('tier_rank')">估值帶</th>
-              <th @click="setSort('current_pe')">估值指標</th>
-              <th @click="setSort('annual_eps_est')">EPS</th>
+              <th :aria-sort="ariaSort('tier_rank')"><button type="button" class="th-sort" @click="setSort('tier_rank')">估值帶</button></th>
+              <th :aria-sort="ariaSort('current_pe')"><button type="button" class="th-sort" @click="setSort('current_pe')">估值指標</button></th>
+              <th :aria-sort="ariaSort('annual_eps_est')"><button type="button" class="th-sort" @click="setSort('annual_eps_est')">EPS</button></th>
               <th>合理區間</th>
-              <th @click="setSort('pe_percentile')">PE%</th>
+              <th :aria-sort="ariaSort('pe_percentile')"><button type="button" class="th-sort" @click="setSort('pe_percentile')">PE%</button></th>
               <th>狀態</th>
               <th>操作</th>
             </tr>
@@ -293,10 +293,10 @@
                 </div>
               </td>
               <td><span class="tier-pill" :class="tierClass(r.tier)">{{ r.tier || "-" }}</span></td>
-              <td>{{ r.band_metric === "ps" ? "P/S 替代" : `${fmt(rowPe(r), 1)}x` }}</td>
+              <td>{{ isPsValuation(r) ? "P/S 替代" : `${fmt(rowPe(r), 1)}x` }}</td>
               <td>{{ fmt(r.annual_eps_est ?? r.forecast_eps, 2) }}</td>
               <td>{{ rangeLabel(r) }}</td>
-              <td>{{ fmt(r.pe_percentile, 1) }}%</td>
+              <td>{{ isPsValuation(r) ? "-" : `${fmt(r.pe_percentile, 1)}%` }}</td>
               <td><span class="status-pill" :class="'status-' + (r.status || 'unknown')">{{ statusLabel(r.status) }}</span></td>
               <td><button type="button" class="linkish" @click.stop="selectRow(r)">估值卡</button></td>
             </tr>
@@ -314,9 +314,19 @@
 </template>
 
 <script setup>
-import { ref, computed, onMounted, watch } from "vue";
+import { ref, shallowRef, computed, onMounted, onUnmounted, watch } from "vue";
 import { useRoute, useRouter } from "vue-router";
 import { cachedFetch, fetchJson, isStaticApiMode, invalidate } from "../stores/apiCache";
+import {
+  buildFallbackScenarios,
+  computeRowPe,
+  computeTtmBounds,
+  extractValidPriceBounds,
+  isPsValuation,
+  parseMetricAnchors,
+  parseNumberList,
+  valuationFinite,
+} from "../models/valuationModel.js";
 import StockSearch from "../components/StockSearch.vue";
 
 const route = useRoute();
@@ -326,12 +336,14 @@ const tierNames = ["特價", "便宜", "合理", "偏高", "昂貴", "瘋狂"];
 const tierRank = Object.fromEntries(tierNames.map((x, i) => [x, i]));
 const grades = ["S", "AA", "A", "B"];
 
+const valuationSearch = ref(null);
 const searchId = ref("2330");
 const tableSearch = ref("");
-const detail = ref(null);
+const debouncedTableSearch = ref("");
+const detail = shallowRef(null);
 const activeScenarioId = ref("base");
-const allItems = ref([]);
-const detailIndex = ref({});
+const allItems = shallowRef([]);
+const detailIndex = shallowRef({});
 const loading = ref(false);
 const listLoading = ref(false);
 const rebuildLoading = ref(false);
@@ -348,13 +360,20 @@ const sortKey = ref("tier_rank");
 const sortDir = ref("asc");
 const displayLimit = ref(240);
 
+let stockLoadSeq = 0;
+let unmounted = false;
+let tableSearchTimer = null;
+
 const summary = computed(() => {
   const rows = allItems.value;
-  const peVals = rows.map(rowPe).filter((v) => Number.isFinite(v)).sort((a, b) => a - b);
+  const peVals = rows.map(rowPe).filter((v) => v !== null && Number.isFinite(v)).sort((a, b) => a - b);
   const mid = peVals.length ? peVals[Math.floor(peVals.length / 2)] : null;
   return {
     total: rows.length,
-    withEps: rows.filter((r) => Number(r.annual_eps_est ?? r.forecast_eps) > 0).length,
+    withEps: rows.filter((r) => {
+      const eps = valuationFinite(r.annual_eps_est ?? r.forecast_eps);
+      return eps !== null && eps > 0;
+    }).length,
     withBand: rows.filter((r) => String(r.status || "").startsWith("ok_") && tierRank[r.tier] != null).length,
     cheap: rows.filter((r) => r.tier === "特價" || r.tier === "便宜").length,
     expensive: rows.filter((r) => r.tier === "昂貴" || r.tier === "瘋狂").length,
@@ -367,21 +386,14 @@ const groupOptions = computed(() =>
 );
 
 const visibleItems = computed(() => {
-  const q = tableSearch.value.trim().toLowerCase();
+  const q = debouncedTableSearch.value.trim().toLowerCase();
   const rows = allItems.value.filter((r) => {
     if (activeTier.value !== "ALL" && String(r.tier || "未知") !== activeTier.value) return false;
     if (activeGroup.value !== "ALL" && String(r.precise_group || "") !== activeGroup.value) return false;
     if (activeGrade.value !== "ALL" && String(r.eps_grade || "無") !== activeGrade.value) return false;
     if (activeStatus.value !== "ALL" && String(r.status || "") !== activeStatus.value) return false;
     if (!q) return true;
-    const hay = [
-      r.stock_id,
-      r.name,
-      r.industry,
-      r.precise_group,
-      ...(r.hot_tags || []),
-    ].join(" ").toLowerCase();
-    return hay.includes(q);
+    return r._searchHaystack.includes(q);
   });
 
   return rows.slice().sort((a, b) => compareRows(a, b, sortKey.value, sortDir.value));
@@ -392,51 +404,34 @@ const pagedItems = computed(() => visibleItems.value.slice(0, displayLimit.value
 const scenarioOptions = computed(() => {
   const rows = detail.value?.scenario_valuations || [];
   if (rows.length) return rows;
-  const s = detail.value?.snapshot || {};
-  return s.forecast_eps > 0
-    ? [{
-        id: "base",
-        label: "自動推薦",
-        eps: s.forecast_eps,
-        method: s.forecast_method,
-        confidence: s.forecast_confidence,
-        current_pe: s.current_pe,
-        tier: s.tier,
-        price_bounds: [s.price_b1, s.price_b2, s.price_b3, s.price_b4, s.price_b5],
-        future_quarters: detail.value?.estimates?.future_quarters || [],
-        band_metric: s.band_metric || "pe",
-        metric_anchors: parseNumberList(s.anchor_values_json),
-      }]
-    : [];
+  return buildFallbackScenarios(detail.value);
 });
 
 const activeValuation = computed(() =>
   scenarioOptions.value.find((x) => x.id === activeScenarioId.value) || scenarioOptions.value[0] || null
 );
 
-const scenarioBounds = computed(() => (activeValuation.value?.price_bounds || [])
-  .filter((value) => value != null && value !== "")
-  .map(Number)
-  .filter(Number.isFinite));
+const scenarioBounds = computed(() => extractValidPriceBounds(activeValuation.value?.price_bounds));
 
-const activeBandMetric = computed(() => activeValuation.value?.band_metric || detail.value?.primary_valuation?.band_metric || "pe");
-const metricAnchors = computed(() => {
-  const direct = activeValuation.value?.metric_anchors;
-  if (Array.isArray(direct) && direct.length === 6) return direct.map(Number);
-  const primary = detail.value?.primary_valuation?.metric_anchors;
-  return Array.isArray(primary) ? primary.map(Number) : [];
+const activeBandMetric = computed(() => {
+  if (activeValuation.value?.band_metric) return activeValuation.value.band_metric;
+  if (isPsValuation(detail.value?.primary_valuation) || isPsValuation(detail.value?.snapshot)) return "ps";
+  return detail.value?.primary_valuation?.band_metric || "pe";
 });
+const metricAnchors = computed(() => parseMetricAnchors(
+  activeValuation.value?.metric_anchors,
+  detail.value?.primary_valuation?.metric_anchors
+));
 
-const ttmBounds = computed(() => {
-  const eps = Number(detail.value?.estimates?.ttm);
-  const pe = detail.value?.pe_quantiles || [];
-  return eps > 0 && pe.length === 5 ? pe.map((x) => Number(x) * eps) : [];
-});
+const ttmBounds = computed(() => computeTtmBounds(
+  detail.value?.estimates?.ttm,
+  detail.value?.pe_quantiles
+));
 
 const markerLeft = computed(() => {
-  const price = detail.value?.snapshot?.current_close;
+  const price = valuationFinite(detail.value?.snapshot?.current_close);
   const b = scenarioBounds.value;
-  if (!price || b.length !== 5) return 50;
+  if (price === null || price <= 0 || b.length !== 5) return 50;
   let segment = 0;
   let ratio = 0;
   if (price <= b[0]) {
@@ -457,7 +452,7 @@ const markerLeft = computed(() => {
   return Math.min(98.5, Math.max(1.5, ((segment + Math.min(1, Math.max(0, ratio))) / 6) * 100));
 });
 
-const percentileWidth = computed(() => Math.min(100, Math.max(0, Number(detail.value?.snapshot?.pe_percentile || 0))));
+const percentileWidth = computed(() => Math.min(100, Math.max(0, valuationFinite(detail.value?.snapshot?.pe_percentile) ?? 0)));
 
 const epsBars = computed(() => {
   const actual = (detail.value?.estimates?.recent_quarters || []).map((q) => ({
@@ -476,61 +471,62 @@ const epsBars = computed(() => {
 });
 
 function fmt(v, digits = 2) {
-  if (v == null || Number.isNaN(Number(v))) return "-";
-  return Number(v).toFixed(digits);
+  const n = valuationFinite(v);
+  return n === null ? "-" : n.toFixed(digits);
 }
 
 function fmtSigned(v, digits = 1) {
-  if (v == null || Number.isNaN(Number(v))) return "-";
-  const n = Number(v);
-  return `${n > 0 ? "+" : ""}${n.toFixed(digits)}%`;
+  const n = valuationFinite(v);
+  return n === null ? "-" : `${n > 0 ? "+" : ""}${n.toFixed(digits)}%`;
 }
 
 function fmtBillion(value) {
-  if (value == null || Number.isNaN(Number(value))) return "-";
-  return `${(Number(value) / 100000000).toFixed(1)} 億`;
-}
-
-function parseNumberList(value) {
-  if (Array.isArray(value)) return value.filter((x) => x != null).map(Number).filter(Number.isFinite);
-  try {
-    const parsed = JSON.parse(value || "[]");
-    return Array.isArray(parsed) ? parsed.filter((x) => x != null).map(Number).filter(Number.isFinite) : [];
-  } catch {
-    return [];
-  }
+  const n = valuationFinite(value);
+  return n === null ? "-" : `${(n / 100000000).toFixed(1)} 億`;
 }
 
 function metricClass(v) {
-  if (v == null || Number.isNaN(Number(v))) return "";
-  return Number(v) >= 0 ? "positive" : "negative";
+  const n = valuationFinite(v);
+  if (n === null) return "";
+  return n >= 0 ? "positive" : "negative";
 }
 
 function rowPe(r) {
-  if (r?.current_pe != null) return Number(r.current_pe);
-  const eps = Number(r?.annual_eps_est ?? r?.forecast_eps);
-  const close = Number(r?.current_close);
-  return eps > 0 && close > 0 ? close / eps : null;
+  return computeRowPe(r);
+}
+
+function compareStockIds(a, b) {
+  return String(a?.stock_id || "").localeCompare(String(b?.stock_id || ""), "en", { numeric: true });
 }
 
 function sortValue(r, key) {
   if (key === "current_pe") return rowPe(r);
+  if (key === "pe_percentile") return isPsValuation(r) ? null : valuationFinite(r.pe_percentile);
   if (key === "tier_rank") return r.tier_rank ?? tierRank[r.tier] ?? 99;
-  if (key === "stock_id") return Number(r.stock_id);
-  return r[key];
+  if (key === "stock_id") return String(r.stock_id || "");
+  return valuationFinite(r[key]);
 }
 
 function compareRows(a, b, key, dir) {
+  if (key === "stock_id") {
+    const cmp = compareStockIds(a, b);
+    return dir === "asc" ? cmp : -cmp;
+  }
   const av = sortValue(a, key);
   const bv = sortValue(b, key);
-  const aBad = av == null || Number.isNaN(Number(av));
-  const bBad = bv == null || Number.isNaN(Number(bv));
-  if (aBad && bBad) return Number(a.stock_id) - Number(b.stock_id);
+  const aBad = av == null || !Number.isFinite(Number(av));
+  const bBad = bv == null || !Number.isFinite(Number(bv));
+  if (aBad && bBad) return compareStockIds(a, b);
   if (aBad) return 1;
   if (bBad) return -1;
   const delta = Number(av) - Number(bv);
   if (delta !== 0) return dir === "asc" ? delta : -delta;
-  return Number(a.stock_id) - Number(b.stock_id);
+  return compareStockIds(a, b);
+}
+
+function ariaSort(key) {
+  if (sortKey.value !== key) return "none";
+  return sortDir.value === "asc" ? "ascending" : "descending";
 }
 
 function setSort(key) {
@@ -573,20 +569,21 @@ function statusLabel(status) {
 }
 
 function rangeLabel(r) {
-  const lo = r.price_b2;
-  const hi = r.price_b3;
-  if (lo == null || hi == null) return "-";
+  const lo = valuationFinite(r.price_b2);
+  const hi = valuationFinite(r.price_b3);
+  if (lo === null || hi === null) return "-";
   return `${fmt(lo, 0)} - ${fmt(hi, 0)}`;
 }
 
 function epsBarHeight(eps) {
-  const max = Math.max(...epsBars.value.map((q) => Math.abs(Number(q.eps) || 0)), 1);
-  return Math.max(5, (Math.abs(Number(eps) || 0) / max) * 112);
+  const max = Math.max(...epsBars.value.map((q) => Math.abs(valuationFinite(q.eps) || 0)), 1);
+  return Math.max(5, (Math.abs(valuationFinite(eps) || 0) / max) * 112);
 }
 
 function tierRangeLabel(index, values) {
   if (!Array.isArray(values) || values.length !== 5) return "-";
-  const b = values.map(Number);
+  const b = values.map(valuationFinite);
+  if (b.some((item) => item === null)) return "-";
   if (index === 0) return `≤ ${fmt(b[0], 0)}`;
   if (index === 5) return `> ${fmt(b[4], 0)}`;
   return `${fmt(b[index - 1], 0)}–${fmt(b[index], 0)}`;
@@ -603,18 +600,6 @@ function metricRangeLabel(index) {
 
 function chartLink(stockId) {
   return `/chart?stock_id=${encodeURIComponent(stockId)}`;
-}
-
-function forecastMethodLabel(method) {
-  return {
-    ttm: "以近四季 TTM 為基準",
-    ytd_annualized: "以已公告年度累計年化",
-    reported_run_rate: "以已公告單季 run-rate 校正",
-    revenue_adjusted: "以最新營收動能校正",
-    revenue_run_rate: "以營收年增與已公告 EPS 校正",
-    cyclical_revenue_run_rate: "以景氣循環營收動能與已公告 EPS 校正",
-    cycle_high: "景氣上緣壓力測試",
-  }[method] || method;
 }
 
 function forecastConfidenceLabel(value) {
@@ -676,13 +661,14 @@ async function loadDetailIndex(force = false) {
   const url = "/api/valuation/detail-index?quarters=8";
   try {
     if (force) invalidate(url);
-    const payload = await cachedFetch(url, () => fetchJson(url), { force });
+    const payload = await cachedFetch(url, () => fetchJson(url, { force }), { force });
+    if (unmounted) return;
     detailIndex.value = Object.fromEntries(
       (payload.items || []).map((item) => [String(item.stock_id), item])
     );
   } catch (e) {
     // The summary table remains usable if a partial static export lacks this index.
-    detailIndex.value = {};
+    if (!unmounted) detailIndex.value = {};
   }
 }
 
@@ -692,40 +678,65 @@ async function loadValuations(force = false) {
   const url = "/api/valuation?sort=stock_id&direction=asc&limit=5000";
   try {
     if (force) invalidate(url);
-    const payload = await cachedFetch(url, () => fetchJson(url), { force });
-    allItems.value = (payload.items || []).map((x) => ({
-      ...x,
-      hot_tags: Array.isArray(x.hot_tags) ? x.hot_tags : [],
-      current_pe: x.current_pe ?? rowPe(x),
-      tier_rank: x.tier_rank ?? tierRank[x.tier] ?? 99,
-    }));
+    const payload = await cachedFetch(url, () => fetchJson(url, { force }), { force });
+    if (unmounted) return;
+    allItems.value = (payload.items || []).map((x) => {
+      const hotTags = Array.isArray(x.hot_tags) ? x.hot_tags : [];
+      return {
+        ...x,
+        hot_tags: hotTags,
+        current_pe: isPsValuation(x) ? null : (x.current_pe ?? rowPe(x)),
+        tier_rank: x.tier_rank ?? tierRank[x.tier] ?? 99,
+        _searchHaystack: [x.stock_id, x.name, x.industry, x.precise_group, ...hotTags].join(" ").toLowerCase(),
+      };
+    });
     resetDisplayLimit();
   } catch (e) {
-    error.value = e.message || "載入估值列表失敗";
+    if (!unmounted) error.value = e.message || "載入估值列表失敗";
   } finally {
-    listLoading.value = false;
+    if (!unmounted) listLoading.value = false;
   }
 }
 
-async function loadStock() {
-  const sid = searchId.value.trim();
+async function refreshAllValuations() {
+  await Promise.all([loadValuations(true), loadDetailIndex(true)]);
+  if (searchId.value.trim()) await loadStock(true);
+}
+
+function submitValuationSearch() {
+  if (searchId.value.trim()) {
+    loadStock(false);
+    return;
+  }
+  if (valuationSearch.value?.submit() === false) {
+    error.value = "請輸入完整代號或名稱，或從搜尋結果選擇股票。";
+  }
+}
+
+async function loadStock(forceOrItem = false) {
+  const force = forceOrItem === true;
+  const sid = String(typeof forceOrItem === "object" && forceOrItem?.stock_id ? forceOrItem.stock_id : searchId.value).trim();
   if (!sid) return;
+  if (searchId.value !== sid) searchId.value = sid;
+  const seq = ++stockLoadSeq;
   loading.value = true;
   error.value = "";
   const row = allItems.value.find((x) => String(x.stock_id) === sid);
   if (row) detail.value = detailFromRow(row);
   try {
     const analysisUrl = `/api/stocks/${encodeURIComponent(sid)}/analysis`;
-    const analysis = await cachedFetch(analysisUrl, () => fetchJson(analysisUrl));
+    const analysis = await cachedFetch(analysisUrl, () => fetchJson(analysisUrl, { force }), { force });
+    if (seq !== stockLoadSeq || unmounted) return;
     const payload = analysis?.valuation || {};
     const mergedRow = row || {};
+    const mergedSnap = { ...(payload.snapshot || {}) };
     detail.value = {
       ...payload,
       precise_group: payload.precise_group || mergedRow.precise_group || "",
       hot_tags: payload.hot_tags?.length ? payload.hot_tags : mergedRow.hot_tags || [],
       snapshot: {
-        ...(payload.snapshot || {}),
-        current_pe: payload.snapshot?.current_pe ?? rowPe(payload.snapshot || mergedRow),
+        ...mergedSnap,
+        current_pe: isPsValuation(mergedSnap) ? null : (mergedSnap.current_pe ?? rowPe({ ...mergedRow, ...mergedSnap })),
       },
     };
     activeScenarioId.value = detail.value.scenario_valuations?.some((x) => x.id === "base")
@@ -733,10 +744,11 @@ async function loadStock() {
       : detail.value.scenario_valuations?.[0]?.id || "base";
     router.replace({ query: { stock_id: sid } });
   } catch (e) {
+    if (seq !== stockLoadSeq || unmounted) return;
     if (!row) error.value = e.message || "載入估值卡失敗";
     else activeScenarioId.value = "base";
   } finally {
-    loading.value = false;
+    if (seq === stockLoadSeq && !unmounted) loading.value = false;
   }
 }
 
@@ -744,7 +756,7 @@ function selectRow(row) {
   searchId.value = row.stock_id;
   detail.value = detailFromRow(row);
   router.replace({ query: { stock_id: row.stock_id } });
-  loadStock();
+  loadStock(false);
 }
 
 async function bootstrapFree() {
@@ -754,27 +766,27 @@ async function bootstrapFree() {
   message.value = "";
   error.value = "";
   try {
-    const r = await fetch("/api/data/bootstrap-free", { method: "POST" });
-    const data = await r.json();
-    if (!r.ok) throw new Error(data?.detail || "初始化失敗");
+    const data = await fetchJson("/api/data/bootstrap-free", { method: "POST" });
     const jobId = data.job_id;
-    for (let i = 0; i < 900; i++) {
+    for (let i = 0; i < 900 && !unmounted; i++) {
       await new Promise((res) => setTimeout(res, 2000));
+      if (unmounted) return;
       const st = await fetchJson(`/api/jobs/${jobId}`);
+      if (unmounted) return;
       bootstrapStage.value = st.message || "執行中";
       bootstrapPct.value = st.progress || 0;
       if (st.status === "completed") {
         message.value = "資料補齊完成";
         await Promise.all([loadValuations(true), loadDetailIndex(true)]);
-        if (searchId.value) await loadStock();
+        if (searchId.value) await loadStock(true);
         break;
       }
       if (st.status === "failed") throw new Error(st.error || "初始化失敗");
     }
   } catch (e) {
-    error.value = e.message || "初始化失敗";
+    if (!unmounted) error.value = e.message || "初始化失敗";
   } finally {
-    bootstrapLoading.value = false;
+    if (!unmounted) bootstrapLoading.value = false;
   }
 }
 
@@ -783,40 +795,55 @@ async function rebuildAll() {
   message.value = "";
   error.value = "";
   try {
-    const r = await fetch("/api/valuation/rebuild?background=true", { method: "POST" });
-    const data = await r.json();
-    if (!r.ok) throw new Error(data?.detail || "重建失敗");
+    const data = await fetchJson("/api/valuation/rebuild?background=true", { method: "POST" });
     const jobId = data.job_id;
     message.value = `背景重建中：${jobId}`;
-    for (let i = 0; i < 180; i++) {
+    for (let i = 0; i < 180 && !unmounted; i++) {
       await new Promise((res) => setTimeout(res, 2000));
+      if (unmounted) return;
       const st = await fetchJson(`/api/jobs/${jobId}`);
+      if (unmounted) return;
       if (st.status === "completed") {
         message.value = "估值快照重建完成";
         await Promise.all([loadValuations(true), loadDetailIndex(true)]);
-        if (searchId.value) await loadStock();
+        if (searchId.value) await loadStock(true);
         break;
       }
       if (st.status === "failed") throw new Error(st.error || "重建失敗");
     }
   } catch (e) {
-    error.value = e.message || "重建失敗";
+    if (!unmounted) error.value = e.message || "重建失敗";
   } finally {
-    rebuildLoading.value = false;
+    if (!unmounted) rebuildLoading.value = false;
   }
 }
 
 onMounted(async () => {
   const qid = route.query.stock_id;
   if (qid) searchId.value = String(qid);
-  await Promise.all([loadValuations(), loadDetailIndex()]);
+  await Promise.all([loadValuations(false), loadDetailIndex(false)]);
+  if (unmounted) return;
   if (!allItems.value.some((row) => String(row.stock_id) === searchId.value) && allItems.value.length) {
     searchId.value = String(allItems.value[0].stock_id);
   }
-  if (searchId.value) await loadStock();
+  if (searchId.value) await loadStock(false);
 });
 
-watch([tableSearch, activeTier, activeGroup, activeGrade, activeStatus, sortKey, sortDir], resetDisplayLimit);
+watch(tableSearch, (value) => {
+  if (tableSearchTimer != null) window.clearTimeout(tableSearchTimer);
+  tableSearchTimer = window.setTimeout(() => {
+    debouncedTableSearch.value = value;
+    tableSearchTimer = null;
+  }, 150);
+});
+
+watch([debouncedTableSearch, activeTier, activeGroup, activeGrade, activeStatus, sortKey, sortDir], resetDisplayLimit);
+
+onUnmounted(() => {
+  unmounted = true;
+  stockLoadSeq += 1;
+  if (tableSearchTimer != null) window.clearTimeout(tableSearchTimer);
+});
 </script>
 
 <style scoped>
@@ -1100,7 +1127,20 @@ h2 { margin: 0 0 0.25rem; font-size: 1.18rem; }
   padding: 0.8rem;
   background: var(--card);
 }
-th { cursor: pointer; user-select: none; }
+th { user-select: none; }
+.th-sort {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.2rem;
+  padding: 0;
+  border: 0;
+  border-radius: 4px;
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  cursor: pointer;
+}
+.th-sort:hover { color: var(--accent); }
 tbody tr { cursor: pointer; }
 .stock-id { font-weight: 800; color: var(--text); }
 .stock-cell strong,

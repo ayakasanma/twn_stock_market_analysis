@@ -12,16 +12,21 @@ from backend.models import KLineTechnical, StockBasic
 Timeframe = Literal["D", "W", "M"]
 
 
-def get_stock_name(db: Session, stock_id: str) -> Optional[str]:
-    inspector = inspect(db.get_bind())
+def get_stock_name(
+    db: Session,
+    stock_id: str,
+    *,
+    assume_schema_ready: bool = False,
+) -> Optional[str]:
+    inspector = None if assume_schema_ready else inspect(db.get_bind())
     row = None
-    if inspector.has_table("stock_basic"):
+    if assume_schema_ready or inspector.has_table("stock_basic"):
         row = db.execute(
             select(StockBasic.name).where(StockBasic.stock_id == stock_id)
         ).scalar_one_or_none()
     if row:
         return str(row)
-    if not inspector.has_table("global_indicator_kline"):
+    if not assume_schema_ready and not inspector.has_table("global_indicator_kline"):
         return None
     global_row = db.execute(
         text(
@@ -36,17 +41,22 @@ def get_stock_name(db: Session, stock_id: str) -> Optional[str]:
     return str(global_row) if global_row else None
 
 
-def get_kline_metadata(db: Session, stock_id: str) -> dict[str, Any]:
+def get_kline_metadata(
+    db: Session,
+    stock_id: str,
+    *,
+    assume_schema_ready: bool = False,
+) -> dict[str, Any]:
     """Return market metadata and whether the identifier is an overseas indicator."""
-    inspector = inspect(db.get_bind())
+    inspector = None if assume_schema_ready else inspect(db.get_bind())
     local = None
-    if inspector.has_table("stock_basic"):
+    if assume_schema_ready or inspector.has_table("stock_basic"):
         local = db.execute(
             select(StockBasic.stock_id).where(StockBasic.stock_id == stock_id)
         ).scalar_one_or_none()
     if local:
         return {"is_global": False, "market": "TW", "currency": "TWD"}
-    if not inspector.has_table("global_indicator_kline"):
+    if not assume_schema_ready and not inspector.has_table("global_indicator_kline"):
         return {"is_global": False, "market": "", "currency": ""}
     row = db.execute(
         text(
@@ -72,8 +82,23 @@ def _to_daily_bars(
     # Public market feeds occasionally emit a zero-volume placeholder row whose
     # OHLC fields are all NULL (for example, a suspended/no-quote session). Such
     # rows are not candles and must not consume the requested limit or reach
-    # chart-pattern arithmetic.
-    stmt = select(KLineTechnical).where(
+    # chart-pattern arithmetic. Use a column-tuple projection instead of full
+    # ORM entity hydration to avoid identity-map bloat on full-market exports.
+    stmt = select(
+        KLineTechnical.date,
+        KLineTechnical.open,
+        KLineTechnical.high,
+        KLineTechnical.low,
+        KLineTechnical.close,
+        KLineTechnical.volume,
+        KLineTechnical.kd_k,
+        KLineTechnical.kd_d,
+        KLineTechnical.boll_upper,
+        KLineTechnical.boll_mid,
+        KLineTechnical.boll_lower,
+        KLineTechnical.ma20,
+        KLineTechnical.ma20_slope_pct,
+    ).where(
         KLineTechnical.stock_id == stock_id,
         KLineTechnical.open.is_not(None),
         KLineTechnical.high.is_not(None),
@@ -91,23 +116,23 @@ def _to_daily_bars(
     if end is not None:
         stmt = stmt.where(KLineTechnical.date <= end)
     stmt = stmt.order_by(KLineTechnical.date.desc()).limit(max(1, min(limit, 5000)))
-    rows = list(db.execute(stmt).scalars().all())
+    rows = db.execute(stmt).fetchall()
     rows.reverse()
     return [
         {
-            "date": str(r.date),
-            "open": r.open,
-            "high": r.high,
-            "low": r.low,
-            "close": r.close,
-            "volume": int(r.volume or 0),
-            "kd_k": r.kd_k,
-            "kd_d": r.kd_d,
-            "boll_upper": r.boll_upper,
-            "boll_mid": r.boll_mid,
-            "boll_lower": r.boll_lower,
-            "ma20": r.ma20,
-            "ma20_slope_pct": r.ma20_slope_pct,
+            "date": str(r[0]),
+            "open": r[1],
+            "high": r[2],
+            "low": r[3],
+            "close": r[4],
+            "volume": int(r[5] or 0),
+            "kd_k": r[6],
+            "kd_d": r[7],
+            "boll_upper": r[8],
+            "boll_mid": r[9],
+            "boll_lower": r[10],
+            "ma20": r[11],
+            "ma20_slope_pct": r[12],
         }
         for r in rows
     ]
@@ -119,8 +144,10 @@ def _to_global_daily_bars(
     start: Optional[date],
     end: Optional[date],
     limit: int,
+    *,
+    assume_schema_ready: bool = False,
 ) -> list[dict[str, Any]]:
-    if not inspect(db.get_bind()).has_table("global_indicator_kline"):
+    if not assume_schema_ready and not inspect(db.get_bind()).has_table("global_indicator_kline"):
         return []
     clauses = [
         "symbol=:symbol",
@@ -269,6 +296,9 @@ def get_kline_series(
     end: Optional[date] = None,
     limit: int = 240,
     tf: Timeframe = "D",
+    *,
+    is_global: Optional[bool] = None,
+    assume_schema_ready: bool = False,
 ) -> list[dict[str, Any]]:
     """讀取 K 線序列；tf=D/W/M 會聚合。
     當 tf 非 D 時，limit 代表「聚合後」的 bar 數，會自動拉更多日線來聚合。
@@ -276,8 +306,17 @@ def get_kline_series(
     tf = tf.upper()  # type: ignore[assignment]
     if tf not in ("D", "W", "M"):
         tf = "D"
-    metadata = get_kline_metadata(db, stock_id)
-    daily_reader = _to_global_daily_bars if metadata["is_global"] else _to_daily_bars
+    if is_global is None:
+        metadata = get_kline_metadata(db, stock_id, assume_schema_ready=assume_schema_ready)
+        use_global = bool(metadata["is_global"])
+    else:
+        use_global = bool(is_global)
+    if use_global:
+        daily_reader = lambda _db, _sid, _s, _e, _lim: _to_global_daily_bars(
+            _db, _sid, _s, _e, _lim, assume_schema_ready=assume_schema_ready
+        )
+    else:
+        daily_reader = _to_daily_bars
     if tf == "D":
         return daily_reader(db, stock_id, start, end, limit)
     # 週/月：拉足夠的日線資料 (weekly: 5x; monthly: 22x)

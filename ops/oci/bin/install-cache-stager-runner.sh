@@ -7,8 +7,8 @@ if [ "$#" -ne 0 ] || [ "$(id -u)" -ne 0 ]; then
   exit 2
 fi
 
-RUNNER_VERSION="2.336.0"
-RUNNER_SHA256="04cf0be1aff4c3ec3554466c39124ca250e3effd8873bb7e8d68535aa9505d5d"
+RUNNER_VERSION="2.339.1"
+RUNNER_SHA256="54f810059f43463d2caf9d57fec2fc04fab8f57fd207c6d77be57ff7f07ba11f"
 RUNNER_USER="twnrunner"
 RUNNER_GROUP="twnrunner"
 RUNNER_ROOT="/opt/actions-runner-cache-stager"

@@ -144,7 +144,7 @@
             <tr v-for="row in filteredCategories" :key="row.key">
               <td>{{ row.label }}</td>
               <td>{{ fmt(row.rows) }}</td>
-              <td>{{ fmt(row.stocks || row.etf_count || "-") }}</td>
+              <td>{{ fmt(row.stocks ?? row.etf_count) }}</td>
               <td>{{ row.first_date || "-" }}</td>
               <td>{{ row.latest_date || "-" }}</td>
               <td>{{ categoryState(row) }}</td>
@@ -222,15 +222,16 @@
 </template>
 
 <script setup>
-import { computed, onMounted, onUnmounted, ref } from "vue";
+import { computed, onMounted, onUnmounted, ref, shallowRef, watch } from "vue";
 import { cachedFetch, fetchJson, invalidate, isStaticApiMode } from "../stores/apiCache";
 
 const loading = ref(false);
 const error = ref("");
-const status = ref(null);
-const coverage = ref(null);
+const status = shallowRef(null);
+const coverage = shallowRef(null);
 const categoryGroup = ref("all");
 const stockQuery = ref("");
+const debouncedStockQuery = ref("");
 const marketFilter = ref("all");
 const klineFilter = ref("all");
 const bars = ref(240);
@@ -238,6 +239,9 @@ const stockLimit = ref(0);
 const maxWorkers = ref(6);
 const jobs = ref([]);
 let pollTimer = null;
+let polling = false;
+let searchDebounceTimer = null;
+let unmounted = false;
 
 const actionsDisabled = computed(() => isStaticApiMode);
 const klineJobUrl = computed(() => {
@@ -257,25 +261,36 @@ const filteredCategories = computed(() => {
 });
 
 const filteredStocks = computed(() => {
-  const q = stockQuery.value.toLowerCase();
+  const q = debouncedStockQuery.value.toLowerCase();
   return (coverage.value?.items || []).filter((row) => {
     const marketOk = marketFilter.value === "all" || row.type === marketFilter.value;
     const statusOk = klineFilter.value === "all" || row.kline_status === klineFilter.value;
+    if (!marketOk || !statusOk) return false;
+    if (!q) return true;
     const haystack = `${row.stock_id || ""} ${row.name || ""} ${row.industry || ""}`.toLowerCase();
-    return marketOk && statusOk && (!q || haystack.includes(q));
+    return haystack.includes(q);
   });
 });
 
+watch(stockQuery, (value) => {
+  if (searchDebounceTimer != null) window.clearTimeout(searchDebounceTimer);
+  searchDebounceTimer = window.setTimeout(() => {
+    debouncedStockQuery.value = value;
+    searchDebounceTimer = null;
+  }, 150);
+});
+
 function fmt(v) {
-  if (v === null || v === undefined || v === "") return "-";
-  if (typeof v === "number") return v.toLocaleString();
+  if (v === null || v === undefined || v === "" || typeof v === "boolean") return "-";
+  if (typeof v === "number") return Number.isFinite(v) ? v.toLocaleString() : "-";
   const n = Number(v);
   return Number.isFinite(n) ? n.toLocaleString() : String(v);
 }
 
 function fmtBytes(v) {
-  const n = Number(v || 0);
-  if (!n) return "-";
+  if (v === null || v === undefined || v === "") return "-";
+  const n = Number(v);
+  if (!Number.isFinite(n) || n <= 0) return "-";
   const units = ["B", "KB", "MB", "GB"];
   let cur = n;
   let idx = 0;
@@ -314,19 +329,32 @@ async function loadAll(force = false) {
       invalidate("/api/data/coverage/stocks?limit=5000&offset=0");
     }
     const [st, cov] = await Promise.all([
-      cachedFetch("/api/data/status", () => fetchJson("/api/data/status"), { force }),
+      cachedFetch("/api/data/status", () => fetchJson("/api/data/status", { force }), { force }),
       cachedFetch(
         "/api/data/coverage/stocks?limit=5000&offset=0",
-        () => fetchJson("/api/data/coverage/stocks?limit=5000&offset=0"),
+        () => fetchJson("/api/data/coverage/stocks?limit=5000&offset=0", { force }),
         { force },
       ),
     ]);
+    if (unmounted) return;
     status.value = st;
     coverage.value = cov;
   } catch (err) {
-    error.value = err.message || "載入失敗";
+    if (!unmounted) error.value = err.message || "載入失敗";
   } finally {
-    loading.value = false;
+    if (!unmounted) loading.value = false;
+  }
+}
+
+function ensureJobPolling() {
+  if (isStaticApiMode || pollTimer != null || unmounted) return;
+  pollTimer = window.setInterval(pollJobs, 1200);
+}
+
+function stopJobPolling() {
+  if (pollTimer != null) {
+    window.clearInterval(pollTimer);
+    pollTimer = null;
   }
 }
 
@@ -342,6 +370,7 @@ async function startJob(label, url) {
       progress: 0,
       message: "排入背景工作",
     });
+    ensureJobPolling();
     await pollJobs();
   } catch (err) {
     error.value = err.message || "啟動 job 失敗";
@@ -349,34 +378,49 @@ async function startJob(label, url) {
 }
 
 async function pollJobs() {
-  if (!jobs.value.length) return;
-  const next = [];
-  let completed = false;
-  for (const job of jobs.value) {
-    if (["completed", "failed"].includes(job.status)) {
-      next.push(job);
-      continue;
-    }
-    try {
-      const fresh = await fetchJson(`/api/jobs/${job.id}`);
-      const merged = { ...job, ...fresh, label: job.label };
-      if (merged.status === "completed") completed = true;
-      next.push(merged);
-    } catch (err) {
-      next.push({ ...job, status: "failed", error: err.message || "輪詢失敗" });
-    }
+  if (polling || unmounted) return;
+  const hasActive = jobs.value.some((job) => !["completed", "failed"].includes(job.status));
+  if (!hasActive) {
+    stopJobPolling();
+    return;
   }
-  jobs.value = next.slice(0, 8);
-  if (completed) await loadAll(true);
+  polling = true;
+  try {
+    const next = [];
+    let completed = false;
+    for (const job of jobs.value) {
+      if (["completed", "failed"].includes(job.status)) {
+        next.push(job);
+        continue;
+      }
+      try {
+        const fresh = await fetchJson(`/api/jobs/${job.id}`);
+        const merged = { ...job, ...fresh, label: job.label };
+        if (merged.status === "completed") completed = true;
+        next.push(merged);
+      } catch (err) {
+        next.push({ ...job, status: "failed", error: err.message || "輪詢失敗" });
+      }
+    }
+    if (unmounted) return;
+    jobs.value = next.slice(0, 8);
+    if (!jobs.value.some((job) => !["completed", "failed"].includes(job.status))) {
+      stopJobPolling();
+    }
+    if (completed) await loadAll(true);
+  } finally {
+    polling = false;
+  }
 }
 
 onMounted(() => {
   loadAll(false);
-  pollTimer = window.setInterval(pollJobs, 1200);
 });
 
 onUnmounted(() => {
-  if (pollTimer) window.clearInterval(pollTimer);
+  unmounted = true;
+  stopJobPolling();
+  if (searchDebounceTimer != null) window.clearTimeout(searchDebounceTimer);
 });
 </script>
 

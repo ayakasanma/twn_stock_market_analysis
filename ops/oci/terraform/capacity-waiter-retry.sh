@@ -81,7 +81,7 @@ pending_instance_file="${STATE_DIR}/pending-instance-id"
 if [[ -s "${pending_instance_file}" ]]; then
   pending_instance_id="$(tr -d '[:space:]' <"${pending_instance_file}")"
   set +e
-  pending_instance_json="$("${OCI[@]}" compute instance get --instance-id "${pending_instance_id}" 2>/dev/null)"
+  pending_instance_json="$("${OCI[@]}" compute instance get --instance-id "${pending_instance_id}" 2>&1)"
   pending_instance_rc=$?
   set -e
   if [[ ${pending_instance_rc} -eq 0 ]]; then
@@ -94,8 +94,11 @@ if [[ -s "${pending_instance_file}" ]]; then
       fi
       instance_id="${pending_instance_id}"
     fi
-  else
+  elif grep -Eq 'NotAuthorizedOrNotFound|"status":[[:space:]]*404' <<<"${pending_instance_json}"; then
     rm -f "${pending_instance_file}"
+  else
+    printf '%s\n' "${pending_instance_json}" >&2
+    die "transient error inspecting pending instance ${pending_instance_id}; retaining pending-instance-id to prevent duplicate launch"
   fi
 fi
 

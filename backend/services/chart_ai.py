@@ -143,11 +143,12 @@ def rule_based_analysis(stock_id: str, stock_name: Optional[str], bars: list[dic
         patterns.append("收盤位於月線（MA20）之上" if c > float(ma20) else "收盤位於月線（MA20）之下")
     if bu is not None and bl is not None and c:
         bw = float(bu) - float(bl)
-        if bw > 0 and c > float(bu) - 0.15 * bw:
-            patterns.append("接近布林上軌（偏熱）")
-            risks.append("短線過熱拉回風險")
-        elif c < float(bl) + 0.15 * bw:
-            patterns.append("接近布林下軌（偏冷）")
+        if bw > 0:
+            if c > float(bu) - 0.15 * bw:
+                patterns.append("接近布林上軌（偏熱）")
+                risks.append("短線過熱拉回風險")
+            elif c < float(bl) + 0.15 * bw:
+                patterns.append("接近布林下軌（偏冷）")
     if kk is not None and dd is not None:
         if float(kk) > float(dd) and prev.get("kd_k") is not None and prev.get("kd_d") is not None and float(prev["kd_k"]) <= float(prev["kd_d"]):
             patterns.append("KD 黃金交叉（短多訊號）")
@@ -168,10 +169,12 @@ def rule_based_analysis(stock_id: str, stock_name: Optional[str], bars: list[dic
     if kk is not None and dd is not None:
         short_score += (float(kk) - float(dd)) / 50.0
     if len(bars) >= 5:
-        c0 = float(bars[-5]["close"] or 1)
-        short_score += min(0.4, max(-0.4, (c - c0) / c0 * 3))
+        c0 = float(bars[-5]["close"] or 0)
+        if c0 > 0:
+            short_score += min(0.4, max(-0.4, (c - c0) / c0 * 3))
 
-    med_score = max(-0.6, min(0.6, (c - float(ma20)) / float(ma20) * 5.0)) if ma20 is not None and c else 0.0
+    ma20_val = float(ma20) if ma20 is not None else 0.0
+    med_score = max(-0.6, min(0.6, (c - ma20_val) / ma20_val * 5.0)) if ma20_val > 0 and c else 0.0
     long_score = max(-0.5, min(0.5, float(slope) * 2.0)) if slope is not None else 0.0
 
     def pack(score: float, label: str) -> dict[str, Any]:
@@ -293,7 +296,12 @@ def _gemini_once(sys_prompt: str, user_prompt: str, key: str, model: str, base: 
     }
     if strict_json:
         payload["generationConfig"]["responseMimeType"] = "application/json"
-    return requests.post(url, params={"key": key}, headers={"Content-Type": "application/json"}, json=payload, timeout=120)
+    return requests.post(
+        url,
+        headers={"Content-Type": "application/json", "x-goog-api-key": key},
+        json=payload,
+        timeout=120,
+    )
 
 
 def _call_gemini(sys_prompt: str, user_prompt: str, key: str, model: str, base: str) -> tuple[Optional[dict[str, Any]], str, Optional[str]]:
@@ -323,7 +331,7 @@ def _call_gemini(sys_prompt: str, user_prompt: str, key: str, model: str, base: 
                 return parsed, used, None
             last_err = f"{used}: parse_failed"
         except Exception as e:
-            last_err = f"{used}: {e}"
+            last_err = f"{used}: {type(e).__name__}"
             continue
     return None, last_model, last_err
 

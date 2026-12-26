@@ -1,25 +1,43 @@
 # backend/services/db_migrations.py - DB pragmas, indexes, and schema migrations
+import logging
+
 from sqlalchemy import inspect, text
 from sqlalchemy.engine import Engine
 
+logger = logging.getLogger(__name__)
 
-def apply_sqlite_pragmas(dbapi_conn, _connection_record):
+
+def apply_sqlite_pragmas(dbapi_conn, _connection_record, *, read_only: bool = False):
     if dbapi_conn is None:
         return
     cursor = dbapi_conn.cursor()
-    cursor.execute("PRAGMA journal_mode=WAL")
-    cursor.execute("PRAGMA synchronous=NORMAL")
-    cursor.execute("PRAGMA cache_size=-64000")
-    cursor.execute("PRAGMA temp_store=MEMORY")
-    cursor.execute("PRAGMA mmap_size=268435456")
-    cursor.close()
+    try:
+        cursor.execute("PRAGMA busy_timeout=30000")
+        if read_only:
+            cursor.execute("PRAGMA query_only=ON")
+        else:
+            cursor.execute("PRAGMA journal_mode=WAL")
+            cursor.execute("PRAGMA synchronous=NORMAL")
+        cursor.execute("PRAGMA cache_size=-64000")
+        cursor.execute("PRAGMA temp_store=MEMORY")
+        cursor.execute("PRAGMA mmap_size=268435456")
+    finally:
+        cursor.close()
+
+
+def apply_sqlite_readonly_pragmas(dbapi_conn, _connection_record):
+    apply_sqlite_pragmas(dbapi_conn, _connection_record, read_only=True)
 
 
 def register_sqlite_pragmas(engine: Engine) -> None:
-    if str(engine.url).startswith("sqlite"):
+    url_text = str(engine.url)
+    if url_text.startswith("sqlite"):
         from sqlalchemy import event
 
-        event.listen(engine, "connect", apply_sqlite_pragmas)
+        if "mode=ro" in url_text:
+            event.listen(engine, "connect", apply_sqlite_readonly_pragmas)
+        else:
+            event.listen(engine, "connect", apply_sqlite_pragmas)
 
 
 INDEXES = [
@@ -30,6 +48,9 @@ INDEXES = [
     "CREATE INDEX IF NOT EXISTS idx_chip_stock_date ON daily_chip(stock_id, date)",
     "CREATE INDEX IF NOT EXISTS idx_chip_trader_date ON daily_chip(securities_trader_id, date)",
     "CREATE INDEX IF NOT EXISTS idx_custodian_stock_level_date ON custodian_shareholders(stock_id, holding_shares_level, date)",
+    "CREATE INDEX IF NOT EXISTS idx_custodian_stock_date ON custodian_shareholders(stock_id, date)",
+    "CREATE INDEX IF NOT EXISTS idx_monthly_revenue_stock_date ON monthly_revenue(stock_id, date)",
+    "CREATE INDEX IF NOT EXISTS idx_quarterly_eps_stock_date ON quarterly_eps(stock_id, date)",
     "CREATE INDEX IF NOT EXISTS idx_monthly_pe_stock_ym ON monthly_pe(stock_id, ym)",
     "CREATE INDEX IF NOT EXISTS idx_valuation_tier ON valuation_snapshot(tier)",
     "CREATE INDEX IF NOT EXISTS idx_valuation_grade ON valuation_snapshot(eps_grade)",
@@ -49,6 +70,7 @@ INDEXES = [
     "CREATE INDEX IF NOT EXISTS idx_global_indicator_kline_symbol_date ON global_indicator_kline(symbol, date)",
     "CREATE INDEX IF NOT EXISTS idx_stock_segment_map_segment ON stock_segment_map(segment_id, stock_id)",
     "CREATE INDEX IF NOT EXISTS idx_segment_metrics_segment_date ON segment_metrics(segment_id, date)",
+    "CREATE INDEX IF NOT EXISTS idx_segment_signal_segment_date ON segment_signal_snapshot(segment_id, date)",
     "CREATE INDEX IF NOT EXISTS idx_segment_news_segment_date ON segment_news_signal(segment_id, date)",
     "CREATE INDEX IF NOT EXISTS idx_industry_event_segment_date ON industry_event(segment_id, published_at)",
     "CREATE INDEX IF NOT EXISTS idx_industry_event_type_date ON industry_event(event_type, published_at)",
@@ -60,8 +82,11 @@ def ensure_indexes(conn) -> None:
     for stmt in INDEXES:
         try:
             conn.execute(text(stmt))
-        except Exception:
-            pass
+        except Exception as exc:
+            if "no such table" in str(exc).lower():
+                logger.debug("Skipping index on absent table (%s): %s", stmt, exc)
+            else:
+                logger.warning("Skipping index statement (%s): %s", stmt, exc)
 
 
 def _column_exists(conn, table: str, column: str) -> bool:
@@ -574,6 +599,125 @@ def ensure_market_intelligence_tables(conn) -> None:
     )
 
 
+def ensure_auxiliary_tables(conn) -> None:
+    conn.execute(
+        text(
+            """
+            CREATE TABLE IF NOT EXISTS segment_signal_snapshot (
+              segment_id TEXT NOT NULL,
+              date TEXT NOT NULL,
+              direction TEXT NOT NULL,
+              score REAL NOT NULL DEFAULT 0,
+              confidence REAL NOT NULL DEFAULT 0,
+              signal_types_json TEXT,
+              drivers_json TEXT,
+              updated_at TEXT,
+              PRIMARY KEY (segment_id, date)
+            )
+            """
+        )
+    )
+    if inspect(conn).has_table("stock_basic"):
+        conn.execute(
+            text(
+                """
+                CREATE TABLE IF NOT EXISTS stock_theme_cache (
+                  stock_id TEXT PRIMARY KEY,
+                  name TEXT,
+                  industry TEXT,
+                  precise_group TEXT,
+                  hot_tags TEXT,
+                  updated_at TEXT
+                )
+                """
+            )
+        )
+    conn.execute(
+        text(
+            """
+            CREATE TABLE IF NOT EXISTS company_profile_cache (
+              stock_id TEXT PRIMARY KEY,
+              profile_json TEXT NOT NULL,
+              themes_json TEXT NOT NULL,
+              source_status TEXT NOT NULL,
+              updated_at TEXT NOT NULL
+            )
+            """
+        )
+    )
+    conn.execute(
+        text(
+            """
+            CREATE TABLE IF NOT EXISTS stock_profile (
+              stock_id TEXT PRIMARY KEY,
+              symbol TEXT,
+              summary TEXT,
+              source TEXT,
+              official_url TEXT,
+              updated_at TEXT
+            )
+            """
+        )
+    )
+    if not _column_exists(conn, "stock_profile", "official_url"):
+        conn.execute(text("ALTER TABLE stock_profile ADD COLUMN official_url TEXT"))
+    conn.execute(
+        text(
+            """
+            CREATE TABLE IF NOT EXISTS stock_profile_web (
+              stock_id TEXT PRIMARY KEY,
+              url TEXT,
+              page_title TEXT,
+              meta_desc TEXT,
+              keywords TEXT,
+              updated_at TEXT
+            )
+            """
+        )
+    )
+    conn.execute(
+        text(
+            """
+            CREATE TABLE IF NOT EXISTS stock_external_class (
+              stock_id TEXT PRIMARY KEY,
+              source TEXT,
+              ext_group TEXT,
+              ext_market TEXT,
+              ext_type TEXT,
+              ext_cfi TEXT,
+              updated_at TEXT
+            )
+            """
+        )
+    )
+    conn.execute(
+        text(
+            """
+            CREATE TABLE IF NOT EXISTS watchlist (
+              stock_id TEXT PRIMARY KEY,
+              added_at TEXT NOT NULL
+            )
+            """
+        )
+    )
+    conn.execute(
+        text(
+            """
+            CREATE TABLE IF NOT EXISTS kline_history_backfill (
+              stock_id TEXT PRIMARY KEY,
+              source TEXT NOT NULL,
+              start_date TEXT NOT NULL,
+              end_date TEXT NOT NULL,
+              rows_before INTEGER NOT NULL,
+              rows_after INTEGER NOT NULL,
+              status TEXT NOT NULL,
+              attempted_at TEXT NOT NULL
+            )
+            """
+        )
+    )
+
+
 def run_migrations(engine: Engine) -> None:
     with engine.begin() as conn:
         ensure_financial_tables_inline(conn)
@@ -581,4 +725,5 @@ def run_migrations(engine: Engine) -> None:
         ensure_etf_tables(conn)
         ensure_derivative_tables(conn)
         ensure_market_intelligence_tables(conn)
+        ensure_auxiliary_tables(conn)
         ensure_indexes(conn)

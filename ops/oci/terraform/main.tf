@@ -22,6 +22,7 @@ data "oci_core_images" "ubuntu_x86" {
 
 locals {
   arm_image_ocid = var.arm_image_ocid != null ? var.arm_image_ocid : data.oci_core_images.ubuntu_arm64.images[0].id
+  x86_image_ocid = var.x86_image_ocid != null ? var.x86_image_ocid : data.oci_core_images.ubuntu_x86.images[0].id
 }
 
 resource "oci_core_vcn" "pipeline" {
@@ -173,8 +174,12 @@ resource "oci_core_instance" "capacity_waiter" {
 
   source_details {
     source_type             = "image"
-    source_id               = data.oci_core_images.ubuntu_x86.images[0].id
+    source_id               = local.x86_image_ocid
     boot_volume_size_in_gbs = 50
+  }
+
+  lifecycle {
+    ignore_changes = [source_details[0].source_id]
   }
 
   metadata = {
