@@ -26,6 +26,13 @@ def _calendar_window(trading_sessions: int) -> int:
     return max(25, int(trading_sessions) * 3 + 12)
 
 
+def _safe_date_minus(d: date, days: int) -> date:
+    try:
+        return d - timedelta(days=days)
+    except OverflowError:
+        return date.min
+
+
 def bulk_kline_on_date(db: Session, as_of: date) -> pd.DataFrame:
     as_of_iso = _to_date(as_of).isoformat()
     rows = db.execute(
@@ -54,7 +61,7 @@ def bulk_institutional_nets(
 ) -> dict[str, dict[int, float | None]]:
     as_of_d = _to_date(as_of)
     max_lb = max(lookbacks)
-    start = as_of_d - timedelta(days=_calendar_window(max_lb))
+    start = _safe_date_minus(as_of_d, _calendar_window(max_lb))
     rows = db.execute(
         text(
             """
@@ -97,7 +104,7 @@ def bulk_branch_nets(
     """
     as_of_d = _to_date(as_of)
     max_lb = max(lookbacks)
-    start = as_of_d - timedelta(days=_calendar_window(max_lb))
+    start = _safe_date_minus(as_of_d, _calendar_window(max_lb))
     rows = db.execute(
         text(
             """
@@ -196,7 +203,7 @@ def bulk_branch_factors(db: Session, as_of: date) -> dict[str, dict[str, Any]]:
 def bulk_trust_metrics(db: Session, as_of: date, sessions: int = 10) -> dict[str, dict[str, Any]]:
     """Return investment-trust net lots, continuity and net/volume ratios."""
     as_of_d = _to_date(as_of)
-    start = as_of_d - timedelta(days=_calendar_window(max(10, sessions)))
+    start = _safe_date_minus(as_of_d, _calendar_window(max(10, sessions)))
     rows = db.execute(
         text(
             """
@@ -378,7 +385,7 @@ def bulk_price_change_pct(
     db: Session, as_of: date, lookback: int
 ) -> dict[str, float | None]:
     as_of_d = _to_date(as_of)
-    start = as_of_d - timedelta(days=_calendar_window(lookback))
+    start = _safe_date_minus(as_of_d, _calendar_window(lookback))
     rows = db.execute(
         text(
             """
@@ -417,7 +424,7 @@ def bulk_foreign_trust_series(
     db: Session, as_of: date, n_days: int = 15
 ) -> tuple[pd.DataFrame, pd.DataFrame]:
     as_of_d = _to_date(as_of)
-    start = as_of_d - timedelta(days=_calendar_window(n_days))
+    start = _safe_date_minus(as_of_d, _calendar_window(n_days))
     rows = db.execute(
         text(
             """
@@ -446,7 +453,7 @@ def bulk_foreign_trust_series(
 
 def bulk_kd_cross(db: Session, as_of: date) -> dict[str, str | None]:
     as_of_d = _to_date(as_of)
-    start = as_of_d - timedelta(days=max(30, _calendar_window(10)))
+    start = _safe_date_minus(as_of_d, max(30, _calendar_window(10)))
     rows = db.execute(
         text(
             """

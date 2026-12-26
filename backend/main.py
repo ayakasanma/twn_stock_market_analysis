@@ -1,17 +1,28 @@
 # backend/main.py
 from __future__ import annotations
 
-from datetime import date, datetime, timedelta
+from datetime import date, datetime, timedelta, timezone
 from hmac import compare_digest
 from typing import Any
 from fastapi import FastAPI, Depends, Query, UploadFile, File, HTTPException, BackgroundTasks, Header
 from fastapi.middleware.cors import CORSMiddleware
 from starlette.middleware.gzip import GZipMiddleware
 from fastapi.staticfiles import StaticFiles
-from fastapi.responses import FileResponse
+from fastapi.responses import FileResponse, JSONResponse
 from pathlib import Path
 from sqlalchemy import text, select
 from sqlalchemy.orm import Session
+
+from backend.services.intraday_feed import (
+    IntradayFeedError,
+    MIS_SOURCE,
+    TPEX_SOURCE,
+    YAHOO_SOURCE,
+    fetch_intraday_chart,
+    fetch_intraday_market_board,
+    fetch_intraday_quotes,
+    fetch_tpex_board,
+)
 
 from backend.database import get_db, init_database_schema
 from backend.config import get_settings
@@ -361,6 +372,8 @@ def api_load_institutional(
     end: date | None = Query(None, description="end date"),
     db: Session = Depends(get_db),
 ):
+    if end is not None and end < start:
+        raise HTTPException(status_code=400, detail="end 不可早於 start")
     n = load_institutional(db, start, end)
     return {"loaded": n}
 
@@ -372,6 +385,8 @@ def api_load_kline(
     end: date | None = Query(None, description="end date"),
     db: Session = Depends(get_db),
 ):
+    if end is not None and end < start:
+        raise HTTPException(status_code=400, detail="end 不可早於 start")
     n = load_kline(db, stock_id, start, end)
     return {"loaded": n}
 
@@ -584,6 +599,9 @@ def api_load_real_eps(
     db: Session = Depends(get_db),
 ):
     """載入真實季 EPS（MOPS 優先，FinMind 備援）。"""
+    source_norm = (source or "auto").strip().lower()
+    if source_norm not in {"auto", "mops", "finmind", "openapi"}:
+        raise HTTPException(status_code=400, detail="source 僅支援 auto、mops、finmind、openapi")
     if background:
         job_id = create_job("load_real_eps")
 
@@ -591,13 +609,13 @@ def api_load_real_eps(
             from backend.database import SessionLocal
             session = SessionLocal()
             try:
-                return load_real_eps(session, years=years, source=source)
+                return load_real_eps(session, years=years, source=source_norm)
             finally:
                 session.close()
 
         run_in_background(job_id, _work)
         return {"job_id": job_id, "status": "pending"}
-    return load_real_eps(db, years=years, source=source)
+    return load_real_eps(db, years=years, source=source_norm)
 
 
 @app.post("/api/data/build-monthly-pe")
@@ -651,7 +669,7 @@ def api_valuation_rebuild(
 @app.get("/api/valuation")
 def api_valuation_list(
     tier: str | None = Query(None),
-    min_eps: float | None = Query(None),
+    min_eps: float | None = Query(None, ge=-1e6, le=1e6, allow_inf_nan=False),
     grade: str | None = Query(None),
     status: str | None = Query(None),
     q: str | None = Query(None),
@@ -659,7 +677,7 @@ def api_valuation_list(
     sort: str = Query("annual_eps_est"),
     direction: str = Query("desc"),
     limit: int = Query(200, ge=1, le=5000),
-    offset: int = Query(0, ge=0),
+    offset: int = Query(0, ge=0, le=100_000),
     db: Session = Depends(get_db),
 ):
     items = list_valuations(
@@ -721,7 +739,7 @@ def api_stock_data_coverage(
     market: str = Query("", description="all | twse | tpex"),
     kline_status: str = Query("", description="all | ready | partial | missing | stale"),
     limit: int = Query(500, ge=1, le=5000),
-    offset: int = Query(0, ge=0),
+    offset: int = Query(0, ge=0, le=100_000),
     db: Session = Depends(get_db),
 ):
     """逐股資料覆蓋率，供資料管理頁篩選缺 K 線或資料不足的股票。"""
@@ -918,7 +936,7 @@ def api_ai_label_remaining_themes(
 def api_list_stock_themes(
     q: str = Query("", description="可搜尋代號/名稱/精細族群/標籤"),
     limit: int = Query(200, ge=1, le=1000),
-    offset: int = Query(0, ge=0),
+    offset: int = Query(0, ge=0, le=100_000),
     db: Session = Depends(get_db),
 ):
     return list_stock_themes(db, q=q, limit=limit, offset=offset)
@@ -1124,13 +1142,18 @@ def api_etf_import_github_history(
 
 @app.get("/api/etf/daily-changes")
 def api_etf_daily_changes(
-    as_of: str | None = Query(None, description="快照日 YYYY-MM-DD；省略=各 ETF 最新"),
+    as_of: date | None = Query(None, description="快照日 YYYY-MM-DD；省略=各 ETF 最新"),
     only_active: bool = Query(True),
     limit: int = Query(200, ge=1, le=1000),
     db: Session = Depends(get_db),
 ):
     """每日 ETF 加減倉明細（所有 ETF 相對前一快照日的持股異動）。"""
-    return daily_etf_changes(db, as_of=as_of, only_active=only_active, limit=limit)
+    return daily_etf_changes(
+        db,
+        as_of=as_of.isoformat() if as_of is not None else None,
+        only_active=only_active,
+        limit=limit,
+    )
 
 
 @app.post("/api/etf/load-list")
@@ -1232,11 +1255,15 @@ def api_etf_toolkit(db: Session = Depends(get_db)):
 @app.get("/api/etf/{etf_id}/diff")
 def api_etf_diff(
     etf_id: str,
-    as_of: str | None = Query(None, description="快照日 YYYY-MM-DD；省略=最新"),
+    as_of: date | None = Query(None, description="快照日 YYYY-MM-DD；省略=最新"),
     db: Session = Depends(get_db),
 ):
     """單一 ETF 最新持股 vs 前一快照的增減明細（含估值）。"""
-    return etf_holdings_diff(db, etf_id, as_of=as_of)
+    return etf_holdings_diff(
+        db,
+        etf_id,
+        as_of=as_of.isoformat() if as_of is not None else None,
+    )
 
 
 @app.get("/api/etf/flow-ranking")
@@ -1364,7 +1391,8 @@ async def api_import_tpex_broker_csv(
         chunks.append(chunk)
     content = b"".join(chunks)
 
-    suffix = Path(file.filename or "").suffix or ".csv"
+    raw_suffix = Path(file.filename or "").suffix
+    suffix = raw_suffix if (len(raw_suffix) <= 8 and raw_suffix.startswith(".") and raw_suffix[1:].isalnum()) else ".csv"
     with tempfile.NamedTemporaryFile(delete=False, suffix=suffix) as tmp:
         tmp.write(content)
         tmp_path = tmp.name
@@ -1519,9 +1547,9 @@ def api_screen_rising(
 @app.get("/api/screen/high-risk")
 def api_screen_high_risk(
     as_of: date | None = Query(None),
-    lookback: int = Query(5, ge=1),
-    rise_threshold: float = Query(10.0, ge=0),
-    min_volume: int = Query(1000, ge=0),
+    lookback: int = Query(5, ge=1, le=120),
+    rise_threshold: float = Query(10.0, ge=0, le=1000.0, allow_inf_nan=False),
+    min_volume: int = Query(1000, ge=0, le=100_000_000),
     use_branch: bool = Query(True),
     db: Session = Depends(get_db),
 ):
@@ -1553,9 +1581,9 @@ def api_screen_high_risk(
 @app.get("/api/screen/triple-confirm")
 def api_screen_triple_confirm(
     as_of: date | None = Query(None),
-    min_volume: int = Query(1500, ge=0),
+    min_volume: int = Query(1500, ge=0, le=100_000_000),
     breakout_lookback: int = Query(100, ge=60, le=180),
-    min_industry_breadth: float = Query(0.35, ge=0.3, le=1.0),
+    min_industry_breadth: float = Query(0.35, ge=0.3, le=1.0, allow_inf_nan=False),
     db: Session = Depends(get_db),
 ):
     if as_of is None:
@@ -1574,7 +1602,7 @@ def api_screen_triple_confirm(
 def api_screen_pattern_rankings(
     force: bool = Query(False, description="是否強制重算全市場技術型態排行"),
     top_n: int = Query(20, ge=1, le=200),
-    min_volume: float = Query(0.0, ge=0.0, description="最低成交量門檻（張）"),
+    min_volume: float = Query(0.0, ge=0.0, le=1e9, allow_inf_nan=False, description="最低成交量門檻（張）"),
     db: Session = Depends(get_db),
 ):
     """
@@ -1600,7 +1628,7 @@ def api_screen_pattern_rank_backtest(
     start_date: date | None = Query(None, description="回測起始排行日期；空值代表全部歷史"),
     end_date: date | None = Query(None, description="回測結束排行日期；空值代表全部歷史"),
     hold_days: int = Query(5, ge=1, le=60, description="持有交易日數"),
-    min_score: float = Query(0.0, ge=0.0, le=1.0, description="最低符合分數"),
+    min_score: float = Query(0.0, ge=0.0, le=1.0, allow_inf_nan=False, description="最低符合分數"),
     rank_limit: int = Query(20, ge=1, le=50, description="每型態取前幾名"),
     db: Session = Depends(get_db),
 ):
@@ -1629,8 +1657,8 @@ def api_screen_pattern_rank_backtest_runs(
 @app.get("/api/screen/seven-factors")
 def api_screen_seven_factors(
     as_of: date | None = Query(None),
-    min_volume: int = Query(1000, ge=0),
-    consecutive_days: int = Query(3, ge=1),
+    min_volume: int = Query(1000, ge=0, le=100_000_000),
+    consecutive_days: int = Query(3, ge=1, le=30),
     use_branch: bool = Query(True),
     min_bull: int = Query(0, ge=0, le=7),
     db: Session = Depends(get_db),
@@ -1712,7 +1740,12 @@ def api_stock_kline(
     db: Session = Depends(get_db),
 ):
     """讀取 DB 內技術 K 線。tf=D/W/M，週/月線由日線聚合產生。"""
-    bars = get_kline_series(db, stock_id, start=start, end=end, limit=limit, tf=tf)
+    tf_norm = (tf or "D").strip().upper()
+    if tf_norm not in {"D", "W", "M"}:
+        raise HTTPException(status_code=400, detail="tf 僅支援 D、W、M")
+    if start is not None and end is not None and end < start:
+        raise HTTPException(status_code=400, detail="end 不可早於 start")
+    bars = get_kline_series(db, stock_id, start=start, end=end, limit=limit, tf=tf_norm)
     name = get_stock_name(db, stock_id)
     metadata = get_kline_metadata(db, stock_id)
     if not bars:
@@ -1733,7 +1766,7 @@ def api_stock_kline(
         "stock_id": stock_id.upper() if metadata["is_global"] else stock_id,
         "name": name,
         **metadata,
-        "tf": tf.upper(),
+        "tf": tf_norm,
         "count": len(bars),
         "theme": theme,
         "valuation_tier": valuation_tier,
@@ -1774,17 +1807,20 @@ def api_stock_analysis(stock_id: str, db: Session = Depends(get_db)):
 @app.post("/api/stocks/{stock_id}/patterns")
 def api_stock_patterns(
     stock_id: str,
-    tf: str = Query("D", description="D=日線 W=週線"),
+    tf: str = Query("D", description="D=日線 W=週線 M=月線"),
     bars: int = Query(180, ge=40, le=600, description="送入偵測的 bar 數量"),
     use_ai: bool = Query(True, description="是否啟用 AI 輔助（Gemini/OpenAI）"),
     db: Session = Depends(get_db),
 ):
     """偵測指定股票在目標時間框架上的技術型態，附帶錨點座標與預期走勢。"""
-    series = get_kline_series(db, stock_id, limit=bars, tf=tf)
+    tf_norm = (tf or "D").strip().upper()
+    if tf_norm not in {"D", "W", "M"}:
+        raise HTTPException(status_code=400, detail="tf 僅支援 D、W、M")
+    series = get_kline_series(db, stock_id, limit=bars, tf=tf_norm)
     if not series or len(series) < 40:
         raise HTTPException(status_code=400, detail="K 線資料不足，至少需要 40 根")
     name = get_stock_name(db, stock_id)
-    result = detect_patterns(series, tf=tf.upper(), use_ai=use_ai)
+    result = detect_patterns(series, tf=tf_norm, use_ai=use_ai)
     result.update({"stock_id": stock_id, "name": name, "bars_used": len(series)})
     return result
 
@@ -1816,8 +1852,8 @@ def api_stock_ai_chart(
 @app.get("/api/branch/list")
 def api_branch_list(
     as_of: date | None = Query(None),
-    min_volume: int = Query(1000),
-    limit: int = Query(100),
+    min_volume: int = Query(1000, ge=0, le=100_000_000),
+    limit: int = Query(100, ge=1, le=500),
     db: Session = Depends(get_db),
 ):
     if as_of is None:
@@ -1831,7 +1867,7 @@ def api_branch_list(
 def api_branch_explore(
     securities_trader_id: str,
     as_of: date | None = Query(None),
-    days: int = Query(5),
+    days: int = Query(5, ge=1, le=120),
     db: Session = Depends(get_db),
 ):
     if as_of is None:
@@ -1845,9 +1881,9 @@ def api_branch_explore(
 @app.get("/api/screen/next-day-pressure")
 def api_next_day_pressure(
     as_of: date | None = Query(None),
-    min_net_buy: int = Query(500, description="法人單日淨買門檻(張)"),
-    min_rise_pct: float = Query(4.0, description="當日漲幅下限(%)"),
-    min_volume_ratio: float = Query(1.8, description="量能相對 5 日均量倍數下限"),
+    min_net_buy: int = Query(500, ge=0, le=100_000_000, description="法人單日淨買門檻(張)"),
+    min_rise_pct: float = Query(4.0, ge=-100.0, le=100.0, allow_inf_nan=False, description="當日漲幅下限(%)"),
+    min_volume_ratio: float = Query(1.8, ge=0.0, le=1000.0, allow_inf_nan=False, description="量能相對 5 日均量倍數下限"),
     db: Session = Depends(get_db),
 ):
     if as_of is None:
@@ -1866,7 +1902,7 @@ def api_next_day_pressure(
 def api_swing_main(
     as_of: date | None = Query(None),
     lookback: int = Query(20, ge=5, le=60),
-    min_net: int = Query(2000, description="近 lookback 日法人累積淨買門檻(張)"),
+    min_net: int = Query(2000, ge=0, le=100_000_000, description="近 lookback 日法人累積淨買門檻(張)"),
     db: Session = Depends(get_db),
 ):
     if as_of is None:
@@ -2031,7 +2067,10 @@ def api_watchlist_add(
     stock_id: str = Query(..., description="股票代號"),
     db: Session = Depends(get_db),
 ):
-    return add_watchlist_stock(db, stock_id=stock_id)
+    res = add_watchlist_stock(db, stock_id=stock_id)
+    if not res.get("ok"):
+        raise HTTPException(status_code=400, detail=res.get("detail") or "無效的股票代號")
+    return res
 
 
 @app.post("/api/watchlist/remove")
@@ -2039,7 +2078,10 @@ def api_watchlist_remove(
     stock_id: str = Query(..., description="股票代號"),
     db: Session = Depends(get_db),
 ):
-    return remove_watchlist_stock(db, stock_id=stock_id)
+    res = remove_watchlist_stock(db, stock_id=stock_id)
+    if not res.get("ok"):
+        raise HTTPException(status_code=400, detail=res.get("detail") or "無效的股票代號")
+    return res
 
 
 @app.post("/api/watchlist/clear")
@@ -2197,9 +2239,11 @@ def api_backtest(
     start: date = Query(..., description="start date"),
     end: date = Query(..., description="end date"),
     hold_days: int = Query(5, ge=1, le=20),
-    min_volume: int = Query(1000),
+    min_volume: int = Query(1000, ge=0, le=100_000_000),
     db: Session = Depends(get_db),
 ):
+    if end < start:
+        raise HTTPException(status_code=400, detail="end 不可早於 start")
     items = backtest_strong_buy(db, start, end, hold_days=hold_days, min_volume=min_volume)
     total = len(items)
     win = sum(1 for x in items if x.get("return_pct", 0) > 0)
@@ -2229,7 +2273,7 @@ def api_alerts_check(
 
 @app.get("/api/alerts/recent")
 def api_alerts_recent(
-    limit: int = Query(50, ge=1),
+    limit: int = Query(50, ge=1, le=500),
     alert_type: str | None = Query(None),
     db: Session = Depends(get_db),
 ):
@@ -2243,6 +2287,77 @@ def api_alerts_recent(
             for r in rows
         ]
     }
+
+
+def _intraday_json(body: dict[str, Any], status_code: int, cache_control: str) -> JSONResponse:
+    return JSONResponse(
+        content=body,
+        status_code=status_code,
+        headers={
+            "Cache-Control": cache_control,
+            "X-Content-Type-Options": "nosniff",
+        },
+    )
+
+
+def _intraday_error_response(exc: IntradayFeedError, source: str) -> JSONResponse:
+    if exc.status == 400:
+        return _intraday_json({"status": "error", "code": exc.code}, 400, "no-store")
+    checked_at = datetime.now(timezone.utc).isoformat(timespec="milliseconds").replace("+00:00", "Z")
+    return _intraday_json(
+        {
+            "status": "unavailable",
+            "source": source,
+            "checked_at": checked_at,
+            "code": exc.code,
+        },
+        exc.status,
+        "no-store",
+    )
+
+
+@app.get("/intraday/quotes", include_in_schema=False)
+def api_intraday_quotes(symbols: str | None = Query(None)):
+    try:
+        payload, cache_control = fetch_intraday_quotes(symbols)
+        return _intraday_json(payload, 200, cache_control)
+    except IntradayFeedError as exc:
+        return _intraday_error_response(exc, MIS_SOURCE)
+    except Exception:
+        return _intraday_error_response(IntradayFeedError("upstream_unavailable", 503), MIS_SOURCE)
+
+
+@app.get("/intraday/chart", include_in_schema=False)
+def api_intraday_chart(symbol: str | None = Query(None)):
+    try:
+        payload, cache_control = fetch_intraday_chart(symbol)
+        return _intraday_json(payload, 200, cache_control)
+    except IntradayFeedError as exc:
+        return _intraday_error_response(exc, YAHOO_SOURCE)
+    except Exception:
+        return _intraday_error_response(IntradayFeedError("upstream_unavailable", 503), YAHOO_SOURCE)
+
+
+@app.get("/intraday/market-board", include_in_schema=False)
+def api_intraday_market_board():
+    try:
+        payload, cache_control = fetch_intraday_market_board()
+        return _intraday_json(payload, 200, cache_control)
+    except IntradayFeedError as exc:
+        return _intraday_error_response(exc, "TWSE / TPEx OpenAPI")
+    except Exception:
+        return _intraday_error_response(IntradayFeedError("upstream_unavailable", 503), "TWSE / TPEx OpenAPI")
+
+
+@app.get("/intraday/tpex-board", include_in_schema=False)
+def api_intraday_tpex_board():
+    try:
+        payload, cache_control = fetch_tpex_board()
+        return _intraday_json(payload, 200, cache_control)
+    except IntradayFeedError as exc:
+        return _intraday_error_response(exc, TPEX_SOURCE)
+    except Exception:
+        return _intraday_error_response(IntradayFeedError("internal_error", 503), TPEX_SOURCE)
 
 
 # --- 靜態 SPA：必須註冊在所有 /api 路由之後，避免攔截 API ---

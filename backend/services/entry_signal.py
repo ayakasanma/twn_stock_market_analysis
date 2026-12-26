@@ -199,7 +199,13 @@ def build_entry_signals(
 
     scoped = ids if requested else None
     as_of_iso = as_of.isoformat()
-    start = as_of - timedelta(days=75)
+    def _minus(d: date, days: int) -> date:
+        try:
+            return d - timedelta(days=days)
+        except OverflowError:
+            return date.min
+
+    start = _minus(as_of, 75)
     k_rows = _query_optional_ids(
         db,
         """
@@ -263,7 +269,7 @@ def build_entry_signals(
         ORDER BY stock_id, date
         """,
         scoped,
-        {"start": (as_of - timedelta(days=20)).isoformat(), "as_of": as_of_iso},
+        {"start": _minus(as_of, 20).isoformat(), "as_of": as_of_iso},
     )
     # institutional_daily is stored in shares; decision payloads use board lots (last 6 trading sessions ~ 8 cal days).
     inst_daily: dict[str, list[float]] = defaultdict(list)
@@ -302,7 +308,7 @@ def build_entry_signals(
         GROUP BY stock_id
         """,
         scoped,
-        {"start": (as_of - timedelta(days=90)).isoformat(), "as_of": as_of_iso},
+        {"start": _minus(as_of, 90).isoformat(), "as_of": as_of_iso},
     )
     branch_days = {str(r[0]): int(r[1] or 0) for r in branch_days_rows}
     try:

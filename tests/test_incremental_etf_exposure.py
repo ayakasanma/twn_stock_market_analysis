@@ -71,6 +71,41 @@ class IncrementalEtfExposureTests(unittest.TestCase):
                 with self.assertRaisesRegex(RuntimeError, "duplicate"):
                     patch_stock_etf_exposure(None, root, {"urls": [entry, entry]})
 
+    def test_kline_patch_rejects_symlink_base_file(self):
+        from datetime import date
+        from scripts.export_incremental_static import export_kline_patch
+
+        url = "/api/stocks/8358/kline?limit=360&tf=D"
+        filename = api_slug_strict(url) + ".json"
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            outside = root / "outside.json"
+            outside.write_text('{"name":"outside"}', encoding="utf-8")
+            static_dir = root / "static-api"
+            static_dir.mkdir()
+            (static_dir / filename).symlink_to(outside)
+            with patch(
+                "scripts.export_incremental_static.resolve_scheduled_target",
+                return_value=(date(2026, 12, 24), {"is_trading_day": True}),
+            ), patch(
+                "scripts.export_incremental_static.scheduled_data_snapshot",
+                return_value={},
+            ), patch(
+                "scripts.export_incremental_static.validate_market_close_snapshot",
+                return_value={"ok": True, "errors": []},
+            ), patch(
+                "scripts.export_incremental_static.all_market_stock_ids",
+                return_value=["8358"],
+            ):
+                with self.assertRaisesRegex(RuntimeError, "unsafe stock K-line base file"):
+                    export_kline_patch(
+                        None,
+                        static_dir,
+                        {"urls": []},
+                        min_stock_count=1,
+                        required_stock_id="8358",
+                    )
+
 
 if __name__ == "__main__":
     unittest.main()

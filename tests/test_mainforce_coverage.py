@@ -19,14 +19,14 @@ class MainforceCoverageTests(unittest.TestCase):
             kline_rows = []
             chip_rows = []
             for offset in range(60):
-                trade_date = start + timedelta(days=offset)
+                trade_date = (start + timedelta(days=offset)).isoformat()
                 kline_rows.append({"sid": "2317", "date": trade_date, "open": 100.0, "high": 101.0, "low": 99.0, "close": 100.0, "volume": 1000.0})
                 if offset < 20:
                     chip_rows.append({"sid": "2317", "date": trade_date})
                 if offset < 10:
                     kline_rows.append({"sid": "2330", "date": trade_date, "open": 100.0, "high": 101.0, "low": 99.0, "close": 100.0, "volume": 1000.0})
                     chip_rows.append({"sid": "2330", "date": trade_date})
-            kline_rows.append({"sid": "1101", "date": start, "open": 100.0, "high": 100.0, "low": 100.0, "close": 100.0, "volume": 0.0})
+            kline_rows.append({"sid": "1101", "date": start.isoformat(), "open": 100.0, "high": 100.0, "low": 100.0, "close": 100.0, "volume": 0.0})
             conn.execute(
                 text("INSERT INTO kline_technical(stock_id,date,open,high,low,close,volume) VALUES(:sid,:date,:open,:high,:low,:close,:volume)"),
                 kline_rows,

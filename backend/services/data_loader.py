@@ -595,8 +595,8 @@ def import_tpex_broker_csv_folder(
     - 無法解析日期的檔案會略過
     """
     p = Path(folder).expanduser().resolve()
-    if allowed_root is not None:
-        root_resolved = Path(allowed_root).expanduser().resolve()
+    root_resolved = Path(allowed_root).expanduser().resolve() if allowed_root is not None else None
+    if root_resolved is not None:
         if not p.is_relative_to(root_resolved):
             return {
                 "loaded_total": 0,
@@ -611,6 +611,15 @@ def import_tpex_broker_csv_folder(
     total = 0
 
     for f in files:
+        if root_resolved is not None:
+            try:
+                resolved_file = f.resolve(strict=True)
+            except OSError:
+                detail.append({"file": str(f), "loaded": 0, "skipped": "檔案無法讀取"})
+                continue
+            if not resolved_file.is_relative_to(root_resolved):
+                detail.append({"file": str(f), "loaded": 0, "skipped": "檔案超出允許的匯入目錄"})
+                continue
         d = trade_date
         if d is None:
             s = f.stem

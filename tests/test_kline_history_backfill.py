@@ -283,7 +283,7 @@ class KlineHistoryCompletenessTests(unittest.TestCase):
                            ('9999', 'Calendar peer', '2000-01-01', 'twse')
                     """
                 ),
-                {"list_date": list_date},
+                {"list_date": list_date.isoformat()},
             )
             conn.execute(
                 text(
@@ -322,7 +322,7 @@ class KlineHistoryCompletenessTests(unittest.TestCase):
                            (:end, :sid, 12, 13, 11, 12, 100)
                     """
                 ),
-                {"sid": stock_id, "end": end},
+                {"sid": stock_id, "end": end.isoformat() if isinstance(end, date) else str(end)},
             )
             db.commit()
             return 2
@@ -355,7 +355,7 @@ class KlineHistoryCompletenessTests(unittest.TestCase):
                 if current.weekday() < 5:
                     rows.append(
                         {
-                            "date": current,
+                            "date": current.isoformat(),
                             "sid": stock_id,
                             "open": 10.0,
                             "high": 11.0,

@@ -25,7 +25,26 @@ umask 0027
   --root "${DATA_ROOT}" validate-root >/dev/null
 mkdir -p "${RELEASE}/dist"
 
-PUBLISH_MODE="$(sed -n 's/^TWN_STOCK_PUBLISH=//p' "${PIPELINE_ENV}" | tail -n 1)"
+PUBLISH_MODE="$(/opt/twn-stock/runtime/venv/bin/python - "${PIPELINE_ENV}" <<'PY'
+import pathlib
+import sys
+
+path = pathlib.Path(sys.argv[1])
+if path.is_symlink() or not path.is_file():
+    raise SystemExit("pipeline.env is missing or unsafe")
+declared: list[str] = []
+for raw_line in path.read_text(encoding="utf-8").splitlines():
+    line = raw_line.strip()
+    if not line or line.startswith("#") or "=" not in line:
+        continue
+    key, value = line.split("=", 1)
+    if key.strip() == "TWN_STOCK_PUBLISH":
+        declared.append(value.strip().strip("\"'"))
+if len(declared) != 1:
+    raise SystemExit("pipeline.env has no unique TWN_STOCK_PUBLISH")
+print(declared[0])
+PY
+)"
 case "${PUBLISH_MODE}" in
   production)
     DB_PREFIX=static-market-db-oci

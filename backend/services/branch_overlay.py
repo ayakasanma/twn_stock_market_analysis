@@ -72,6 +72,13 @@ def _f(r, col):
     return float(v) if pd.notna(v) else None
 
 
+def _safe_date_minus(d: date, days: int) -> date:
+    try:
+        return d - timedelta(days=days)
+    except OverflowError:
+        return date.min
+
+
 def get_stock_branch_overlay(
     db: Session,
     stock_id: str,
@@ -83,7 +90,7 @@ def get_stock_branch_overlay(
     單一「股票 + 分點」疊圖資料 + 明顯異常偵測（含買方/賣方、嚴重度分級）。
     """
     as_of = _resolve_as_of(db, stock_id, as_of)
-    start = as_of - timedelta(days=lookback_days * 2)
+    start = _safe_date_minus(as_of, lookback_days * 2)
 
     krows = db.execute(
         text(
@@ -159,10 +166,18 @@ def get_stock_branch_overlay(
     if "net" in bdf.columns and not bdf.empty:
         branch_slim = bdf[["date", "buy", "sell", "net"]]
     else:
-        branch_slim = pd.DataFrame(columns=["date", "buy", "sell", "net"])
+        branch_slim = pd.DataFrame(
+            {
+                "date": pd.Series(dtype="datetime64[ns]"),
+                "buy": pd.Series(dtype="float64"),
+                "sell": pd.Series(dtype="float64"),
+                "net": pd.Series(dtype="float64"),
+            }
+        )
 
     merged = kdf[["date", "close", "volume"]].merge(branch_slim, on="date", how="left")
-    merged[["buy", "sell", "net"]] = merged[["buy", "sell", "net"]].fillna(0.0)
+    for col in ("buy", "sell", "net"):
+        merged[col] = pd.to_numeric(merged[col], errors="coerce").fillna(0.0)
     merged["ma20"] = merged["close"].rolling(20, min_periods=10).mean()
     merged["low60"] = merged["close"].rolling(60, min_periods=20).min()
     merged["high60"] = merged["close"].rolling(60, min_periods=20).max()

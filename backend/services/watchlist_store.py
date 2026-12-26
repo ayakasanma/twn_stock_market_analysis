@@ -8,9 +8,12 @@ from sqlalchemy import text
 from sqlalchemy.orm import Session
 
 
+_VALID_WATCHLIST_ID_RE = re.compile(r"^[0-9A-Z]{1,12}\Z")
+
+
 def _normalize_stock_id(v: str) -> str:
     s = (v or "").strip().upper()
-    return re.sub(r"[^0-9A-Z]", "", s)
+    return s if _VALID_WATCHLIST_ID_RE.match(s) else ""
 
 
 def ensure_watchlist_table(db: Session) -> None:

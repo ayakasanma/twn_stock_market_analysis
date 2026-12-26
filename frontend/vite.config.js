@@ -24,6 +24,10 @@ export default defineConfig({
     port: 5173,
     proxy: {
       "/api": { target: "http://localhost:8000", changeOrigin: true },
+      "/intraday/quotes": { target: "http://localhost:8000", changeOrigin: true },
+      "/intraday/chart": { target: "http://localhost:8000", changeOrigin: true },
+      "/intraday/market-board": { target: "http://localhost:8000", changeOrigin: true },
+      "/intraday/tpex-board": { target: "http://localhost:8000", changeOrigin: true },
     },
   },
 });

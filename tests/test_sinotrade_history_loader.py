@@ -64,7 +64,7 @@ class SinotradeHistoryLoaderTests(unittest.TestCase):
                           (:wed, '2330', 101, 101, 101, 101, 0)
                     """
                 ),
-                {"mon": monday, "tue": tuesday, "wed": wednesday},
+                {"mon": monday.isoformat(), "tue": tuesday.isoformat(), "wed": wednesday.isoformat()},
             )
             conn.execute(
                 text(
@@ -74,7 +74,7 @@ class SinotradeHistoryLoaderTests(unittest.TestCase):
                     ) VALUES(:tue, '2330', 'OLD', '既有分點', NULL, 1, 0)
                     """
                 ),
-                {"tue": tuesday},
+                {"tue": tuesday.isoformat()},
             )
 
         fetched = [
@@ -113,7 +113,7 @@ class SinotradeHistoryLoaderTests(unittest.TestCase):
                           (:date, '2454', 100, 101, 99, 100, 1000)
                     """
                 ),
-                {"date": trade_date},
+                {"date": trade_date.isoformat()},
             )
 
         def fetch(stock_id: str, requested_date: date):
@@ -298,7 +298,7 @@ class SinotradeHistoryLoaderTests(unittest.TestCase):
                     "VALUES (:date,'2330',10,10,10,10,1),"
                     "(:date,'2454',10,10,10,10,100)"
                 ),
-                {"date": as_of},
+                {"date": as_of.isoformat()},
             )
         settings = SimpleNamespace(
             data_refresh_mainforce_min_volume=0,

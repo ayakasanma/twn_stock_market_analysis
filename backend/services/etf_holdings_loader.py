@@ -361,15 +361,35 @@ def latest_holding_date(db: Session, etf_id: str | None = None) -> str | None:
 def etf_holdings_diff(
     db: Session,
     etf_id: str,
-    as_of: str | None = None,
+    as_of: str | date | None = None,
     *,
     closes_cache: dict[str, dict[str, float]] | None = None,
 ) -> dict[str, Any]:
     """單一 ETF 最新快照 vs 前一快照的持股增減，含估值（增減股數 × 收盤價）。"""
-    d = as_of or latest_holding_date(db, etf_id)
+    if as_of is not None:
+        if isinstance(as_of, datetime):
+            d = as_of.date().isoformat()
+        elif isinstance(as_of, date):
+            d = as_of.isoformat()
+        else:
+            raw_d = str(as_of).strip()
+            try:
+                d = date.fromisoformat(raw_d).isoformat()
+            except ValueError:
+                return {
+                    "etf_id": etf_id,
+                    "as_of": None,
+                    "prev_date": None,
+                    "is_baseline": True,
+                    "net_buy_value": None,
+                    "changed_count": 0,
+                    "items": [],
+                    "message": "無效的快照日期格式",
+                }
+    else:
+        d = latest_holding_date(db, etf_id)
     if not d:
         return {"etf_id": etf_id, "as_of": None, "items": [], "message": "尚無持股資料"}
-    prev_d = _prev_holding_date(db, etf_id, d)
     cur_rows = db.execute(
         text(
             """
@@ -379,6 +399,18 @@ def etf_holdings_diff(
         ),
         {"e": etf_id, "d": d},
     ).fetchall()
+    if not cur_rows:
+        return {
+            "etf_id": etf_id,
+            "as_of": d,
+            "prev_date": None,
+            "is_baseline": True,
+            "net_buy_value": None,
+            "changed_count": 0,
+            "items": [],
+            "message": "指定日期尚無該 ETF 持股快照",
+        }
+    prev_d = _prev_holding_date(db, etf_id, d)
     cur = {str(r[0]): {"name": r[1], "weight": r[2], "shares": float(r[3] or 0)} for r in cur_rows}
     prev: dict[str, dict[str, Any]] = {}
     if prev_d:

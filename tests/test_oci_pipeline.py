@@ -2,6 +2,7 @@ import hashlib
 import json
 import os
 import sqlite3
+import subprocess
 import sys
 import tempfile
 import time
@@ -1130,6 +1131,88 @@ class OciPipelineTests(unittest.TestCase):
             report.write_text('{"status":"collecting"}', encoding="utf-8")
             with self.assertRaisesRegex(RuntimeError, "no exact ready"):
                 _cutover_report_fingerprint(root, not_older_than_ns=time.time_ns())
+
+    def test_prepare_frontend_workspace_resolves_relative_repo_and_preserves_worker_files(self):
+        from scripts.ops.oci_pipeline import prepare_frontend_workspace
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            repo = root / "repo"
+            (repo / "frontend" / "public").mkdir(parents=True)
+            (repo / "frontend" / "node_modules" / ".bin").mkdir(parents=True)
+            (repo / "frontend" / "public" / "_worker.js").write_text("export default {};", encoding="utf-8")
+            (repo / "frontend" / "public" / "_routes.json").write_text('{"version":1}', encoding="utf-8")
+            run_dir = root / "run"
+            run_dir.mkdir()
+            previous_cwd = os.getcwd()
+            try:
+                os.chdir(root)
+                prepared = prepare_frontend_workspace(Path("repo"), run_dir)
+            finally:
+                os.chdir(previous_cwd)
+            linked = prepared / "node_modules"
+            self.assertTrue(linked.is_symlink())
+            self.assertTrue(os.path.isabs(os.readlink(linked)))
+            self.assertEqual(linked.resolve(strict=True), (repo / "frontend" / "node_modules").resolve())
+            self.assertEqual((prepared / "public" / "_worker.js").read_text(encoding="utf-8"), "export default {};")
+            self.assertEqual((prepared / "public" / "_routes.json").read_text(encoding="utf-8"), '{"version":1}')
+
+    def test_notify_failure_defaults_empty_smtp_port_to_587(self):
+        import importlib.util
+
+        script = Path(__file__).resolve().parents[1] / "ops" / "oci" / "bin" / "notify-failure.py"
+        spec = importlib.util.spec_from_file_location("notify_failure_mod", script)
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        fake_smtp = MagicMock()
+        fake_smtp.__enter__.return_value = fake_smtp
+        with patch.dict(
+            os.environ,
+            {
+                "ALERT_SMTP_HOST": "smtp.example.invalid",
+                "ALERT_SMTP_PORT": "",
+                "ALERT_FROM": "bot@example.invalid",
+                "ALERT_TO": "ops@example.invalid",
+            },
+            clear=False,
+        ), patch("smtplib.SMTP", return_value=fake_smtp) as smtp_cls:
+            self.assertEqual(mod.send_failure_alert("twn-stock@full.service"), 0)
+        smtp_cls.assert_called_once_with("smtp.example.invalid", 587, timeout=30)
+
+    def test_mirror_authorities_parses_quoted_and_rejects_duplicate_publish_mode(self):
+        script = (
+            Path(__file__).resolve().parents[1] / "ops" / "oci" / "bin" / "mirror-authorities.sh"
+        ).read_text(encoding="utf-8")
+        marker_start = script.index("import pathlib\n")
+        marker_end = script.index("\nPY\n", marker_start)
+        snippet = script[marker_start:marker_end]
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            for content, expected in (
+                ("TWN_STOCK_PUBLISH=shadow\n", "shadow"),
+                ('TWN_STOCK_PUBLISH="production"\n', "production"),
+                ("TWN_STOCK_PUBLISH='shadow'\r\n", "shadow"),
+            ):
+                env_file = root / "pipeline.env"
+                env_file.write_text(content, encoding="utf-8")
+                res = subprocess.run(
+                    [sys.executable, "-c", snippet, str(env_file)],
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                )
+                self.assertEqual(res.returncode, 0, res.stderr)
+                self.assertEqual(res.stdout.strip(), expected)
+
+            dup_file = root / "dup.env"
+            dup_file.write_text("TWN_STOCK_PUBLISH=shadow\nTWN_STOCK_PUBLISH=production\n", encoding="utf-8")
+            dup_res = subprocess.run(
+                [sys.executable, "-c", snippet, str(dup_file)],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertNotEqual(dup_res.returncode, 0)
 
 
 if __name__ == "__main__":

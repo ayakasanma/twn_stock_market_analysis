@@ -134,6 +134,8 @@ def export_kline_patch(
     for idx, stock_id in enumerate(stock_ids, start=1):
         daily_url = f"/api/stocks/{stock_id}/kline?limit=360&tf=D"
         base_path = static_dir / f"{api_slug_strict(daily_url)}.json"
+        if base_path.is_symlink():
+            raise RuntimeError(f"unsafe stock K-line base file: {daily_url}")
         if not base_path.exists():
             missing_base_files.append(stock_id)
             continue

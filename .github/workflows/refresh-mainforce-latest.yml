@@ -124,7 +124,7 @@ jobs:
           fi
 
           taipei_date="$(TZ=Asia/Taipei date +%F)"
-          cutoff_utc="$(TZ=Asia/Taipei date -u -d "${taipei_date} 16:00:00" +%Y-%m-%dT%H:%M:%SZ)"
+          cutoff_utc="$(date -u -d "TZ=\"Asia/Taipei\" ${taipei_date} 16:00:00" +%Y-%m-%dT%H:%M:%SZ)"
           already_ok="$(gh run list \
             --workflow refresh-mainforce-latest.yml \
             --branch "${DEFAULT_BRANCH}" \

@@ -313,6 +313,7 @@ async function addStock(selectedItem) {
     saveStaticWatchlist([...readLegacyWatchlist(), stockId]);
     await loadWatchlistFromApi(false);
     newStockId.value = "";
+    watchlistSearch.value?.reset();
     message.value = `已加入 ${stockId}（儲存在這台裝置）。`;
     return;
   }
@@ -321,6 +322,7 @@ async function addStock(selectedItem) {
     invalidate("/api/watchlist");
     await loadWatchlistFromApi(true);
     newStockId.value = "";
+    watchlistSearch.value?.reset();
     message.value = `已加入 ${stockId}。`;
   } catch (e) {
     error.value = e?.message || "加入失敗";
@@ -497,16 +499,27 @@ onMounted(initPage);
 }
 .add-row {
   display: flex;
+  flex-wrap: wrap;
+  align-items: center;
   gap: 0.5rem;
   margin: 0.5rem 0 0.75rem 0;
 }
-.add-row input {
-  flex: 1;
+.add-row :deep(.stock-search) {
+  flex: 1 1 220px;
+}
+.add-row > button {
+  flex: 0 0 auto;
+  white-space: nowrap;
 }
 .tools-row {
   display: flex;
   gap: 0.5rem;
   flex-wrap: wrap;
+}
+@media (max-width: 520px) {
+  .add-row > button {
+    width: 100%;
+  }
 }
 .stock-cell strong,
 .stock-cell .stock-link,

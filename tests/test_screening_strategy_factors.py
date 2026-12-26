@@ -74,7 +74,7 @@ class ScreeningFactorTests(unittest.TestCase):
         as_of = date(2026, 7, 10)
         with self.engine.begin() as conn:
             for idx in range(5):
-                trade_date = as_of - timedelta(days=4 - idx)
+                trade_date = (as_of - timedelta(days=4 - idx)).isoformat()
                 conn.execute(
                     text(
                         """
@@ -93,7 +93,7 @@ class ScreeningFactorTests(unittest.TestCase):
 
     def test_seven_factor_screen_includes_branch_factors_and_availability(self):
         as_of = date(2026, 7, 10)
-        dates = [as_of - timedelta(days=3 - idx) for idx in range(4)]
+        dates = [(as_of - timedelta(days=3 - idx)).isoformat() for idx in range(4)]
         with self.engine.begin() as conn:
             conn.execute(
                 text(
@@ -117,7 +117,7 @@ class ScreeningFactorTests(unittest.TestCase):
                       (:d, '2330', 'C', '賣超分點', NULL, 0, 100)
                     """
                 ),
-                {"d": as_of},
+                {"d": as_of.isoformat()},
             )
             for trade_date in dates:
                 conn.execute(

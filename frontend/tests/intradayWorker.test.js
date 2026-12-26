@@ -2,14 +2,17 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import test from "node:test";
 
-import { handleIntradayRequest } from "../public/_worker.js";
+import { handleIntradayRequest, normalizeMisQuote } from "../public/_worker.js";
 
-const NOW = new Date("2026-09-23T07:00:00.000Z");
+const NOW = new Date("2026-09-23T07:00:00.000Z"); // 15:00 Taipei (off-hours)
+const NOW_SESSION = new Date("2026-09-23T02:15:00.000Z"); // 10:15 Taipei (in-session)
 const ENDPOINTS = {
   gainers: "https://www.tpex.org.tw/openapi/v1/tpex_active_advanced",
   decliners: "https://www.tpex.org.tw/openapi/v1/tpex_active_declined",
   active: "https://www.tpex.org.tw/openapi/v1/tpex_active_dollar_volume",
 };
+const TWSE_DAILY = "https://openapi.twse.com.tw/v1/exchangeReport/STOCK_DAY_ALL";
+const TWSE_MI_INDEX = "https://openapi.twse.com.tw/v1/exchangeReport/MI_INDEX";
 
 function sourceRows(date = "20260923") {
   return {
@@ -74,11 +77,16 @@ async function requestBoard(fetchImpl, extras = {}) {
   );
 }
 
-test("only the board route invokes Pages Functions; static requests remain static", () => {
+test("only the four intraday API routes invoke Pages Functions; static requests remain static", () => {
   const routes = JSON.parse(readFileSync(new URL("../public/_routes.json", import.meta.url), "utf8"));
   assert.deepEqual(routes, {
     version: 1,
-    include: ["/intraday/tpex-board"],
+    include: [
+      "/intraday/quotes",
+      "/intraday/chart",
+      "/intraday/market-board",
+      "/intraday/tpex-board",
+    ],
     exclude: [],
   });
 });
@@ -225,4 +233,276 @@ test("non-GET methods are rejected and non-API paths fall back to assets", async
   }, undefined, { fetchImpl, cache: null, now: () => NOW });
   assert.equal(await asset.text(), "home");
   assert.equal(assetRequest, home);
+});
+
+test("/intraday/quotes normalizes MIS quotes, 5-level order book, indicative midpoint, limits, and canonical cache key", async () => {
+  const entries = new Map();
+  const cache = {
+    async match(key) { return entries.get(key.url)?.clone() ?? null; },
+    async put(key, response) { entries.set(key.url, response.clone()); },
+  };
+  let misCalls = 0;
+  const fetchImpl = async (url) => {
+    misCalls += 1;
+    assert.match(url, /^https:\/\/mis\.twse\.com\.tw\/stock\/api\/getStockInfo\.jsp/);
+    return new Response(JSON.stringify({
+      msgArray: [
+        {
+          ex: "tse", c: "2330", n: "台積電", y: "1000.00", z: "1100.00",
+          o: "1010.00", h: "1100.00", l: "1005.00", u: "1100.00", w: "900.00",
+          v: "15234", tv: "12", d: "20260923", t: "10:15:00",
+          b: "1095.0_1090.0_", g: "300_200_", a: "1100.0_", f: "500_",
+        },
+        {
+          ex: "otc", c: "8358", n: "金居", y: "80.00", z: "-",
+          b: "81.00_", g: "40_", a: "82.00_", f: "60_",
+          d: "20260923", t: "08:55:00",
+        },
+      ],
+    }), { status: 200, headers: { "Content-Type": "application/json" } });
+  };
+
+  const first = await handleIntradayRequest(
+    new Request("https://twn-stock-market-analysis.pages.dev/intraday/quotes?symbols=tse_2330,otc_8358"),
+    {}, undefined, { fetchImpl, cache, now: () => NOW_SESSION },
+  );
+  assert.equal(first.status, 200);
+  assert.match(first.headers.get("Cache-Control"), /s-maxage=15/);
+  const data = await first.json();
+  assert.equal(data.source, "TWSE/TPEx MIS");
+  assert.equal(data.in_session, true);
+  assert.equal(data.count, 2);
+  assert.equal(data.quotes.tse_2330.limit_state, "limit_up");
+  assert.equal(data.quotes.tse_2330.bid_ratio_pct, 50);
+  assert.equal(data.quotes.otc_8358.price, null);
+  assert.equal(data.quotes.otc_8358.indicative_price, 81.5);
+  assert.equal(data.quotes.otc_8358.price_source, "bid_ask_midpoint");
+
+  // Reversed symbol order hits the exact same sorted canonical cache key
+  const second = await handleIntradayRequest(
+    new Request("https://twn-stock-market-analysis.pages.dev/intraday/quotes?symbols=otc_8358,tse_2330"),
+    {}, undefined, { fetchImpl, cache, now: () => NOW_SESSION },
+  );
+  assert.equal(second.status, 200);
+  assert.equal(misCalls, 1);
+  assert.equal(normalizeMisQuote(null), null);
+});
+
+test("/intraday/quotes rejects invalid or excessive symbols and falls back to Yahoo v8 on MIS outage", async () => {
+  const badResp = await handleIntradayRequest(
+    new Request("https://twn-stock-market-analysis.pages.dev/intraday/quotes?symbols=tse_2330;drop"),
+    {}, undefined, { fetchImpl: async () => { throw new Error("should not call"); }, cache: null, now: () => NOW },
+  );
+  assert.equal(badResp.status, 400);
+  assert.equal((await badResp.json()).code, "invalid_symbol");
+
+  const tooMany = Array.from({ length: 41 }, (_, i) => `tse_${1000 + i}`).join(",");
+  const tooManyResp = await handleIntradayRequest(
+    new Request(`https://twn-stock-market-analysis.pages.dev/intraday/quotes?symbols=${tooMany}`),
+    {}, undefined, { fetchImpl: async () => { throw new Error("should not call"); }, cache: null, now: () => NOW },
+  );
+  assert.equal(tooManyResp.status, 400);
+  assert.equal((await tooManyResp.json()).code, "too_many_symbols");
+
+  const fallbackFetch = async (url) => {
+    if (url.startsWith("https://mis.twse.com.tw/")) {
+      return new Response("unavailable", { status: 503 });
+    }
+    return new Response(JSON.stringify({
+      chart: {
+        result: [{
+          meta: {
+            chartPreviousClose: 1000,
+            regularMarketPrice: 1020,
+            regularMarketDayHigh: 1025,
+            regularMarketDayLow: 1005,
+            regularMarketVolume: 12_000_000,
+            regularMarketTime: 1790127000,
+          },
+          timestamp: [1790125200, 1790125500],
+          indicators: { quote: [{ open: [1005, 1012], high: [1015, 1025], low: [1005, 1010], close: [1012, 1020], volume: [1_000_000, 1_000_000] }] },
+        }],
+      },
+    }), { status: 200, headers: { "Content-Type": "application/json" } });
+  };
+
+  const fbResp = await handleIntradayRequest(
+    new Request("https://twn-stock-market-analysis.pages.dev/intraday/quotes?symbols=tse_2330"),
+    {}, undefined, { fetchImpl: fallbackFetch, cache: null, now: () => NOW_SESSION },
+  );
+  assert.equal(fbResp.status, 200);
+  const fbBody = await fbResp.json();
+  assert.equal(fbBody.fallback, true);
+  assert.equal(fbBody.source, "Yahoo Finance");
+  assert.equal(fbBody.quotes.tse_2330.price, 1020);
+  assert.equal(fbBody.quotes.tse_2330.price_source, "yahoo_fallback");
+});
+
+test("/intraday/chart returns 5m bars with VWAP and rejects unsupported otc_o00", async () => {
+  const badOtc = await handleIntradayRequest(
+    new Request("https://twn-stock-market-analysis.pages.dev/intraday/chart?symbol=otc_o00"),
+    {}, undefined, { fetchImpl: async () => { throw new Error("should not call"); }, cache: null, now: () => NOW },
+  );
+  assert.equal(badOtc.status, 400);
+
+  const fetchImpl = async (url) => {
+    assert.match(url, /2330\.TW\?interval=5m&range=1d$/);
+    return new Response(JSON.stringify({
+      chart: {
+        result: [{
+          meta: {
+            chartPreviousClose: 1000,
+            regularMarketPrice: 1020,
+            regularMarketDayHigh: 1025,
+            regularMarketDayLow: 1005,
+            regularMarketVolume: 15_000_000,
+            regularMarketTime: 1790127000,
+          },
+          timestamp: [1790125200, 1790125500, 1790125800],
+          indicators: {
+            quote: [{
+              open: [1005, 1010, 1015],
+              high: [1012, 1018, 1025],
+              low: [1005, 1008, 1014],
+              close: [1010, 1015, 1020],
+              volume: [1_000_000, 2_000_000, 1_000_000],
+            }],
+          },
+        }],
+      },
+    }), { status: 200, headers: { "Content-Type": "application/json" } });
+  };
+
+  const resp = await handleIntradayRequest(
+    new Request("https://twn-stock-market-analysis.pages.dev/intraday/chart?symbol=tse_2330"),
+    {}, undefined, { fetchImpl, cache: null, now: () => NOW },
+  );
+  assert.equal(resp.status, 200);
+  assert.match(resp.headers.get("Cache-Control"), /s-maxage=600/);
+  const chart = await resp.json();
+  assert.equal(chart.vwap, 1015);
+  assert.equal(chart.points.length, 3);
+  assert.equal(chart.day_volume_lots, 15000);
+});
+
+test("/intraday/market-board merges TWSE+TPEx, handles -- sector pct, and degrades fail-soft", async () => {
+  const twseStocks = [
+    { Date: "1150923", Code: "2330", Name: "台積電", TradeVolume: "30,000,000", TradeValue: "30,600,000,000", ClosingPrice: "1,020.00", Change: "+20.00" },
+    { Date: "1150923", Code: "2603", Name: "長榮", TradeVolume: "15,000,000", TradeValue: "3,000,000,000", ClosingPrice: "200.00", Change: "-5.00" },
+  ];
+  const twseIndices = [
+    { 指數: "半導體類指數", 收盤指數: "650.00", 漲跌: "+", 漲跌點數: "12.50", 漲跌百分比: "1.96" },
+    { 指數: "航運類指數", 收盤指數: "200.00", 漲跌: "-", 漲跌點數: "0.02", 漲跌百分比: "--" },
+  ];
+
+  // TPEx fails while TWSE succeeds -> fail-soft 200
+  const twseOnlyFetch = async (url) => {
+    if (url === TWSE_DAILY) {
+      return new Response(JSON.stringify(twseStocks), { status: 200, headers: { "Content-Type": "application/json" } });
+    }
+    if (url === TWSE_MI_INDEX) {
+      return new Response(JSON.stringify(twseIndices), { status: 200, headers: { "Content-Type": "application/json" } });
+    }
+    return new Response("tpex down", { status: 503 });
+  };
+
+  const resp = await handleIntradayRequest(
+    new Request("https://twn-stock-market-analysis.pages.dev/intraday/market-board"),
+    {}, undefined, { fetchImpl: twseOnlyFetch, cache: null, now: () => NOW },
+  );
+  assert.equal(resp.status, 200);
+  const body = await resp.json();
+  assert.equal(body.sources.twse.status, "ok");
+  assert.equal(body.sources.tpex.status, "unavailable");
+  assert.equal(body.breadth.advancers, 1);
+  assert.equal(body.breadth.decliners, 1);
+  assert.equal(body.sectors.length, 2);
+  assert.equal(body.sectors[1].name, "航運");
+  assert.equal(body.sectors[1].change_pct, -0.01);
+
+  // Both TWSE and TPEx fail -> 503 no-store
+  const allFail = await handleIntradayRequest(
+    new Request("https://twn-stock-market-analysis.pages.dev/intraday/market-board"),
+    {}, undefined, { fetchImpl: async () => new Response("down", { status: 503 }), cache: null, now: () => NOW },
+  );
+  assert.equal(allFail.status, 503);
+  assert.equal(allFail.headers.get("Cache-Control"), "no-store");
+  // Degraded market-board uses shorter TTL than full dual-market response
+  assert.match(resp.headers.get("Cache-Control"), /s-maxage=60/);
+});
+
+test("rejects cross-exchange index keys, missing symbols, and skips null Yahoo timestamps", async () => {
+  const noCall = async () => { throw new Error("should not call upstream"); };
+  for (const url of [
+    "https://twn-stock-market-analysis.pages.dev/intraday/quotes",
+    "https://twn-stock-market-analysis.pages.dev/intraday/quotes?symbols=otc_t00",
+    "https://twn-stock-market-analysis.pages.dev/intraday/quotes?symbols=tse_o00",
+    "https://twn-stock-market-analysis.pages.dev/intraday/chart?symbol=otc_t00",
+    "https://twn-stock-market-analysis.pages.dev/intraday/chart?symbol=tse_o00",
+    "https://twn-stock-market-analysis.pages.dev/intraday/chart",
+  ]) {
+    const resp = await handleIntradayRequest(new Request(url), {}, undefined, { fetchImpl: noCall, cache: null, now: () => NOW });
+    assert.equal(resp.status, 400, `expected 400 for ${url}`);
+    assert.equal(resp.headers.get("Cache-Control"), "no-store");
+  }
+
+  // Null/zero/negative/out-of-range timestamps in Yahoo payload must be skipped without throwing RangeError
+  const nullTsFetch = async () => new Response(JSON.stringify({
+    chart: {
+      result: [{
+        meta: { chartPreviousClose: 100, regularMarketPrice: 102, regularMarketTime: 1e20 },
+        timestamp: [null, 0, -5, 1e20, 1790125200],
+        indicators: { quote: [{ open: [100, 100, 100, 100, 101], high: [101, 101, 101, 101, 103], low: [99, 99, 99, 99, 100], close: [100, 100, 100, 100, 102], volume: [1000, 1000, 1000, 1000, 2000] }] },
+      }],
+    },
+  }), { status: 200, headers: { "Content-Type": "application/json" } });
+
+  const chartResp = await handleIntradayRequest(
+    new Request("https://twn-stock-market-analysis.pages.dev/intraday/chart?symbol=tse_2330"),
+    {}, undefined, { fetchImpl: nullTsFetch, cache: null, now: () => NOW },
+  );
+  assert.equal(chartResp.status, 200);
+  const chart = await chartResp.json();
+  assert.equal(chart.points.length, 1);
+  assert.equal(chart.points[0].time, 1790125200);
+  assert.equal(chart.market_time, null);
+});
+
+test("empty MIS quotes are never edge-cached and malformed TWSE daily rows fail closed", async () => {
+  let cacheWrites = 0;
+  const cache = {
+    async match() { return null; },
+    async put() { cacheWrites += 1; },
+  };
+  const emptyMisResp = await handleIntradayRequest(
+    new Request("https://twn-stock-market-analysis.pages.dev/intraday/quotes?symbols=tse_2330"),
+    {}, undefined, {
+      fetchImpl: async () => new Response(JSON.stringify({ msgArray: [] }), { status: 200, headers: { "Content-Type": "application/json" } }),
+      cache,
+      now: () => NOW,
+    },
+  );
+  assert.equal(emptyMisResp.status, 200);
+  assert.equal(emptyMisResp.headers.get("Cache-Control"), "no-store");
+  assert.equal(cacheWrites, 0);
+
+  // TWSE payload with only invalid/non-equity rows + unavailable TPEx -> 503
+  const malformedTwse = await handleIntradayRequest(
+    new Request("https://twn-stock-market-analysis.pages.dev/intraday/market-board"),
+    {}, undefined, {
+      fetchImpl: async (url) => {
+        if (url === TWSE_DAILY) {
+          return new Response(JSON.stringify([{ Code: "BAD", Name: "", ClosingPrice: "--" }]), {
+            status: 200,
+            headers: { "Content-Type": "application/json" },
+          });
+        }
+        return new Response("down", { status: 503 });
+      },
+      cache: null,
+      now: () => NOW,
+    },
+  );
+  assert.equal(malformedTwse.status, 503);
+  assert.equal(malformedTwse.headers.get("Cache-Control"), "no-store");
 });

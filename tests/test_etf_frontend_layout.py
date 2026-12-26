@@ -60,7 +60,7 @@ class EtfFrontendLayoutTests(unittest.TestCase):
         source = Path("frontend/src/components/StockSearch.vue").read_text(encoding="utf-8")
         self.assertIn(':aria-label="placeholder"', source)
         self.assertIn('query.value.trim() : ""', source)
-        self.assertIn('defineExpose({ submit: resolveAndSubmit })', source)
+        self.assertIn('defineExpose({ submit: resolveAndSubmit', source)
         self.assertIn('if (props.clearOnSubmit)', source)
 
     def test_static_retry_uses_a_cache_busting_url(self):

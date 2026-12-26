@@ -553,7 +553,7 @@ class SinotradeDailyChipLoaderTests(unittest.TestCase):
                         ") VALUES (:date,'2454',:branch,:name,NULL,10,1)"
                     ),
                     {
-                        "date": self.trade_date,
+                        "date": self.trade_date.isoformat(),
                         "branch": f"FULL{index:02d}",
                         "name": f"完整分點 {index}",
                     },
@@ -566,7 +566,7 @@ class SinotradeDailyChipLoaderTests(unittest.TestCase):
                         ") VALUES (:date,'2603',:branch,:name,NULL,:buy,:sell)"
                     ),
                     {
-                        "date": self.trade_date,
+                        "date": self.trade_date.isoformat(),
                         "branch": f"PAD{index:02d}",
                         "name": f"舊零量列 {index}",
                         "buy": 10 if index == 0 else 0,
@@ -609,7 +609,7 @@ class SinotradeDailyChipLoaderTests(unittest.TestCase):
                         ") VALUES (:date,'2604',:branch,:name,NULL,10,1)"
                     ),
                     {
-                        "date": self.trade_date,
+                        "date": self.trade_date.isoformat(),
                         "branch": f"THIN{index:02d}",
                         "name": f"低量有效分點 {index}",
                     },

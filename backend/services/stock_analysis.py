@@ -10,7 +10,11 @@ from backend.services.chip_strength import chip_strength_series, chip_strength_s
 from backend.services.derivatives_loader import derivative_snapshot
 from backend.services.etf_holdings_loader import stock_etf_exposure
 from backend.services.institutional_behavior import chip_conclusion, institutional_behavior_summary
-from backend.services.key_branch_analyzer import analyze_stock_key_branches, history_coverage
+from backend.services.key_branch_analyzer import (
+    _build_recent_battle,
+    analyze_stock_key_branches,
+    history_coverage,
+)
 from backend.services.kline_read import get_kline_series, get_stock_name
 from backend.services.pattern_detector import detect_patterns
 from backend.services.scheduled_refresh import taipei_today
@@ -98,6 +102,9 @@ def stock_analysis_payload(
             "branches_total": 0,
             "key_branch_count": 0,
             "next_day_flip_count": 0,
+            "recent_buying": [],
+            "recent_selling": [],
+            "recent_battle": _build_recent_battle([], 0, 0),
             "branches": [],
             "note": "觀察區間內尚無個股分點歷史；背景排程會依成交活躍度漸進回補。",
             "coverage": {
