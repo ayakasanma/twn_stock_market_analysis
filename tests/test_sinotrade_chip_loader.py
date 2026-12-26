@@ -491,6 +491,42 @@ class SinotradeDailyChipLoaderTests(unittest.TestCase):
         self.assertEqual(parsed_date, self.trade_date)
         self.assertEqual(len(parsed_rows), 2)
 
+    def test_parse_mainforce_html_distinguishes_branches_sharing_hq_bhid(self):
+        html_doc = (
+            "最後更新日：2026/12/24<table id='oMainTable'>"
+            "<tr>"
+            "<td class='t4t1'><a href='/z/zc/zco/zco0/zco0.djhtm?a=1441&b=8888&BHID=8880'>國泰-敦南</a></td>"
+            "<td>3</td><td>2</td><td>1</td><td>12.5%</td>"
+            "<td><a href='/z/zc/zco/zco0/zco0.djhtm?a=1441&b=0039004200320051&BHID=9B00'>台新-敦南</a></td>"
+            "<td>0</td><td>4</td><td>4</td><td>40%</td>"
+            "</tr>"
+            "<tr>"
+            "<td class='t4t1'><a href='/z/zc/zco/zco0/zco0.djhtm?a=1441&b=8885&BHID=8880'>國泰-桃園</a></td>"
+            "<td>1</td><td>0</td><td>1</td><td>12.5%</td>"
+            "<td><a href='/z/zc/zco/zco0/zco0.djhtm?a=1441&b=0039004200310067&BHID=9B00'>台新-高雄</a></td>"
+            "<td>0</td><td>2</td><td>2</td><td>20%</td>"
+            "</tr>"
+            "<tr>"
+            "<td class='t4t1'><a href='/z/zc/zco/zco0/zco0.djhtm?a=1441&BHID=1590'>花旗環球</a></td>"
+            "<td>5</td><td>0</td><td>5</td><td>50%</td>"
+            "<td><a href='/z/zc/zco/zco0/zco0.djhtm?a=1441&b=9862&BHID=9800'>元大-南京</a></td>"
+            "<td>0</td><td>1</td><td>1</td><td>10%</td>"
+            "</tr>"
+            "<tr><td class='t4t1'>合計買超張數</td><td>7</td>"
+            "<td>合計賣超張數</td><td>7</td></tr>"
+            "</table>"
+        )
+        parsed_date, parsed_rows = _parse_mainforce_html(html_doc)
+        self.assertEqual(parsed_date, date(2026, 12, 24))
+        by_id = {row["securities_trader_id"]: row for row in parsed_rows}
+        self.assertEqual(set(by_id), {"8888", "8885", "9B2Q", "9B1g", "1590", "9862"})
+        self.assertEqual(by_id["8888"]["securities_trader"], "國泰-敦南")
+        self.assertEqual(by_id["8885"]["securities_trader"], "國泰-桃園")
+        self.assertEqual(by_id["9B2Q"]["sell"], 4)
+        self.assertEqual(by_id["9B1g"]["sell"], 2)
+        self.assertEqual(by_id["1590"]["buy"], 5)
+        self.assertEqual(by_id["9862"]["sell"], 1)
+
     def test_adaptive_floor_with_eight_rows_is_reported_as_full_density(self):
         with Session(self.engine) as db, patch(
             "backend.services.sinotrade_chip_loader._fetch_sinotrade_mainforce",

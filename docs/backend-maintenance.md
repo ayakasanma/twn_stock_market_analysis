@@ -293,7 +293,7 @@ Per-stock supply chain 只把非 display-only membership 當 formal segment。�
 - `DATA_REFRESH_MAINFORCE_MIN_HISTORY_DAYS`：個股達到這個有效覆蓋日數前會繼續排入回補，預設 `60`。
 - `DATA_REFRESH_MAINFORCE_BACKFILL_LIMIT`：應用程式本機預設 `24`；正式 Pages deploy 明確覆寫為 `0`，所以 `daily/full/bootstrap` 的發布 critical path 都不做歷史分點補抓。獨立 `backfill-mainforce` workflow 週三 22:20 的 CLI batch 是 `60`，週日 02:20 是 `240`（具 `mainforce_history_miss` 30 天冷卻），手動 dispatch 可覆寫。
 
-免費來源是永豐金證券公開的最新頁 `zco_{stock_id}.djhtm` 與指定日 `zco.djhtm?a={stock_id}&e=YYYY-MM-DD&f=YYYY-MM-DD`。它是第三方公開買超／賣超券商排行，不是 TWSE／TPEx 官方免費全量分點 feed，也沒有 API SLA；HTML 變更、排行不含全部分點或歷史頁缺資料都要明示 coverage。TPEx 人工券商 CSV 只作備援與交叉檢查，不得自動繞過人機驗證。前端關鍵分點頁只把有覆蓋的結果當成訊號，並標示隔日沖與歷史不足；不能把沒有分點歷史誤讀成分點為中性。
+免費來源是永豐金證券公開的最新頁 `zco_{stock_id}.djhtm` 與指定日 `zco.djhtm?a={stock_id}&e=YYYY-MM-DD&f=YYYY-MM-DD`。解析券商連結時必須優先取 `b=` 分點代碼（含 4 碼原文與 `00XX...` UTF-16BE hex 解碼，如 `0039004200320051` → `9B2Q`），僅在缺少 `b=` 時才回退 `BHID=` 總公司代碼，否則同券商不同分點會被合併成同一筆並壓低實際有效分點列數。它是第三方公開買超／賣超券商排行，不是 TWSE／TPEx 官方免費全量分點 feed，也沒有 API SLA；HTML 變更、排行不含全部分點或歷史頁缺資料都要明示 coverage。TPEx 人工券商 CSV 只作備援與交叉檢查，不得自動繞過人機驗證。前端關鍵分點頁只把有覆蓋的結果當成訊號，並標示隔日沖與歷史不足；不能把沒有分點歷史誤讀成分點為中性。
 
 回補達標日數是 `min(60, 該股在回補日曆視窗內的有效 K 線交易日數)`。近期上市股沒有不存在的上市前歷史；若已覆蓋全部有效交易日就視為暫時完成，避免每輪重選並排擠其他股票。
 

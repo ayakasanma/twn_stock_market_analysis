@@ -56,18 +56,49 @@ def minimum_snapshot_rows_for_volume(
     return min(default, max(1, math.floor(volume)))
 
 
+def _decode_branch_code(raw: str | None) -> str:
+    value = str(raw or "").strip()
+    if not value:
+        return ""
+    if len(value) >= 8 and len(value) % 4 == 0 and re.fullmatch(r"(?:00[0-9a-fA-F]{2})+", value):
+        try:
+            decoded = bytes.fromhex(value).decode("utf-16-be").strip()
+            if decoded and all(32 < ord(ch) < 127 for ch in decoded):
+                return decoded[:16]
+        except Exception:
+            pass
+    return value[:16]
+
+
 def _extract_bhid(href: str | None) -> str:
+    """Extract the unique branch identifier from a Sinotrade zco broker link.
+
+    Sinotrade links carry both ``b=<branch>`` (actual TWSE/TPEx branch code,
+    either plain 4-char like ``9268`` or UTF-16BE ASCII hex like
+    ``0039004200320051`` -> ``9B2Q``) and ``BHID=<hq>`` (headquarters broker
+    code such as ``9200`` shared by every KGI branch). Prefer ``b=`` so
+    distinct branches of the same brokerage are not collapsed together, and
+    fall back to ``BHID=`` only when ``b=`` is absent.
+    """
     if not href:
         return ""
     try:
         q = parse_qs(urlparse(href).query)
-        bhid = (q.get("BHID") or [""])[0]
+        branch = _decode_branch_code((q.get("b") or [""])[0])
+        if branch:
+            return branch
+        bhid = _decode_branch_code((q.get("BHID") or [""])[0])
         if bhid:
-            return bhid.strip()
+            return bhid
     except Exception:
         pass
-    m = re.search(r"BHID=([^&]+)", href)
-    return m.group(1).strip() if m else ""
+    m_b = re.search(r"(?:^|[?&])b=([^&]+)", href)
+    if m_b:
+        branch = _decode_branch_code(m_b.group(1))
+        if branch:
+            return branch
+    m = re.search(r"(?:^|[?&])BHID=([^&]+)", href)
+    return _decode_branch_code(m.group(1)) if m else ""
 
 
 def _parse_mainforce_html(text: str) -> tuple[date | None, list[dict]]:
