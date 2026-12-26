@@ -79,12 +79,12 @@ MAX_QUOTE_SYMBOLS = 40
 
 TAIPEI_TZ = timezone(timedelta(hours=8))
 
-_SYMBOL_KEY_RE = re.compile(r"^(tse|otc)_(t00|o00|[0-9]{4,6}[A-Za-z]?)$")
-_FOUR_DIGIT_RE = re.compile(r"^\d{4}$")
-_EIGHT_DIGIT_RE = re.compile(r"^\d{8}$")
-_TIME_HMS_RE = re.compile(r"^\d{2}:\d{2}:\d{2}$")
-_NUM_RE = re.compile(r"^[+-]?\d+(?:\.\d+)?$")
-_PCT_RE = re.compile(r"^[+-]?\d+(?:\.\d+)?%?$")
+_SYMBOL_KEY_RE = re.compile(r"^(?:(tse)_(t00)|(otc)_(o00)|(tse|otc)_([0-9]{4,6}[A-Za-z]?))\Z")
+_FOUR_DIGIT_RE = re.compile(r"^\d{4}\Z")
+_EIGHT_DIGIT_RE = re.compile(r"^\d{8}\Z")
+_TIME_HMS_RE = re.compile(r"^\d{2}:\d{2}:\d{2}\Z")
+_NUM_RE = re.compile(r"^[+-]?\d+(?:\.\d+)?\Z")
+_PCT_RE = re.compile(r"^[+-]?\d+(?:\.\d+)?%?\Z")
 _CTRL_RE = re.compile(r"[\x00-\x1f]")
 _JSON_CT_RE = re.compile(r"^application/json(?:\s*;|$)", re.IGNORECASE)
 
@@ -303,6 +303,19 @@ def _default_fetch_json(
     return payload, resp_headers
 
 
+def _normalize_symbol_key(raw: str) -> str | None:
+    match = _SYMBOL_KEY_RE.match(raw)
+    if not match:
+        return None
+    if match.group(1) and match.group(2):
+        return "tse_t00"
+    if match.group(3) and match.group(4):
+        return "otc_o00"
+    ex = match.group(5).lower()
+    code = match.group(6).upper()
+    return f"{ex}_{code}"
+
+
 def parse_requested_symbols(raw_param: str | None) -> list[str]:
     if not raw_param:
         return []
@@ -312,13 +325,9 @@ def parse_requested_symbols(raw_param: str | None) -> list[str]:
         raw = token.strip()
         if not raw:
             continue
-        match = _SYMBOL_KEY_RE.match(raw)
-        if not match:
+        normalized = _normalize_symbol_key(raw)
+        if not normalized:
             raise IntradayFeedError("invalid_symbol", 400)
-        ex = match.group(1).lower()
-        raw_code = match.group(2)
-        code = raw_code if raw_code in ("t00", "o00") else raw_code.upper()
-        normalized = f"{ex}_{code}"
         if normalized not in seen:
             seen.add(normalized)
             result.append(normalized)
@@ -475,7 +484,7 @@ def _fetch_yahoo_chart(key: str, fetcher: FetcherFn) -> dict[str, Any]:
     for idx, raw_ts in enumerate(timestamps):
         ts = _soft_number(raw_ts)
         close = _soft_number(closes[idx]) if idx < len(closes) else None
-        if ts is None or close is None or close <= 0:
+        if ts is None or ts <= 0 or close is None or close <= 0:
             continue
         ts_int = int(ts)
         open_v = (_soft_number(opens[idx]) if idx < len(opens) else None) or close
@@ -486,7 +495,10 @@ def _fetch_yahoo_chart(key: str, fetcher: FetcherFn) -> dict[str, Any]:
         if vol_shares > 0:
             pv_sum += close * vol_shares
             vol_sum += vol_shares
-        tpe_dt = datetime.fromtimestamp(ts_int, tz=TAIPEI_TZ)
+        try:
+            tpe_dt = datetime.fromtimestamp(ts_int, tz=TAIPEI_TZ)
+        except (OverflowError, OSError, ValueError):
+            continue
         points.append(
             {
                 "time": ts_int,
@@ -500,8 +512,22 @@ def _fetch_yahoo_chart(key: str, fetcher: FetcherFn) -> dict[str, Any]:
         )
 
     reg_time = _soft_number(meta.get("regularMarketTime"))
-    last_ts = points[-1]["time"] if points else (int(reg_time) if reg_time and reg_time > 0 else None)
-    as_of = datetime.fromtimestamp(last_ts, tz=TAIPEI_TZ).strftime("%Y-%m-%d") if last_ts else None
+    reg_time_int: int | None = None
+    market_time: str | None = None
+    if reg_time is not None and reg_time > 0:
+        try:
+            reg_time_int = int(reg_time)
+            market_time = _iso_utc(datetime.fromtimestamp(reg_time_int, tz=timezone.utc))
+        except (OverflowError, OSError, ValueError):
+            reg_time_int = None
+            market_time = None
+    last_ts = points[-1]["time"] if points else reg_time_int
+    as_of: str | None = None
+    if last_ts:
+        try:
+            as_of = datetime.fromtimestamp(last_ts, tz=TAIPEI_TZ).strftime("%Y-%m-%d")
+        except (OverflowError, OSError, ValueError):
+            as_of = None
     prev_close = _soft_number(meta.get("chartPreviousClose"))
     if prev_close is None:
         prev_close = _soft_number(meta.get("previousClose"))
@@ -510,11 +536,6 @@ def _fetch_yahoo_chart(key: str, fetcher: FetcherFn) -> dict[str, Any]:
         regular_price = points[-1]["close"]
     day_vol_shares = _soft_number(meta.get("regularMarketVolume"))
     vwap = round(pv_sum / vol_sum, 2) if vol_sum > 0 else None
-    market_time = (
-        _iso_utc(datetime.fromtimestamp(int(reg_time), tz=timezone.utc))
-        if reg_time is not None and reg_time > 0
-        else None
-    )
 
     return {
         "source": YAHOO_SOURCE,
@@ -716,6 +737,9 @@ def _fetch_twse_market_summary(fetcher: FetcherFn) -> dict[str, Any]:
             }
         )
 
+    if not equity_rows:
+        raise IntradayFeedError("invalid_source_response", 502)
+
     gainers = sorted(
         (r for r in equity_rows if r["change_pct"] is not None and r["change_pct"] > 0 and r["volume_lots"] >= 100),
         key=lambda r: (-r["change_pct"], -r["trade_amount_billion"], r["stock_id"]),
@@ -829,17 +853,19 @@ def fetch_intraday_quotes(
             normalized = normalize_mis_quote(raw)
             if normalized is not None:
                 quotes[normalized["key"]] = normalized
+        quote_count = len(quotes)
+        response_cache_control = cache_control if quote_count > 0 else "no-store"
         body = {
             "source": MIS_SOURCE,
             "source_url": MIS_SOURCE_URL,
             "fetched_at": _iso_utc(now_fn()),
             "in_session": in_session,
-            "count": len(quotes),
+            "count": quote_count,
             "quotes": quotes,
         }
-        if use_cache:
-            _CACHE.set(cache_key, body, ttl, cache_control)
-        return body, cache_control
+        if use_cache and quote_count > 0:
+            _CACHE.set(cache_key, body, ttl, response_cache_control)
+        return body, response_cache_control
     except Exception as exc:
         if len(symbols) <= 8:
             fallback_quotes: dict[str, Any] = {}
@@ -923,13 +949,9 @@ def fetch_intraday_chart(
     use_cache: bool = True,
 ) -> tuple[dict[str, Any], str]:
     raw = str(symbol_raw or "").strip()
-    match = _SYMBOL_KEY_RE.match(raw)
-    if not match or match.group(2) == "o00":
+    symbol_key = _normalize_symbol_key(raw)
+    if not symbol_key or symbol_key == "otc_o00":
         raise IntradayFeedError("invalid_symbol", 400)
-    ex = match.group(1).lower()
-    raw_code = match.group(2)
-    code = "t00" if raw_code == "t00" else raw_code.upper()
-    symbol_key = f"{ex}_{code}"
 
     cache_key = f"chart:{symbol_key}"
     if use_cache:
@@ -942,7 +964,12 @@ def fetch_intraday_chart(
     ttl = 60 if in_session else 600
     cache_control = "public, max-age=30, s-maxage=60" if in_session else "public, max-age=120, s-maxage=600"
 
-    chart = _fetch_yahoo_chart(symbol_key, fetcher)
+    try:
+        chart = _fetch_yahoo_chart(symbol_key, fetcher)
+    except IntradayFeedError:
+        raise
+    except Exception as exc:
+        raise IntradayFeedError("upstream_unavailable", 503) from exc
     body = {
         **chart,
         "fetched_at": _iso_utc(now_fn()),
@@ -1007,7 +1034,9 @@ def fetch_intraday_market_board(
         key=lambda r: (-(r["volume_lots"] or 0), r["stock_id"]),
     )[:30]
 
-    cache_control = "public, max-age=60, s-maxage=300"
+    both_ok = twse is not None and tpex is not None
+    cache_control = "public, max-age=60, s-maxage=300" if both_ok else "public, max-age=30, s-maxage=60"
+    board_ttl = 300 if both_ok else 60
     body = {
         "source": "TWSE / TPEx OpenAPI",
         "sources": {
@@ -1046,7 +1075,7 @@ def fetch_intraday_market_board(
         },
     }
     if use_cache:
-        _CACHE.set(cache_key, body, 300, cache_control)
+        _CACHE.set(cache_key, body, board_ttl, cache_control)
     return body, cache_control
 
 
@@ -1064,7 +1093,12 @@ def fetch_tpex_board(
 
     checked_at = now_fn()
     today = _taipei_date(checked_at)
-    tpex = _fetch_tpex_full(today, fetcher, checked_at)
+    try:
+        tpex = _fetch_tpex_full(today, fetcher, checked_at)
+    except IntradayFeedError:
+        raise
+    except Exception as exc:
+        raise IntradayFeedError("internal_error", 503) from exc
     cache_control = "public, max-age=60, s-maxage=600"
     body = {
         "source": TPEX_SOURCE,

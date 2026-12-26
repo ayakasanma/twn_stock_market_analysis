@@ -48,7 +48,13 @@ def create_read_only_engine(database_path: str | Path):
     path = Path(database_path).expanduser().resolve()
     if not path.is_file():
         raise FileNotFoundError(f"SQLite database does not exist: {path}")
-    uri = f"{path.as_uri()}?mode=ro"
+    wal_path = path.with_name(f"{path.name}-wal")
+    has_nonempty_wal = wal_path.is_file() and wal_path.stat().st_size > 0
+    uri = (
+        f"{path.as_uri()}?mode=ro"
+        if has_nonempty_wal
+        else f"{path.as_uri()}?mode=ro&immutable=1"
+    )
 
     def connect() -> sqlite3.Connection:
         connection = sqlite3.connect(uri, uri=True, check_same_thread=False)

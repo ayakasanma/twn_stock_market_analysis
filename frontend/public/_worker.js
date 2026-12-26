@@ -53,7 +53,7 @@ const MAX_CHART_RESPONSE_BYTES = 512_000;
 const MAX_SOURCE_AGE_DAYS = 14;
 const EDGE_TTL_SECONDS = 600;
 const MAX_QUOTE_SYMBOLS = 40;
-const SYMBOL_KEY_PATTERN = /^(tse|otc)_(t00|o00|[0-9]{4,6}[A-Za-z]?)$/;
+const SYMBOL_KEY_PATTERN = /^(?:(tse)_(t00)|(otc)_(o00)|(tse|otc)_([0-9]{4,6}[A-Za-z]?))$/;
 
 class BoardError extends Error {
   constructor(code, status = 502) {
@@ -223,7 +223,10 @@ async function boundedJson(response, maxBytes = MAX_TPEX_RESPONSE_BYTES) {
       const { value, done } = await reader.read();
       if (done) break;
       total += value.byteLength;
-      if (total > maxBytes) throw new BoardError("invalid_source_response");
+      if (total > maxBytes) {
+        await reader.cancel().catch(() => {});
+        throw new BoardError("invalid_source_response");
+      }
       chunks.push(value);
     }
   } finally {
@@ -438,6 +441,14 @@ export function normalizeMisQuote(item) {
   };
 }
 
+function normalizeSymbolKey(raw) {
+  const match = SYMBOL_KEY_PATTERN.exec(raw);
+  if (!match) return null;
+  if (match[1] && match[2]) return `${match[1]}_${match[2]}`;
+  if (match[3] && match[4]) return `${match[3]}_${match[4]}`;
+  return `${match[5]}_${match[6].toUpperCase()}`;
+}
+
 function parseRequestedSymbols(rawParam) {
   if (!rawParam) return [];
   const seen = new Set();
@@ -445,11 +456,8 @@ function parseRequestedSymbols(rawParam) {
   for (const token of String(rawParam).split(",")) {
     const raw = token.trim();
     if (!raw) continue;
-    const match = SYMBOL_KEY_PATTERN.exec(raw);
-    if (!match) throw new BoardError("invalid_symbol", 400);
-    const ex = match[1].toLowerCase();
-    const code = match[2] === "t00" || match[2] === "o00" ? match[2] : match[2].toUpperCase();
-    const normalized = `${ex}_${code}`;
+    const normalized = normalizeSymbolKey(raw);
+    if (!normalized) throw new BoardError("invalid_symbol", 400);
     if (!seen.has(normalized)) {
       seen.add(normalized);
       list.push(normalized);
@@ -463,9 +471,20 @@ function parseRequestedSymbols(rawParam) {
 
 function symbolKeyToYahoo(key) {
   const [ex, code] = key.split("_");
-  if (code === "t00") return "^TWII";
-  if (code === "o00") return null;
+  if (ex === "tse" && code === "t00") return "^TWII";
+  if (code === "t00" || code === "o00") return null;
   return ex === "tse" ? `${code}.TW` : `${code}.TWO`;
+}
+
+const MAX_EPOCH_SECONDS = 8_640_000_000_000;
+
+function validEpochSeconds(raw) {
+  const n = softNumber(raw);
+  if (n == null || n <= 0 || n > MAX_EPOCH_SECONDS) return null;
+  const ts = Math.trunc(n);
+  if (ts <= 0) return null;
+  const dt = new Date(ts * 1000);
+  return Number.isNaN(dt.getTime()) ? null : ts;
 }
 
 async function fetchYahooChart(key, fetchImpl) {
@@ -494,9 +513,9 @@ async function fetchYahooChart(key, fetchImpl) {
   let pvSum = 0;
   let volSum = 0;
   for (let i = 0; i < timestamps.length; i += 1) {
-    const ts = Number(timestamps[i]);
+    const ts = validEpochSeconds(timestamps[i]);
     const close = softNumber(closes[i]);
-    if (!Number.isFinite(ts) || close == null || close <= 0) continue;
+    if (ts == null || close == null || close <= 0) continue;
     const open = softNumber(opens[i]) ?? close;
     const high = softNumber(highs[i]) ?? close;
     const low = softNumber(lows[i]) ?? close;
@@ -520,8 +539,9 @@ async function fetchYahooChart(key, fetchImpl) {
     });
   }
 
-  const lastTs = points.length ? points[points.length - 1].time : Number(meta.regularMarketTime || 0);
-  const asOf = Number.isFinite(lastTs) && lastTs > 0 ? taipeiDate(new Date(lastTs * 1000)) : null;
+  const regTime = validEpochSeconds(meta.regularMarketTime);
+  const lastTs = points.length ? points[points.length - 1].time : (regTime ?? 0);
+  const asOf = lastTs > 0 ? taipeiDate(new Date(lastTs * 1000)) : null;
   const prevClose = softNumber(meta.chartPreviousClose ?? meta.previousClose);
   const regularPrice = softNumber(meta.regularMarketPrice) ?? (points.length ? points[points.length - 1].close : null);
   const dayVolumeShares = softNumber(meta.regularMarketVolume);
@@ -537,9 +557,7 @@ async function fetchYahooChart(key, fetchImpl) {
     day_high: softNumber(meta.regularMarketDayHigh),
     day_low: softNumber(meta.regularMarketDayLow),
     day_volume_lots: dayVolumeShares != null ? Math.round(dayVolumeShares / 1000) : null,
-    market_time: Number.isFinite(Number(meta.regularMarketTime)) && Number(meta.regularMarketTime) > 0
-      ? new Date(Number(meta.regularMarketTime) * 1000).toISOString()
-      : null,
+    market_time: regTime != null ? new Date(regTime * 1000).toISOString() : null,
     vwap,
     points,
   };
@@ -615,14 +633,16 @@ async function fetchTwseMarketSummary(fetchImpl) {
     });
   }
 
+  if (!equityRows.length) throw new BoardError("invalid_source_response");
+
   const gainers = equityRows
     .filter((r) => r.change_pct != null && r.change_pct > 0 && r.volume_lots >= 100)
-    .sort((a, b) => b.change_pct - a.change_pct || b.trade_amount_billion - a.trade_amount_billion)
+    .sort((a, b) => b.change_pct - a.change_pct || b.trade_amount_billion - a.trade_amount_billion || a.stock_id.localeCompare(b.stock_id))
     .slice(0, 30);
 
   const decliners = equityRows
     .filter((r) => r.change_pct != null && r.change_pct < 0 && r.volume_lots >= 100)
-    .sort((a, b) => a.change_pct - b.change_pct || b.trade_amount_billion - a.trade_amount_billion)
+    .sort((a, b) => a.change_pct - b.change_pct || b.trade_amount_billion - a.trade_amount_billion || a.stock_id.localeCompare(b.stock_id))
     .slice(0, 30);
 
   const activeValue = equityRows
@@ -783,15 +803,19 @@ async function handleQuotes(request, url, ctx, { fetchImpl, cache, now }) {
       const normalized = normalizeMisQuote(raw);
       if (normalized) quotes[normalized.key] = normalized;
     }
+    const quoteCount = Object.keys(quotes).length;
+    const responseCacheControl = quoteCount > 0 ? cacheControl : "no-store";
     const response = jsonResponse({
       source: MIS_SOURCE,
       source_url: MIS_SOURCE_URL,
       fetched_at: now().toISOString(),
       in_session: inSession,
-      count: Object.keys(quotes).length,
+      count: quoteCount,
       quotes,
-    }, 200, cacheControl);
-    await writeEdgeCache(cache, ctx, cacheKey, response);
+    }, 200, responseCacheControl);
+    if (quoteCount > 0) {
+      await writeEdgeCache(cache, ctx, cacheKey, response);
+    }
     return response;
   } catch (error) {
     // Fail-soft fallback to Yahoo Finance v8 for small symbol batches (<= 8) if MIS is unreachable.
@@ -867,13 +891,10 @@ async function handleQuotes(request, url, ctx, { fetchImpl, cache, now }) {
 
 async function handleChart(request, url, ctx, { fetchImpl, cache, now }) {
   const rawSym = String(url.searchParams.get("symbol") || "").trim();
-  const match = SYMBOL_KEY_PATTERN.exec(rawSym);
-  if (!match || match[2] === "o00") {
+  const symbolKey = normalizeSymbolKey(rawSym);
+  if (!symbolKey || symbolKey === "otc_o00") {
     return jsonResponse({ status: "error", code: "invalid_symbol" }, 400, "no-store");
   }
-  const ex = match[1].toLowerCase();
-  const code = match[2] === "t00" ? "t00" : match[2].toUpperCase();
-  const symbolKey = `${ex}_${code}`;
 
   const cacheKey = new Request(`${url.origin}${ROUTE_CHART}?symbol=${encodeURIComponent(symbolKey)}`);
   const hit = await readEdgeCache(cache, cacheKey);
@@ -941,6 +962,10 @@ async function handleMarketBoard(request, url, ctx, { fetchImpl, cache, now }) {
     .sort((a, b) => (b.volume_lots ?? 0) - (a.volume_lots ?? 0) || a.stock_id.localeCompare(b.stock_id))
     .slice(0, 30);
 
+  const boardCacheControl = twse && tpex
+    ? "public, max-age=60, s-maxage=300"
+    : "public, max-age=30, s-maxage=60";
+
   const response = jsonResponse({
     source: "TWSE / TPEx OpenAPI",
     sources: {
@@ -969,11 +994,13 @@ async function handleMarketBoard(request, url, ctx, { fetchImpl, cache, now }) {
             gainers: tpex.rankings.gainers,
             decliners: tpex.rankings.decliners,
             active_value: tpex.rankings.active,
-            active_volume: [...tpex.rankings.active].sort((a, b) => (b.volume_lots ?? 0) - (a.volume_lots ?? 0)),
+            active_volume: [...tpex.rankings.active].sort(
+              (a, b) => (b.volume_lots ?? 0) - (a.volume_lots ?? 0) || a.stock_id.localeCompare(b.stock_id),
+            ),
           }
         : { gainers: [], decliners: [], active_value: [], active_volume: [] },
     },
-  }, 200, "public, max-age=60, s-maxage=300");
+  }, 200, boardCacheControl);
 
   await writeEdgeCache(cache, ctx, cacheKey, response);
   return response;

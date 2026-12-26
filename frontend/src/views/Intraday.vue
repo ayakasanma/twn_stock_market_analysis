@@ -334,7 +334,7 @@
                 </div>
                 <div>
                   <dt>建倉評分</dt>
-                  <dd>{{ spotlightSignal.setup_score != null ? spotlightSignal.setup_score.toFixed(1) : "—" }}</dd>
+                  <dd>{{ spotlightSignal.setup_score != null && Number.isFinite(Number(spotlightSignal.setup_score)) ? Number(spotlightSignal.setup_score).toFixed(1) : "—" }}</dd>
                 </div>
                 <div>
                   <dt>MA20 乖離</dt>
@@ -693,6 +693,8 @@ let quotesController = null;
 let chartController = null;
 let boardController = null;
 let chartSeq = 0;
+let unmounted = false;
+let initializing = true;
 
 function effectivePrice(quote) {
   if (!quote) return null;
@@ -718,7 +720,11 @@ function readLocalWatchlist() {
 }
 
 function writeLocalWatchlist(ids) {
-  localStorage.setItem(WATCHLIST_KEY, JSON.stringify(ids.map((stock_id) => ({ stock_id }))));
+  try {
+    localStorage.setItem(WATCHLIST_KEY, JSON.stringify(ids.map((stock_id) => ({ stock_id }))));
+  } catch {
+    // Ignore storage quota / privacy mode errors cleanly.
+  }
 }
 
 function resolveKeyForStockId(stockId, explicitMarket = "") {
@@ -806,9 +812,11 @@ const spotlightTimestamp = computed(() => {
 const spotlightVolumeEstimate = computed(() =>
   estimateIntradayVolume(spotlightQuote.value?.volume_lots, now.value, spotlightQuote.value?.trade_date),
 );
-const activeSpotlightChart = computed(() =>
-  spotlightChart.value?.symbol === spotlightKey.value ? spotlightChart.value : null,
-);
+const activeSpotlightChart = computed(() => {
+  if (spotlightChart.value?.symbol === spotlightKey.value) return spotlightChart.value;
+  if (spotlightKey.value === "tse_t00" && taiexChart.value?.symbol === "tse_t00") return taiexChart.value;
+  return null;
+});
 const vwapBiasPct = computed(() => {
   const price = spotlightEffectivePrice.value;
   const vwap = activeSpotlightChart.value?.vwap;
@@ -973,7 +981,15 @@ function collectBatchSymbols() {
 }
 
 async function fetchQuotesBatch(extraSymbols = []) {
-  const symbols = Array.from(new Set([...collectBatchSymbols(), ...extraSymbols])).slice(0, 40);
+  if (unmounted) return;
+  const prioritized = [
+    "tse_t00",
+    "otc_o00",
+    spotlightKey.value,
+    ...extraSymbols,
+    ...collectBatchSymbols(),
+  ].filter(Boolean);
+  const symbols = Array.from(new Set(prioritized)).slice(0, 40);
   if (!symbols.length) return;
   quotesController?.abort();
   quotesController = new AbortController();
@@ -984,18 +1000,20 @@ async function fetchQuotesBatch(extraSymbols = []) {
     if (!res.ok) throw new Error(`報價服務回應 HTTP ${res.status}`);
     if (!ct.includes("application/json")) throw new Error("報價端點回傳非 JSON");
     const payload = await res.json();
+    if (unmounted) return;
     if (payload?.quotes && typeof payload.quotes === "object") {
       quotesMap.value = { ...quotesMap.value, ...payload.quotes };
       quoteError.value = "";
     }
   } catch (err) {
-    if (err?.name !== "AbortError") {
+    if (!unmounted && err?.name !== "AbortError") {
       quoteError.value = `即時報價暫時無法更新：${err?.message || "連線異常"}`;
     }
   }
 }
 
 async function fetchChartFor(symbolKey, targetRef) {
+  if (unmounted) return;
   if (!symbolKey || symbolKey === "otc_o00") {
     if (targetRef === spotlightChart) {
       spotlightChart.value = null;
@@ -1021,20 +1039,21 @@ async function fetchChartFor(symbolKey, targetRef) {
     if (!res.ok) throw new Error(`HTTP ${res.status}`);
     if (!ct.includes("application/json")) throw new Error("走勢端點回傳非 JSON");
     const data = await res.json();
-    if (isSpotlight && seq !== chartSeq) return;
+    if (unmounted || (isSpotlight && seq !== chartSeq)) return;
     targetRef.value = data;
     if (symbolKey === "tse_t00") taiexChart.value = data;
     lastChartFetchAt = Date.now();
   } catch (err) {
-    if (err?.name !== "AbortError" && (!isSpotlight || seq === chartSeq)) {
+    if (!unmounted && err?.name !== "AbortError" && (!isSpotlight || seq === chartSeq)) {
       if (isSpotlight) chartError.value = `5 分走勢暫時無法取得：${err?.message || "連線異常"}`;
     }
   } finally {
-    if (isSpotlight && seq === chartSeq) chartLoading.value = false;
+    if (!unmounted && isSpotlight && seq === chartSeq) chartLoading.value = false;
   }
 }
 
 async function fetchMarketBoard() {
+  if (unmounted) return;
   boardController?.abort();
   boardController = new AbortController();
   boardLoading.value = true;
@@ -1045,14 +1064,15 @@ async function fetchMarketBoard() {
     if (!res.ok) throw new Error(`HTTP ${res.status}`);
     if (!ct.includes("application/json")) throw new Error("排行端點回傳非 JSON");
     const data = await res.json();
+    if (unmounted) return;
     marketBoard.value = data;
     lastBoardFetchAt = Date.now();
   } catch (err) {
-    if (err?.name !== "AbortError") {
+    if (!unmounted && err?.name !== "AbortError") {
       boardError.value = `上市櫃公開排行暫時無法更新：${err?.message || "連線異常"}`;
     }
   } finally {
-    boardLoading.value = false;
+    if (!unmounted) boardLoading.value = false;
   }
 }
 
@@ -1063,12 +1083,13 @@ async function loadWatchlist() {
   }
   try {
     const data = await cachedFetch("/api/watchlist", () => fetchJson("/api/watchlist"));
+    if (unmounted) return;
     const fromApi = (data?.items || [])
       .map((item) => normalizeIntradayStockId(item?.stock_id))
       .filter((id) => id && id !== "t00" && id !== "o00");
     watchlistIds.value = fromApi.length ? fromApi : readLocalWatchlist();
   } catch {
-    watchlistIds.value = readLocalWatchlist();
+    if (!unmounted) watchlistIds.value = readLocalWatchlist();
   }
 }
 
@@ -1082,6 +1103,7 @@ async function loadPostCloseContext() {
       () => fetchJson("/api/screen/high-risk?lookback=5&rise_threshold=10&min_volume=1000"),
     ),
   ]);
+  if (unmounted) return;
   if (indexRes.status === "fulfilled" && Array.isArray(indexRes.value?.items)) {
     stockIndexItems.value = indexRes.value.items;
   }
@@ -1097,6 +1119,7 @@ async function loadPostCloseContext() {
     highRiskItems.value = highRiskRes.value.items;
   }
   await loadWatchlist();
+  if (unmounted) return;
   if (watchlistIds.value.length > 0 && activeMonitorTab.value === "bellwether") {
     activeMonitorTab.value = "watchlist";
   }
@@ -1140,6 +1163,7 @@ async function selectStockById(stockId, explicitMarket = "", { scroll = false } 
   const tseKey = `tse_${id}`;
   const otcKey = `otc_${id}`;
   await fetchQuotesBatch([tseKey, otcKey]);
+  if (unmounted) return;
   const hitKey = quotesMap.value[tseKey]?.price != null || quotesMap.value[tseKey]?.prev_close != null
     ? tseKey
     : (quotesMap.value[otcKey]?.price != null || quotesMap.value[otcKey]?.prev_close != null ? otcKey : tseKey);
@@ -1189,11 +1213,14 @@ async function toggleSpotlightWatch() {
         ? `/api/watchlist/remove?stock_id=${encodeURIComponent(id)}`
         : `/api/watchlist/add?stock_id=${encodeURIComponent(id)}`;
       await fetchJson(endpoint, { method: "POST" });
+      if (unmounted) return;
       invalidate("/api/watchlist");
       await loadWatchlist();
+      if (unmounted) return;
       notice.value = already ? `已從自選移除 ${id}。` : `已將 ${id} 加入自選股。`;
     }
   } catch (err) {
+    if (unmounted) return;
     // Fallback to local watchlist if backend DB has not loaded stock_basic for this ETF yet
     const next = already
       ? watchlistIds.value.filter((x) => x !== id)
@@ -1202,7 +1229,7 @@ async function toggleSpotlightWatch() {
     watchlistIds.value = next;
     notice.value = already ? `已移除 ${id}。` : `已將 ${id} 暫存至本機自選（${err?.message || "後端未建檔"}）。`;
   } finally {
-    watchBusy.value = false;
+    if (!unmounted) watchBusy.value = false;
   }
 }
 
@@ -1236,12 +1263,12 @@ async function manualRefresh() {
     }
     await Promise.all(tasks);
   } finally {
-    refreshingAll.value = false;
+    if (!unmounted) refreshingAll.value = false;
   }
 }
 
 watch(activeMonitorTab, () => {
-  fetchQuotesBatch();
+  if (!initializing && !unmounted) fetchQuotesBatch();
 });
 
 watch(
@@ -1261,9 +1288,10 @@ onMounted(async () => {
 
   if (initialQueryId && initialQueryId !== "2330") {
     await postClosePromise;
+    if (unmounted) return;
     const key = resolveKeyForStockId(initialQueryId) || `tse_${initialQueryId}`;
     spotlightKey.value = key;
-    searchInput.value = initialQueryId;
+    searchInput.value = initialQueryId === "t00" || initialQueryId === "o00" ? "" : initialQueryId;
   } else {
     searchInput.value = "2330";
   }
@@ -1274,8 +1302,11 @@ onMounted(async () => {
     spotlightKey.value !== "tse_t00" ? fetchChartFor(spotlightKey.value, spotlightChart) : Promise.resolve(),
     fetchMarketBoard(),
   ]);
+  if (unmounted) return;
 
   await postClosePromise;
+  if (unmounted) return;
+  initializing = false;
   // Re-batch quotes once watchlist & post-close focus tabs resolve.
   fetchQuotesBatch();
 
@@ -1301,8 +1332,11 @@ onMounted(async () => {
 });
 
 onUnmounted(() => {
+  unmounted = true;
   if (clockTimer != null) window.clearInterval(clockTimer);
   if (pollTimer != null) window.clearInterval(pollTimer);
+  clockTimer = null;
+  pollTimer = null;
   quotesController?.abort();
   chartController?.abort();
   boardController?.abort();

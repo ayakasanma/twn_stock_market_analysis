@@ -205,7 +205,8 @@ jobs:
           # Only consider skipping Saturday full export if Friday's production
           # deploy already succeeded on the default branch AND TDCC's latest
           # weekly snapshot date is already present in SQLite.
-          friday_cutoff="$(TZ=Asia/Taipei date -u -d 'yesterday 17:00:00' +%Y-%m-%dT%H:%M:%SZ)"
+          friday_date="$(TZ=Asia/Taipei date -d 'yesterday' +%F)"
+          friday_cutoff="$(date -u -d "TZ=\"Asia/Taipei\" ${friday_date} 17:00:00" +%Y-%m-%dT%H:%M:%SZ)"
           friday_ok="$(gh run list \
             --workflow deploy-cloudflare-pages.yml \
             --branch "${DEFAULT_BRANCH}" \

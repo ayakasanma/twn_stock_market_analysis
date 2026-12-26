@@ -89,9 +89,10 @@
       </p>
 
       <div class="filters">
-        <label>股票代號
-          <StockSearch ref="deepSearch" v-model="deep.stockId" placeholder="代號或名稱，例如台積電" @submit="runDeep()" />
-        </label>
+        <div class="filter-field">
+          <label for="kb-deep-stock">股票代號</label>
+          <StockSearch ref="deepSearch" v-model="deep.stockId" input-id="kb-deep-stock" placeholder="代號或名稱，例如台積電" @submit="runDeep()" />
+        </div>
         <label>回看天數
           <input type="number" min="60" max="720" step="30" v-model.number="deep.lookbackDays" :disabled="isStaticApiMode" />
         </label>
@@ -824,7 +825,7 @@ onUnmounted(() => {
 </script>
 
 <style scoped>
-.tabs { display: flex; gap: .5rem; padding: .35rem .5rem; }
+.tabs { display: flex; flex-wrap: wrap; gap: .5rem; padding: .35rem .5rem; }
 .tabs button {
   background: transparent; color: var(--muted); border: 1px solid var(--border-strong);
   padding: .4rem .9rem; border-radius: 999px; cursor: pointer; font-size: .9rem;
@@ -833,6 +834,7 @@ onUnmounted(() => {
 
 .filters { display: flex; gap: 0.75rem; align-items: center; flex-wrap: wrap; margin-bottom: 0.75rem; }
 .filters label { font-size: 0.85rem; color: var(--muted); display: inline-flex; align-items: center; gap: 0.3rem; }
+.filter-field { display: inline-flex; align-items: center; gap: 0.4rem; flex-wrap: wrap; }
 .filters input { width: 110px; }
 .reason { max-width: 360px; }
 .table-wrap { overflow-x: auto; max-width: 100%; }

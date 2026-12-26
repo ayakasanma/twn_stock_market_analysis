@@ -12,7 +12,7 @@ def send_failure_alert(unit: str) -> int:
     recipient = os.getenv("ALERT_TO", "").strip()
     if not host or not sender or not recipient:
         return 0
-    port = int(os.getenv("ALERT_SMTP_PORT", "587"))
+    port = int((os.getenv("ALERT_SMTP_PORT") or "587").strip() or "587")
     message = EmailMessage()
     message["Subject"] = f"[twn-stock] systemd failure: {unit}"
     message["From"] = sender

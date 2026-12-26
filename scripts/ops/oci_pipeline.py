@@ -426,14 +426,14 @@ def prune_old_directories(parent: Path, *, max_age_days: int, protected: Path | 
 
 
 def prepare_frontend_workspace(repo: Path, run_dir: Path) -> Path:
-    source = repo / "frontend"
+    source = repo.resolve() / "frontend"
     destination = run_dir / "frontend"
     shutil.copytree(
         source,
         destination,
         ignore=shutil.ignore_patterns("node_modules", "dist", "static-api"),
     )
-    node_modules = source / "node_modules"
+    node_modules = (source / "node_modules").resolve()
     if not node_modules.exists():
         raise RuntimeError("frontend/node_modules missing; run the release synchronizer first")
     (destination / "node_modules").symlink_to(node_modules, target_is_directory=True)

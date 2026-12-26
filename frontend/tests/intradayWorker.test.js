@@ -427,4 +427,82 @@ test("/intraday/market-board merges TWSE+TPEx, handles -- sector pct, and degrad
   );
   assert.equal(allFail.status, 503);
   assert.equal(allFail.headers.get("Cache-Control"), "no-store");
+  // Degraded market-board uses shorter TTL than full dual-market response
+  assert.match(resp.headers.get("Cache-Control"), /s-maxage=60/);
+});
+
+test("rejects cross-exchange index keys, missing symbols, and skips null Yahoo timestamps", async () => {
+  const noCall = async () => { throw new Error("should not call upstream"); };
+  for (const url of [
+    "https://twn-stock-market-analysis.pages.dev/intraday/quotes",
+    "https://twn-stock-market-analysis.pages.dev/intraday/quotes?symbols=otc_t00",
+    "https://twn-stock-market-analysis.pages.dev/intraday/quotes?symbols=tse_o00",
+    "https://twn-stock-market-analysis.pages.dev/intraday/chart?symbol=otc_t00",
+    "https://twn-stock-market-analysis.pages.dev/intraday/chart?symbol=tse_o00",
+    "https://twn-stock-market-analysis.pages.dev/intraday/chart",
+  ]) {
+    const resp = await handleIntradayRequest(new Request(url), {}, undefined, { fetchImpl: noCall, cache: null, now: () => NOW });
+    assert.equal(resp.status, 400, `expected 400 for ${url}`);
+    assert.equal(resp.headers.get("Cache-Control"), "no-store");
+  }
+
+  // Null/zero/negative/out-of-range timestamps in Yahoo payload must be skipped without throwing RangeError
+  const nullTsFetch = async () => new Response(JSON.stringify({
+    chart: {
+      result: [{
+        meta: { chartPreviousClose: 100, regularMarketPrice: 102, regularMarketTime: 1e20 },
+        timestamp: [null, 0, -5, 1e20, 1790125200],
+        indicators: { quote: [{ open: [100, 100, 100, 100, 101], high: [101, 101, 101, 101, 103], low: [99, 99, 99, 99, 100], close: [100, 100, 100, 100, 102], volume: [1000, 1000, 1000, 1000, 2000] }] },
+      }],
+    },
+  }), { status: 200, headers: { "Content-Type": "application/json" } });
+
+  const chartResp = await handleIntradayRequest(
+    new Request("https://twn-stock-market-analysis.pages.dev/intraday/chart?symbol=tse_2330"),
+    {}, undefined, { fetchImpl: nullTsFetch, cache: null, now: () => NOW },
+  );
+  assert.equal(chartResp.status, 200);
+  const chart = await chartResp.json();
+  assert.equal(chart.points.length, 1);
+  assert.equal(chart.points[0].time, 1790125200);
+  assert.equal(chart.market_time, null);
+});
+
+test("empty MIS quotes are never edge-cached and malformed TWSE daily rows fail closed", async () => {
+  let cacheWrites = 0;
+  const cache = {
+    async match() { return null; },
+    async put() { cacheWrites += 1; },
+  };
+  const emptyMisResp = await handleIntradayRequest(
+    new Request("https://twn-stock-market-analysis.pages.dev/intraday/quotes?symbols=tse_2330"),
+    {}, undefined, {
+      fetchImpl: async () => new Response(JSON.stringify({ msgArray: [] }), { status: 200, headers: { "Content-Type": "application/json" } }),
+      cache,
+      now: () => NOW,
+    },
+  );
+  assert.equal(emptyMisResp.status, 200);
+  assert.equal(emptyMisResp.headers.get("Cache-Control"), "no-store");
+  assert.equal(cacheWrites, 0);
+
+  // TWSE payload with only invalid/non-equity rows + unavailable TPEx -> 503
+  const malformedTwse = await handleIntradayRequest(
+    new Request("https://twn-stock-market-analysis.pages.dev/intraday/market-board"),
+    {}, undefined, {
+      fetchImpl: async (url) => {
+        if (url === TWSE_DAILY) {
+          return new Response(JSON.stringify([{ Code: "BAD", Name: "", ClosingPrice: "--" }]), {
+            status: 200,
+            headers: { "Content-Type": "application/json" },
+          });
+        }
+        return new Response("down", { status: 503 });
+      },
+      cache: null,
+      now: () => NOW,
+    },
+  );
+  assert.equal(malformedTwse.status, 503);
+  assert.equal(malformedTwse.headers.get("Cache-Control"), "no-store");
 });

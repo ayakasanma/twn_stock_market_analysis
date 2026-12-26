@@ -18,10 +18,10 @@
       </div>
     </div>
 
-    <div v-if="loading && !points.length" class="chart-state">載入 5 分 K 走勢中…</div>
-    <div v-else-if="error && !points.length" class="chart-state chart-state-error">{{ error }}</div>
-    <div v-else-if="!points.length" class="chart-state">此標的目前無 5 分鐘走勢資料（櫃買指數僅提供即時指數報價）。</div>
-    <div v-show="points.length > 0" ref="chartEl" class="chart-canvas" :style="{ height: `${height}px` }"></div>
+    <div v-if="loading && !sortedPoints.length" class="chart-state">載入 5 分 K 走勢中…</div>
+    <div v-else-if="error && !sortedPoints.length" class="chart-state chart-state-error">{{ error }}</div>
+    <div v-else-if="!sortedPoints.length" class="chart-state">此標的目前無 5 分鐘走勢資料（櫃買指數僅提供即時指數報價）。</div>
+    <div v-show="sortedPoints.length > 0" ref="chartEl" class="chart-canvas" :style="{ height: `${height}px` }"></div>
   </div>
 </template>
 
@@ -61,22 +61,38 @@ function formatTaipeiEpoch(timeValue) {
   return TAIPEI_HM.format(new Date(seconds * 1000));
 }
 
+function finitePositive(value) {
+  if (value === null || value === undefined || typeof value === "boolean") return null;
+  if (typeof value === "string" && !value.trim()) return null;
+  const parsed = Number(value);
+  return Number.isFinite(parsed) && parsed > 0 ? parsed : null;
+}
+
+function finiteNonNegative(value) {
+  if (value === null || value === undefined || typeof value === "boolean") return null;
+  if (typeof value === "string" && !value.trim()) return null;
+  const parsed = Number(value);
+  return Number.isFinite(parsed) && parsed >= 0 ? parsed : null;
+}
+
 const sortedPoints = computed(() => {
   const seen = new Set();
   const list = [];
   for (const pt of props.points || []) {
-    const t = Number(pt?.time);
-    const c = Number(pt?.close);
-    if (!Number.isFinite(t) || !Number.isFinite(c) || c <= 0 || seen.has(t)) continue;
+    const rawTime = finitePositive(pt?.time);
+    const c = finitePositive(pt?.close);
+    if (rawTime === null || c === null) continue;
+    const t = Math.trunc(rawTime);
+    if (t <= 0 || seen.has(t)) continue;
     seen.add(t);
     list.push({
-      time: Math.trunc(t),
+      time: t,
       label: pt.label || formatTaipeiEpoch(t),
-      open: Number.isFinite(Number(pt.open)) ? Number(pt.open) : c,
-      high: Number.isFinite(Number(pt.high)) ? Number(pt.high) : c,
-      low: Number.isFinite(Number(pt.low)) ? Number(pt.low) : c,
+      open: finitePositive(pt.open) ?? c,
+      high: finitePositive(pt.high) ?? c,
+      low: finitePositive(pt.low) ?? c,
       close: c,
-      volume_lots: Number.isFinite(Number(pt.volume_lots)) ? Number(pt.volume_lots) : 0,
+      volume_lots: finiteNonNegative(pt.volume_lots) ?? 0,
     });
   }
   list.sort((a, b) => a.time - b.time);

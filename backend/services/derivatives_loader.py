@@ -270,7 +270,7 @@ def derivative_snapshot(
                 SELECT close FROM kline_technical
                 WHERE stock_id=:sid
                   AND close IS NOT NULL AND close > 0
-                  AND (volume IS NULL OR volume > 0)
+                  AND volume IS NOT NULL AND volume > 0
                 ORDER BY date DESC LIMIT 1
                 """
             ),
@@ -366,7 +366,11 @@ def derivative_snapshot(
         far = float(futures[1].get("settlement_price") or 0)
         if near > 0 and far > 0:
             term_spread_pct = (far - near) / near * 100.0
-    near_basis = float(futures[0].get("basis_pct") or 0.0) if futures else None
+    near_basis = (
+        float(futures[0]["basis_pct"])
+        if futures and futures[0].get("basis_pct") is not None
+        else None
+    )
     if near_basis is None:
         basis_impact = "no_data"
     elif abs(near_basis) >= 1.5:

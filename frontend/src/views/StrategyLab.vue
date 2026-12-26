@@ -142,7 +142,7 @@
               <span>樣本外 n={{ integer(item.backtest?.walk_forward_market?.sample_count) }}</span>
               <span>{{ item.family === "distribution_warning" ? "避跌效益" : "淨平均" }} <b :class="metricTone(item.backtest?.walk_forward_market?.avg_return_pct)">{{ pct(item.backtest?.walk_forward_market?.avg_return_pct) }}</b></span>
               <span>勝率 {{ pct(item.backtest?.walk_forward_market?.win_rate_pct) }}</span>
-              <span>PF {{ number(item.backtest?.walk_forward_market?.profit_factor, 2) }}</span>
+              <span>PF {{ profitFactor(item.backtest?.walk_forward_market) }}</span>
               <span>個股 n={{ integer(item.backtest?.stock?.sample_count) }}</span>
             </div>
           </article>
@@ -220,7 +220,7 @@
                   <td>{{ integer(item.metrics?.sample_count) }}</td>
                   <td :class="metricTone(item.metrics?.avg_return_pct)">{{ pct(item.metrics?.avg_return_pct) }}</td>
                   <td>{{ pct(item.metrics?.win_rate_pct) }} <small>{{ interval(item.metrics?.win_rate_ci95) }}</small></td>
-                  <td>{{ number(item.metrics?.profit_factor, 2) }}</td>
+                  <td>{{ profitFactor(item.metrics) }}</td>
                   <td class="negative">{{ pct(item.metrics?.max_drawdown_pct) }}</td>
                   <td :class="metricTone(item.recent_12m?.avg_return_pct)">{{ pct(item.recent_12m?.avg_return_pct) }} <small>n={{ integer(item.recent_12m?.sample_count) }}</small></td>
                   <td>{{ item.metrics?.stability_grade || "-" }}</td>
@@ -243,11 +243,11 @@
         <div v-if="selectedVariant" class="breakdown-grid">
           <div class="card table-card">
             <h3>逐年結果</h3>
-            <div class="table-wrap"><table><thead><tr><th>年度</th><th>樣本</th><th>{{ selectedVariant.direction === "avoid" ? "避跌效益" : "淨平均" }}</th><th>勝率</th><th>PF</th><th>最大回落</th></tr></thead><tbody><tr v-for="row in selectedVariant.by_year || []" :key="row.year"><td>{{ row.year }}</td><td>{{ integer(row.sample_count) }}</td><td :class="metricTone(row.avg_return_pct)">{{ pct(row.avg_return_pct) }}</td><td>{{ pct(row.win_rate_pct) }}</td><td>{{ number(row.profit_factor, 2) }}</td><td class="negative">{{ pct(row.max_drawdown_pct) }}</td></tr></tbody></table></div>
+            <div class="table-wrap"><table><thead><tr><th>年度</th><th>樣本</th><th>{{ selectedVariant.direction === "avoid" ? "避跌效益" : "淨平均" }}</th><th>勝率</th><th>PF</th><th>最大回落</th></tr></thead><tbody><tr v-for="row in selectedVariant.by_year || []" :key="row.year"><td>{{ row.year }}</td><td>{{ integer(row.sample_count) }}</td><td :class="metricTone(row.avg_return_pct)">{{ pct(row.avg_return_pct) }}</td><td>{{ pct(row.win_rate_pct) }}</td><td>{{ profitFactor(row) }}</td><td class="negative">{{ pct(row.max_drawdown_pct) }}</td></tr></tbody></table></div>
           </div>
           <div class="card table-card">
             <h3>盤勢分解</h3>
-            <div class="table-wrap"><table><thead><tr><th>盤勢</th><th>樣本</th><th>{{ selectedVariant.direction === "avoid" ? "避跌效益" : "淨平均" }}</th><th>勝率</th><th>PF</th><th>最大回落</th></tr></thead><tbody><tr v-for="row in selectedVariant.by_regime || []" :key="row.regime"><td>{{ regimeLabel(row.regime) }}</td><td>{{ integer(row.sample_count) }}</td><td :class="metricTone(row.avg_return_pct)">{{ pct(row.avg_return_pct) }}</td><td>{{ pct(row.win_rate_pct) }}</td><td>{{ number(row.profit_factor, 2) }}</td><td class="negative">{{ pct(row.max_drawdown_pct) }}</td></tr></tbody></table></div>
+            <div class="table-wrap"><table><thead><tr><th>盤勢</th><th>樣本</th><th>{{ selectedVariant.direction === "avoid" ? "避跌效益" : "淨平均" }}</th><th>勝率</th><th>PF</th><th>最大回落</th></tr></thead><tbody><tr v-for="row in selectedVariant.by_regime || []" :key="row.regime"><td>{{ regimeLabel(row.regime) }}</td><td>{{ integer(row.sample_count) }}</td><td :class="metricTone(row.avg_return_pct)">{{ pct(row.avg_return_pct) }}</td><td>{{ pct(row.win_rate_pct) }}</td><td>{{ profitFactor(row) }}</td><td class="negative">{{ pct(row.max_drawdown_pct) }}</td></tr></tbody></table></div>
           </div>
         </div>
         <div v-if="selectedVariant" class="card horizon-card">

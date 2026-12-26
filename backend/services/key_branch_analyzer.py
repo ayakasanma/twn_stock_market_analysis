@@ -538,7 +538,7 @@ def analyze_stock_key_branches(
     else:
         as_of = _to_date(as_of)
 
-    start = as_of - timedelta(days=lookback_days)
+    start = max(date.min, as_of - timedelta(days=lookback_days)) if as_of.toordinal() > lookback_days else date.min
     df = _load_stock_branch_df(db, stock_id, start, as_of)
     # Point-in-time bound: never load K-lines after as_of (prevents lookahead bias).
     kline = _load_kline_df(db, stock_id, start, as_of)
@@ -564,6 +564,8 @@ def analyze_stock_key_branches(
             "lookback_days": lookback_days,
             "current_close": current_close,
             "branches_total": 0,
+            "key_branch_count": 0,
+            "next_day_flip_count": 0,
             "branches": [],
             "recent_buying": [],
             "recent_selling": [],
@@ -572,7 +574,9 @@ def analyze_stock_key_branches(
         }
 
     total_stock_activity = float(df["net"].abs().sum()) or 1.0
-    recent_cutoff = pd.Timestamp(as_of - timedelta(days=int(round(RECENT_WINDOW_DAYS * 1.6))))
+    recent_delta = int(round(RECENT_WINDOW_DAYS * 1.6))
+    recent_cutoff_d = as_of - timedelta(days=recent_delta) if as_of.toordinal() > recent_delta else date.min
+    recent_cutoff = pd.Timestamp(recent_cutoff_d)
     available_kline = kline[kline.index <= pd.Timestamp(as_of)]
     recent_5_dates = set(available_kline.tail(5).index)
     recent_20_dates = set(available_kline.tail(20).index)

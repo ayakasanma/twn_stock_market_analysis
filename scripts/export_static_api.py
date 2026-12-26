@@ -702,7 +702,7 @@ def collect_stock_ids(*payloads: Any, limit: int = 80) -> list[str]:
 
 
 def all_market_stock_ids(db) -> list[str]:
-    """Stocks with K-line data, suitable for a static chart route."""
+    """Stocks with at least one valid positive OHLCV K-line, suitable for a static chart route."""
     rows = db.execute(
         text(
             f"""
@@ -710,6 +710,11 @@ def all_market_stock_ids(db) -> list[str]:
             FROM stock_basic s
             JOIN kline_technical k ON k.stock_id = s.stock_id
             WHERE {FOUR_DIGIT_STOCK_SQL.replace('stock_id', 's.stock_id')}
+              AND k.open IS NOT NULL AND k.high IS NOT NULL
+              AND k.low IS NOT NULL AND k.close IS NOT NULL
+              AND k.volume IS NOT NULL
+              AND k.open > 0 AND k.high > 0 AND k.low > 0
+              AND k.close > 0 AND k.volume > 0
             ORDER BY CAST(s.stock_id AS INTEGER)
             """
         )
@@ -1197,6 +1202,10 @@ def build_taiwan_stock_export_bundle(
                 ).fetchone()
                 valuation_tier = str(val_row[0]) if val_row and val_row[0] else None
         except Exception as exc:
+            try:
+                db.rollback()
+            except Exception:
+                pass
             result["prefetch_error"] = str(exc)
             result["analysis_fallback"] = _build_fallback()
             return result
@@ -1234,6 +1243,10 @@ def build_taiwan_stock_export_bundle(
                 export_context=export_context,
             )
         except Exception as exc:
+            try:
+                db.rollback()
+            except Exception:
+                pass
             result["analysis_error"] = str(exc)
             result["analysis_fallback"] = _build_fallback()
         result["timings"]["analysis"] = time.perf_counter() - analysis_started
@@ -1603,7 +1616,15 @@ def export_static_api(
             minimum=max(0, int(min_stock_count)),
             required_stock_ids=required_stock_ids,
         )
-        stock_ids = list(dict.fromkeys([*market_stock_ids, *priority_stock_ids]))
+        market_stock_set = set(market_stock_ids)
+        stock_ids = list(
+            dict.fromkeys(
+                [
+                    *market_stock_ids,
+                    *(sid for sid in priority_stock_ids if sid in market_stock_set),
+                ]
+            )
+        )
         exported_stocks = 0
         normalized_stock_workers = max(1, min(int(stock_workers), 8))
         supply_chain_export_cache = prepare_supply_chain_export_cache(db)
@@ -1779,6 +1800,7 @@ def export_static_api(
                 "static_export_stock_phase_seconds": {
                     key: round(value, 3) for key, value in phase_seconds.items()
                 },
+                "static_export_total_seconds": round(elapsed_total, 3),
                 **universe_quality,
                 **global_cache_quality,
                 **required_asset_quality,

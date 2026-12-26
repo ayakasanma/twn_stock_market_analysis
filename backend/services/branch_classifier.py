@@ -52,6 +52,13 @@ def _to_date(value: date | datetime | str) -> date:
     return date.fromisoformat(str(value)[:10])
 
 
+def _safe_date_minus(d: date, days: int) -> date:
+    try:
+        return d - timedelta(days=days)
+    except OverflowError:
+        return date.min
+
+
 def _load_stock_name_map(db: Session) -> dict[str, str]:
     rows = db.execute(text("SELECT stock_id, name FROM stock_basic")).fetchall()
     return {str(r[0]): str(r[1] or "") for r in rows if r and r[0]}
@@ -163,7 +170,7 @@ def classify_branch_from_history(
         return cached_val
 
     ref_date = _to_date(as_of) if as_of is not None else _taipei_today()
-    start = ref_date - timedelta(days=lookback_days)
+    start = _safe_date_minus(ref_date, lookback_days)
     rows = db.execute(
         text("""
             SELECT date, stock_id, buy, sell FROM daily_chip
@@ -234,7 +241,7 @@ def get_branch_recent_trades(
 ) -> List[dict]:
     """分點探索：該分點近期操作標的。"""
     as_of_d = _to_date(as_of)
-    start = as_of_d - timedelta(days=max(20, int(days) * 3 + 12))
+    start = _safe_date_minus(as_of_d, max(20, int(days) * 3 + 12))
     rows = db.execute(
         text("""
             SELECT date, stock_id, buy, sell, price, securities_trader
@@ -324,7 +331,7 @@ def next_day_pressure_stocks(
     回傳欄位包含 net_buy（張）、top_trader_name（以「外資/投信/自營」標示，供前端沿用欄位）。
     """
     as_of_d = _to_date(as_of)
-    start_k = as_of_d - timedelta(days=max(30, lookback * 4 + 14))
+    start_k = _safe_date_minus(as_of_d, max(30, lookback * 4 + 14))
     kline_rows = db.execute(
         text(
             """
@@ -456,7 +463,7 @@ def swing_main_stocks(
     """
     as_of_d = _to_date(as_of)
     # 預留春節與長假緩衝，再依各股實際最近 lookback 個交易日加總。
-    start = as_of_d - timedelta(days=max(45, lookback * 3 + 15))
+    start = _safe_date_minus(as_of_d, max(45, lookback * 3 + 15))
     inst_rows = db.execute(
         text(
             """
@@ -590,7 +597,7 @@ def key_branch_stocks(
     回傳依 key_score 由高到低排序。
     """
     as_of_d = _to_date(as_of)
-    start = as_of_d - timedelta(days=max(25, lookback * 3 + 12))
+    start = _safe_date_minus(as_of_d, max(25, lookback * 3 + 12))
     scoped_ids = [str(s).strip() for s in (stock_ids or []) if str(s).strip()]
     if scoped_ids:
         stmt = text(

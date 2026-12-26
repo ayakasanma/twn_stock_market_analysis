@@ -178,8 +178,16 @@ function clear() {
   activeIndex.value = -1;
 }
 
+function reset() {
+  clearBlurTimer();
+  query.value = "";
+  emit("update:modelValue", "");
+  open.value = false;
+  activeIndex.value = -1;
+}
+
 watch(() => props.modelValue, syncFromValue);
-defineExpose({ submit: resolveAndSubmit });
+defineExpose({ submit: resolveAndSubmit, reset });
 
 onMounted(async () => {
   try {

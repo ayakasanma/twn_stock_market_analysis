@@ -126,7 +126,7 @@ jobs:
           fi
 
           taipei_date="$(TZ=Asia/Taipei date +%F)"
-          cutoff_utc="$(TZ=Asia/Taipei date -u -d "${taipei_date} 13:30:00" +%Y-%m-%dT%H:%M:%SZ)"
+          cutoff_utc="$(date -u -d "TZ=\"Asia/Taipei\" ${taipei_date} 13:30:00" +%Y-%m-%dT%H:%M:%SZ)"
           already_ok="$(gh run list \
             --workflow refresh-market-close.yml \
             --branch "${DEFAULT_BRANCH}" \

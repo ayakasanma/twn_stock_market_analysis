@@ -18,9 +18,9 @@
 
 `frontend/public/_worker.js`（Cloudflare Pages Advanced Mode）與本機開發鏡像 `backend/services/intraday_feed.py`（掛載於 `backend/main.py` 並由 `frontend/vite.config.js` 代理）共同提供四條精準路由，並以 `frontend/public/_routes.json` 嚴格限定只有這四個路徑會觸發 Pages Functions（其餘 SPA 與 `/static-api/*` 維持無限流量靜態傳遞）：
 
-1. **`GET /intraday/quotes?symbols=tse_t00,otc_o00,tse_2330,otc_8358,...`**：僅允許符合 `^(tse|otc)_(t00|o00|[0-9]{4,6}[A-Za-z]?)$` 的代號（單次最多 40 檔、排序去重以最大化邊緣快取命中）。呼叫證交所／櫃買中心基本市況 `mis.twse.com.tw/stock/api/getStockInfo.jsp`，回傳即時價、五檔委買委賣深度、委買賣總量與五檔買盤比、漲跌停狀態及試撮中價；當 MIS 異常且批次 `<= 8` 檔時 fail-soft 退回 Yahoo Finance v8。快取：`s-maxage=15`（台北盤中 08:45–13:40）／`s-maxage=300`（盤後與假日）。
-2. **`GET /intraday/chart?symbol=tse_2330`**：查詢 Yahoo Finance v8 5 分鐘 1 日 OHLCV 走勢並計算累計盤中 VWAP（支援 `tse_t00` 加權指數與上市櫃個股／ETF；因 Yahoo 不支援 `^TWOII`，拒絕 `otc_o00` 回 400）。快取：`s-maxage=60`（盤中）／`s-maxage=600`（盤後與假日）。
-3. **`GET /intraday/market-board`**：以 `Promise.allSettled`／執行緒池並行 fail-soft 讀取證交所 OpenAPI `STOCK_DAY_ALL`、`MI_INDEX`（16 個上市主要類股指數，處理 `漲跌百分比: "--"` 補算）及櫃買中心 OpenAPI 三榜（資料集 [17252](https://data.gov.tw/dataset/17252)、[17253](https://data.gov.tw/dataset/17253)、[17251](https://data.gov.tw/dataset/17251)），整合上市市場廣度（漲跌平家數、漲跌停數、總成交億元）、類股熱力與全市場／上市／上櫃四榜排行（漲幅、跌幅、成交值、成交量）。任一交易所失敗時仍回傳另一市場資料，並於 `sources.{twse,tpex}.status` 誠實標示；兩者皆失敗回 503 `no-store`。快取：`s-maxage=300`。
+1. **`GET /intraday/quotes?symbols=tse_t00,otc_o00,tse_2330,otc_8358,...`**：僅允許符合 `^(?:tse_t00|otc_o00|(?:tse|otc)_[0-9]{4,6}[A-Za-z]?)$` 的代號（明確拒絕無效跨市指數鍵 `otc_t00`／`tse_o00`，單次最多 40 檔、排序去重以最大化邊緣快取命中）。呼叫證交所／櫃買中心基本市況 `mis.twse.com.tw/stock/api/getStockInfo.jsp`，回傳即時價、五檔委買委賣深度、委買賣總量與五檔買盤比、漲跌停狀態及試撮中價；當 MIS 異常且批次 `<= 8` 檔時 fail-soft 退回 Yahoo Finance v8。快取：`s-maxage=15`（台北盤中 08:45–13:40）／`s-maxage=300`（盤後與假日），但 MIS 回傳空結果（`count=0`）時改回 `Cache-Control: no-store` 避免快取空盤。
+2. **`GET /intraday/chart?symbol=tse_2330`**：查詢 Yahoo Finance v8 5 分鐘 1 日 OHLCV 走勢並計算累計盤中 VWAP（支援 `tse_t00` 加權指數與上市櫃個股／ETF；拒絕無效跨市鍵 `otc_t00`／`tse_o00`，且因 Yahoo 不支援 `^TWOII` 拒絕 `otc_o00` 回 400）。快取：`s-maxage=60`（盤中）／`s-maxage=600`（盤後與假日）。
+3. **`GET /intraday/market-board`**：以 `Promise.allSettled`／執行緒池並行 fail-soft 讀取證交所 OpenAPI `STOCK_DAY_ALL`（若有效四碼股為 0 檔則 fail-closed）、`MI_INDEX`（16 個上市主要類股指數，處理 `漲跌百分比: "--"` 補算）及櫃買中心 OpenAPI 三榜（資料集 [17252](https://data.gov.tw/dataset/17252)、[17253](https://data.gov.tw/dataset/17253)、[17251](https://data.gov.tw/dataset/17251)），整合上市市場廣度（漲跌平家數、漲跌停數、總成交億元）、類股熱力與全市場／上市／上櫃四榜排行（漲幅、跌幅、成交值、成交量）。任一交易所失敗時仍回傳另一市場資料，並於 `sources.{twse,tpex}.status` 誠實標示；兩者皆失敗回 503 `no-store`。快取：雙市場正常時 `s-maxage=300`，單市場降級時縮短為 `s-maxage=60`。
 4. **`GET /intraday/tpex-board`**：保留向下相容之上櫃 OpenAPI 舊版三榜契約（維持原有欄位結構與 128 KB 上限、`s-maxage=600`、三榜同日驗證與 `no-store` 錯誤處理）。
 
 前端 `Intraday.vue` 整合大盤脈動（加權指數＋5 分迷你走勢、櫃買指數、上市漲跌廣度、權值風向球）、個股即時戰情（`IntradayChart` 5 分 K＋VWAP＋僅於 `evidence_gate.actionable === true` 才顯示的盤後策略價位線、`IntradayOrderBook` 五檔委託簿、自選股同步 `chip_strategy_watchlist_v1`／`/api/watchlist`）、單次批次監控清單（我的自選／權值風向球／盤後策略焦點／昨日飆風向上／高危險警戒）以及類股熱力與雙市場排行。
@@ -444,3 +444,5 @@ SCHEDULER_ENABLED=false ./venv/bin/uvicorn backend.main:app --host 0.0.0.0 --por
 - 不要把 Cloudflare/GitHub token 寫入 repo。
 - `chip_strategy.db` 是 cache，不應提交到 git。
 - 若改 static API URL，需確認 `frontend/src/stores/apiCache.js` 的 slug 規則與 `scripts/export_static_api.py` 一致。
+- GitHub Actions 排程／watchdog 計算台北時間轉 UTC cutoff 時，必須寫 `date -u -d 'TZ="Asia/Taipei" YYYY-MM-DD HH:MM:SS' +%Y-%m-%dT%H:%M:%SZ`，不可寫 `TZ=Asia/Taipei date -u -d ...`（GNU `date -u` 會在解析 `-d` 前覆蓋為 `TZ=UTC0`，導致 cutoff 往未來偏移 8 小時而令短回路與熔斷失效）。
+- `scripts/export_strategy_research.py` 在沒有非空 `-wal` 檔的已 checkpoint WAL 資料庫上改採 `?mode=ro&immutable=1`（搭配 `PRAGMA query_only=ON`），避免 SQLite 唯讀開啟時自動建立 0-byte `-wal`／`-shm` 觸發資料庫未變更檢查失敗；若存在非空 `-wal` 仍以 `?mode=ro` 讀取未 checkpoint 寫入。

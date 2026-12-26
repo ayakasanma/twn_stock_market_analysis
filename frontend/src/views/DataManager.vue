@@ -82,13 +82,13 @@
         <button :disabled="actionsDisabled" @click="startJob('補滿 K 線', klineJobUrl)">
           補滿 K 線
         </button>
-        <button :disabled="actionsDisabled" class="secondary" @click="startJob('補到最新交易日', `/api/data/catch-up-latest-job?max_workers=${Math.min(maxWorkers, 8)}`)">
+        <button :disabled="actionsDisabled" class="secondary" @click="startJob('補到最新交易日', `/api/data/catch-up-latest-job?max_workers=${Math.max(1, Math.min(Number(maxWorkers) || 1, 8))}`)">
           補到最新
         </button>
         <button :disabled="actionsDisabled" class="secondary" @click="startJob('更新 TDCC 集保', '/api/data/load-custodian-tdcc-job')">
           更新集保
         </button>
-        <button :disabled="actionsDisabled" class="secondary" @click="startJob('更新 ETF 進出', `/api/etf/ensure-history-job?passive_limit=30&max_workers=${Math.min(maxWorkers, 6)}`)">
+        <button :disabled="actionsDisabled" class="secondary" @click="startJob('更新 ETF 進出', `/api/etf/ensure-history-job?passive_limit=30&max_workers=${Math.max(1, Math.min(Number(maxWorkers) || 1, 6))}`)">
           更新 ETF
         </button>
         <button :disabled="actionsDisabled" class="secondary" @click="startJob('稽核 K 線品質', '/api/data/audit-kline-job?fix=true&lookback_days=45')">
@@ -425,8 +425,10 @@ onUnmounted(() => {
 </script>
 
 <style scoped>
-.data-manager { display: grid; gap: 1rem; }
+.data-manager { display: grid; gap: 1rem; min-width: 0; }
+.data-manager > * { min-width: 0; }
 .panel {
+  min-width: 0;
   background: var(--card);
   border: 1px solid var(--border);
   border-radius: var(--radius);

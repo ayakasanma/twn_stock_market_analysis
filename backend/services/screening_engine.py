@@ -86,9 +86,16 @@ def _holiday_window(lookback: int) -> int:
     return max(25, int(lookback) * 3 + 12)
 
 
+def _safe_date_minus(d: date, days: int) -> date:
+    try:
+        return d - timedelta(days=days)
+    except OverflowError:
+        return date.min
+
+
 def _get_institutional_net(db: Session, stock_id: str, as_of: date, lookback: int) -> Optional[float]:
     """外資+投信 淨買超合計（張數），lookback 日累計。"""
-    start = as_of - timedelta(days=_holiday_window(lookback))
+    start = _safe_date_minus(as_of, _holiday_window(lookback))
     rows = db.execute(
         text("""
             SELECT date, name, buy, sell FROM institutional_daily
@@ -156,7 +163,7 @@ def _get_custodian_people(db: Session, stock_id: str, as_of: date) -> Optional[i
 
 def _get_price_change_pct(db: Session, stock_id: str, as_of: date, lookback: int) -> Optional[float]:
     """近 lookback 日漲跌幅 %。"""
-    start = as_of - timedelta(days=_holiday_window(lookback))
+    start = _safe_date_minus(as_of, _holiday_window(lookback))
     rows = db.execute(
         text("""
             SELECT date, close FROM kline_technical
@@ -182,7 +189,7 @@ def _get_price_change_pct(db: Session, stock_id: str, as_of: date, lookback: int
 
 def _main_force_net_from_chips(db: Session, stock_id: str, as_of: date, lookback: int) -> Optional[float]:
     """從分點資料計算主力淨買超：前十大買超分點淨買超 - 前十大賣超分點淨賣超（lookback 日累計）。"""
-    start = as_of - timedelta(days=_holiday_window(lookback))
+    start = _safe_date_minus(as_of, _holiday_window(lookback))
     rows = db.execute(
         text("""
             SELECT date, securities_trader_id, buy, sell FROM daily_chip
@@ -491,7 +498,7 @@ def screening_high_risk(
 # --- 七因子：1 最大主力 2 前十大主力 3 外資連續 4 投信連續 5 外資轉向 6 投信轉向 7 KD 交叉 ---
 def _foreign_trust_series(db: Session, stock_id: str, as_of: date, n_days: int) -> Tuple[Optional[pd.Series], Optional[pd.Series]]:
     """外資、投信 每日淨買超（張）序列。"""
-    start = as_of - timedelta(days=_holiday_window(n_days))
+    start = _safe_date_minus(as_of, _holiday_window(n_days))
     rows = db.execute(
         text("""
             SELECT date, name, buy, sell FROM institutional_daily
@@ -510,7 +517,7 @@ def _foreign_trust_series(db: Session, stock_id: str, as_of: date, n_days: int) 
 
 def _kd_cross(db: Session, stock_id: str, as_of: date) -> Optional[str]:
     """黃金交叉=golden, 死亡交叉=death, 無=neutral。"""
-    start = as_of - timedelta(days=max(30, _holiday_window(10)))
+    start = _safe_date_minus(as_of, max(30, _holiday_window(10)))
     rows = db.execute(
         text("""
             SELECT date, kd_k, kd_d FROM kline_technical
@@ -833,8 +840,8 @@ def screening_triple_confirmation(
     2) 投信剛介入：最近 3 日有連續買超，且此前 7 日尚未大幅連買
     3) 族群共識：所屬產業同日「熱度」達門檻
     """
-    k_start = as_of - timedelta(days=260)
-    inst_start = as_of - timedelta(days=45)
+    k_start = _safe_date_minus(as_of, 260)
+    inst_start = _safe_date_minus(as_of, 45)
 
     k_rows = db.execute(
         text(
@@ -1007,7 +1014,7 @@ def screening_triple_confirmation(
             industry_hot[precise] = industry_hot.get(precise, 0) + 1
 
     # 投信剛介入 + 三重交集
-    trust_recency_floor = pd.Timestamp(as_of - timedelta(days=12))
+    trust_recency_floor = pd.Timestamp(_safe_date_minus(as_of, 12))
     out: list[dict[str, Any]] = []
     for sid, sig in stock_signal.items():
         if sig["volume"] < min_volume:

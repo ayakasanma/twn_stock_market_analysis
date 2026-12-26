@@ -8,6 +8,7 @@
 from __future__ import annotations
 
 import json
+import math
 import re
 from typing import Any, Optional
 
@@ -1165,7 +1166,8 @@ def _call_ai_detect(bars: list[dict], tf: str) -> list[dict]:
         try:
             import requests
 
-            url = f"{settings.openai_api_base.rstrip('/')}/chat/completions"
+            base = (settings.openai_api_base or "https://api.openai.com").rstrip("/")
+            url = f"{base}/chat/completions" if base.endswith("/v1") else f"{base}/v1/chat/completions"
             headers = {"Authorization": f"Bearer {settings.openai_api_key}"}
             payload = {
                 "model": settings.openai_model or "gpt-4o-mini",
@@ -1195,15 +1197,25 @@ def detect_patterns(bars: list[dict], tf: str = "D", use_ai: bool = True) -> dic
         raw = _call_ai_detect(bars, tf)
         catalog_ids = {p["id"] for p in get_catalog()}
         for it in raw:
-            pid = (it.get("pattern_id") or "").strip()
+            if not isinstance(it, dict):
+                continue
+            pid = str(it.get("pattern_id") or "").strip()
             if pid not in catalog_ids:
                 continue
             spec = find_spec(pid)
+            try:
+                conf = float(it.get("confidence") if it.get("confidence") is not None else 0.5)
+            except (TypeError, ValueError):
+                conf = 0.5
+            if not math.isfinite(conf):
+                conf = 0.5
+            anchors_raw = it.get("anchors")
+            anchors = anchors_raw if isinstance(anchors_raw, list) else []
             out = {
                 "pattern_id": pid,
-                "confidence": float(it.get("confidence") or 0.5),
+                "confidence": max(0.0, min(1.0, conf)),
                 "direction": it.get("direction") or (spec["direction"] if spec else "both"),
-                "anchors": it.get("anchors") or [],
+                "anchors": anchors,
                 "neckline": it.get("neckline"),
                 "entry_price": it.get("entry_price") or it.get("neckline"),
                 "target_price": it.get("target_price") or it.get("target"),

@@ -328,6 +328,122 @@ class StaticExportQualityTests(unittest.TestCase):
             {"strategy_lab_status": "small_dataset"},
         )
 
+    def test_all_market_stock_ids_excludes_zero_volume_and_null_ohlc_rows(self):
+        from sqlalchemy import create_engine, text
+        from sqlalchemy.orm import Session
+        from scripts.export_static_api import all_market_stock_ids
+
+        engine = create_engine("sqlite+pysqlite:///:memory:")
+        try:
+            with engine.begin() as conn:
+                conn.execute(text("CREATE TABLE stock_basic (stock_id TEXT PRIMARY KEY)"))
+                conn.execute(
+                    text(
+                        "CREATE TABLE kline_technical "
+                        "(stock_id TEXT, date TEXT, open REAL, high REAL, low REAL, close REAL, volume REAL)"
+                    )
+                )
+                conn.execute(
+                    text("INSERT INTO stock_basic VALUES ('1813'), ('2064'), ('2330'), ('8358'), ('0050A')")
+                )
+                conn.execute(
+                    text(
+                        "INSERT INTO kline_technical VALUES "
+                        "('1813', '2026-12-24', NULL, NULL, NULL, NULL, 0),"
+                        "('2064', '2026-12-24', 10.0, 10.0, 10.0, 10.0, 0),"
+                        "('2330', '2026-12-24', 1000.0, 1010.0, 995.0, 1005.0, 20000),"
+                        "('8358', '2026-12-24', NULL, NULL, NULL, NULL, 0),"
+                        "('8358', '2026-12-23', 50.0, 52.0, 49.0, 51.0, 500),"
+                        "('0050A', '2026-12-24', 10.0, 11.0, 9.0, 10.0, 100)"
+                    )
+                )
+            with Session(engine) as db:
+                self.assertEqual(all_market_stock_ids(db), ["2330", "8358"])
+        finally:
+            engine.dispose()
+
+    def test_build_taiwan_stock_export_bundle_rolls_back_shared_session_on_error(self):
+        from unittest.mock import MagicMock
+        from scripts.export_static_api import build_taiwan_stock_export_bundle
+
+        fake_db = MagicMock()
+        with patch(
+            "scripts.export_static_api.get_kline_series",
+            side_effect=RuntimeError("simulated sqlite failure"),
+        ), patch(
+            "scripts.export_static_api.stock_analysis_fallback_payload",
+            return_value={"stock_id": "2330"},
+        ):
+            bundle = build_taiwan_stock_export_bundle(
+                "2330",
+                None,
+                None,
+                None,
+                db_session=fake_db,
+                export_context={"stock_names": {}, "stock_themes": {}, "valuation_tiers": {}},
+            )
+        self.assertIn("simulated sqlite failure", bundle["prefetch_error"])
+        fake_db.rollback.assert_called_once()
+
+        fake_db2 = MagicMock()
+        sample_bars = [{"date": "2026-12-24", "open": 100, "high": 105, "low": 99, "close": 104, "volume": 1000}]
+        with patch("scripts.export_static_api.get_kline_series", return_value=sample_bars), patch(
+            "scripts.export_static_api.stock_analysis_payload",
+            side_effect=RuntimeError("simulated analysis sql error"),
+        ), patch(
+            "scripts.export_static_api.stock_analysis_fallback_payload",
+            return_value={"stock_id": "2330"},
+        ):
+            bundle2 = build_taiwan_stock_export_bundle(
+                "2330",
+                None,
+                None,
+                None,
+                db_session=fake_db2,
+                export_context={"stock_names": {"2330": "台積電"}, "stock_themes": {}, "valuation_tiers": {}},
+            )
+        self.assertIn("simulated analysis sql error", bundle2["analysis_error"])
+        fake_db2.rollback.assert_called_once()
+
+    def test_strategy_research_export_does_not_create_wal_sidecars_on_checkpointed_wal_db(self):
+        import sqlite3
+        import tempfile
+        from pathlib import Path
+        from scripts.export_strategy_research import export_strategy_research
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            db_path = root / "checkpointed_wal.db"
+            out_dir = root / "artifacts"
+            conn = sqlite3.connect(db_path)
+            try:
+                conn.execute("PRAGMA journal_mode=WAL")
+                conn.execute("CREATE TABLE stock_basic (stock_id TEXT PRIMARY KEY, name TEXT)")
+                conn.execute(
+                    "CREATE TABLE kline_technical "
+                    "(stock_id TEXT, date TEXT, open REAL, high REAL, low REAL, close REAL, volume REAL)"
+                )
+                conn.execute("INSERT INTO stock_basic VALUES ('2330', '台積電')")
+                conn.execute(
+                    "INSERT INTO kline_technical VALUES ('2330', '2026-12-24', 100, 102, 99, 101, 1000)"
+                )
+                conn.commit()
+                conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+            finally:
+                conn.close()
+            self.assertFalse(db_path.with_name(f"{db_path.name}-wal").exists())
+            summary = export_strategy_research(
+                db_path,
+                out_dir,
+                min_stock_count=1,
+                payload_builder=lambda _db, _as_of: {"status": "ready", "stock_decisions": []},
+                payload_validator=lambda _p, _n, _ids: {"strategy_lab_status": "ready"},
+            )
+            self.assertEqual(summary["status"], "passed")
+            self.assertTrue(summary["database"]["unchanged"])
+            self.assertFalse(db_path.with_name(f"{db_path.name}-wal").exists())
+            self.assertFalse(db_path.with_name(f"{db_path.name}-shm").exists())
+
 
 if __name__ == "__main__":
     unittest.main()

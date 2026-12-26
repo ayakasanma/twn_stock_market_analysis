@@ -125,7 +125,7 @@ jobs:
           taipei_hm="$(TZ=Asia/Taipei date +%H%M)"
           taipei_dow="$(TZ=Asia/Taipei date +%u)"
           cutoff_utc() {
-            TZ=Asia/Taipei date -u -d "${taipei_date} $1" +%Y-%m-%dT%H:%M:%SZ
+            date -u -d "TZ=\"Asia/Taipei\" ${taipei_date} $1" +%Y-%m-%dT%H:%M:%SZ
           }
 
           workflow_state() {
