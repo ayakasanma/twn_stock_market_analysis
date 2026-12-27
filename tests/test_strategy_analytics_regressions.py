@@ -51,6 +51,7 @@ from backend.services.strategy_lab import (
     evaluate_strategy_records,
     strategy_masks,
     summarize_trades,
+    walk_forward_family,
 )
 from backend.services.valuation_engine import (
     _next_quarters,
@@ -274,6 +275,435 @@ class StrategyLabRegressionTests(unittest.TestCase):
                     payload_builder=mutating_builder,
                     payload_validator=lambda _p, _n, _ids: {"ok": True},
                 )
+
+    def test_trailing_stop_activates_next_bar_after_8pct_mfe_with_breakeven_floor(self):
+        definition = next(item for item in STRATEGIES if item.id == "breakout_base")
+        # Day 1 rallies to +9% intraday from a -2% intraday dip: must NOT phantom-stop on Day 1.
+        # Day 2 dips below max(101.0, 109*0.93=101.37) -> exits at 101.37 via trailing_stop.
+        bars = pd.DataFrame(
+            [
+                {"date": "2026-01-02", "open": 100.0, "high": 109.0, "low": 98.0, "close": 108.0},
+                {"date": "2026-01-05", "open": 106.0, "high": 107.0, "low": 100.5, "close": 101.0},
+            ]
+        )
+        price, exit_date, reason, mfe, mae = _managed_exit(bars, 100.0, definition)
+        self.assertEqual(exit_date, "2026-01-05")
+        self.assertEqual(reason, "trailing_stop")
+        self.assertAlmostEqual(price, 109.0 * 0.93, places=6)
+        self.assertGreaterEqual(price, 101.0)
+        self.assertAlmostEqual(mfe, 9.0)
+        self.assertAlmostEqual(mae, -2.0)
+
+        # Verify array engine matches bit-for-bit.
+        fast = _managed_exit_arrays(
+            bars["open"].tolist(),
+            bars["high"].tolist(),
+            bars["low"].tolist(),
+            bars["close"].tolist(),
+            ["2026-01-02", "2026-01-05"],
+            0,
+            2,
+            100.0,
+            definition,
+        )
+        self.assertEqual(fast[1], exit_date)
+        self.assertEqual(fast[2], reason)
+        self.assertAlmostEqual(fast[0], price, places=12)
+
+        # +8.0% MFE activates breakeven floor at +1% (101.0 > 108.0*0.93=100.44).
+        floor_bars = pd.DataFrame(
+            [
+                {"date": "2026-01-02", "open": 100.0, "high": 108.0, "low": 99.0, "close": 106.0},
+                {"date": "2026-01-05", "open": 105.0, "high": 105.5, "low": 100.8, "close": 102.0},
+            ]
+        )
+        f_price, f_date, f_reason, _, _ = _managed_exit(floor_bars, 100.0, definition)
+        self.assertEqual((f_date, f_reason), ("2026-01-05", "trailing_stop"))
+        self.assertAlmostEqual(f_price, 101.0, places=6)
+
+    def test_cooldown_is_not_consumed_when_entry_is_limit_locked(self):
+        dates = pd.bdate_range("2025-01-02", periods=30)
+        # Signal on day 0 -> day 1 opens limit-locked (+10%, high==low) -> skipped.
+        # Signal on day 1 -> day 2 opens normally -> MUST enter instead of being cooled down.
+        opens = [100.0, 110.0] + [105.0] * 28
+        highs = [101.0, 110.0] + [106.0] * 28
+        lows = [99.0, 110.0] + [104.0] * 28
+        closes = [100.0, 110.0] + [105.5] * 28
+        features = pd.DataFrame(
+            {
+                "stock_id": ["2330"] * len(dates),
+                "date": dates,
+                "open": opens,
+                "high": highs,
+                "low": lows,
+                "close": closes,
+                "volume": [1000.0] * len(dates),
+                "regime": ["bull_normal_vol"] * len(dates),
+            }
+        )
+        masks = {d.id: pd.Series(False, index=features.index) for d in STRATEGIES}
+        masks["breakout_base"].iloc[0] = True
+        masks["breakout_base"].iloc[1] = True
+
+        trades, skipped = evaluate_strategy_records(features, masks=masks)
+        self.assertEqual(skipped["limit_locked"], 1)
+        self.assertEqual(len(trades), 1)
+        self.assertEqual(trades.iloc[0]["signal_date"], str(dates[1].date()))
+        self.assertEqual(trades.iloc[0]["entry_date"], str(dates[2].date()))
+        self.assertGreaterEqual(int(trades.iloc[0]["holding_bars"]), 1)
+
+    def test_company_profile_cache_themes_json_flows_into_market_view(self):
+        from unittest.mock import patch
+        import json
+
+        with tempfile.TemporaryDirectory() as tmp:
+            db_path = Path(tmp) / "themes.db"
+            engine = create_engine(f"sqlite:///{db_path}")
+            with engine.begin() as conn:
+                conn.execute(text("CREATE TABLE stock_basic (stock_id TEXT PRIMARY KEY, name TEXT, industry TEXT)"))
+                conn.execute(text("CREATE TABLE kline_technical (date TEXT, stock_id TEXT, open REAL, high REAL, low REAL, close REAL, volume INTEGER)"))
+                conn.execute(text("CREATE TABLE daily_chip (date TEXT, stock_id TEXT, securities_trader_id TEXT, securities_trader TEXT, price REAL, buy REAL, sell REAL)"))
+                conn.execute(text("CREATE TABLE institutional_daily (date TEXT, stock_id TEXT, name TEXT, buy REAL, sell REAL)"))
+                conn.execute(text("CREATE TABLE custodian_shareholders (date TEXT, stock_id TEXT, holding_shares_level TEXT, people REAL, percent REAL)"))
+                conn.execute(
+                    text(
+                        """
+                        CREATE TABLE company_profile_cache (
+                          stock_id TEXT PRIMARY KEY, profile_json TEXT, themes_json TEXT,
+                          source_status TEXT, updated_at TEXT
+                        )
+                        """
+                    )
+                )
+                conn.execute(text("INSERT INTO stock_basic VALUES ('9123', '測試股', '電子')"))
+                conn.execute(
+                    text(
+                        """
+                        INSERT INTO company_profile_cache VALUES (
+                          '9123', '{}', :themes, 'curated', '2026-01-01'
+                        )
+                        """
+                    ),
+                    {
+                        "themes": json.dumps(
+                            [{"name": "DB題材測試", "status": "confirmed_product_exposure", "confidence": 0.9}],
+                            ensure_ascii=False,
+                        )
+                    },
+                )
+                dates = pd.bdate_range("2024-01-02", periods=320)
+                krows = [
+                    {
+                        "d": str(d.date()),
+                        "sid": "9123",
+                        "o": 100.0 + i * 0.25,
+                        "h": 101.0 + i * 0.25,
+                        "l": 99.5 + i * 0.25,
+                        "c": 100.5 + i * 0.25,
+                        "v": 2000,
+                    }
+                    for i, d in enumerate(dates)
+                ]
+                conn.execute(text("INSERT INTO kline_technical VALUES (:d,:sid,:o,:h,:l,:c,:v)"), krows)
+            engine.dispose()
+
+            ro_engine = create_read_only_engine(db_path)
+            try:
+                with Session(ro_engine) as db, patch(
+                    "backend.services.industry_taxonomy.load_stock_segments",
+                    return_value={"stocks": {}},
+                ):
+                    payload = build_strategy_lab_payload(db, as_of=date(2025, 4, 15))
+                self.assertEqual(payload["status"], "ready")
+                dec = next(item for item in payload["stock_decisions"] if item["stock_id"] == "9123")
+                theme_driver = next(
+                    (d for d in dec["market_view"]["drivers"] if d.get("id") == "theme_opportunity"),
+                    None,
+                )
+                self.assertIsNotNone(theme_driver)
+                self.assertEqual(theme_driver["themes"][0]["name"], "DB題材測試")
+            finally:
+                ro_engine.dispose()
+
+    def test_oos_diagnostics_expose_sleeve_mdd_payoff_tstat_by_regime_and_exit_breakdown(self):
+        rows = []
+        for year in (2022, 2023, 2024):
+            for idx in range(35):
+                ret = 4.0 if idx % 2 == 0 else -2.0
+                rows.append(
+                    {
+                        "strategy_id": "breakout_trend_hold20",
+                        "family": "breakout",
+                        "direction": "long",
+                        "stock_id": f"{2000 + idx:04d}",
+                        "year": year,
+                        "regime": "bull_normal_vol" if idx % 3 else "range_high_vol",
+                        "exit_date": f"{year}-{(idx % 10) + 1:02d}-{(idx % 20) + 1:02d}",
+                        "return_pct": ret,
+                        "mfe_pct": max(ret, 0.0) + 2.0,
+                        "mae_pct": min(ret, 0.0) - 1.0,
+                        "exit_reason": "time_stop" if ret > 0 else "risk_stop",
+                        "holding_bars": 20 if ret > 0 else 8,
+                    }
+                )
+        wf = walk_forward_family(pd.DataFrame(rows), "breakout")
+        metrics = wf["metrics"]
+        self.assertIsNotNone(metrics["sleeve_max_drawdown_pct"])
+        self.assertEqual(metrics["sleeve_max_drawdown_method"], "equal_notional_exit_cohort_sleeve")
+        self.assertGreater(abs(metrics["max_drawdown_pct"]), abs(metrics["sleeve_max_drawdown_pct"]))
+        self.assertAlmostEqual(metrics["avg_win_pct"], 4.0, places=3)
+        self.assertAlmostEqual(metrics["avg_loss_pct"], -2.0, places=3)
+        self.assertAlmostEqual(metrics["payoff_ratio"], 2.0, places=3)
+        self.assertIsNotNone(metrics["daily_t_stat"])
+        self.assertGreater(metrics["exit_day_count"], 10)
+        self.assertGreater(metrics["avg_holding_days"], 10.0)
+        self.assertTrue(wf["robustness"]["cost_stress_pass"])
+        self.assertEqual({r["regime"] for r in wf["by_regime"]}, {"bull_normal_vol", "range_high_vol"})
+        self.assertEqual([r["reason"] for r in wf["exit_breakdown"]], ["time_stop", "risk_stop"])
+        self.assertAlmostEqual(sum(r["share_pct"] for r in wf["exit_breakdown"]), 100.0, places=1)
+
+    def test_boll_squeeze_confirmed_fires_without_contradicting_day_return_cap(self):
+        row = {
+            "stock_id": "2330",
+            "date": pd.Timestamp("2026-07-10"),
+            "open": 98.5,
+            "high": 101.0,
+            "low": 98.0,
+            "close": 100.5,
+            "volume": 1000.0,
+            "ma5": 99.0,
+            "ma20": 98.0,
+            "ma60": 95.0,
+            "ma120": 90.0,
+            "ma120_20d_ago": 89.0,
+            "ma20_slope_pct": 0.15,
+            "ma20_gap_pct": 2.55,
+            "prior60_high": 102.0,
+            "prior20_low": 94.0,
+            "volume_ratio": 1.8,
+            "prev_boll_width_pct": 7.5,
+            "boll_upper": 100.0,
+            "ma_gap_q10": -5.0,
+            "day_return_pct": 2.8,
+            "ret5_pct": 3.0,
+            "ret20_pct": 4.0,
+            "positive_months_6": 4.0,
+            "ret126_market_pct": 0.6,
+            "signed_volume20": 0.2,
+            "median20_traded_value_million": 50.0,
+            "annual_high252": 105.0,
+            "trend_regime": "bull",
+            "research_discontinuity": False,
+        }
+        masks = strategy_masks(pd.DataFrame([row]))
+        self.assertTrue(bool(masks["boll_squeeze_confirmed"].iloc[0]))
+        self.assertTrue(bool(masks["boll_squeeze_hold20"].iloc[0]))
+
+    def test_cluster_robust_daily_t_stat_prevents_exit_day_simpsons_paradox(self):
+        from backend.services.strategy_lab import _attach_summary_codes
+
+        # 30 losers (-5%) clustered on ONE crash day + 30 winners (+2%) spread across 20 days.
+        # Unweighted daily mean is positive (+1.67%), but trade-level avg_return is -1.50%.
+        rows = [
+            {"year": 2025, "exit_date": "2025-02-03", "return_pct": -5.0, "holding_bars": 5}
+            for _ in range(30)
+        ] + [
+            {
+                "year": 2025,
+                "exit_date": f"2025-03-{(idx % 20) + 1:02d}",
+                "return_pct": 2.0,
+                "holding_bars": 10,
+            }
+            for idx in range(30)
+        ]
+        df = pd.DataFrame(rows)
+        raw_m = summarize_trades(df)
+        coded_m = summarize_trades(_attach_summary_codes(df))
+        self.assertAlmostEqual(raw_m["avg_return_pct"], -1.5, places=3)
+        self.assertIsNotNone(raw_m["daily_t_stat"])
+        self.assertLess(raw_m["daily_t_stat"], 0.0)
+        self.assertEqual(raw_m["daily_t_stat"], coded_m["daily_t_stat"])
+        self.assertEqual(raw_m["sleeve_max_drawdown_pct"], coded_m["sleeve_max_drawdown_pct"])
+
+        # With 1 trade per exit day (G == N), Petersen cluster-robust t-stat equals classical Student t.
+        vals = [1.0, 3.0, -1.0, 5.0, 2.0]
+        one_per_day = pd.DataFrame(
+            [
+                {"year": 2025, "exit_date": f"2025-04-0{i + 1}", "return_pct": v}
+                for i, v in enumerate(vals)
+            ]
+        )
+        m1 = summarize_trades(one_per_day)
+        expected_t = float(np.mean(vals) / (np.std(vals, ddof=1) / math.sqrt(len(vals))))
+        self.assertAlmostEqual(m1["daily_t_stat"], expected_t, places=3)
+
+    def test_equal_notional_sleeve_mdd_eliminates_exit_day_simpsons_paradox(self):
+        from backend.services.strategy_lab import _attach_summary_codes
+
+        # (1) 1 trade/day reduces identically to daily_vals / H.
+        one_per_day = pd.DataFrame(
+            [
+                {"year": 2025, "exit_date": "2025-01-02", "return_pct": 10.0, "holding_bars": 10},
+                {"year": 2025, "exit_date": "2025-01-03", "return_pct": -20.0, "holding_bars": 10},
+                {"year": 2025, "exit_date": "2025-01-06", "return_pct": 5.0, "holding_bars": 10},
+            ]
+        )
+        m_one = summarize_trades(one_per_day)
+        m_one_coded = summarize_trades(_attach_summary_codes(one_per_day))
+        self.assertAlmostEqual(m_one["sleeve_max_drawdown_pct"], -2.0, places=3)
+        self.assertEqual(m_one["sleeve_max_drawdown_pct"], m_one_coded["sleeve_max_drawdown_pct"])
+
+        # (2) Synchronized crash day (40 trades @ -5% on 1 day vs 10 trades @ +1% across 10 days)
+        # must suffer strictly deeper equal-notional sleeve MDD than an isolated single-trade
+        # straggler (-20% on 1 quiet day vs 49 trades @ +1% across 10 days).
+        crash_rows = [
+            {"year": 2025, "exit_date": f"2025-01-{d + 1:02d}", "return_pct": 1.0, "holding_bars": 10}
+            for d in range(10)
+        ] + [
+            {"year": 2025, "exit_date": "2025-02-03", "return_pct": -5.0, "holding_bars": 10}
+            for _ in range(40)
+        ]
+        straggler_rows = [
+            {"year": 2025, "exit_date": f"2025-01-{(i % 10) + 1:02d}", "return_pct": 1.0, "holding_bars": 10}
+            for i in range(49)
+        ] + [
+            {"year": 2025, "exit_date": "2025-02-03", "return_pct": -20.0, "holding_bars": 10}
+        ]
+        crash_df = pd.DataFrame(crash_rows)
+        strag_df = pd.DataFrame(straggler_rows)
+        crash_m = summarize_trades(crash_df)
+        strag_m = summarize_trades(strag_df)
+        self.assertEqual(crash_m["sleeve_max_drawdown_pct"], summarize_trades(_attach_summary_codes(crash_df))["sleeve_max_drawdown_pct"])
+        self.assertEqual(strag_m["sleeve_max_drawdown_pct"], summarize_trades(_attach_summary_codes(strag_df))["sleeve_max_drawdown_pct"])
+        self.assertLess(crash_m["sleeve_max_drawdown_pct"], strag_m["sleeve_max_drawdown_pct"])
+        self.assertGreater(strag_m["sleeve_max_drawdown_pct"], -1.0)
+
+    def test_summarize_trades_and_exit_breakdown_edge_cases(self):
+        from backend.services.strategy_lab import _exit_breakdown
+
+        # Mixed str/Timestamp dates, Inf/NaN returns that must not pollute MFE/MAE or exit_breakdown,
+        # and an extreme -120% return that must clamp equity at 0.0 instead of flipping sign.
+        df = pd.DataFrame(
+            [
+                {"year": 2025, "exit_date": "2025-01-02", "return_pct": 10.0, "mfe_pct": 12.0, "mae_pct": -1.0, "exit_reason": "target", "holding_bars": 5},
+                {"year": 2025, "exit_date": pd.Timestamp("2025-01-03"), "return_pct": -120.0, "mfe_pct": 0.0, "mae_pct": -120.0, "exit_reason": "gap_stop", "holding_bars": 2},
+                {"year": 2025, "exit_date": "2025-01-06", "return_pct": -50.0, "mfe_pct": 1.0, "mae_pct": -50.0, "exit_reason": "risk_stop", "holding_bars": 3},
+                {"year": 2025, "exit_date": "2025-01-07", "return_pct": np.inf, "mfe_pct": 9999.0, "mae_pct": -9999.0, "exit_reason": "time_stop", "holding_bars": 20},
+                {"year": 2025, "exit_date": "2025-01-08", "return_pct": np.nan, "mfe_pct": 9999.0, "mae_pct": -9999.0, "exit_reason": "time_stop", "holding_bars": 20},
+            ]
+        )
+        summary = summarize_trades(df)
+        self.assertEqual(summary["sample_count"], 3)
+        self.assertAlmostEqual(summary["avg_mfe_pct"], (12.0 + 0.0 + 1.0) / 3.0, places=3)
+        self.assertAlmostEqual(summary["avg_mae_pct"], (-1.0 - 120.0 - 50.0) / 3.0, places=3)
+        self.assertAlmostEqual(summary["max_drawdown_pct"], -100.0, places=3)
+        self.assertLessEqual(summary["sleeve_max_drawdown_pct"], 0.0)
+
+        breakdown = _exit_breakdown(df)
+        self.assertEqual(sum(item["count"] for item in breakdown), 3)
+        self.assertNotIn("time_stop", {item["reason"] for item in breakdown})
+        self.assertAlmostEqual(sum(item["share_pct"] for item in breakdown), 100.0, places=1)
+
+        empty_wf = walk_forward_family(pd.DataFrame(columns=["family"]), "breakout")
+        self.assertIn("sleeve_max_drawdown_pct", empty_wf["metrics"])
+        self.assertIn("daily_t_stat", empty_wf["metrics"])
+        self.assertIn("payoff_ratio", empty_wf["metrics"])
+        self.assertEqual(empty_wf["by_regime"], [])
+        self.assertEqual(empty_wf["exit_breakdown"], [])
+
+    def test_drawdown_initializes_high_water_mark_at_unit_capital(self):
+        from backend.services.strategy_lab import _attach_summary_codes
+
+        # (1) Exact initial-loss-then-partial-recovery case: -10%, +5%, H=5
+        # Cohort: [0.90, 0.945] vs HWM 1.0 -> -10.0%; Sleeve: [0.98, 0.9898] vs HWM 1.0 -> -2.0%.
+        two_day = pd.DataFrame(
+            [
+                {"year": 2025, "exit_date": "2025-01-02", "return_pct": -10.0, "holding_bars": 5},
+                {"year": 2025, "exit_date": "2025-01-03", "return_pct": 5.0, "holding_bars": 5},
+            ]
+        )
+        for df in (two_day, _attach_summary_codes(two_day)):
+            m = summarize_trades(df)
+            self.assertAlmostEqual(m["max_drawdown_pct"], -10.0, places=3)
+            self.assertAlmostEqual(m["sleeve_max_drawdown_pct"], -2.0, places=3)
+
+        # Verify _robust_selection_score reflects the nonzero sleeve drawdown (30 trades across
+        # the same 2 exit days: 15 @ -10% on day 1, 15 @ +5% on day 2, H=5 -> k_bar=15 ->
+        # sleeve_daily=[-2.0%, +1.0%] -> sleeve_max_drawdown_pct=-2.0%).
+        score_df = pd.DataFrame(
+            [{"year": 2025, "exit_date": "2025-01-02", "return_pct": -10.0, "holding_bars": 5} for _ in range(15)]
+            + [{"year": 2025, "exit_date": "2025-01-03", "return_pct": 5.0, "holding_bars": 5} for _ in range(15)]
+        )
+        m_score = summarize_trades(score_df)
+        self.assertAlmostEqual(m_score["max_drawdown_pct"], -10.0, places=3)
+        self.assertAlmostEqual(m_score["sleeve_max_drawdown_pct"], -2.0, places=3)
+        zero_dd_metric = {**m_score, "sleeve_max_drawdown_pct": 0.0, "max_drawdown_pct": 0.0}
+        self.assertAlmostEqual(
+            _robust_selection_score(zero_dd_metric) - _robust_selection_score(m_score),
+            2.0 * 0.008,
+            places=6,
+        )
+
+        # (2) Single negative day (-10%, H=5) -> -10.0% cohort, -2.0% sleeve.
+        single_neg = pd.DataFrame(
+            [{"year": 2025, "exit_date": "2025-01-02", "return_pct": -10.0, "holding_bars": 5}]
+        )
+        for df in (single_neg, _attach_summary_codes(single_neg)):
+            m = summarize_trades(df)
+            self.assertAlmostEqual(m["max_drawdown_pct"], -10.0, places=3)
+            self.assertAlmostEqual(m["sleeve_max_drawdown_pct"], -2.0, places=3)
+
+        # (3) Single day-1 wipeout (-100% and -120%, H=1) -> -100.0% (must not become None/NaN).
+        for wipeout_ret in (-100.0, -120.0):
+            wipeout_df = pd.DataFrame(
+                [{"year": 2025, "exit_date": "2025-01-02", "return_pct": wipeout_ret, "holding_bars": 1}]
+            )
+            for df in (wipeout_df, _attach_summary_codes(wipeout_df)):
+                m = summarize_trades(df)
+                self.assertAlmostEqual(m["max_drawdown_pct"], -100.0, places=3)
+                self.assertAlmostEqual(m["sleeve_max_drawdown_pct"], -100.0, places=3)
+
+        # (4) All-positive days (+5%, +10%, H=5) -> 0.0%, 0.0%.
+        all_pos = pd.DataFrame(
+            [
+                {"year": 2025, "exit_date": "2025-01-02", "return_pct": 5.0, "holding_bars": 5},
+                {"year": 2025, "exit_date": "2025-01-03", "return_pct": 10.0, "holding_bars": 5},
+            ]
+        )
+        for df in (all_pos, _attach_summary_codes(all_pos)):
+            m = summarize_trades(df)
+            self.assertAlmostEqual(m["max_drawdown_pct"], 0.0, places=3)
+            self.assertAlmostEqual(m["sleeve_max_drawdown_pct"], 0.0, places=3)
+
+        # (5) Positive then negative (+10%, -5%, H=5):
+        # Cohort: peak 1.10, trough 1.045 -> -5.0%; Sleeve: peak 1.02, trough 1.0098 -> -1.0%.
+        pos_then_neg = pd.DataFrame(
+            [
+                {"year": 2025, "exit_date": "2025-01-02", "return_pct": 10.0, "holding_bars": 5},
+                {"year": 2025, "exit_date": "2025-01-03", "return_pct": -5.0, "holding_bars": 5},
+            ]
+        )
+        for df in (pos_then_neg, _attach_summary_codes(pos_then_neg)):
+            m = summarize_trades(df)
+            self.assertAlmostEqual(m["max_drawdown_pct"], -5.0, places=3)
+            self.assertAlmostEqual(m["sleeve_max_drawdown_pct"], -1.0, places=3)
+
+        # (6) Multi-trade-per-day equal-notional sleeve with initial loss (k_bar > 1):
+        # Day 1: 3 trades @ -10%, Day 2: 1 trade @ +10%, H=5 -> k_bar = 4 / 2 = 2.0.
+        # Cohort: [-10%, +10%] -> equity [0.90, 0.99] vs HWM 1.0 -> -10.0%.
+        # Sleeve: daily_sums = [-30, +10], divisor = 5 * 2 = 10 -> [-3.0%, +1.0%] -> -3.0%.
+        multi_day = pd.DataFrame(
+            [
+                {"year": 2025, "exit_date": "2025-01-02", "return_pct": -10.0, "holding_bars": 5},
+                {"year": 2025, "exit_date": "2025-01-02", "return_pct": -10.0, "holding_bars": 5},
+                {"year": 2025, "exit_date": "2025-01-02", "return_pct": -10.0, "holding_bars": 5},
+                {"year": 2025, "exit_date": "2025-01-03", "return_pct": 10.0, "holding_bars": 5},
+            ]
+        )
+        for df in (multi_day, _attach_summary_codes(multi_day)):
+            m = summarize_trades(df)
+            self.assertAlmostEqual(m["max_drawdown_pct"], -10.0, places=3)
+            self.assertAlmostEqual(m["sleeve_max_drawdown_pct"], -3.0, places=3)
 
 
 class ValuationAndInputsRegressionTests(unittest.TestCase):
