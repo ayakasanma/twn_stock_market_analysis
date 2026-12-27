@@ -183,7 +183,7 @@ class TaxonomyLoadingTests(unittest.TestCase):
         self.assertTrue(stocks["3163"]["segments"][0].get("sources"))
         self.assertTrue(stocks["3481"].get("themes"))
         self.assertNotIn("4904", stocks)
-        self.assertEqual(stocks["2455"]["segments"][0]["id"], "led_epitaxy")
+        self.assertEqual(stocks["2455"]["segments"][0]["id"], "iii_v_optical_epitaxy")
         self.assertEqual(
             [row["id"] for row in stocks["6442"]["segments"]],
             ["fiber_optic_components", "optical_active_components", "cpo_optical"],
@@ -208,7 +208,7 @@ class TaxonomyLoadingTests(unittest.TestCase):
         expected = {
             "2360": ("semiconductor_equipment", "silicon_photonics_test_metrology"),
             "3289": ("semiconductor_analysis_verification", "silicon_photonics_test_metrology"),
-            "3587": ("semiconductor_analysis_verification",),
+            "3587": ("semiconductor_analysis_verification", "silicon_photonics_test_metrology"),
             "3711": ("semiconductor_osat", "advanced_packaging", "cpo_optical", "silicon_photonics_test_metrology"),
             "6223": ("semiconductor_equipment", "silicon_photonics_test_metrology"),
             "6515": ("semiconductor_equipment", "silicon_photonics_test_metrology"),
@@ -231,7 +231,7 @@ class TaxonomyLoadingTests(unittest.TestCase):
         self.assertEqual(foci["segments"][1]["review_status"], "verified_theme_not_revenue")
         self.assertGreaterEqual(foci["segments"][1]["confidence"], 0.8)
 
-        confirmed_theme_stocks = ("2360", "3289", "3711", "6223", "6515", "6830")
+        confirmed_theme_stocks = ("2360", "3289", "3587", "3711", "6223", "6515", "6830")
         self.assertTrue(
             all(stocks[stock_id]["themes"][0]["status"] == "confirmed_product_exposure" for stock_id in confirmed_theme_stocks)
         )
@@ -242,7 +242,7 @@ class TaxonomyLoadingTests(unittest.TestCase):
             "3265": ("semiconductor_osat", "optical_engine_packaging"),
             "3450": ("semiconductor_osat", "optical_transceiver", "optical_engine_packaging"),
             "4971": ("iii_v_optical_epitaxy", "cpo_optical"),
-            "4977": ("optical_transceiver",),
+            "4977": ("optical_transceiver", "cpo_optical"),
             "4991": ("compound_semiconductor_foundry", "optical_active_components"),
             "6257": ("semiconductor_osat", "silicon_photonics_test_metrology"),
             "6442": ("fiber_optic_components", "optical_active_components", "cpo_optical"),
@@ -259,6 +259,74 @@ class TaxonomyLoadingTests(unittest.TestCase):
                 self.assertGreaterEqual(float(segment.get("confidence") or 0), 0.7, stock_id)
                 self.assertTrue(segment.get("sources"), stock_id)
         self.assertNotIn("optical_transceiver", [row["id"] for row in stocks["6257"]["segments"]])
+        self.assertEqual(stocks["4977"]["segments"][1]["review_status"], "verified_theme_not_revenue")
+        pcl_urls = [
+            str(source.get("url") or "").lower()
+            for source in (
+                stocks["4977"]["profile"].get("sources", [])
+                + [s for seg in stocks["4977"]["segments"] for s in seg.get("sources", [])]
+            )
+        ]
+        self.assertTrue(any("pcltech.com" in url for url in pcl_urls))
+        self.assertFalse(any("centera-photonics.com" in url for url in pcl_urls))
+
+    def test_all_curated_stocks_are_verified_primary_sourced_and_sanitized(self):
+        stocks = load_stock_segments().get("stocks") or {}
+        segments = segment_by_id()
+        non_abstract = {seg_id for seg_id, seg in segments.items() if not seg.get("is_abstract")}
+        forbidden_domains = ("aistockmap.com", "ic.tpex.org.tw", "statementdog.com", "centera-photonics.com")
+        forbidden_review_terms = ("未覆核", "待覆核", "待補", "外部參考", "暫定", "未逐檔")
+        lower_conf_exceptions = {("5483", "silicon_wafer"), ("6588", "cpo_optical")}
+
+        self.assertNotIn("1101", stocks)
+        self.assertNotIn("4904", stocks)
+        self.assertNotIn("2428", stocks)
+        self.assertNotIn("6281", stocks)
+        self.assertEqual(list(stocks.keys()), sorted(stocks.keys()))
+
+        covered_segments: set[str] = set()
+        for stock_id, stock in stocks.items():
+            profile = stock.get("profile") or {}
+            self.assertTrue(profile.get("positioning"), stock_id)
+            self.assertTrue(profile.get("summary"), stock_id)
+            products = profile.get("products") or []
+            self.assertTrue(3 <= len(products) <= 5, stock_id)
+            profile_sources = profile.get("sources") or []
+            self.assertTrue(any(str(s.get("url") or "").startswith("https://") for s in profile_sources), stock_id)
+            for term in forbidden_review_terms:
+                self.assertNotIn(term, str(profile.get("positioning") or ""), stock_id)
+                self.assertNotIn(term, str(profile.get("summary") or ""), stock_id)
+
+            stock_segments = stock.get("segments") or []
+            self.assertTrue(stock_segments, stock_id)
+            self.assertEqual(sum(bool(row.get("is_primary")) for row in stock_segments), 1, stock_id)
+            for seg in stock_segments:
+                seg_id = str(seg.get("id") or "")
+                self.assertIn(seg_id, non_abstract, (stock_id, seg_id))
+                covered_segments.add(seg_id)
+                self.assertTrue(str(seg.get("review_status") or "").startswith("verified"), (stock_id, seg_id))
+                role = str(seg.get("product_role") or "")
+                self.assertTrue(role, (stock_id, seg_id))
+                for term in forbidden_review_terms:
+                    self.assertNotIn(term, role, (stock_id, seg_id))
+                conf = float(seg.get("confidence") or 0)
+                if (stock_id, seg_id) in lower_conf_exceptions:
+                    self.assertGreaterEqual(conf, 0.7, (stock_id, seg_id))
+                else:
+                    self.assertGreaterEqual(conf, 0.8, (stock_id, seg_id))
+                seg_sources = seg.get("sources") or []
+                self.assertTrue(any(str(s.get("url") or "").startswith("https://") for s in seg_sources), (stock_id, seg_id))
+                for src in profile_sources + seg_sources:
+                    url = str(src.get("url") or "").lower()
+                    self.assertFalse(any(domain in url for domain in forbidden_domains), (stock_id, url))
+
+        for topic in industry_topics():
+            topic_segs = {
+                seg_id
+                for seg_id, seg in segments.items()
+                if not seg.get("is_abstract") and topic["id"] in (seg.get("topic_ids") or [])
+            }
+            self.assertTrue(topic_segs & covered_segments, topic["id"])
 
     def test_high_impact_legacy_mappings_have_traceable_sources(self):
         stocks = load_stock_segments().get("stocks") or {}

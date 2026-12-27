@@ -1,6 +1,6 @@
 {
   "version": 2,
-  "updated_at": "2026-07-14",
+  "updated_at": "2026-12-27",
   "segments": [
     {
       "id": "semiconductor_foundry",
@@ -17,10 +17,14 @@
         "semiconductor_materials"
       ],
       "downstream": [
-        "semiconductor_fabless",
+        "asic_design_service",
+        "consumer_connectivity_soc",
         "memory_ic_design",
         "networking_ic",
-        "display_driver_ic"
+        "display_driver_ic",
+        "high_speed_interface_ic",
+        "mcu_embedded_ic",
+        "power_management_ic"
       ],
       "pricing_power": "製程與產能利用率驅動",
       "pricing_logic": "先進製程產能緊俏時代工漲價可向下游轉嫁；成熟製程供過於求時議價力偏弱。",
@@ -102,19 +106,39 @@
       "stage": "中游",
       "family": "ic_design",
       "business_model": "asic_design_service",
-      "aliases": ["ASIC設計服務", "客製ASIC", "ASIC/SoC量產服務"],
-      "upstream": ["semiconductor_ip", "semiconductor_foundry", "advanced_packaging"],
-      "downstream": ["ai_accelerator", "server_odm", "networking_equipment"],
+      "aliases": [
+        "ASIC設計服務",
+        "客製ASIC",
+        "ASIC/SoC量產服務"
+      ],
+      "upstream": [
+        "semiconductor_ip",
+        "semiconductor_foundry",
+        "advanced_packaging"
+      ],
+      "downstream": [
+        "ai_accelerator",
+        "server_odm",
+        "networking_equipment"
+      ],
       "pricing_power": "先進製程實作、IP整合與量產能力驅動",
       "pricing_logic": "先進節點、HBM與先進封裝整合能力稀缺時，NRE與量產服務議價力提升；客戶專案遞延則影響短期營收。",
       "chokepoint_notes": "大型 ASIC 專案需要長驗證週期、先進製程與封裝協同，能穩定一次投片成功的供應商有限。",
-      "bottleneck_factors": {"supplier_concentration": 0.68, "qualification_barrier": 0.88, "capacity_expansion_lead_time": 0.72, "substitution_difficulty": 0.82},
-      "bottleneck_reviewed_at": "2026-07-12",
       "leaders": [
-        {"symbol": "AVGO", "name": "Broadcom", "market": "US", "role": "客製 ASIC 與網通晶片指標", "news_query": "Broadcom custom ASIC"}
+        {
+          "symbol": "AVGO",
+          "name": "Broadcom",
+          "market": "US",
+          "role": "客製 ASIC 與網通晶片指標",
+          "news_query": "Broadcom custom ASIC"
+        }
       ],
       "pricing_power_level": "strong",
-      "topic_ids": ["ai-infrastructure", "networking-equipment", "semiconductor"]
+      "topic_ids": [
+        "ai-infrastructure",
+        "networking-equipment",
+        "semiconductor"
+      ]
     },
     {
       "id": "semiconductor_ip",
@@ -122,19 +146,36 @@
       "stage": "上游",
       "family": "ic_design",
       "business_model": "ip_licensing",
-      "aliases": ["矽智財", "SIP", "Silicon IP", "IP授權"],
+      "aliases": [
+        "矽智財",
+        "SIP",
+        "Silicon IP",
+        "IP授權"
+      ],
       "upstream": [],
-      "downstream": ["asic_design_service", "consumer_connectivity_soc", "mcu_embedded_ic"],
+      "downstream": [
+        "asic_design_service",
+        "consumer_connectivity_soc",
+        "mcu_embedded_ic"
+      ],
       "pricing_power": "專利、製程移植與矽驗證紀錄驅動",
       "pricing_logic": "經量產驗證且可跨製程移植的 IP 替換成本高，授權與權利金模式具較高議價力。",
       "chokepoint_notes": "關鍵介面、記憶體與安全 IP 若未完成製程驗證，會延後整顆 SoC 投片。",
-      "bottleneck_factors": {"supplier_concentration": 0.78, "qualification_barrier": 0.92, "capacity_expansion_lead_time": 0.62, "substitution_difficulty": 0.9},
-      "bottleneck_reviewed_at": "2026-07-12",
       "leaders": [
-        {"symbol": "ARM", "name": "Arm", "market": "US", "role": "CPU IP 指標", "news_query": "Arm silicon IP"}
+        {
+          "symbol": "ARM",
+          "name": "Arm",
+          "market": "US",
+          "role": "CPU IP 指標",
+          "news_query": "Arm silicon IP"
+        }
       ],
       "pricing_power_level": "strong",
-      "topic_ids": ["ai-infrastructure", "semiconductor", "edge-electronics"]
+      "topic_ids": [
+        "ai-infrastructure",
+        "semiconductor",
+        "edge-electronics"
+      ]
     },
     {
       "id": "mcu_embedded_ic",
@@ -142,19 +183,38 @@
       "stage": "中游",
       "family": "ic_design",
       "business_model": "fabless_product",
-      "aliases": ["MCU", "微控制器IC", "嵌入式控制IC", "Microcontroller"],
-      "upstream": ["semiconductor_foundry", "semiconductor_ip"],
-      "downstream": ["industrial_pc", "automotive_electronics", "consumer_electronics"],
+      "aliases": [
+        "MCU",
+        "微控制器IC",
+        "嵌入式控制IC",
+        "Microcontroller"
+      ],
+      "upstream": [
+        "semiconductor_foundry",
+        "semiconductor_ip"
+      ],
+      "downstream": [
+        "industrial_pc",
+        "automotive_electronics",
+        "consumer_electronics"
+      ],
       "pricing_power": "生態系、長生命週期與認證驅動",
       "pricing_logic": "軟體工具、生態系與車工規認證提高替換成本；通用低階 MCU 供給寬鬆時議價力較弱。",
       "chokepoint_notes": "車規與工控 MCU 的認證及韌體移植時間長，短缺時容易限制下游排產。",
-      "bottleneck_factors": {"supplier_concentration": 0.42, "qualification_barrier": 0.72, "capacity_expansion_lead_time": 0.55, "substitution_difficulty": 0.68},
-      "bottleneck_reviewed_at": "2026-07-12",
       "leaders": [
-        {"symbol": "NXPI", "name": "NXP", "market": "US", "role": "車用與工控 MCU 指標", "news_query": "NXP MCU"}
+        {
+          "symbol": "NXPI",
+          "name": "NXP",
+          "market": "US",
+          "role": "車用與工控 MCU 指標",
+          "news_query": "NXP MCU"
+        }
       ],
       "pricing_power_level": "medium",
-      "topic_ids": ["semiconductor", "edge-electronics"]
+      "topic_ids": [
+        "semiconductor",
+        "edge-electronics"
+      ]
     },
     {
       "id": "consumer_connectivity_soc",
@@ -162,19 +222,40 @@
       "stage": "中游",
       "family": "ic_design",
       "business_model": "fabless_product",
-      "aliases": ["消費性IC", "行動SoC", "多媒體SoC", "Connectivity SoC"],
-      "upstream": ["semiconductor_foundry", "semiconductor_ip", "advanced_packaging"],
-      "downstream": ["smartphone_odm", "consumer_electronics", "networking_equipment"],
+      "aliases": [
+        "消費性IC",
+        "行動SoC",
+        "多媒體SoC",
+        "Connectivity SoC"
+      ],
+      "upstream": [
+        "semiconductor_foundry",
+        "semiconductor_ip",
+        "advanced_packaging"
+      ],
+      "downstream": [
+        "smartphone_odm",
+        "consumer_electronics",
+        "networking_equipment"
+      ],
       "pricing_power": "平台規模、軟體生態與先進製程驅動",
       "pricing_logic": "高階平台與連結標準領先者可轉嫁先進製程成本；成熟消費晶片競爭激烈。",
       "chokepoint_notes": "先進製程、射頻與記憶體介面整合若延遲，會影響終端新品上市時程。",
-      "bottleneck_factors": {"supplier_concentration": 0.58, "qualification_barrier": 0.72, "capacity_expansion_lead_time": 0.68, "substitution_difficulty": 0.72},
-      "bottleneck_reviewed_at": "2026-07-12",
       "leaders": [
-        {"symbol": "QCOM", "name": "Qualcomm", "market": "US", "role": "行動與連結 SoC 指標", "news_query": "Qualcomm SoC"}
+        {
+          "symbol": "QCOM",
+          "name": "Qualcomm",
+          "market": "US",
+          "role": "行動與連結 SoC 指標",
+          "news_query": "Qualcomm SoC"
+        }
       ],
       "pricing_power_level": "strong",
-      "topic_ids": ["networking-equipment", "semiconductor", "edge-electronics"]
+      "topic_ids": [
+        "networking-equipment",
+        "semiconductor",
+        "edge-electronics"
+      ]
     },
     {
       "id": "high_speed_interface_ic",
@@ -182,19 +263,49 @@
       "stage": "中游",
       "family": "ic_design",
       "business_model": "fabless_product",
-      "aliases": ["高速介面IC", "USB控制IC", "PCIe控制IC", "Retimer", "高速Switch IC"],
-      "upstream": ["semiconductor_foundry", "semiconductor_ip"],
-      "downstream": ["server_odm", "networking_equipment", "storage_ssd", "consumer_electronics"],
+      "aliases": [
+        "高速介面IC",
+        "USB控制IC",
+        "PCIe控制IC",
+        "Retimer",
+        "高速Switch IC"
+      ],
+      "upstream": [
+        "semiconductor_foundry",
+        "semiconductor_ip"
+      ],
+      "downstream": [
+        "server_odm",
+        "networking_equipment",
+        "storage_ssd",
+        "consumer_electronics"
+      ],
       "pricing_power": "協定認證、訊號完整性與自有 PHY 驅動",
       "pricing_logic": "新一代 PCIe、USB4、DisplayPort 與 Ethernet 認證期長，自有 PHY 與量產紀錄提高議價力。",
       "chokepoint_notes": "高速傳輸世代升級時，retimer、switch 與控制器若未通過平台認證會阻塞整機放量。",
-      "bottleneck_factors": {"supplier_concentration": 0.7, "qualification_barrier": 0.86, "capacity_expansion_lead_time": 0.62, "substitution_difficulty": 0.8},
-      "bottleneck_reviewed_at": "2026-07-12",
       "leaders": [
-        {"symbol": "MCHP", "name": "Microchip", "market": "US", "role": "高速介面與控制器指標", "news_query": "Microchip PCIe switch"}
+        {
+          "symbol": "ALAB",
+          "name": "Astera Labs",
+          "market": "US",
+          "role": "AI伺服器PCIe/CXL Retimer與高速互連龍頭",
+          "news_query": "Astera Labs PCIe retimer stock"
+        },
+        {
+          "symbol": "MCHP",
+          "name": "Microchip",
+          "market": "US",
+          "role": "PCIe Switch與高速控制器指標",
+          "news_query": "Microchip PCIe switch"
+        }
       ],
       "pricing_power_level": "strong",
-      "topic_ids": ["ai-infrastructure", "networking-equipment", "semiconductor", "edge-electronics"]
+      "topic_ids": [
+        "ai-infrastructure",
+        "networking-equipment",
+        "semiconductor",
+        "edge-electronics"
+      ]
     },
     {
       "id": "sensor_hmi_ic",
@@ -202,17 +313,29 @@
       "stage": "中游",
       "family": "ic_design",
       "business_model": "fabless_product",
-      "aliases": ["觸控IC", "感測IC", "影像感測IC", "HMI IC"],
-      "upstream": ["semiconductor_foundry"],
-      "downstream": ["consumer_electronics", "automotive_electronics", "industrial_pc"],
+      "aliases": [
+        "觸控IC",
+        "感測IC",
+        "影像感測IC",
+        "HMI IC"
+      ],
+      "upstream": [
+        "semiconductor_foundry"
+      ],
+      "downstream": [
+        "consumer_electronics",
+        "automotive_electronics",
+        "industrial_pc"
+      ],
       "pricing_power": "演算法、客戶認證與模組整合驅動",
       "pricing_logic": "觸控、影像與生物辨識方案需與終端共同調校，認證完成後替換成本較高。",
       "chokepoint_notes": "新平台量產前需完成感測器、韌體與模組聯調，驗證不順會延後終端出貨。",
-      "bottleneck_factors": {"supplier_concentration": 0.5, "qualification_barrier": 0.78, "capacity_expansion_lead_time": 0.55, "substitution_difficulty": 0.72},
-      "bottleneck_reviewed_at": "2026-07-12",
       "leaders": [],
       "pricing_power_level": "medium",
-      "topic_ids": ["semiconductor", "edge-electronics"]
+      "topic_ids": [
+        "semiconductor",
+        "edge-electronics"
+      ]
     },
     {
       "id": "rf_wireless_ic",
@@ -220,19 +343,39 @@
       "stage": "中游",
       "family": "ic_design",
       "business_model": "fabless_product",
-      "aliases": ["RF IC", "射頻IC", "WiFi RF", "無線通訊IC"],
-      "upstream": ["compound_semiconductor_foundry", "semiconductor_foundry"],
-      "downstream": ["networking_equipment", "smartphone_odm", "automotive_electronics"],
+      "aliases": [
+        "RF IC",
+        "射頻IC",
+        "WiFi RF",
+        "無線通訊IC"
+      ],
+      "upstream": [
+        "compound_semiconductor_foundry",
+        "semiconductor_foundry"
+      ],
+      "downstream": [
+        "networking_equipment",
+        "smartphone_odm",
+        "automotive_electronics"
+      ],
       "pricing_power": "射頻性能、標準認證與客戶導入驅動",
       "pricing_logic": "前端模組與射頻晶片需配合頻段、法規及平台認證，規格升級時具較高議價力。",
       "chokepoint_notes": "Wi-Fi、5G與車用頻段升級增加射頻調校與認證複雜度。",
-      "bottleneck_factors": {"supplier_concentration": 0.58, "qualification_barrier": 0.8, "capacity_expansion_lead_time": 0.66, "substitution_difficulty": 0.74},
-      "bottleneck_reviewed_at": "2026-07-12",
       "leaders": [
-        {"symbol": "SWKS", "name": "Skyworks", "market": "US", "role": "RF 前端指標", "news_query": "Skyworks RF"}
+        {
+          "symbol": "SWKS",
+          "name": "Skyworks",
+          "market": "US",
+          "role": "RF 前端指標",
+          "news_query": "Skyworks RF"
+        }
       ],
       "pricing_power_level": "medium",
-      "topic_ids": ["networking-equipment", "semiconductor", "edge-electronics"]
+      "topic_ids": [
+        "networking-equipment",
+        "semiconductor",
+        "edge-electronics"
+      ]
     },
     {
       "id": "audio_ic",
@@ -240,17 +383,28 @@
       "stage": "中游",
       "family": "ic_design",
       "business_model": "fabless_product",
-      "aliases": ["音效IC", "Audio IC", "語音IC", "音訊控制器"],
-      "upstream": ["semiconductor_foundry"],
-      "downstream": ["consumer_electronics", "automotive_electronics"],
+      "aliases": [
+        "音效IC",
+        "Audio IC",
+        "語音IC",
+        "音訊控制器"
+      ],
+      "upstream": [
+        "semiconductor_foundry"
+      ],
+      "downstream": [
+        "consumer_electronics",
+        "automotive_electronics"
+      ],
       "pricing_power": "演算法、Codec相容性與終端認證驅動",
       "pricing_logic": "高階音訊與降噪方案靠軟硬整合提高黏著度；通用 Codec 競爭較強。",
       "chokepoint_notes": "通常不是全產業實體瓶頸，僅在特定認證平台或專業音訊方案可能形成局部約束。",
-      "bottleneck_factors": {"supplier_concentration": 0.32, "qualification_barrier": 0.5, "capacity_expansion_lead_time": 0.42, "substitution_difficulty": 0.46},
-      "bottleneck_reviewed_at": "2026-07-12",
       "leaders": [],
       "pricing_power_level": "medium",
-      "topic_ids": ["semiconductor", "edge-electronics"]
+      "topic_ids": [
+        "semiconductor",
+        "edge-electronics"
+      ]
     },
     {
       "id": "power_management_ic",
@@ -258,19 +412,39 @@
       "stage": "中游",
       "family": "ic_design",
       "business_model": "fabless_product",
-      "aliases": ["PMIC", "電源管理IC", "類比電源IC", "Power IC"],
-      "upstream": ["semiconductor_foundry"],
-      "downstream": ["power_supply", "server_odm", "automotive_electronics", "display_panel"],
+      "aliases": [
+        "PMIC",
+        "電源管理IC",
+        "類比電源IC",
+        "Power IC"
+      ],
+      "upstream": [
+        "semiconductor_foundry"
+      ],
+      "downstream": [
+        "power_supply",
+        "server_odm",
+        "automotive_electronics",
+        "display_panel"
+      ],
       "pricing_power": "效率、可靠度與車規認證驅動",
       "pricing_logic": "高功率密度、車規與多電源軌 PMIC 驗證期長；通用低壓轉換器競爭較激烈。",
       "chokepoint_notes": "AI伺服器與車用平台電源軌增加，關鍵 PMIC 若缺料會限制主板與模組交付。",
-      "bottleneck_factors": {"supplier_concentration": 0.48, "qualification_barrier": 0.76, "capacity_expansion_lead_time": 0.6, "substitution_difficulty": 0.66},
-      "bottleneck_reviewed_at": "2026-07-12",
       "leaders": [
-        {"symbol": "TXN", "name": "Texas Instruments", "market": "US", "role": "類比與電源管理指標", "news_query": "Texas Instruments PMIC"}
+        {
+          "symbol": "TXN",
+          "name": "Texas Instruments",
+          "market": "US",
+          "role": "類比與電源管理指標",
+          "news_query": "Texas Instruments PMIC"
+        }
       ],
       "pricing_power_level": "medium",
-      "topic_ids": ["ai-infrastructure", "semiconductor", "edge-electronics"]
+      "topic_ids": [
+        "ai-infrastructure",
+        "semiconductor",
+        "edge-electronics"
+      ]
     },
     {
       "id": "discrete_power_semiconductor",
@@ -278,19 +452,38 @@
       "stage": "中游",
       "family": "semiconductor_manufacturing",
       "business_model": "idm_product",
-      "aliases": ["整流器", "二極體", "功率分離元件", "Discrete Semiconductor"],
-      "upstream": ["silicon_wafer", "semiconductor_materials"],
-      "downstream": ["power_supply", "automotive_electronics", "consumer_electronics"],
+      "aliases": [
+        "整流器",
+        "二極體",
+        "功率分離元件",
+        "Discrete Semiconductor"
+      ],
+      "upstream": [
+        "silicon_wafer",
+        "semiconductor_materials"
+      ],
+      "downstream": [
+        "power_supply",
+        "automotive_electronics",
+        "consumer_electronics"
+      ],
       "pricing_power": "產能利用率、規格與車規認證驅動",
       "pricing_logic": "標準二極體供給分散；車規、SiC與高可靠度功率元件在認證及產能緊張時較具議價力。",
       "chokepoint_notes": "成熟標準品多為可替代，車規與特殊功率元件才可能形成局部瓶頸。",
-      "bottleneck_factors": {"supplier_concentration": 0.3, "qualification_barrier": 0.58, "capacity_expansion_lead_time": 0.58, "substitution_difficulty": 0.46},
-      "bottleneck_reviewed_at": "2026-07-12",
       "leaders": [
-        {"symbol": "ON", "name": "onsemi", "market": "US", "role": "功率半導體指標", "news_query": "onsemi power semiconductor"}
+        {
+          "symbol": "ON",
+          "name": "onsemi",
+          "market": "US",
+          "role": "功率半導體指標",
+          "news_query": "onsemi power semiconductor"
+        }
       ],
       "pricing_power_level": "medium",
-      "topic_ids": ["semiconductor", "edge-electronics"]
+      "topic_ids": [
+        "semiconductor",
+        "edge-electronics"
+      ]
     },
     {
       "id": "power_semiconductor_foundry",
@@ -298,19 +491,39 @@
       "stage": "中游",
       "family": "semiconductor_manufacturing",
       "business_model": "specialty_foundry",
-      "aliases": ["功率晶圓代工", "MOSFET晶圓", "IGBT晶圓", "Power Foundry"],
-      "upstream": ["silicon_wafer", "semiconductor_equipment", "semiconductor_materials"],
-      "downstream": ["discrete_power_semiconductor", "power_management_ic", "automotive_electronics"],
+      "aliases": [
+        "功率晶圓代工",
+        "MOSFET晶圓",
+        "IGBT晶圓",
+        "Power Foundry"
+      ],
+      "upstream": [
+        "silicon_wafer",
+        "semiconductor_equipment",
+        "semiconductor_materials"
+      ],
+      "downstream": [
+        "discrete_power_semiconductor",
+        "power_management_ic",
+        "automotive_electronics"
+      ],
       "pricing_power": "特殊製程、良率與稼動率驅動",
       "pricing_logic": "功率元件製程與車規良率需長期累積，稼動率高或 SiC 產能不足時代工報價較有支撐。",
       "chokepoint_notes": "車規功率製程、SiC 平台與8吋轉換的認證及擴產時間長。",
-      "bottleneck_factors": {"supplier_concentration": 0.5, "qualification_barrier": 0.78, "capacity_expansion_lead_time": 0.82, "substitution_difficulty": 0.68},
-      "bottleneck_reviewed_at": "2026-07-12",
       "leaders": [
-        {"symbol": "IFX.DE", "name": "Infineon", "market": "DE", "role": "功率半導體指標", "news_query": "Infineon power semiconductor"}
+        {
+          "symbol": "IFX.DE",
+          "name": "Infineon",
+          "market": "DE",
+          "role": "功率半導體指標",
+          "news_query": "Infineon power semiconductor"
+        }
       ],
       "pricing_power_level": "medium",
-      "topic_ids": ["semiconductor", "edge-electronics"]
+      "topic_ids": [
+        "semiconductor",
+        "edge-electronics"
+      ]
     },
     {
       "id": "image_sensor_wafer_services",
@@ -318,17 +531,30 @@
       "stage": "中游",
       "family": "semiconductor_manufacturing",
       "business_model": "specialty_wafer_service",
-      "aliases": ["CIS後段製造", "彩色濾光膜", "晶圓級微透鏡", "Wafer-level Optics"],
-      "upstream": ["semiconductor_foundry", "semiconductor_equipment"],
-      "downstream": ["camera_optics", "sensor_hmi_ic", "consumer_electronics"],
+      "aliases": [
+        "CIS後段製造",
+        "彩色濾光膜",
+        "晶圓級微透鏡",
+        "Wafer-level Optics"
+      ],
+      "upstream": [
+        "semiconductor_foundry",
+        "semiconductor_equipment"
+      ],
+      "downstream": [
+        "smartphone_odm",
+        "automotive_electronics",
+        "sensor_hmi_ic"
+      ],
       "pricing_power": "製程整合、良率與客戶認證驅動",
       "pricing_logic": "彩色濾光膜、微透鏡與光學薄膜整合需長期製程良率與客戶認證，替換製造平台不易。",
       "chokepoint_notes": "高階 CIS 與晶圓級光學元件的製程整合、良率與12吋產能可能形成瓶頸。",
-      "bottleneck_factors": {"supplier_concentration": 0.72, "qualification_barrier": 0.86, "capacity_expansion_lead_time": 0.8, "substitution_difficulty": 0.82},
-      "bottleneck_reviewed_at": "2026-07-12",
       "leaders": [],
       "pricing_power_level": "strong",
-      "topic_ids": ["semiconductor", "edge-electronics"]
+      "topic_ids": [
+        "semiconductor",
+        "edge-electronics"
+      ]
     },
     {
       "id": "inspection_metrology_equipment",
@@ -336,19 +562,39 @@
       "stage": "上游",
       "family": "semiconductor_equipment",
       "business_model": "equipment_vendor",
-      "aliases": ["AOI設備", "檢量測設備", "半導體檢測設備", "Metrology Equipment"],
-      "upstream": ["semiconductor_materials"],
-      "downstream": ["semiconductor_foundry", "advanced_packaging", "display_panel"],
+      "aliases": [
+        "AOI設備",
+        "檢量測設備",
+        "半導體檢測設備",
+        "Metrology Equipment"
+      ],
+      "upstream": [
+        "semiconductor_materials"
+      ],
+      "downstream": [
+        "semiconductor_foundry",
+        "advanced_packaging",
+        "display_panel"
+      ],
       "pricing_power": "檢出能力、客製化與長驗證週期驅動",
       "pricing_logic": "先進製程與新型顯示的缺陷尺寸縮小，設備需與客戶製程共同驗證，合格供應商替換成本高。",
       "chokepoint_notes": "檢量測能力決定良率爬坡與產線放量速度，先進封裝與 Micro LED 新製程尤其依賴客製設備。",
-      "bottleneck_factors": {"supplier_concentration": 0.7, "qualification_barrier": 0.88, "capacity_expansion_lead_time": 0.82, "substitution_difficulty": 0.82},
-      "bottleneck_reviewed_at": "2026-07-12",
       "leaders": [
-        {"symbol": "KLAC", "name": "KLA", "market": "US", "role": "半導體檢量測龍頭", "news_query": "KLA metrology"}
+        {
+          "symbol": "KLAC",
+          "name": "KLA",
+          "market": "US",
+          "role": "半導體檢量測龍頭",
+          "news_query": "KLA metrology"
+        }
       ],
       "pricing_power_level": "strong",
-      "topic_ids": ["semiconductor", "pcb-materials", "edge-electronics"]
+      "topic_ids": [
+        "ai-infrastructure",
+        "semiconductor",
+        "pcb-materials",
+        "edge-electronics"
+      ]
     },
     {
       "id": "semiconductor_osat",
@@ -366,9 +612,9 @@
         "bt_substrate"
       ],
       "downstream": [
-        "semiconductor_fabless",
         "memory_module",
-        "automotive_electronics"
+        "automotive_electronics",
+        "optical_engine_packaging"
       ],
       "pricing_power": "產能與先進封裝驅動",
       "pricing_logic": "CoWoS等先進封裝產能緊俏時漲價明顯；傳統封測競爭較激烈。",
@@ -391,6 +637,7 @@
       ],
       "pricing_power_level": "medium",
       "topic_ids": [
+        "ai-infrastructure",
         "semiconductor"
       ]
     },
@@ -402,9 +649,7 @@
         "半導體設備",
         "Semiconductor Equipment"
       ],
-      "upstream": [
-        "semiconductor_materials"
-      ],
+      "upstream": [],
       "downstream": [
         "semiconductor_foundry",
         "semiconductor_osat",
@@ -463,8 +708,14 @@
       ],
       "downstream": [
         "semiconductor_foundry",
-        "semiconductor_equipment",
-        "silicon_wafer"
+        "dram",
+        "nand_flash",
+        "compound_semiconductor_foundry",
+        "iii_v_optical_epitaxy",
+        "led_epitaxy",
+        "power_semiconductor_foundry",
+        "discrete_power_semiconductor",
+        "glass_substrate_packaging"
       ],
       "pricing_power": "認證門檻驅動",
       "pricing_logic": "認證週期長的材料供應商在景氣上行期漲價能力較強。",
@@ -505,7 +756,10 @@
       ],
       "downstream": [
         "semiconductor_foundry",
-        "semiconductor_fabless"
+        "dram",
+        "nand_flash",
+        "power_semiconductor_foundry",
+        "discrete_power_semiconductor"
       ],
       "pricing_power": "產能周期驅動",
       "pricing_logic": "晶圓廠擴產帶動矽晶圓需求，供給集中時價格彈性大。",
@@ -624,13 +878,15 @@
         "DDR5"
       ],
       "upstream": [
+        "silicon_wafer",
         "semiconductor_equipment",
         "semiconductor_materials"
       ],
       "downstream": [
         "memory_module",
         "server_odm",
-        "ai_accelerator"
+        "ai_accelerator",
+        "storage_ssd"
       ],
       "pricing_power": "高循環性",
       "pricing_logic": "供給集中且庫存偏低時原廠漲價通常可向模組與終端傳導。",
@@ -658,7 +914,7 @@
           "news_query": "Samsung stock"
         }
       ],
-      "pricing_power_level": "weak",
+      "pricing_power_level": "medium",
       "topic_ids": [
         "ai-infrastructure",
         "semiconductor"
@@ -674,6 +930,7 @@
         "NAND Flash"
       ],
       "upstream": [
+        "silicon_wafer",
         "semiconductor_equipment",
         "semiconductor_materials"
       ],
@@ -687,22 +944,30 @@
       "chokepoint_notes": "NAND產能同樣集中於少數原廠。",
       "leaders": [
         {
+          "symbol": "SNDK",
+          "name": "Sandisk",
+          "market": "US",
+          "role": "純NAND Flash原廠（自WDC分拆）",
+          "news_query": "Sandisk NAND flash stock"
+        },
+        {
+          "symbol": "285A.T",
+          "name": "Kioxia",
+          "market": "JP",
+          "role": "純NAND Flash大廠（日本鎧俠）",
+          "news_query": "Kioxia NAND flash stock"
+        },
+        {
           "symbol": "MU",
           "name": "Micron",
           "market": "US",
-          "role": "NAND/DRAM",
+          "role": "企業級NAND/DRAM",
           "news_query": "Micron stock"
-        },
-        {
-          "symbol": "WDC",
-          "name": "Western Digital",
-          "market": "US",
-          "role": "NAND/儲存",
-          "news_query": "Western Digital stock"
         }
       ],
-      "pricing_power_level": "weak",
+      "pricing_power_level": "medium",
       "topic_ids": [
+        "ai-infrastructure",
         "semiconductor"
       ]
     },
@@ -728,21 +993,21 @@
       "chokepoint_notes": "NOR Flash供應商較少，車用需求推升供給壓力。",
       "leaders": [
         {
+          "symbol": "IFX.DE",
+          "name": "Infineon",
+          "market": "DE",
+          "role": "車規/工控/資料中心 SEMPER NOR Flash 龍頭",
+          "news_query": "Infineon SEMPER NOR flash stock"
+        },
+        {
           "symbol": "MCHP",
           "name": "Microchip",
           "market": "US",
-          "role": "NOR/MCU",
-          "news_query": "Microchip stock"
-        },
-        {
-          "symbol": "MU",
-          "name": "Micron",
-          "market": "US",
-          "role": "NOR供應",
-          "news_query": "Micron stock"
+          "role": "SST NOR Flash / MCU",
+          "news_query": "Microchip NOR flash stock"
         }
       ],
-      "pricing_power_level": "weak",
+      "pricing_power_level": "medium",
       "topic_ids": [
         "networking-equipment",
         "semiconductor"
@@ -771,10 +1036,17 @@
       "chokepoint_notes": "原廠配貨與合約價主導模組廠毛利。",
       "leaders": [
         {
+          "symbol": "MU",
+          "name": "Micron",
+          "market": "US",
+          "role": "伺服器DDR5/MRDIMM模組與顆粒指標",
+          "news_query": "Micron DDR5 RDIMM stock"
+        },
+        {
           "symbol": "SMCI",
           "name": "Super Micro",
           "market": "US",
-          "role": "伺服器/記憶體整合",
+          "role": "AI伺服器記憶體模組需求指標",
           "news_query": "Super Micro stock"
         }
       ],
@@ -798,6 +1070,7 @@
         "advanced_packaging"
       ],
       "downstream": [
+        "storage_ssd",
         "ai_accelerator",
         "networking_equipment",
         "consumer_electronics"
@@ -900,18 +1173,18 @@
       "chokepoint_notes": "日系與台系大廠主導，景氣反轉時庫存調整快。",
       "leaders": [
         {
-          "symbol": "6981.T",
-          "name": "Murata",
-          "market": "JP",
-          "role": "被動元件綜合",
-          "news_query": "Murata stock"
+          "symbol": "VSH",
+          "name": "Vishay Intertechnology",
+          "market": "US",
+          "role": "全球晶片電阻與被動元件大廠",
+          "news_query": "Vishay Intertechnology resistor stock"
         },
         {
-          "symbol": "6762.T",
-          "name": "TDK",
+          "symbol": "6999.T",
+          "name": "KOA Corp",
           "market": "JP",
-          "role": "電阻/電感",
-          "news_query": "TDK stock"
+          "role": "日本晶片電阻龍頭",
+          "news_query": "KOA Corporation resistor stock"
         }
       ],
       "pricing_power_level": "medium",
@@ -1012,25 +1285,25 @@
       "chokepoint_notes": "高階HVLP銅箔產能集中，AI伺服器PCB需求推升瓶頸。",
       "leaders": [
         {
+          "symbol": "5706.T",
+          "name": "Mitsui Kinzoku",
+          "market": "JP",
+          "role": "高階HVLP/VSP與超薄載體銅箔全球龍頭",
+          "news_query": "Mitsui Kinzoku copper foil stock"
+        },
+        {
           "symbol": "HG=F",
           "name": "Copper Futures",
           "market": "COMEX",
-          "role": "銅價基準",
-          "news_query": "Copper Futures stock"
+          "role": "上游銅價基準",
+          "news_query": "Copper Futures"
         },
         {
           "symbol": "FCX",
           "name": "Freeport-McMoRan",
           "market": "US",
-          "role": "銅礦龍頭",
+          "role": "上游銅礦指標",
           "news_query": "Freeport-McMoRan stock"
-        },
-        {
-          "symbol": "SCCO",
-          "name": "Southern Copper",
-          "market": "US",
-          "role": "銅礦",
-          "news_query": "Southern Copper stock"
         }
       ],
       "pricing_power_level": "medium",
@@ -1048,9 +1321,7 @@
         "玻纖布",
         "玻璃纖維布"
       ],
-      "upstream": [
-        "resin_materials"
-      ],
+      "upstream": [],
       "downstream": [
         "ccl",
         "pcb"
@@ -1128,7 +1399,8 @@
       ],
       "upstream": [
         "ccl",
-        "copper_foil"
+        "copper_foil",
+        "pcb_equipment"
       ],
       "downstream": [
         "server_odm",
@@ -1140,11 +1412,11 @@
       "chokepoint_notes": "AI伺服器高階PCB產能為瓶頸。",
       "leaders": [
         {
-          "symbol": "ENTG",
-          "name": "Entegris",
+          "symbol": "TTMI",
+          "name": "TTM Technologies",
           "market": "US",
-          "role": "PCB材料",
-          "news_query": "Entegris stock"
+          "role": "北美最大PCB製造商",
+          "news_query": "TTM Technologies PCB stock"
         }
       ],
       "pricing_power_level": "medium",
@@ -1166,7 +1438,7 @@
       "upstream": [
         "ccl",
         "copper_foil",
-        "abf_substrate"
+        "pcb_equipment"
       ],
       "downstream": [
         "server_odm",
@@ -1177,6 +1449,13 @@
       "pricing_logic": "AI伺服器多層板供不應求時議價力強。",
       "chokepoint_notes": "高階PCB產能緊俏，為AI供應鏈關鍵環節。",
       "leaders": [
+        {
+          "symbol": "TTMI",
+          "name": "TTM Technologies",
+          "market": "US",
+          "role": "高階HDI與資料中心PCB製造指標",
+          "news_query": "TTM Technologies HDI PCB stock"
+        },
         {
           "symbol": "SMCI",
           "name": "Super Micro",
@@ -1213,6 +1492,13 @@
       "chokepoint_notes": "高密度光纖陣列、低損耗耦合與精密封裝良率會影響 800G、1.6T 與 CPO 放量。",
       "leaders": [
         {
+          "symbol": "GLW",
+          "name": "Corning",
+          "market": "US",
+          "role": "全球光纖與資料中心光纜龍頭",
+          "news_query": "Corning optical fiber AI stock"
+        },
+        {
           "symbol": "COHR",
           "name": "Coherent",
           "market": "US",
@@ -1223,7 +1509,7 @@
           "symbol": "LITE",
           "name": "Lumentum",
           "market": "US",
-          "role": "光電元件",
+          "role": "光電元件（Marvell收購待交割）",
           "news_query": "Lumentum optical components stock"
         }
       ],
@@ -1243,9 +1529,12 @@
         "800G光通訊"
       ],
       "upstream": [
-        "semiconductor_fabless",
-        "cpo_optical",
-        "fiber_optic_components"
+        "fiber_optic_components",
+        "optical_active_components",
+        "silicon_photonics_pic",
+        "optical_engine_packaging",
+        "compound_semiconductor_foundry",
+        "silicon_photonics_test_metrology"
       ],
       "downstream": [
         "networking_equipment",
@@ -1259,7 +1548,7 @@
           "symbol": "LITE",
           "name": "Lumentum",
           "market": "US",
-          "role": "光通訊元件",
+          "role": "光通訊元件（Marvell收購待交割）",
           "news_query": "Lumentum stock"
         },
         {
@@ -1281,7 +1570,7 @@
           "name": "Fabrinet",
           "market": "US",
           "role": "光模組代工",
-          "news_query": "Fabrinet optical stock"
+          "news_query": "Fabrinet stock"
         }
       ],
       "pricing_power_level": "strong",
@@ -1301,13 +1590,14 @@
         "Co-Packaged Optics"
       ],
       "upstream": [
-        "semiconductor_fabless",
         "semiconductor_foundry",
         "silicon_photonics_pic",
-        "optical_engine_packaging"
+        "optical_active_components",
+        "optical_engine_packaging",
+        "fiber_optic_components",
+        "silicon_photonics_test_metrology"
       ],
       "downstream": [
-        "optical_transceiver",
         "networking_equipment",
         "ai_accelerator"
       ],
@@ -1319,7 +1609,7 @@
           "symbol": "LITE",
           "name": "Lumentum",
           "market": "US",
-          "role": "矽光/CPO",
+          "role": "矽光/CPO（Marvell收購待交割）",
           "news_query": "Lumentum stock"
         },
         {
@@ -1422,7 +1712,8 @@
       ],
       "downstream": [
         "optical_engine_packaging",
-        "cpo_optical"
+        "cpo_optical",
+        "optical_transceiver"
       ],
       "pricing_power": "PIC 設計、光損與製程平台驅動",
       "pricing_logic": "光子集成電路需同時掌握光路設計、晶圓製程與後段光電共測，通過驗證的平台具切換成本。",
@@ -1492,15 +1783,15 @@
           "symbol": "SWKS",
           "name": "Skyworks",
           "market": "US",
-          "role": "RF 前端需求指標",
+          "role": "RF 前端與化合物半導體（已併購 Qorvo）",
           "news_query": "Skyworks RF stock"
         },
         {
-          "symbol": "QRVO",
-          "name": "Qorvo",
+          "symbol": "MTSI",
+          "name": "MACOM",
           "market": "US",
-          "role": "RF 與化合物半導體",
-          "news_query": "Qorvo RF stock"
+          "role": "GaAs/GaN/InP 化合物半導體指標",
+          "news_query": "MACOM compound semiconductor stock"
         }
       ],
       "pricing_power_level": "medium",
@@ -1533,10 +1824,24 @@
       "chokepoint_notes": "TGV 鑽孔、金屬化、RDL 精度、翹曲與量產良率是導入 AI/HPC 封裝的關鍵。",
       "leaders": [
         {
+          "symbol": "009150.KS",
+          "name": "Samsung Electro-Mechanics",
+          "market": "KR",
+          "role": "玻璃核心載板與高階FC-BGA指標",
+          "news_query": "Samsung Electro-Mechanics glass substrate stock"
+        },
+        {
+          "symbol": "GLW",
+          "name": "Corning",
+          "market": "US",
+          "role": "先進封裝玻璃載板材料指標",
+          "news_query": "Corning glass substrate packaging stock"
+        },
+        {
           "symbol": "INTC",
           "name": "Intel",
           "market": "US",
-          "role": "玻璃基板封裝技術指標",
+          "role": "玻璃基板封裝導入生態指標",
           "news_query": "Intel glass substrate packaging"
         }
       ],
@@ -1750,9 +2055,7 @@
         "power_supply",
         "server_chassis"
       ],
-      "downstream": [
-        "consumer_electronics"
-      ],
+      "downstream": [],
       "pricing_power": "規模但毛利受限",
       "pricing_logic": "材料通常可按合約轉嫁，但ODM毛利率薄。",
       "chokepoint_notes": "GPU、記憶體、散熱短缺時ODM營運資金承壓。",
@@ -1816,10 +2119,10 @@
         },
         {
           "symbol": "MOD",
-          "name": "Modine",
+          "name": "Modexus Solutions",
           "market": "US",
-          "role": "熱管理",
-          "news_query": "Modine cooling stock"
+          "role": "資料中心熱管理（原Modine，三星收購待交割）",
+          "news_query": "Modexus Solutions MOD cooling stock"
         }
       ],
       "pricing_power_level": "medium",
@@ -1838,7 +2141,8 @@
         "PSU"
       ],
       "upstream": [
-        "semiconductor_fabless",
+        "power_management_ic",
+        "discrete_power_semiconductor",
         "inductor",
         "aluminum_cap"
       ],
@@ -1852,10 +2156,24 @@
       "chokepoint_notes": "車用與AI高功率電源認證門檻高。",
       "leaders": [
         {
-          "symbol": "DELTA",
-          "name": "Delta Electronics",
+          "symbol": "ETN",
+          "name": "Eaton",
+          "market": "US",
+          "role": "資料中心與工業電源管理龍頭",
+          "news_query": "Eaton data center power stock"
+        },
+        {
+          "symbol": "VRT",
+          "name": "Vertiv",
+          "market": "US",
+          "role": "資料中心電源與UPS指標",
+          "news_query": "Vertiv power infrastructure stock"
+        },
+        {
+          "symbol": "2308.TW",
+          "name": "Delta Electronics (TW)",
           "market": "TW",
-          "role": "電源龍頭",
+          "role": "全球電源供應龍頭",
           "news_query": "Delta Electronics power stock"
         }
       ],
@@ -1921,11 +2239,18 @@
       "chokepoint_notes": "驅動IC與面板產能連動。",
       "leaders": [
         {
-          "symbol": "NXPI",
-          "name": "NXP",
+          "symbol": "HIMX",
+          "name": "Himax Technologies",
           "market": "US",
-          "role": "車用/顯示IC",
-          "news_query": "NXP stock"
+          "role": "面板驅動IC與車用TDDI大廠",
+          "news_query": "Himax display driver IC stock"
+        },
+        {
+          "symbol": "108320.KS",
+          "name": "LX Semicon",
+          "market": "KR",
+          "role": "全球OLED/LCD面板驅動IC大廠",
+          "news_query": "LX Semicon display driver IC stock"
         }
       ],
       "pricing_power_level": "medium",
@@ -1986,8 +2311,6 @@
       "pricing_power": "技術驅動",
       "pricing_logic": "高階鏡頭模組認證門檻高，標準品競爭激烈。",
       "chokepoint_notes": "手機多鏡頭趨勢推升光學需求。",
-      "bottleneck_factors": {"supplier_concentration": 0.62, "qualification_barrier": 0.82, "capacity_expansion_lead_time": 0.62, "substitution_difficulty": 0.76},
-      "bottleneck_reviewed_at": "2026-07-12",
       "leaders": [
         {
           "symbol": "AAPL",
@@ -2033,6 +2356,7 @@
       ],
       "pricing_power_level": "medium",
       "topic_ids": [
+        "ai-infrastructure",
         "networking-equipment",
         "edge-electronics"
       ]
@@ -2059,11 +2383,18 @@
       "chokepoint_notes": "日系石英元件廠商主導。",
       "leaders": [
         {
-          "symbol": "6976.T",
-          "name": "Taiyo Yuden",
+          "symbol": "6779.T",
+          "name": "NDK (Nihon Dempa Kogyo)",
           "market": "JP",
-          "role": "石英/被動元件",
-          "news_query": "Taiyo Yuden stock"
+          "role": "全球石英晶體與振盪器龍頭",
+          "news_query": "Nihon Dempa Kogyo quartz crystal stock"
+        },
+        {
+          "symbol": "6724.T",
+          "name": "Seiko Epson",
+          "market": "JP",
+          "role": "石英晶體與時脈元件大廠",
+          "news_query": "Seiko Epson quartz crystal stock"
         }
       ],
       "pricing_power_level": "medium",
@@ -2111,6 +2442,7 @@
       ],
       "pricing_power_level": "medium",
       "topic_ids": [
+        "semiconductor",
         "edge-electronics"
       ]
     },
@@ -2124,7 +2456,10 @@
         "ADAS"
       ],
       "upstream": [
-        "semiconductor_fabless",
+        "mcu_embedded_ic",
+        "sensor_hmi_ic",
+        "image_sensor_wafer_services",
+        "nor_flash",
         "mlcc",
         "connector"
       ],
@@ -2163,7 +2498,9 @@
         "IC通路-手機/消費"
       ],
       "upstream": [
-        "semiconductor_fabless",
+        "mcu_embedded_ic",
+        "power_management_ic",
+        "networking_ic",
         "dram",
         "nand_flash"
       ],
@@ -2249,8 +2586,9 @@
       ],
       "downstream": [
         "ai_accelerator",
-        "semiconductor_fabless",
-        "networking_ic"
+        "asic_design_service",
+        "networking_ic",
+        "consumer_connectivity_soc"
       ],
       "pricing_power": "產能稀缺驅動",
       "pricing_logic": "CoWoS產能緊俏時封裝漲價明顯。",
@@ -2258,10 +2596,10 @@
       "leaders": [
         {
           "symbol": "TSM",
-          "name": "TSMC",
+          "name": "TSMC ADR",
           "market": "US",
-          "role": "CoWoS主導",
-          "news_query": "TSMC stock"
+          "role": "CoWoS先進封裝主導",
+          "news_query": "TSMC CoWoS stock"
         },
         {
           "symbol": "ASX",
@@ -2289,7 +2627,8 @@
       ],
       "upstream": [
         "nand_flash",
-        "memory_module"
+        "dram",
+        "memory_ic_design"
       ],
       "downstream": [
         "server_odm",
@@ -2300,15 +2639,23 @@
       "chokepoint_notes": "NAND原廠減產/增產直接影響SSD價格。",
       "leaders": [
         {
-          "symbol": "WDC",
-          "name": "Western Digital",
+          "symbol": "SNDK",
+          "name": "Sandisk",
           "market": "US",
-          "role": "儲存裝置",
-          "news_query": "Western Digital stock"
+          "role": "消費與企業級SSD大廠",
+          "news_query": "Sandisk SSD stock"
+        },
+        {
+          "symbol": "MU",
+          "name": "Micron",
+          "market": "US",
+          "role": "資料中心企業級SSD",
+          "news_query": "Micron enterprise SSD stock"
         }
       ],
       "pricing_power_level": "weak",
       "topic_ids": [
+        "ai-infrastructure",
         "edge-electronics"
       ]
     },
@@ -2364,19 +2711,20 @@
       "upstream": [],
       "downstream": [
         "ccl",
-        "glass_fiber",
-        "abf_substrate"
+        "abf_substrate",
+        "bt_substrate",
+        "semiconductor_materials"
       ],
       "pricing_power": "原物料驅動",
       "pricing_logic": "油價與化工景氣影響樹脂成本。",
       "chokepoint_notes": "高階低損耗樹脂供應商少。",
       "leaders": [
         {
-          "symbol": "DOW",
-          "name": "Dow Inc",
-          "market": "US",
-          "role": "化工材料",
-          "news_query": "Dow Inc chemical stock"
+          "symbol": "4182.T",
+          "name": "Mitsubishi Gas Chemical",
+          "market": "JP",
+          "role": "BT樹脂與高頻CCL特用樹脂龍頭",
+          "news_query": "Mitsubishi Gas Chemical BT resin stock"
         }
       ],
       "pricing_power_level": "medium",
@@ -2434,7 +2782,7 @@
       ],
       "pricing_power": "大宗商品",
       "pricing_logic": "貴金屬與基本金屬價格影響被動元件成本。",
-      "chokepoint_notes": "鈀金等貴金屬供給影響MLCC成本。",
+      "chokepoint_notes": "鎳粉（MLCC內電極）、銅（外電極與導線架）及銀／鈀等貴金屬價格波動影響被動元件與封裝材料成本。",
       "leaders": [
         {
           "symbol": "HG=F",
@@ -2444,7 +2792,7 @@
           "news_query": "Copper Futures stock"
         }
       ],
-      "pricing_power_level": "medium",
+      "pricing_power_level": "weak",
       "topic_ids": [
         "passive-components"
       ]
@@ -2459,7 +2807,9 @@
         "手機/消費"
       ],
       "upstream": [
-        "semiconductor_fabless",
+        "consumer_connectivity_soc",
+        "sensor_hmi_ic",
+        "audio_ic",
         "mlcc",
         "display_panel"
       ],
@@ -2490,8 +2840,9 @@
         "手機代工"
       ],
       "upstream": [
-        "semiconductor_fabless",
+        "consumer_connectivity_soc",
         "camera_optics",
+        "image_sensor_wafer_services",
         "mlcc"
       ],
       "downstream": [
@@ -2524,7 +2875,8 @@
         "IPC"
       ],
       "upstream": [
-        "semiconductor_fabless",
+        "mcu_embedded_ic",
+        "nor_flash",
         "connector",
         "power_supply"
       ],
@@ -2535,10 +2887,10 @@
       "leaders": [
         {
           "symbol": "HON",
-          "name": "Honeywell",
+          "name": "Honeywell Technologies",
           "market": "US",
-          "role": "工控/自動化",
-          "news_query": "Honeywell stock"
+          "role": "純自動化與工控龍頭（分拆航太後）",
+          "news_query": "Honeywell Technologies automation stock"
         }
       ],
       "pricing_power_level": "medium",
@@ -2552,7 +2904,8 @@
       "stage": "上游",
       "aliases": [
         "導線架",
-        "Lead Frame"
+        "Lead Frame",
+        "打線封裝材料"
       ],
       "upstream": [
         "metal_materials"
@@ -2630,11 +2983,18 @@
       "chokepoint_notes": "日系PCB設備廠商主導高階市場。",
       "leaders": [
         {
-          "symbol": "8035.T",
-          "name": "Tokyo Electron",
+          "symbol": "7735.T",
+          "name": "SCREEN Holdings",
           "market": "JP",
-          "role": "半導體/PCB設備",
-          "news_query": "Tokyo Electron stock"
+          "role": "PCB直接成像(DI)與檢測設備",
+          "news_query": "SCREEN Holdings PCB equipment stock"
+        },
+        {
+          "symbol": "KLAC",
+          "name": "KLA",
+          "market": "US",
+          "role": "PCB光學檢測與雷射鑽孔（Orbotech）",
+          "news_query": "KLA PCB Orbotech equipment stock"
         }
       ],
       "pricing_power_level": "strong",
@@ -2889,8 +3249,9 @@
       "name": "半導體製造與設計",
       "description": "材料、設備、晶圓製造、IC設計與封裝測試。",
       "root_segment_ids": [
-        "semiconductor_fabless",
-        "semiconductor_foundry"
+        "semiconductor_foundry",
+        "asic_design_service",
+        "advanced_packaging"
       ]
     },
     {
@@ -2981,20 +3342,6 @@
       "review_status": "curated_structure"
     },
     {
-      "source": "semiconductor_foundry",
-      "target": "semiconductor_fabless",
-      "type": "input_to",
-      "confidence": 0.9,
-      "review_status": "curated_structure"
-    },
-    {
-      "source": "advanced_packaging",
-      "target": "semiconductor_fabless",
-      "type": "input_to",
-      "confidence": 0.9,
-      "review_status": "curated_structure"
-    },
-    {
       "source": "semiconductor_equipment",
       "target": "semiconductor_osat",
       "type": "input_to",
@@ -3011,13 +3358,6 @@
     {
       "source": "bt_substrate",
       "target": "semiconductor_osat",
-      "type": "input_to",
-      "confidence": 0.9,
-      "review_status": "curated_structure"
-    },
-    {
-      "source": "semiconductor_materials",
-      "target": "semiconductor_equipment",
       "type": "input_to",
       "confidence": 0.9,
       "review_status": "curated_structure"
@@ -3184,13 +3524,6 @@
       "review_status": "curated_structure"
     },
     {
-      "source": "resin_materials",
-      "target": "glass_fiber",
-      "type": "input_to",
-      "confidence": 0.9,
-      "review_status": "curated_structure"
-    },
-    {
       "source": "copper_foil",
       "target": "ccl",
       "type": "input_to",
@@ -3235,34 +3568,6 @@
     {
       "source": "copper_foil",
       "target": "hdi_pcb",
-      "type": "input_to",
-      "confidence": 0.9,
-      "review_status": "curated_structure"
-    },
-    {
-      "source": "abf_substrate",
-      "target": "hdi_pcb",
-      "type": "input_to",
-      "confidence": 0.9,
-      "review_status": "curated_structure"
-    },
-    {
-      "source": "semiconductor_fabless",
-      "target": "optical_transceiver",
-      "type": "input_to",
-      "confidence": 0.9,
-      "review_status": "curated_structure"
-    },
-    {
-      "source": "cpo_optical",
-      "target": "optical_transceiver",
-      "type": "input_to",
-      "confidence": 0.9,
-      "review_status": "curated_structure"
-    },
-    {
-      "source": "semiconductor_fabless",
-      "target": "cpo_optical",
       "type": "input_to",
       "confidence": 0.9,
       "review_status": "curated_structure"
@@ -3359,13 +3664,6 @@
       "review_status": "curated_structure"
     },
     {
-      "source": "semiconductor_fabless",
-      "target": "power_supply",
-      "type": "input_to",
-      "confidence": 0.9,
-      "review_status": "curated_structure"
-    },
-    {
       "source": "inductor",
       "target": "power_supply",
       "type": "input_to",
@@ -3422,13 +3720,6 @@
       "review_status": "curated_structure"
     },
     {
-      "source": "semiconductor_fabless",
-      "target": "automotive_electronics",
-      "type": "input_to",
-      "confidence": 0.9,
-      "review_status": "curated_structure"
-    },
-    {
       "source": "mlcc",
       "target": "automotive_electronics",
       "type": "input_to",
@@ -3438,13 +3729,6 @@
     {
       "source": "connector",
       "target": "automotive_electronics",
-      "type": "input_to",
-      "confidence": 0.9,
-      "review_status": "curated_structure"
-    },
-    {
-      "source": "semiconductor_fabless",
-      "target": "ic_distribution",
       "type": "input_to",
       "confidence": 0.9,
       "review_status": "curated_structure"
@@ -3513,22 +3797,8 @@
       "review_status": "curated_structure"
     },
     {
-      "source": "memory_module",
-      "target": "storage_ssd",
-      "type": "input_to",
-      "confidence": 0.9,
-      "review_status": "curated_structure"
-    },
-    {
       "source": "copper_commodity",
       "target": "metal_materials",
-      "type": "input_to",
-      "confidence": 0.9,
-      "review_status": "curated_structure"
-    },
-    {
-      "source": "semiconductor_fabless",
-      "target": "consumer_electronics",
       "type": "input_to",
       "confidence": 0.9,
       "review_status": "curated_structure"
@@ -3548,13 +3818,6 @@
       "review_status": "curated_structure"
     },
     {
-      "source": "semiconductor_fabless",
-      "target": "smartphone_odm",
-      "type": "input_to",
-      "confidence": 0.9,
-      "review_status": "curated_structure"
-    },
-    {
       "source": "camera_optics",
       "target": "smartphone_odm",
       "type": "input_to",
@@ -3564,13 +3827,6 @@
     {
       "source": "mlcc",
       "target": "smartphone_odm",
-      "type": "input_to",
-      "confidence": 0.9,
-      "review_status": "curated_structure"
-    },
-    {
-      "source": "semiconductor_fabless",
-      "target": "industrial_pc",
       "type": "input_to",
       "confidence": 0.9,
       "review_status": "curated_structure"
@@ -3701,69 +3957,726 @@
       "confidence": 0.8,
       "review_status": "curated_structure"
     },
-    {"source": "semiconductor_ip", "target": "asic_design_service", "type": "enables", "confidence": 0.95, "review_status": "curated_structure"},
-    {"source": "semiconductor_foundry", "target": "asic_design_service", "type": "manufactures_for", "confidence": 0.98, "review_status": "curated_structure"},
-    {"source": "advanced_packaging", "target": "asic_design_service", "type": "enables", "confidence": 0.92, "review_status": "curated_structure"},
-    {"source": "asic_design_service", "target": "ai_accelerator", "type": "designs_for", "confidence": 0.9, "review_status": "curated_structure"},
-    {"source": "asic_design_service", "target": "server_odm", "type": "input_to", "confidence": 0.85, "review_status": "curated_structure"},
-    {"source": "asic_design_service", "target": "networking_equipment", "type": "input_to", "confidence": 0.85, "review_status": "curated_structure"},
-    {"source": "semiconductor_ip", "target": "mcu_embedded_ic", "type": "enables", "confidence": 0.9, "review_status": "curated_structure"},
-    {"source": "semiconductor_foundry", "target": "mcu_embedded_ic", "type": "manufactures_for", "confidence": 0.95, "review_status": "curated_structure"},
-    {"source": "mcu_embedded_ic", "target": "industrial_pc", "type": "input_to", "confidence": 0.9, "review_status": "curated_structure"},
-    {"source": "mcu_embedded_ic", "target": "automotive_electronics", "type": "input_to", "confidence": 0.9, "review_status": "curated_structure"},
-    {"source": "semiconductor_ip", "target": "consumer_connectivity_soc", "type": "enables", "confidence": 0.9, "review_status": "curated_structure"},
-    {"source": "semiconductor_foundry", "target": "consumer_connectivity_soc", "type": "manufactures_for", "confidence": 0.95, "review_status": "curated_structure"},
-    {"source": "consumer_connectivity_soc", "target": "smartphone_odm", "type": "input_to", "confidence": 0.95, "review_status": "curated_structure"},
-    {"source": "consumer_connectivity_soc", "target": "consumer_electronics", "type": "input_to", "confidence": 0.95, "review_status": "curated_structure"},
-    {"source": "semiconductor_foundry", "target": "high_speed_interface_ic", "type": "manufactures_for", "confidence": 0.95, "review_status": "curated_structure"},
-    {"source": "high_speed_interface_ic", "target": "server_odm", "type": "input_to", "confidence": 0.95, "review_status": "curated_structure"},
-    {"source": "high_speed_interface_ic", "target": "networking_equipment", "type": "input_to", "confidence": 0.95, "review_status": "curated_structure"},
-    {"source": "high_speed_interface_ic", "target": "storage_ssd", "type": "input_to", "confidence": 0.9, "review_status": "curated_structure"},
-    {"source": "semiconductor_foundry", "target": "sensor_hmi_ic", "type": "manufactures_for", "confidence": 0.95, "review_status": "curated_structure"},
-    {"source": "sensor_hmi_ic", "target": "consumer_electronics", "type": "input_to", "confidence": 0.95, "review_status": "curated_structure"},
-    {"source": "sensor_hmi_ic", "target": "automotive_electronics", "type": "input_to", "confidence": 0.85, "review_status": "curated_structure"},
-    {"source": "compound_semiconductor_foundry", "target": "rf_wireless_ic", "type": "manufactures_for", "confidence": 0.9, "review_status": "curated_structure"},
-    {"source": "semiconductor_foundry", "target": "rf_wireless_ic", "type": "manufactures_for", "confidence": 0.85, "review_status": "curated_structure"},
-    {"source": "rf_wireless_ic", "target": "networking_equipment", "type": "input_to", "confidence": 0.95, "review_status": "curated_structure"},
-    {"source": "semiconductor_foundry", "target": "audio_ic", "type": "manufactures_for", "confidence": 0.95, "review_status": "curated_structure"},
-    {"source": "audio_ic", "target": "consumer_electronics", "type": "input_to", "confidence": 0.95, "review_status": "curated_structure"},
-    {"source": "semiconductor_foundry", "target": "power_management_ic", "type": "manufactures_for", "confidence": 0.95, "review_status": "curated_structure"},
-    {"source": "power_management_ic", "target": "power_supply", "type": "input_to", "confidence": 0.95, "review_status": "curated_structure"},
-    {"source": "power_management_ic", "target": "server_odm", "type": "input_to", "confidence": 0.9, "review_status": "curated_structure"},
-    {"source": "silicon_wafer", "target": "discrete_power_semiconductor", "type": "input_to", "confidence": 0.9, "review_status": "curated_structure"},
-    {"source": "discrete_power_semiconductor", "target": "power_supply", "type": "input_to", "confidence": 0.95, "review_status": "curated_structure"},
-    {"source": "silicon_wafer", "target": "power_semiconductor_foundry", "type": "input_to", "confidence": 0.9, "review_status": "curated_structure"},
-    {"source": "semiconductor_equipment", "target": "power_semiconductor_foundry", "type": "capacity_enabler", "confidence": 0.9, "review_status": "curated_structure"},
-    {"source": "power_semiconductor_foundry", "target": "discrete_power_semiconductor", "type": "manufactures_for", "confidence": 0.95, "review_status": "curated_structure"},
-    {"source": "semiconductor_foundry", "target": "image_sensor_wafer_services", "type": "input_to", "confidence": 0.9, "review_status": "curated_structure"},
-    {"source": "semiconductor_equipment", "target": "image_sensor_wafer_services", "type": "capacity_enabler", "confidence": 0.9, "review_status": "curated_structure"},
-    {"source": "image_sensor_wafer_services", "target": "smartphone_odm", "type": "input_to", "confidence": 0.9, "review_status": "curated_structure"},
-    {"source": "image_sensor_wafer_services", "target": "automotive_electronics", "type": "input_to", "confidence": 0.85, "review_status": "curated_structure"},
-    {"source": "inspection_metrology_equipment", "target": "semiconductor_foundry", "type": "capacity_enabler", "confidence": 0.95, "review_status": "curated_structure"},
-    {"source": "inspection_metrology_equipment", "target": "advanced_packaging", "type": "capacity_enabler", "confidence": 0.95, "review_status": "curated_structure"},
-    {"source": "inspection_metrology_equipment", "target": "display_panel", "type": "capacity_enabler", "confidence": 0.9, "review_status": "curated_structure"},
-    {"source": "semiconductor_analysis_verification", "target": "semiconductor_foundry", "type": "verification_service", "confidence": 0.95, "review_status": "curated_primary_evidence"},
-    {"source": "semiconductor_analysis_verification", "target": "advanced_packaging", "type": "verification_service", "confidence": 0.95, "review_status": "curated_primary_evidence"},
-    {"source": "silicon_photonics_test_metrology", "target": "cpo_optical", "type": "verification_service", "confidence": 0.95, "review_status": "curated_primary_evidence"},
-    {"source": "silicon_photonics_test_metrology", "target": "optical_transceiver", "type": "verification_service", "confidence": 0.9, "review_status": "curated_primary_evidence"},
-    {"source": "semiconductor_materials", "target": "iii_v_optical_epitaxy", "type": "input_to", "confidence": 0.9, "review_status": "curated_structure"},
-    {"source": "iii_v_optical_epitaxy", "target": "optical_active_components", "type": "input_to", "confidence": 0.95, "review_status": "curated_primary_evidence"},
-    {"source": "compound_semiconductor_foundry", "target": "optical_active_components", "type": "manufactures_for", "confidence": 0.95, "review_status": "curated_primary_evidence"},
-    {"source": "semiconductor_foundry", "target": "silicon_photonics_pic", "type": "manufactures_for", "confidence": 0.9, "review_status": "curated_structure"},
-    {"source": "silicon_photonics_pic", "target": "optical_engine_packaging", "type": "input_to", "confidence": 0.95, "review_status": "curated_structure"},
-    {"source": "optical_active_components", "target": "optical_engine_packaging", "type": "input_to", "confidence": 0.95, "review_status": "curated_structure"},
-    {"source": "fiber_optic_components", "target": "optical_engine_packaging", "type": "input_to", "confidence": 0.9, "review_status": "curated_structure"},
-    {"source": "optical_engine_packaging", "target": "cpo_optical", "type": "input_to", "confidence": 0.95, "review_status": "curated_structure"},
-    {"source": "optical_engine_packaging", "target": "optical_transceiver", "type": "input_to", "confidence": 0.95, "review_status": "curated_structure"},
-    {"source": "silicon_photonics_test_metrology", "target": "silicon_photonics_pic", "type": "verification_service", "confidence": 0.95, "review_status": "curated_primary_evidence"},
-    {"source": "silicon_photonics_test_metrology", "target": "optical_engine_packaging", "type": "verification_service", "confidence": 0.95, "review_status": "curated_primary_evidence"},
-    {"source": "silicon_photonics_pic", "target": "cpo_optical", "type": "input_to", "confidence": 0.95, "review_status": "curated_structure"},
-    {"source": "iii_v_optical_epitaxy", "target": "compound_semiconductor_foundry", "type": "input_to", "confidence": 0.85, "review_status": "curated_structure"},
-    {"source": "optical_active_components", "target": "optical_transceiver", "type": "input_to", "confidence": 0.95, "review_status": "curated_structure"},
-    {"source": "optical_active_components", "target": "cpo_optical", "type": "input_to", "confidence": 0.95, "review_status": "curated_structure"},
-    {"source": "semiconductor_fabless", "target": "silicon_photonics_pic", "type": "designs_for", "confidence": 0.8, "review_status": "curated_structure"},
-    {"source": "semiconductor_osat", "target": "optical_engine_packaging", "type": "capacity_enabler", "confidence": 0.9, "review_status": "curated_structure"},
-    {"source": "cpo_optical", "target": "networking_equipment", "type": "input_to", "confidence": 0.9, "review_status": "curated_structure"},
-    {"source": "cpo_optical", "target": "ai_accelerator", "type": "input_to", "confidence": 0.85, "review_status": "curated_structure"}
+    {
+      "source": "semiconductor_ip",
+      "target": "asic_design_service",
+      "type": "enables",
+      "confidence": 0.95,
+      "review_status": "curated_structure"
+    },
+    {
+      "source": "semiconductor_foundry",
+      "target": "asic_design_service",
+      "type": "manufactures_for",
+      "confidence": 0.98,
+      "review_status": "curated_structure"
+    },
+    {
+      "source": "advanced_packaging",
+      "target": "asic_design_service",
+      "type": "enables",
+      "confidence": 0.92,
+      "review_status": "curated_structure"
+    },
+    {
+      "source": "asic_design_service",
+      "target": "ai_accelerator",
+      "type": "designs_for",
+      "confidence": 0.9,
+      "review_status": "curated_structure"
+    },
+    {
+      "source": "asic_design_service",
+      "target": "server_odm",
+      "type": "input_to",
+      "confidence": 0.85,
+      "review_status": "curated_structure"
+    },
+    {
+      "source": "asic_design_service",
+      "target": "networking_equipment",
+      "type": "input_to",
+      "confidence": 0.85,
+      "review_status": "curated_structure"
+    },
+    {
+      "source": "semiconductor_ip",
+      "target": "mcu_embedded_ic",
+      "type": "enables",
+      "confidence": 0.9,
+      "review_status": "curated_structure"
+    },
+    {
+      "source": "semiconductor_foundry",
+      "target": "mcu_embedded_ic",
+      "type": "manufactures_for",
+      "confidence": 0.95,
+      "review_status": "curated_structure"
+    },
+    {
+      "source": "mcu_embedded_ic",
+      "target": "industrial_pc",
+      "type": "input_to",
+      "confidence": 0.9,
+      "review_status": "curated_structure"
+    },
+    {
+      "source": "mcu_embedded_ic",
+      "target": "automotive_electronics",
+      "type": "input_to",
+      "confidence": 0.9,
+      "review_status": "curated_structure"
+    },
+    {
+      "source": "semiconductor_ip",
+      "target": "consumer_connectivity_soc",
+      "type": "enables",
+      "confidence": 0.9,
+      "review_status": "curated_structure"
+    },
+    {
+      "source": "semiconductor_foundry",
+      "target": "consumer_connectivity_soc",
+      "type": "manufactures_for",
+      "confidence": 0.95,
+      "review_status": "curated_structure"
+    },
+    {
+      "source": "consumer_connectivity_soc",
+      "target": "smartphone_odm",
+      "type": "input_to",
+      "confidence": 0.95,
+      "review_status": "curated_structure"
+    },
+    {
+      "source": "consumer_connectivity_soc",
+      "target": "consumer_electronics",
+      "type": "input_to",
+      "confidence": 0.95,
+      "review_status": "curated_structure"
+    },
+    {
+      "source": "semiconductor_foundry",
+      "target": "high_speed_interface_ic",
+      "type": "manufactures_for",
+      "confidence": 0.95,
+      "review_status": "curated_structure"
+    },
+    {
+      "source": "high_speed_interface_ic",
+      "target": "server_odm",
+      "type": "input_to",
+      "confidence": 0.95,
+      "review_status": "curated_structure"
+    },
+    {
+      "source": "high_speed_interface_ic",
+      "target": "networking_equipment",
+      "type": "input_to",
+      "confidence": 0.95,
+      "review_status": "curated_structure"
+    },
+    {
+      "source": "high_speed_interface_ic",
+      "target": "storage_ssd",
+      "type": "input_to",
+      "confidence": 0.9,
+      "review_status": "curated_structure"
+    },
+    {
+      "source": "semiconductor_foundry",
+      "target": "sensor_hmi_ic",
+      "type": "manufactures_for",
+      "confidence": 0.95,
+      "review_status": "curated_structure"
+    },
+    {
+      "source": "sensor_hmi_ic",
+      "target": "consumer_electronics",
+      "type": "input_to",
+      "confidence": 0.95,
+      "review_status": "curated_structure"
+    },
+    {
+      "source": "sensor_hmi_ic",
+      "target": "automotive_electronics",
+      "type": "input_to",
+      "confidence": 0.85,
+      "review_status": "curated_structure"
+    },
+    {
+      "source": "compound_semiconductor_foundry",
+      "target": "rf_wireless_ic",
+      "type": "manufactures_for",
+      "confidence": 0.9,
+      "review_status": "curated_structure"
+    },
+    {
+      "source": "semiconductor_foundry",
+      "target": "rf_wireless_ic",
+      "type": "manufactures_for",
+      "confidence": 0.85,
+      "review_status": "curated_structure"
+    },
+    {
+      "source": "rf_wireless_ic",
+      "target": "networking_equipment",
+      "type": "input_to",
+      "confidence": 0.95,
+      "review_status": "curated_structure"
+    },
+    {
+      "source": "semiconductor_foundry",
+      "target": "audio_ic",
+      "type": "manufactures_for",
+      "confidence": 0.95,
+      "review_status": "curated_structure"
+    },
+    {
+      "source": "audio_ic",
+      "target": "consumer_electronics",
+      "type": "input_to",
+      "confidence": 0.95,
+      "review_status": "curated_structure"
+    },
+    {
+      "source": "semiconductor_foundry",
+      "target": "power_management_ic",
+      "type": "manufactures_for",
+      "confidence": 0.95,
+      "review_status": "curated_structure"
+    },
+    {
+      "source": "power_management_ic",
+      "target": "power_supply",
+      "type": "input_to",
+      "confidence": 0.95,
+      "review_status": "curated_structure"
+    },
+    {
+      "source": "power_management_ic",
+      "target": "server_odm",
+      "type": "input_to",
+      "confidence": 0.9,
+      "review_status": "curated_structure"
+    },
+    {
+      "source": "silicon_wafer",
+      "target": "discrete_power_semiconductor",
+      "type": "input_to",
+      "confidence": 0.9,
+      "review_status": "curated_structure"
+    },
+    {
+      "source": "discrete_power_semiconductor",
+      "target": "power_supply",
+      "type": "input_to",
+      "confidence": 0.95,
+      "review_status": "curated_structure"
+    },
+    {
+      "source": "silicon_wafer",
+      "target": "power_semiconductor_foundry",
+      "type": "input_to",
+      "confidence": 0.9,
+      "review_status": "curated_structure"
+    },
+    {
+      "source": "semiconductor_equipment",
+      "target": "power_semiconductor_foundry",
+      "type": "capacity_enabler",
+      "confidence": 0.9,
+      "review_status": "curated_structure"
+    },
+    {
+      "source": "power_semiconductor_foundry",
+      "target": "discrete_power_semiconductor",
+      "type": "manufactures_for",
+      "confidence": 0.95,
+      "review_status": "curated_structure"
+    },
+    {
+      "source": "semiconductor_foundry",
+      "target": "image_sensor_wafer_services",
+      "type": "input_to",
+      "confidence": 0.9,
+      "review_status": "curated_structure"
+    },
+    {
+      "source": "semiconductor_equipment",
+      "target": "image_sensor_wafer_services",
+      "type": "capacity_enabler",
+      "confidence": 0.9,
+      "review_status": "curated_structure"
+    },
+    {
+      "source": "image_sensor_wafer_services",
+      "target": "smartphone_odm",
+      "type": "input_to",
+      "confidence": 0.9,
+      "review_status": "curated_structure"
+    },
+    {
+      "source": "image_sensor_wafer_services",
+      "target": "automotive_electronics",
+      "type": "input_to",
+      "confidence": 0.85,
+      "review_status": "curated_structure"
+    },
+    {
+      "source": "inspection_metrology_equipment",
+      "target": "semiconductor_foundry",
+      "type": "capacity_enabler",
+      "confidence": 0.95,
+      "review_status": "curated_structure"
+    },
+    {
+      "source": "inspection_metrology_equipment",
+      "target": "advanced_packaging",
+      "type": "capacity_enabler",
+      "confidence": 0.95,
+      "review_status": "curated_structure"
+    },
+    {
+      "source": "inspection_metrology_equipment",
+      "target": "display_panel",
+      "type": "capacity_enabler",
+      "confidence": 0.9,
+      "review_status": "curated_structure"
+    },
+    {
+      "source": "semiconductor_analysis_verification",
+      "target": "semiconductor_foundry",
+      "type": "verification_service",
+      "confidence": 0.95,
+      "review_status": "curated_primary_evidence"
+    },
+    {
+      "source": "semiconductor_analysis_verification",
+      "target": "advanced_packaging",
+      "type": "verification_service",
+      "confidence": 0.95,
+      "review_status": "curated_primary_evidence"
+    },
+    {
+      "source": "silicon_photonics_test_metrology",
+      "target": "cpo_optical",
+      "type": "verification_service",
+      "confidence": 0.95,
+      "review_status": "curated_primary_evidence"
+    },
+    {
+      "source": "silicon_photonics_test_metrology",
+      "target": "optical_transceiver",
+      "type": "verification_service",
+      "confidence": 0.9,
+      "review_status": "curated_primary_evidence"
+    },
+    {
+      "source": "semiconductor_materials",
+      "target": "iii_v_optical_epitaxy",
+      "type": "input_to",
+      "confidence": 0.9,
+      "review_status": "curated_structure"
+    },
+    {
+      "source": "iii_v_optical_epitaxy",
+      "target": "optical_active_components",
+      "type": "input_to",
+      "confidence": 0.95,
+      "review_status": "curated_primary_evidence"
+    },
+    {
+      "source": "compound_semiconductor_foundry",
+      "target": "optical_active_components",
+      "type": "manufactures_for",
+      "confidence": 0.95,
+      "review_status": "curated_primary_evidence"
+    },
+    {
+      "source": "semiconductor_foundry",
+      "target": "silicon_photonics_pic",
+      "type": "manufactures_for",
+      "confidence": 0.9,
+      "review_status": "curated_structure"
+    },
+    {
+      "source": "silicon_photonics_pic",
+      "target": "optical_engine_packaging",
+      "type": "input_to",
+      "confidence": 0.95,
+      "review_status": "curated_structure"
+    },
+    {
+      "source": "optical_active_components",
+      "target": "optical_engine_packaging",
+      "type": "input_to",
+      "confidence": 0.95,
+      "review_status": "curated_structure"
+    },
+    {
+      "source": "fiber_optic_components",
+      "target": "optical_engine_packaging",
+      "type": "input_to",
+      "confidence": 0.9,
+      "review_status": "curated_structure"
+    },
+    {
+      "source": "optical_engine_packaging",
+      "target": "cpo_optical",
+      "type": "input_to",
+      "confidence": 0.95,
+      "review_status": "curated_structure"
+    },
+    {
+      "source": "optical_engine_packaging",
+      "target": "optical_transceiver",
+      "type": "input_to",
+      "confidence": 0.95,
+      "review_status": "curated_structure"
+    },
+    {
+      "source": "silicon_photonics_test_metrology",
+      "target": "silicon_photonics_pic",
+      "type": "verification_service",
+      "confidence": 0.95,
+      "review_status": "curated_primary_evidence"
+    },
+    {
+      "source": "silicon_photonics_test_metrology",
+      "target": "optical_engine_packaging",
+      "type": "verification_service",
+      "confidence": 0.95,
+      "review_status": "curated_primary_evidence"
+    },
+    {
+      "source": "silicon_photonics_pic",
+      "target": "cpo_optical",
+      "type": "input_to",
+      "confidence": 0.95,
+      "review_status": "curated_structure"
+    },
+    {
+      "source": "iii_v_optical_epitaxy",
+      "target": "compound_semiconductor_foundry",
+      "type": "input_to",
+      "confidence": 0.85,
+      "review_status": "curated_structure"
+    },
+    {
+      "source": "optical_active_components",
+      "target": "optical_transceiver",
+      "type": "input_to",
+      "confidence": 0.95,
+      "review_status": "curated_structure"
+    },
+    {
+      "source": "optical_active_components",
+      "target": "cpo_optical",
+      "type": "input_to",
+      "confidence": 0.95,
+      "review_status": "curated_structure"
+    },
+    {
+      "source": "semiconductor_fabless",
+      "target": "silicon_photonics_pic",
+      "type": "designs_for",
+      "confidence": 0.8,
+      "review_status": "curated_structure"
+    },
+    {
+      "source": "semiconductor_osat",
+      "target": "optical_engine_packaging",
+      "type": "capacity_enabler",
+      "confidence": 0.9,
+      "review_status": "curated_structure"
+    },
+    {
+      "source": "cpo_optical",
+      "target": "networking_equipment",
+      "type": "input_to",
+      "confidence": 0.9,
+      "review_status": "curated_structure"
+    },
+    {
+      "source": "cpo_optical",
+      "target": "ai_accelerator",
+      "type": "input_to",
+      "confidence": 0.85,
+      "review_status": "curated_structure"
+    },
+    {
+      "source": "pcb_equipment",
+      "target": "pcb",
+      "type": "capacity_enabler",
+      "confidence": 0.9,
+      "review_status": "curated_structure"
+    },
+    {
+      "source": "pcb_equipment",
+      "target": "hdi_pcb",
+      "type": "capacity_enabler",
+      "confidence": 0.9,
+      "review_status": "curated_structure"
+    },
+    {
+      "source": "bmc_management",
+      "target": "server_odm",
+      "type": "input_to",
+      "confidence": 0.95,
+      "review_status": "curated_structure"
+    },
+    {
+      "source": "bmc_management",
+      "target": "networking_equipment",
+      "type": "input_to",
+      "confidence": 0.85,
+      "review_status": "curated_structure"
+    },
+    {
+      "source": "wire_bonding",
+      "target": "semiconductor_osat",
+      "type": "input_to",
+      "confidence": 0.95,
+      "review_status": "curated_structure"
+    },
+    {
+      "source": "wire_bonding",
+      "target": "led_epitaxy",
+      "type": "input_to",
+      "confidence": 0.85,
+      "review_status": "curated_structure"
+    },
+    {
+      "source": "nor_flash",
+      "target": "automotive_electronics",
+      "type": "input_to",
+      "confidence": 0.9,
+      "review_status": "curated_structure"
+    },
+    {
+      "source": "nor_flash",
+      "target": "industrial_pc",
+      "type": "input_to",
+      "confidence": 0.9,
+      "review_status": "curated_structure"
+    },
+    {
+      "source": "nor_flash",
+      "target": "networking_equipment",
+      "type": "input_to",
+      "confidence": 0.85,
+      "review_status": "curated_structure"
+    },
+    {
+      "source": "memory_ic_design",
+      "target": "storage_ssd",
+      "type": "input_to",
+      "confidence": 0.9,
+      "review_status": "curated_structure"
+    },
+    {
+      "source": "memory_ic_design",
+      "target": "ai_accelerator",
+      "type": "input_to",
+      "confidence": 0.85,
+      "review_status": "curated_structure"
+    },
+    {
+      "source": "memory_ic_design",
+      "target": "networking_equipment",
+      "type": "input_to",
+      "confidence": 0.85,
+      "review_status": "curated_structure"
+    },
+    {
+      "source": "chip_resistor",
+      "target": "pcb",
+      "type": "input_to",
+      "confidence": 0.9,
+      "review_status": "curated_structure"
+    },
+    {
+      "source": "chip_resistor",
+      "target": "automotive_electronics",
+      "type": "input_to",
+      "confidence": 0.85,
+      "review_status": "curated_structure"
+    },
+    {
+      "source": "chip_resistor",
+      "target": "consumer_electronics",
+      "type": "input_to",
+      "confidence": 0.85,
+      "review_status": "curated_structure"
+    },
+    {
+      "source": "quartz_crystal",
+      "target": "networking_equipment",
+      "type": "input_to",
+      "confidence": 0.9,
+      "review_status": "curated_structure"
+    },
+    {
+      "source": "quartz_crystal",
+      "target": "automotive_electronics",
+      "type": "input_to",
+      "confidence": 0.85,
+      "review_status": "curated_structure"
+    },
+    {
+      "source": "quartz_crystal",
+      "target": "consumer_electronics",
+      "type": "input_to",
+      "confidence": 0.85,
+      "review_status": "curated_structure"
+    },
+    {
+      "source": "led_epitaxy",
+      "target": "display_panel",
+      "type": "input_to",
+      "confidence": 0.9,
+      "review_status": "curated_structure"
+    },
+    {
+      "source": "led_epitaxy",
+      "target": "automotive_electronics",
+      "type": "input_to",
+      "confidence": 0.85,
+      "review_status": "curated_structure"
+    },
+    {
+      "source": "emi_shielding",
+      "target": "semiconductor_osat",
+      "type": "input_to",
+      "confidence": 0.85,
+      "review_status": "curated_structure"
+    },
+    {
+      "source": "emi_shielding",
+      "target": "smartphone_odm",
+      "type": "input_to",
+      "confidence": 0.85,
+      "review_status": "curated_structure"
+    },
+    {
+      "source": "silicon_wafer",
+      "target": "dram",
+      "type": "input_to",
+      "confidence": 0.95,
+      "review_status": "curated_structure"
+    },
+    {
+      "source": "silicon_wafer",
+      "target": "nand_flash",
+      "type": "input_to",
+      "confidence": 0.95,
+      "review_status": "curated_structure"
+    },
+    {
+      "source": "dram",
+      "target": "storage_ssd",
+      "type": "input_to",
+      "confidence": 0.85,
+      "review_status": "curated_structure"
+    },
+    {
+      "source": "semiconductor_osat",
+      "target": "memory_module",
+      "type": "manufactures_for",
+      "confidence": 0.9,
+      "review_status": "curated_structure"
+    },
+    {
+      "source": "semiconductor_osat",
+      "target": "automotive_electronics",
+      "type": "manufactures_for",
+      "confidence": 0.85,
+      "review_status": "curated_structure"
+    },
+    {
+      "source": "pcb",
+      "target": "server_odm",
+      "type": "input_to",
+      "confidence": 0.9,
+      "review_status": "curated_structure"
+    },
+    {
+      "source": "semiconductor_ip",
+      "target": "high_speed_interface_ic",
+      "type": "designs_for",
+      "confidence": 0.9,
+      "review_status": "curated_structure"
+    },
+    {
+      "source": "semiconductor_equipment",
+      "target": "glass_substrate_packaging",
+      "type": "capacity_enabler",
+      "confidence": 0.85,
+      "review_status": "curated_structure"
+    },
+    {
+      "source": "semiconductor_materials",
+      "target": "glass_substrate_packaging",
+      "type": "input_to",
+      "confidence": 0.85,
+      "review_status": "curated_structure"
+    },
+    {
+      "source": "semiconductor_materials",
+      "target": "power_semiconductor_foundry",
+      "type": "input_to",
+      "confidence": 0.85,
+      "review_status": "curated_structure"
+    },
+    {
+      "source": "semiconductor_materials",
+      "target": "discrete_power_semiconductor",
+      "type": "input_to",
+      "confidence": 0.85,
+      "review_status": "curated_structure"
+    },
+    {
+      "source": "semiconductor_equipment",
+      "target": "silicon_photonics_test_metrology",
+      "type": "capacity_enabler",
+      "confidence": 0.85,
+      "review_status": "curated_structure"
+    },
+    {
+      "source": "advanced_packaging",
+      "target": "consumer_connectivity_soc",
+      "type": "enables",
+      "confidence": 0.85,
+      "review_status": "curated_structure"
+    },
+    {
+      "source": "mcu_embedded_ic",
+      "target": "ic_distribution",
+      "type": "input_to",
+      "confidence": 0.9,
+      "review_status": "curated_structure"
+    },
+    {
+      "source": "power_management_ic",
+      "target": "ic_distribution",
+      "type": "input_to",
+      "confidence": 0.9,
+      "review_status": "curated_structure"
+    },
+    {
+      "source": "networking_ic",
+      "target": "ic_distribution",
+      "type": "input_to",
+      "confidence": 0.85,
+      "review_status": "curated_structure"
+    },
+    {
+      "source": "silicon_photonics_pic",
+      "target": "optical_transceiver",
+      "type": "input_to",
+      "confidence": 0.9,
+      "review_status": "curated_structure"
+    }
   ]
 }

@@ -676,6 +676,128 @@ def _add_capital_heat_scores(segments: list[dict[str, Any]]) -> None:
         flow["heat_score"] = round(max(-100.0, min(100.0, 70 * net_component + 20 * intensity_component + 10 * momentum_component)), 1)
 
 
+_UNVERIFIED_PROSE_TOKENS = (
+    "外部參考",
+    "未逐檔覆核",
+    "未覆核",
+    "待覆核",
+    "待補證據",
+    "外部候選",
+)
+_INDUSTRY_MAP_DISPLAY_MIN_CONFIDENCE = 0.7
+
+
+def _has_unverified_prose(value: Any) -> bool:
+    text_value = str(value or "")
+    return any(token in text_value for token in _UNVERIFIED_PROSE_TOKENS)
+
+
+def _valid_source_items(sources: Any) -> list[dict[str, Any]]:
+    if not isinstance(sources, list):
+        return []
+    out: list[dict[str, Any]] = []
+    for item in sources:
+        if not isinstance(item, dict):
+            continue
+        url = str(item.get("url") or "").strip()
+        lower = url.lower()
+        if (lower.startswith("https://") or lower.startswith("http://")) and len(url) > len("http://") and "://" in url:
+            scheme_end = url.index("://") + 3
+            if url[scheme_end:].strip():
+                cleaned = dict(item)
+                cleaned["url"] = url
+                out.append(cleaned)
+    return out
+
+
+def _is_verified_industry_map_member(
+    source: Any,
+    confidence: Any,
+    review_status: Any,
+    sources: Any,
+) -> bool:
+    try:
+        conf = float(confidence or 0)
+    except (TypeError, ValueError):
+        conf = 0.0
+    return (
+        str(source or "") == "curated"
+        and conf >= _INDUSTRY_MAP_DISPLAY_MIN_CONFIDENCE
+        and str(review_status or "").startswith("verified")
+        and bool(_valid_source_items(sources))
+    )
+
+
+def _project_industry_map_profile(
+    profile: Any,
+    source_status: str,
+    product_role: str,
+) -> dict[str, Any]:
+    raw_profile = profile if isinstance(profile, dict) else {}
+    projected: dict[str, Any] = {
+        key: value
+        for key, value in raw_profile.items()
+        if not str(key).startswith(("external_reference_", "tpex_reference_", "reference_"))
+    }
+    clean_role = str(product_role or "").strip()
+    if _has_unverified_prose(clean_role):
+        clean_role = ""
+    trusted_profile = source_status in {"curated", "official_website"}
+
+    raw_summary = str(projected.get("summary") or "").strip()
+    if trusted_profile and raw_summary and not _has_unverified_prose(raw_summary):
+        projected["summary"] = raw_summary
+    else:
+        projected["summary"] = clean_role
+
+    raw_positioning = str(projected.get("positioning") or "").strip()
+    if (
+        trusted_profile
+        and raw_positioning
+        and raw_positioning != "業務定位待補"
+        and not _has_unverified_prose(raw_positioning)
+    ):
+        projected["positioning"] = raw_positioning
+    else:
+        projected["positioning"] = clean_role
+
+    if isinstance(projected.get("products"), list):
+        if trusted_profile:
+            projected["products"] = [
+                str(item).strip()
+                for item in projected["products"]
+                if str(item or "").strip() and not _has_unverified_prose(item)
+            ]
+        else:
+            projected["products"] = []
+
+    projected["sources"] = _valid_source_items(projected.get("sources")) if trusted_profile else []
+    if not trusted_profile and str(projected.get("status") or "") == "external_reference_unverified":
+        projected["status"] = source_status
+    return projected
+
+
+def _project_industry_map_themes(themes: Any) -> list[dict[str, Any]]:
+    if not isinstance(themes, list):
+        return []
+    out: list[dict[str, Any]] = []
+    for theme in themes:
+        if not isinstance(theme, dict):
+            continue
+        name = str(theme.get("name") or "").strip()
+        status = str(theme.get("status") or "").strip()
+        source_kind = str(theme.get("source_kind") or "").strip()
+        if not name or status == "market_narrative_watch" or source_kind == "user_supplied_offline_snapshot":
+            continue
+        valid_sources = _valid_source_items(theme.get("sources"))
+        if not valid_sources:
+            continue
+        item = dict(theme)
+        item["sources"] = valid_sources
+        out.append(item)
+    return out
+
+
 def supply_chain_map_payload(db: Session) -> dict[str, Any]:
     ensure_stock_segment_map_table(db)
     seg_map = segment_by_id()
@@ -740,33 +862,49 @@ def supply_chain_map_payload(db: Session) -> dict[str, Any]:
     company_profiles = load_company_profile_cache(db)
     members: dict[str, list[dict[str, Any]]] = {}
     for row in membership_rows:
+        seg_id = str(row[0])
+        if bool((seg_map.get(seg_id) or {}).get("is_abstract")):
+            continue
         stock_id = str(row[1])
-        company = company_profiles.get(stock_id) or {}
-        profile = company.get("profile") or {}
+        product_role = str(row[4] or "")
+        confidence = float(row[5] or 0)
+        review_status = str(row[6] or "")
+        source = str(row[7] or "")
         try:
-            sources = json.loads(row[8] or "[]")
+            raw_sources = json.loads(row[8] or "[]")
         except Exception:
-            sources = []
-        members.setdefault(str(row[0]), []).append(
+            raw_sources = []
+        valid_sources = _valid_source_items(raw_sources)
+        if not _is_verified_industry_map_member(source, confidence, review_status, valid_sources):
+            continue
+        company = company_profiles.get(stock_id) or {}
+        profile_source_status = str(company.get("source_status") or "taxonomy_fallback")
+        projected_profile = _project_industry_map_profile(
+            company.get("profile") or {},
+            profile_source_status,
+            product_role,
+        )
+        projected_themes = _project_industry_map_themes(company.get("themes") or [])
+        members.setdefault(seg_id, []).append(
             {
                 "stock_id": stock_id,
                 "name": str(row[2] or ""),
                 "is_primary": bool(row[3]),
-                "product_role": str(row[4] or ""),
-                "confidence": float(row[5] or 0),
-                "review_status": str(row[6] or ""),
-                "source": str(row[7] or ""),
-                "sources": sources if isinstance(sources, list) else [],
-                "profile": profile if isinstance(profile, dict) else {},
-                "themes": company.get("themes") or [],
-                "profile_source_status": company.get("source_status") or "taxonomy_fallback",
+                "product_role": product_role,
+                "confidence": confidence,
+                "review_status": review_status,
+                "source": source,
+                "sources": valid_sources,
+                "profile": projected_profile,
+                "themes": projected_themes,
+                "profile_source_status": profile_source_status,
             }
         )
     capital_flows = segment_capital_flows(db, days=5)
     segments: list[dict[str, Any]] = []
     for seg_id, seg in seg_map.items():
         segment_members = members.get(seg_id, [])
-        evidence_count = sum(1 for item in segment_members if item.get("sources"))
+        evidence_count = sum(1 for item in segment_members if _valid_source_items(item.get("sources")))
         segments.append(
             {
                 "id": seg_id,
@@ -782,7 +920,8 @@ def supply_chain_map_payload(db: Session) -> dict[str, Any]:
                 "pricing_logic": seg.get("pricing_logic") or "",
                 "chokepoint_notes": seg.get("chokepoint_notes") or "",
                 "topic_ids": seg.get("topic_ids") or [],
-                "stock_count": curated_count_map.get(seg_id, 0),
+                "stock_count": len(segment_members),
+                "display_stock_count": len(segment_members),
                 "mapped_stock_count": count_map.get(seg_id, 0),
                 "curated_stock_count": curated_count_map.get(seg_id, 0),
                 "verified_stock_count": verified_count_map.get(seg_id, 0),

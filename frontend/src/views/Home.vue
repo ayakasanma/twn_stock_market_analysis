@@ -59,7 +59,7 @@
               <small v-else>法人 {{ money(segment.capital_flow?.institutional_net_million) }}</small>
             </button>
           </div>
-          <p class="method-note"><Info :size="14" />同一家公司可屬多個經覆核環節，因此此圖用於比較題材資金方向，不等同全市場資金加總。</p>
+          <p class="method-note"><Info :size="14" />同一家公司可屬多個產業環節，因此此圖用於比較題材資金方向，不等同全市場資金加總。</p>
         </div>
 
         <aside class="flow-ranking">

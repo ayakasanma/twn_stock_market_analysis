@@ -149,15 +149,14 @@
           </div>
 
           <section class="detail-section">
-            <div class="detail-title"><h4>台股公司與角色</h4><span>已覆核 {{ selectedSegment.verified_stock_count || 0 }} / 全部 {{ selectedSegment.mapped_stock_count || 0 }}<template v-if="selectedSegment.candidate_stock_count">（候選 {{ selectedSegment.candidate_stock_count }}）</template></span></div>
-            <div v-if="selectedSegment.stocks?.length" class="company-list">
-              <button v-for="stock in selectedSegment.stocks" :key="stock.stock_id" type="button" :class="{ active: stock.stock_id === selectedStockId }" @click="selectedStockId = stock.stock_id">
+            <div class="detail-title"><h4>台股公司與角色</h4><span>共 {{ displayedStocks.length }} 檔</span></div>
+            <div v-if="displayedStocks.length" class="company-list">
+              <button v-for="stock in displayedStocks" :key="stock.stock_id" type="button" :class="{ active: stock.stock_id === selectedStockId }" @click="selectedStockId = stock.stock_id">
                 <strong>{{ stock.stock_id }} {{ stock.name }}</strong>
                 <span>{{ stock.product_role || (stock.is_primary ? "主要環節" : "相關環節") }}</span>
-                <em :class="stockVerified(stock) ? 'verified' : 'review'">{{ stockReviewLabel(stock) }}</em>
               </button>
             </div>
-            <p v-else class="muted small">目前沒有已映射的台股。</p>
+            <p v-else class="muted small">此環節目前以海外指標為主，尚無對應台股代表公司。</p>
           </section>
 
           <section v-if="selectedStock" class="company-profile">
@@ -165,34 +164,20 @@
               <div><p class="eyebrow">COMPANY PROFILE</p><h4>{{ selectedStock.stock_id }} {{ selectedStock.name }}</h4></div>
               <router-link :to="`/chart?stock_id=${selectedStock.stock_id}&auto=1`" title="開啟 K 線 AI"><LineChart :size="17" /><span>個股分析</span></router-link>
             </header>
-            <strong class="positioning">{{ selectedStock.profile?.positioning || selectedStock.product_role || "業務定位待補" }}</strong>
-            <p>{{ selectedStock.profile?.summary || "目前僅完成環節映射，公司業務概述仍待第一方資料覆核。" }}</p>
-            <aside v-if="selectedStock.profile?.external_reference_summary" class="reference-summary">
-              <strong>AI 產業地圖外部參考（未逐檔覆核）</strong>
-              <p>{{ selectedStock.profile.external_reference_summary }}</p>
-            </aside>
-            <div v-if="selectedStock.profile?.external_reference_classifications?.length || selectedStock.profile?.reference_classifications?.length" class="reference-classifications">
-              <small>AI 候選分類（不進入訊號）</small>
-              <div><span v-for="item in (selectedStock.profile.external_reference_classifications || selectedStock.profile.reference_classifications)" :key="`${item.name}-${item.exposure}`">{{ item.name }}<em v-if="item.exposure">／{{ item.exposure }}</em></span></div>
-            </div>
-            <div v-if="selectedStock.profile?.tpex_reference_classifications?.length" class="reference-classifications">
-              <small>TPEx 產業階層參考（不進入訊號）</small>
-              <div><span v-for="item in selectedStock.profile.tpex_reference_classifications" :key="item.code">{{ item.path_label }}</span></div>
-              <small v-if="selectedStock.profile.tpex_reference_more_count">另有 {{ selectedStock.profile.tpex_reference_more_count }} 項未展開</small>
-            </div>
+            <strong v-if="selectedStockPositioning" class="positioning">{{ selectedStockPositioning }}</strong>
+            <p v-if="selectedStockSummary && selectedStockSummary !== selectedStockPositioning">{{ selectedStockSummary }}</p>
             <div v-if="selectedStock.profile?.products?.length" class="product-tags">
               <span v-for="product in selectedStock.profile.products" :key="product">{{ product }}</span>
             </div>
-            <div v-if="selectedStock.themes?.length" class="theme-evidence">
-              <div v-for="theme in selectedStock.themes" :key="theme.name">
+            <div v-if="selectedStockThemes.length" class="theme-evidence">
+              <div v-for="theme in selectedStockThemes" :key="theme.name">
                 <span :class="themeStatusClass(theme.status)">{{ themeStatusLabel(theme.status) }}</span>
                 <strong>{{ theme.name }}</strong>
                 <p>{{ theme.note }}</p>
               </div>
             </div>
-            <div class="source-links">
+            <div v-if="selectedSources.length" class="source-links">
               <a v-for="source in selectedSources" :key="source.url" :href="source.url" target="_blank" rel="noopener noreferrer"><ExternalLink :size="13" />{{ source.title || "資料來源" }}</a>
-              <span v-if="!selectedSources.length">尚待補充第一方證據</span>
             </div>
           </section>
 
@@ -241,6 +226,14 @@ import { computed, defineAsyncComponent, onBeforeUnmount, onMounted, ref, shallo
 import { useRoute, useRouter } from "vue-router";
 import { Clock, ExternalLink, Landmark, LineChart, Network, Search, X } from "@lucide/vue";
 import { cachedFetch, fetchJson } from "../stores/apiCache";
+import {
+  cleanStockPositioning,
+  cleanStockSummary,
+  sanitizeMapSegments,
+  validSourceItems,
+  verifiedSegmentStocks,
+  verifiedStockThemes,
+} from "../utils/industryMapFilter";
 
 const IndustryFlowGraph = defineAsyncComponent(() => import("../components/IndustryFlowGraph.vue"));
 
@@ -264,12 +257,25 @@ let queryDebounceTimer = null;
 
 const topics = computed(() => mapData.value?.topics || []);
 const activeTopic = computed(() => topics.value.find((item) => item.id === topicId.value) || topics.value[0] || null);
-const segments = computed(() => mapData.value?.segments || []);
+const segments = computed(() => sanitizeMapSegments(mapData.value?.segments || []));
 const segmentIndex = computed(() => Object.fromEntries(segments.value.map((item) => [item.id, item])));
-const selectedSegment = computed(() => segmentIndex.value[selectedSegmentId.value] || visibleSegments.value[0] || null);
-const selectedStock = computed(() => (selectedSegment.value?.stocks || []).find((item) => item.stock_id === selectedStockId.value) || selectedSegment.value?.stocks?.[0] || null);
+const selectedSegment = computed(() => {
+  const current = segmentIndex.value[selectedSegmentId.value];
+  if (current && !current.is_abstract) return current;
+  return visibleSegments.value[0] || null;
+});
+const displayedStocks = computed(() => verifiedSegmentStocks(selectedSegment.value));
+const selectedStock = computed(() =>
+  displayedStocks.value.find((item) => item.stock_id === selectedStockId.value) || displayedStocks.value[0] || null
+);
+const selectedStockPositioning = computed(() => cleanStockPositioning(selectedStock.value, selectedSegment.value?.name));
+const selectedStockSummary = computed(() => cleanStockSummary(selectedStock.value));
+const selectedStockThemes = computed(() => verifiedStockThemes(selectedStock.value));
 const selectedSources = computed(() => {
-  const rows = [...(selectedStock.value?.sources || []), ...(selectedStock.value?.profile?.sources || [])];
+  const rows = [
+    ...validSourceItems(selectedStock.value?.sources),
+    ...validSourceItems(selectedStock.value?.profile?.sources),
+  ];
   const seen = new Set();
   return rows.filter((item) => item?.url && !seen.has(item.url) && seen.add(item.url));
 });
@@ -292,7 +298,7 @@ const visibleSegments = computed(() => {
     if (["bullish", "bearish", "insufficient"].includes(signalFilter.value) && segment.signal?.direction !== signalFilter.value) return false;
     if (["capital_inflow", "capital_outflow"].includes(signalFilter.value) && !(segment.signal?.types || []).includes(signalFilter.value)) return false;
     if (!q) return true;
-    const hay = [segment.id, segment.name, ...(segment.stocks || []).flatMap((stock) => [stock.stock_id, stock.name])].join(" ").toLowerCase();
+    const hay = [segment.id, segment.name, ...verifiedSegmentStocks(segment).flatMap((stock) => [stock.stock_id, stock.name])].join(" ").toLowerCase();
     return hay.includes(q);
   });
 });
@@ -311,7 +317,9 @@ function selectSegment(id) {
 function onEdgeSelect(edge) { selectedEdge.value = edge; }
 function applyTopic() {
   const roots = activeTopic.value?.root_segment_ids || [];
-  selectedSegmentId.value = roots.find((id) => segmentIndex.value[id]) || "";
+  selectedSegmentId.value = roots.find((id) => segmentIndex.value[id] && !segmentIndex.value[id].is_abstract)
+    || visibleSegments.value[0]?.id
+    || "";
   selectedEdge.value = null;
   router.replace({ query: { topic: topicId.value, segment: selectedSegmentId.value || undefined } });
 }
@@ -325,17 +333,19 @@ function applyRouteSelection() {
   }
   if (route.query.stock_id) selectedStockId.value = String(route.query.stock_id);
   if (route.query.segment) {
-    selectedSegmentId.value = String(route.query.segment);
+    const requested = segmentIndex.value[String(route.query.segment)];
+    selectedSegmentId.value = requested && !requested.is_abstract ? requested.id : "";
   } else if (!selectedSegmentId.value && route.query.stock_id) {
     selectedSegmentId.value = segments.value.find((segment) =>
-      (segment.stocks || []).some((stock) => String(stock.stock_id) === String(route.query.stock_id))
+      !segment.is_abstract
+      && verifiedSegmentStocks(segment).some((stock) => String(stock.stock_id) === String(route.query.stock_id))
     )?.id || "";
   }
   const requestedSegment = segmentIndex.value[selectedSegmentId.value];
-  if (requestedSegment && !(requestedSegment.topic_ids || []).includes(topicId.value)) {
+  if (requestedSegment && !requestedSegment.is_abstract && !(requestedSegment.topic_ids || []).includes(topicId.value)) {
     topicId.value = requestedSegment.topic_ids?.[0] || topicId.value;
   }
-  if (!selectedSegmentId.value) applyTopic();
+  if (!selectedSegmentId.value || segmentIndex.value[selectedSegmentId.value]?.is_abstract) applyTopic();
 }
 
 function pricingLabel(value) { return ({ strong: "議價力強", medium: "議價力中", weak: "議價力弱" }[value] || "議價力待觀察"); }
@@ -348,6 +358,7 @@ function relationTypeLabel(value) {
     enables: "技術賦能",
     designs_for: "設計服務",
     capacity_enabler: "產能關鍵設備",
+    verification_service: "分析／驗證服務",
   }[value] || "產業關係");
 }
 function eventLabel(value) { return ({ price_increase: "漲價", price_decrease: "降價", shortage: "缺貨", capacity_expansion: "擴產", inventory_adjustment: "庫存", demand_signal: "需求" }[value] || "事件"); }
@@ -363,17 +374,6 @@ function finite(value) {
 }
 function scoreText(value) { const n = finite(value); return n == null ? "-" : String(Math.round(n)); }
 function signedScore(value) { const n = finite(value); return n == null ? "-" : `${n > 0 ? "+" : ""}${n.toFixed(1)}`; }
-function stockVerified(stock) {
-  return Number(stock?.confidence || 0) >= 0.8
-    && String(stock?.review_status || "").startsWith("verified")
-    && Array.isArray(stock?.sources)
-    && stock.sources.some((source) => source?.url);
-}
-function stockReviewLabel(stock) {
-  if (stockVerified(stock)) return "已覆核";
-  if (stock?.source === "aistockmap_reference" || stock?.review_status === "external_unverified") return "外部候選";
-  return "待補證據";
-}
 function segmentName(id) { return segmentIndex.value[id]?.name || id || ""; }
 function tone(value) { const n = finite(value); return n == null || n === 0 ? "" : n > 0 ? "positive" : "negative"; }
 function globalLeaderChartLink(leader) {
@@ -421,8 +421,9 @@ watch(visibleSegments, (rows) => {
   if (!rows.some((row) => row.id === selectedSegmentId.value)) selectedSegmentId.value = rows[0]?.id || "";
 });
 watch(selectedSegment, (segment) => {
-  if (!(segment?.stocks || []).some((item) => item.stock_id === selectedStockId.value)) {
-    selectedStockId.value = segment?.stocks?.[0]?.stock_id || "";
+  const stocks = verifiedSegmentStocks(segment);
+  if (!stocks.some((item) => item.stock_id === selectedStockId.value)) {
+    selectedStockId.value = stocks[0]?.stock_id || "";
   }
 });
 watch(() => [route.query.topic, route.query.segment, route.query.stock_id], applyRouteSelection);
@@ -494,20 +495,17 @@ onBeforeUnmount(() => {
 .detail-section { padding-top: 0.9rem; }.detail-section h4 { margin: 0 0 0.5rem; font-size: 0.82rem; }
 .detail-title { display: flex; align-items: baseline; justify-content: space-between; gap: 0.5rem; }.detail-title span { color: var(--muted); font-size: 0.62rem; }
 .company-list, .event-list, .leader-list { display: grid; gap: 0.4rem; }
-.company-list button, .event-list a { display: grid; grid-template-columns: 1fr auto; gap: 0.18rem 0.4rem; padding: 0.5rem; border: 1px solid var(--border); border-radius: 5px; background: var(--card); color: var(--text); text-align: left; text-decoration: none; }
+.company-list button, .event-list a { display: grid; grid-template-columns: 1fr; gap: 0.18rem 0.4rem; padding: 0.5rem; border: 1px solid var(--border); border-radius: 5px; background: var(--card); color: var(--text); text-align: left; text-decoration: none; }
 .company-list button:hover, .company-list button.active, .event-list a:hover { border-color: var(--accent); background: var(--accent-weak); }.company-list strong, .event-list strong { font-size: 0.75rem; }.company-list span, .event-list small { color: var(--muted); font-size: 0.64rem; }
-.company-list em { grid-column: 2; grid-row: 1 / span 2; align-self: center; font-size: 0.58rem; font-style: normal; }.company-list em.verified { color: var(--positive); }.company-list em.review { color: var(--warn); }
 .event-list a { grid-template-columns: auto 1fr; }.event-list small { grid-column: 2; }.event-direction { align-self: start; padding: 0.12rem 0.3rem; border-radius: 3px; background: var(--warn-weak); color: var(--warn); font-size: 0.58rem; }
 .event-direction.down { background: var(--positive-weak); color: var(--positive); }
 .leader-list span, .leader-list a { display: grid; padding-bottom: 0.4rem; border-bottom: 1px solid var(--border); color: var(--muted); font-size: 0.65rem; text-decoration: none; }.leader-list strong { color: var(--text); font-size: 0.75rem; }.leader-list a:hover strong, .leader-list a small { color: var(--accent); }
 .company-profile { margin-top: 0.9rem; padding: 0.8rem 0; border-block: 1px solid var(--border-strong); }
 .company-profile header { display: flex; justify-content: space-between; align-items: center; gap: 0.6rem; }.company-profile header h4 { margin: 0.14rem 0 0; font-size: 0.92rem; }.company-profile header a { display: flex; align-items: center; gap: 0.25rem; padding: 0.38rem 0.48rem; border: 1px solid var(--accent); border-radius: 4px; color: var(--accent); font-size: 0.66rem; font-weight: 700; text-decoration: none; }
 .company-profile .positioning { display: block; margin-top: 0.65rem; color: #1d637a; font-size: 0.76rem; }.company-profile > p { margin: 0.35rem 0 0.55rem; color: var(--text-2); font-size: 0.72rem; line-height: 1.55; }
-.reference-summary { margin: .55rem 0; padding: .5rem .6rem; border-left: 3px solid var(--warn); background: var(--warn-weak); }.reference-summary strong { color: var(--warn); font-size: .64rem; }.reference-summary p { margin: .3rem 0 0; color: var(--text-2); font-size: .66rem; line-height: 1.5; }
-.reference-classifications { margin: .55rem 0; }.reference-classifications > small { color: var(--muted); font-size: .58rem; font-weight: 700; }.reference-classifications > div { display: flex; flex-wrap: wrap; gap: .25rem; margin-top: .3rem; }.reference-classifications span { padding: .16rem .32rem; border: 1px dashed var(--warn); color: var(--text-2); font-size: .58rem; }.reference-classifications em { color: var(--muted); font-size: .55rem; font-style: normal; }
 .product-tags { display: flex; flex-wrap: wrap; gap: 0.28rem; }.product-tags span { padding: 0.18rem 0.34rem; border-radius: 3px; background: #edf1f2; color: #4c5b61; font-size: 0.6rem; }
 .theme-evidence { display: grid; gap: 0.45rem; margin-top: 0.65rem; }.theme-evidence > div { display: grid; grid-template-columns: auto 1fr; gap: 0.15rem 0.35rem; padding-left: 0.5rem; border-left: 3px solid #4d8798; }.theme-evidence span { align-self: start; padding: 0.12rem 0.28rem; border-radius: 3px; background: #dfeff1; color: #236475; font-size: 0.55rem; font-weight: 700; }.theme-evidence span.watch { background: #faead0; color: #925608; }.theme-evidence strong { font-size: 0.7rem; }.theme-evidence p { grid-column: 1 / -1; margin: 0; color: var(--muted); font-size: 0.62rem; line-height: 1.45; }
-.source-links { display: grid; gap: 0.3rem; margin-top: 0.7rem; }.source-links a { display: flex; align-items: flex-start; gap: 0.28rem; color: var(--accent); font-size: 0.62rem; text-decoration: none; }.source-links span { color: var(--warn); font-size: 0.62rem; }
+.source-links { display: grid; gap: 0.3rem; margin-top: 0.7rem; }.source-links a { display: flex; align-items: flex-start; gap: 0.28rem; color: var(--accent); font-size: 0.62rem; text-decoration: none; }
 .confidence-row { display: flex; justify-content: space-between; padding: 0.7rem 0; border-bottom: 1px solid var(--border); font-size: 0.8rem; }
 .edge-event { display: grid; gap: 0.2rem; margin-top: 0.7rem; padding: 0.6rem; border-left: 3px solid var(--warn); background: var(--warn-weak); color: var(--text); text-decoration: none; }
 .edge-event strong { font-size: 0.75rem; }.edge-event span { color: var(--muted); font-size: 0.65rem; }

@@ -18,8 +18,8 @@
       >
         <span>{{ data.segment.stage }}</span>
         <strong>{{ data.segment.name }}</strong>
-        <small v-if="mapMode === 'structure'">{{ data.segment.verified_stock_count || 0 }} 檔已覆核 · {{ chokeShort(data.segment.chokepoint) }}</small>
-        <small v-else>{{ data.segment.stock_count || 0 }} 檔 · 強度 {{ fmtPct(data.segment.capital_flow?.flow_intensity_pct, 2) }}</small>
+        <small v-if="mapMode === 'structure'">{{ structureMeta(data.segment) }}</small>
+        <small v-else>{{ segmentDisplayStockCount(data.segment) }} 檔 · 強度 {{ fmtPct(data.segment.capital_flow?.flow_intensity_pct, 2) }}</small>
         <em v-if="mapMode === 'capital'" :class="tone(data.segment.capital_flow?.institutional_net_million)">{{ money(data.segment.capital_flow?.institutional_net_million) }}</em>
         <em v-else :class="['signal-badge', signalClass(data.segment.signal?.direction)]">{{ signalLabel(data.segment.signal?.direction) }}</em>
       </div>
@@ -36,6 +36,7 @@ import { Controls } from "@vue-flow/controls";
 import "@vue-flow/core/dist/style.css";
 import "@vue-flow/core/dist/theme-default.css";
 import "@vue-flow/controls/dist/style.css";
+import { segmentDisplayStockCount } from "../utils/industryMapFilter";
 
 const props = defineProps({
   segments: { type: Array, default: () => [] },
@@ -95,7 +96,21 @@ function onEdgeClick({ edge }) { emit("select-edge", edge); }
 function stageClass(stage) { return stage === "上游" ? "upstream" : stage === "下游" ? "downstream" : "midstream"; }
 function signalLabel(value) { return ({ bullish: "綜合偏多", bearish: "綜合偏空", mixed: "多空分歧", neutral: "方向中性", insufficient: "資料不足" }[value] || "資料不足"); }
 function signalClass(value) { return `signal-${value || "insufficient"}`; }
-function chokeShort(value) { return value?.score == null ? "瓶頸待證" : `瓶頸 ${Math.round(Number(value.score))}`; }
+function chokeShort(value) { return value?.score == null ? "" : `瓶頸 ${Math.round(Number(value.score))}`; }
+function structureMeta(segment) {
+  const count = segmentDisplayStockCount(segment);
+  const parts = [];
+  if (count > 0) {
+    parts.push(`${count} 檔`);
+  } else if ((segment?.leaders || []).length) {
+    parts.push("海外指標");
+  } else {
+    parts.push("0 檔");
+  }
+  const choke = chokeShort(segment?.chokepoint);
+  if (choke) parts.push(choke);
+  return parts.join(" · ");
+}
 function tone(value) {
   if (value == null || value === "" || typeof value === "boolean") return "";
   const n = Number(value);
