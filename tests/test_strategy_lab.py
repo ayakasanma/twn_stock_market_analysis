@@ -959,26 +959,39 @@ class StrategyStatisticsTests(unittest.TestCase):
         self.assertIsNone(robustness["stressed_win_rate_pct"])
 
     def test_horizon_drawdown_uses_horizon_date_not_managed_exit_date(self):
+        from backend.services.strategy_lab import _attach_summary_codes
+
+        # In exit_date_20d order: -10%, -10%, +20% -> equity [0.90, 0.81, 0.972] -> -19.0%
+        # (and 20d sleeve: -0.5%, -0.5%, +1.0% -> [0.995, 0.990025, 0.999925] -> -0.9975% -> -0.997).
+        # In managed exit_date order: -10%, +20%, -10% -> equity [0.90, 1.08, 0.972] -> -10.0%
+        # (and 20d sleeve: -0.5%, +1.0%, -0.5% -> -0.5%).
         trades = pd.DataFrame(
             [
                 {
                     "year": 2025,
-                    "exit_date": "2025-01-02",
+                    "exit_date": "2025-01-01",
                     "exit_date_20d": "2025-01-01",
-                    "return_20d_pct": 10.0,
+                    "return_20d_pct": -10.0,
                 },
                 {
                     "year": 2025,
-                    "exit_date": "2025-01-01",
+                    "exit_date": "2025-01-03",
                     "exit_date_20d": "2025-01-02",
                     "return_20d_pct": -10.0,
+                },
+                {
+                    "year": 2025,
+                    "exit_date": "2025-01-02",
+                    "exit_date_20d": "2025-01-03",
+                    "return_20d_pct": 20.0,
                 },
             ]
         )
 
-        metrics = summarize_trades(trades, "return_20d_pct")
-
-        self.assertAlmostEqual(metrics["max_drawdown_pct"], -10.0)
+        for frame in (trades, _attach_summary_codes(trades)):
+            metrics = summarize_trades(frame, "return_20d_pct")
+            self.assertAlmostEqual(metrics["max_drawdown_pct"], -19.0, places=3)
+            self.assertAlmostEqual(metrics["sleeve_max_drawdown_pct"], -0.997, places=3)
 
 
 class StrategySnapshotTests(unittest.TestCase):

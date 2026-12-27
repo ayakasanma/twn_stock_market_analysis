@@ -1652,7 +1652,9 @@ def summarize_trades(trades: pd.DataFrame, return_column: str = "return_pct") ->
     exit_day_count = int(len(daily_vals))
     if exit_day_count:
         equity = np.cumprod(np.maximum(0.0, 1.0 + daily_vals / 100.0))
-        peaks = np.maximum.accumulate(equity)
+        # Start high-water mark at initial capital (1.0) so first-period losses
+        # and day-1 wipeouts are measured from 1.0 rather than equity[0].
+        peaks = np.maximum(1.0, np.maximum.accumulate(equity))
         with np.errstate(divide="ignore", invalid="ignore"):
             dd = np.where(peaks > 0.0, (equity / peaks - 1.0) * 100.0, np.nan)
         finite_dd = dd[np.isfinite(dd)]
@@ -1663,7 +1665,7 @@ def summarize_trades(trades: pd.DataFrame, return_column: str = "return_pct") ->
         k_bar = n_dated_trades / float(exit_day_count)
         sleeve_daily = daily_sums / (sleeve_divisor * k_bar)
         sleeve_equity = np.cumprod(np.maximum(0.0, 1.0 + sleeve_daily / 100.0))
-        sleeve_peaks = np.maximum.accumulate(sleeve_equity)
+        sleeve_peaks = np.maximum(1.0, np.maximum.accumulate(sleeve_equity))
         with np.errstate(divide="ignore", invalid="ignore"):
             sleeve_dd = np.where(sleeve_peaks > 0.0, (sleeve_equity / sleeve_peaks - 1.0) * 100.0, np.nan)
         finite_sdd = sleeve_dd[np.isfinite(sleeve_dd)]

@@ -611,6 +611,100 @@ class StrategyLabRegressionTests(unittest.TestCase):
         self.assertEqual(empty_wf["by_regime"], [])
         self.assertEqual(empty_wf["exit_breakdown"], [])
 
+    def test_drawdown_initializes_high_water_mark_at_unit_capital(self):
+        from backend.services.strategy_lab import _attach_summary_codes
+
+        # (1) Exact initial-loss-then-partial-recovery case: -10%, +5%, H=5
+        # Cohort: [0.90, 0.945] vs HWM 1.0 -> -10.0%; Sleeve: [0.98, 0.9898] vs HWM 1.0 -> -2.0%.
+        two_day = pd.DataFrame(
+            [
+                {"year": 2025, "exit_date": "2025-01-02", "return_pct": -10.0, "holding_bars": 5},
+                {"year": 2025, "exit_date": "2025-01-03", "return_pct": 5.0, "holding_bars": 5},
+            ]
+        )
+        for df in (two_day, _attach_summary_codes(two_day)):
+            m = summarize_trades(df)
+            self.assertAlmostEqual(m["max_drawdown_pct"], -10.0, places=3)
+            self.assertAlmostEqual(m["sleeve_max_drawdown_pct"], -2.0, places=3)
+
+        # Verify _robust_selection_score reflects the nonzero sleeve drawdown (30 trades across
+        # the same 2 exit days: 15 @ -10% on day 1, 15 @ +5% on day 2, H=5 -> k_bar=15 ->
+        # sleeve_daily=[-2.0%, +1.0%] -> sleeve_max_drawdown_pct=-2.0%).
+        score_df = pd.DataFrame(
+            [{"year": 2025, "exit_date": "2025-01-02", "return_pct": -10.0, "holding_bars": 5} for _ in range(15)]
+            + [{"year": 2025, "exit_date": "2025-01-03", "return_pct": 5.0, "holding_bars": 5} for _ in range(15)]
+        )
+        m_score = summarize_trades(score_df)
+        self.assertAlmostEqual(m_score["max_drawdown_pct"], -10.0, places=3)
+        self.assertAlmostEqual(m_score["sleeve_max_drawdown_pct"], -2.0, places=3)
+        zero_dd_metric = {**m_score, "sleeve_max_drawdown_pct": 0.0, "max_drawdown_pct": 0.0}
+        self.assertAlmostEqual(
+            _robust_selection_score(zero_dd_metric) - _robust_selection_score(m_score),
+            2.0 * 0.008,
+            places=6,
+        )
+
+        # (2) Single negative day (-10%, H=5) -> -10.0% cohort, -2.0% sleeve.
+        single_neg = pd.DataFrame(
+            [{"year": 2025, "exit_date": "2025-01-02", "return_pct": -10.0, "holding_bars": 5}]
+        )
+        for df in (single_neg, _attach_summary_codes(single_neg)):
+            m = summarize_trades(df)
+            self.assertAlmostEqual(m["max_drawdown_pct"], -10.0, places=3)
+            self.assertAlmostEqual(m["sleeve_max_drawdown_pct"], -2.0, places=3)
+
+        # (3) Single day-1 wipeout (-100% and -120%, H=1) -> -100.0% (must not become None/NaN).
+        for wipeout_ret in (-100.0, -120.0):
+            wipeout_df = pd.DataFrame(
+                [{"year": 2025, "exit_date": "2025-01-02", "return_pct": wipeout_ret, "holding_bars": 1}]
+            )
+            for df in (wipeout_df, _attach_summary_codes(wipeout_df)):
+                m = summarize_trades(df)
+                self.assertAlmostEqual(m["max_drawdown_pct"], -100.0, places=3)
+                self.assertAlmostEqual(m["sleeve_max_drawdown_pct"], -100.0, places=3)
+
+        # (4) All-positive days (+5%, +10%, H=5) -> 0.0%, 0.0%.
+        all_pos = pd.DataFrame(
+            [
+                {"year": 2025, "exit_date": "2025-01-02", "return_pct": 5.0, "holding_bars": 5},
+                {"year": 2025, "exit_date": "2025-01-03", "return_pct": 10.0, "holding_bars": 5},
+            ]
+        )
+        for df in (all_pos, _attach_summary_codes(all_pos)):
+            m = summarize_trades(df)
+            self.assertAlmostEqual(m["max_drawdown_pct"], 0.0, places=3)
+            self.assertAlmostEqual(m["sleeve_max_drawdown_pct"], 0.0, places=3)
+
+        # (5) Positive then negative (+10%, -5%, H=5):
+        # Cohort: peak 1.10, trough 1.045 -> -5.0%; Sleeve: peak 1.02, trough 1.0098 -> -1.0%.
+        pos_then_neg = pd.DataFrame(
+            [
+                {"year": 2025, "exit_date": "2025-01-02", "return_pct": 10.0, "holding_bars": 5},
+                {"year": 2025, "exit_date": "2025-01-03", "return_pct": -5.0, "holding_bars": 5},
+            ]
+        )
+        for df in (pos_then_neg, _attach_summary_codes(pos_then_neg)):
+            m = summarize_trades(df)
+            self.assertAlmostEqual(m["max_drawdown_pct"], -5.0, places=3)
+            self.assertAlmostEqual(m["sleeve_max_drawdown_pct"], -1.0, places=3)
+
+        # (6) Multi-trade-per-day equal-notional sleeve with initial loss (k_bar > 1):
+        # Day 1: 3 trades @ -10%, Day 2: 1 trade @ +10%, H=5 -> k_bar = 4 / 2 = 2.0.
+        # Cohort: [-10%, +10%] -> equity [0.90, 0.99] vs HWM 1.0 -> -10.0%.
+        # Sleeve: daily_sums = [-30, +10], divisor = 5 * 2 = 10 -> [-3.0%, +1.0%] -> -3.0%.
+        multi_day = pd.DataFrame(
+            [
+                {"year": 2025, "exit_date": "2025-01-02", "return_pct": -10.0, "holding_bars": 5},
+                {"year": 2025, "exit_date": "2025-01-02", "return_pct": -10.0, "holding_bars": 5},
+                {"year": 2025, "exit_date": "2025-01-02", "return_pct": -10.0, "holding_bars": 5},
+                {"year": 2025, "exit_date": "2025-01-03", "return_pct": 10.0, "holding_bars": 5},
+            ]
+        )
+        for df in (multi_day, _attach_summary_codes(multi_day)):
+            m = summarize_trades(df)
+            self.assertAlmostEqual(m["max_drawdown_pct"], -10.0, places=3)
+            self.assertAlmostEqual(m["sleeve_max_drawdown_pct"], -3.0, places=3)
+
 
 class ValuationAndInputsRegressionTests(unittest.TestCase):
     def test_robust_six_anchors_peer_pool_does_not_truncate_at_60(self):
