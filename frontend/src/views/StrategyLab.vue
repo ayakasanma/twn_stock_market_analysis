@@ -1185,6 +1185,7 @@ import {
   signalDirection,
   sortHorizonEntries,
   sortRegimeRows,
+  strategyExitPolicyDescription,
   strategyExitPolicyLabel,
   strategyFamilyLabel,
   strategyRegimeLabel,
@@ -1397,7 +1398,7 @@ const exitPolicyItems = computed(() => {
   return Object.entries(policies).map(([id, description]) => ({
     id,
     label: exitPolicyLabel(id),
-    description: String(description || ""),
+    description: strategyExitPolicyDescription(id, description),
   }));
 });
 const totalSkippedTrades = computed(() => {

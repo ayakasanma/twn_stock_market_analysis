@@ -24,7 +24,7 @@
             <tbody>
               <tr v-for="r in data.rising_storm" :key="r.stock_id">
                 <td>{{ r.stock_id }}</td>
-                <td><router-link :to="`/chart?stock_id=${r.stock_id}&auto=1`" class="stock-link">{{ r.name }}</router-link></td>
+                <td><router-link :to="`/chart?stock_id=${r.stock_id}&auto=1`" class="stock-link">{{ r.name || r.stock_id }}</router-link></td>
                 <td>{{ r.volume?.toLocaleString() }}</td>
                 <td>{{ [r.main_1, r.main_5, r.main_10].filter(x => x != null).join(" / ") }}</td>
               </tr>
@@ -43,7 +43,7 @@
             <tbody>
               <tr v-for="r in data.high_risk" :key="r.stock_id">
                 <td>{{ r.stock_id }}</td>
-                <td><router-link :to="`/chart?stock_id=${r.stock_id}&auto=1`" class="stock-link">{{ r.name }}</router-link></td>
+                <td><router-link :to="`/chart?stock_id=${r.stock_id}&auto=1`" class="stock-link">{{ r.name || r.stock_id }}</router-link></td>
                 <td>{{ r.rise_pct?.toFixed(1) }}</td>
                 <td>{{ [r.main_1, r.main_5, r.main_10].filter(x => x != null).join(" / ") }}</td>
               </tr>
@@ -62,7 +62,7 @@
             <tbody>
               <tr v-for="r in data.seven_factors_top" :key="r.stock_id">
                 <td>{{ r.stock_id }}</td>
-                <td><router-link :to="`/chart?stock_id=${r.stock_id}&auto=1`" class="stock-link">{{ r.name }}</router-link></td>
+                <td><router-link :to="`/chart?stock_id=${r.stock_id}&auto=1`" class="stock-link">{{ r.name || r.stock_id }}</router-link></td>
                 <td class="positive">{{ r.count_bull }}</td>
                 <td class="negative">{{ r.count_bear }}</td>
               </tr>
@@ -82,7 +82,7 @@
             <tbody>
               <tr v-for="r in data.next_day_pressure" :key="r.stock_id">
                 <td>{{ r.stock_id }}</td>
-                <td><router-link :to="`/chart?stock_id=${r.stock_id}&auto=1`" class="stock-link">{{ r.name }}</router-link></td>
+                <td><router-link :to="`/chart?stock_id=${r.stock_id}&auto=1`" class="stock-link">{{ r.name || r.stock_id }}</router-link></td>
                 <td class="positive">{{ r.rise_pct != null ? r.rise_pct.toFixed(2) : '-' }}</td>
                 <td>{{ r.volume_ratio != null ? r.volume_ratio.toFixed(2) : '-' }}</td>
                 <td>{{ r.close_ratio != null ? r.close_ratio.toFixed(2) : '-' }}</td>
@@ -106,7 +106,7 @@
             <tbody>
               <tr v-for="r in data.swing_main" :key="r.stock_id">
                 <td>{{ r.stock_id }}</td>
-                <td><router-link :to="`/chart?stock_id=${r.stock_id}&auto=1`" class="stock-link">{{ r.name }}</router-link></td>
+                <td><router-link :to="`/chart?stock_id=${r.stock_id}&auto=1`" class="stock-link">{{ r.name || r.stock_id }}</router-link></td>
                 <td class="positive">{{ r.net_10d?.toLocaleString() }}</td>
                 <td>{{ r.price_above_ma20_pct != null ? `${r.price_above_ma20_pct >= 0 ? '+' : ''}${r.price_above_ma20_pct.toFixed(2)}%` : '-' }}</td>
                 <td>{{ r.volume_stability != null ? r.volume_stability.toFixed(2) : '-' }}</td>

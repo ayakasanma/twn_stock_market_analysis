@@ -220,6 +220,22 @@ def backfill_mainforce_batch(
     today = taipei_today()
     as_of = latest_kline_date(db) or today
     start = as_of - timedelta(days=max(history_days, min_days) * 2)
+    # The strict latest loader is the sole authority for the current session
+    # because it enforces the volume-aware row floor. Tolerant history backfill
+    # must stop before `as_of` so it can never reinsert rejected current rows
+    # and poison subsequent warm/incremental production gates.
+    history_end = as_of - timedelta(days=1)
+    if history_end < start:
+        return {
+            "status": "already_ready",
+            "as_of": str(as_of),
+            "history_end_date": str(history_end),
+            "stocks": 0,
+            "skipped_cooldown_stocks": 0,
+            "rows_inserted": 0,
+            "misses_recorded": 0,
+            "database_mutated": False,
+        }
     rotation = int(as_of.strftime("%W")) * 977 % 10000
     rows = db.execute(
         text(
@@ -257,7 +273,7 @@ def backfill_mainforce_batch(
             db,
             raw_candidates,
             start_date=start,
-            end_date=as_of,
+            end_date=history_end,
             cooldown_cutoff=cooldown_cutoff,
         )
         if cooldown_days > 0
@@ -267,7 +283,7 @@ def backfill_mainforce_batch(
         db,
         raw_candidates,
         start_date=start,
-        end_date=as_of,
+        end_date=history_end,
     )
 
     spans_by_stock: dict[str, list[tuple[date, date]]] = {}
@@ -289,6 +305,7 @@ def backfill_mainforce_batch(
         return {
             "status": "already_ready",
             "as_of": str(as_of),
+            "history_end_date": str(history_end),
             "stocks": 0,
             "skipped_cooldown_stocks": skipped_cooldown_stocks,
             "rows_inserted": 0,
@@ -328,6 +345,7 @@ def backfill_mainforce_batch(
     return {
         "status": "completed",
         "as_of": str(as_of),
+        "history_end_date": str(history_end),
         "stocks": len(stock_ids),
         "stock_ids": stock_ids,
         "skipped_cooldown_stocks": skipped_cooldown_stocks,

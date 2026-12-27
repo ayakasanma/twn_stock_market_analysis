@@ -15,6 +15,7 @@ import {
   normalizeExitBreakdown,
   sortHorizonEntries,
   sortRegimeRows,
+  strategyExitPolicyDescription,
   strategyFamilyLabel,
   strategyRegimeLabel,
 } from "./strategyEvidenceModel.js";
@@ -340,4 +341,12 @@ test("filterAndSortSignals prioritizes actionable plans before avoid/blocked and
   assert.equal(filterAndSortSignals(signals, { minTurnoverMillion: 200 }).length, 1);
   assert.deepEqual(filterAndSortSignals(signals, { sortBy: "ma20_gap" }).map((s) => s.stock_id), ["4105", "1477", "3005", "3005"]);
   assert.deepEqual(filterAndSortSignals(signals, { sortBy: "turnover" }).map((s) => s.stock_id), ["1477", "3005", "3005", "4105"]);
+});
+
+test("strategyExitPolicyDescription localizes known exit policies and preserves fallback", () => {
+  assert.match(strategyExitPolicyDescription("avoidance_horizon", "raw"), /固定觀察期避跌效益/);
+  assert.match(strategyExitPolicyDescription("bracket_trailing", "raw"), /\+8%.*次根 K 棒/);
+  assert.match(strategyExitPolicyDescription("time_or_emergency_stop", "raw"), /災難停損線/);
+  assert.equal(strategyExitPolicyDescription("custom_policy", "Custom English fallback"), "Custom English fallback");
+  assert.equal(strategyExitPolicyDescription("custom_policy", null), "");
 });
