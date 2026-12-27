@@ -172,12 +172,6 @@ STRATEGIES: tuple[StrategyDefinition, ...] = (
         "time_or_emergency_stop",
     ),
     StrategyDefinition(
-        "floor_reversal_regime_hold20", "floor_reversal", "地板反轉＋弱勢盤 20 日修復", "long", True, 20, 20.0, 0.0, 20,
-        "地板反轉限定於非多頭盤勢、排除加速破底且 20 日成交值中位數達 2,000 萬元，給予 20 日均值修復時間與 20% 災難停損。",
-        (SOURCES["floor"], SOURCES["regime"], SOURCES["short_term_reversal_research"]),
-        "time_or_emergency_stop",
-    ),
-    StrategyDefinition(
         "distribution_warning_base", "distribution_warning", "高檔量價轉弱警示", "avoid", False, 5, 0.0, 0.0, 5,
         "短線漲多後出現爆量黑 K，評估未來下跌率；這是避開訊號，不是假設可放空。",
         (SOURCES["branch"], SOURCES["main_trust"]),
@@ -958,12 +952,6 @@ def strategy_masks(features: pd.DataFrame) -> dict[str, pd.Series]:
         & (features["trend_regime"].isin(["bear", "range"]))
         & (features["close"] > features["prior20_low"] * 0.92)
     )
-    floor_regime_hold20 = (
-        floor
-        & (features["trend_regime"] != "bull")
-        & (features["close"] > features["prior20_low"] * 0.92)
-        & (features["median20_traded_value_million"] >= 20.0)
-    )
     distribution = (
         liquid
         & (features["ret5_pct"] >= 10.0)
@@ -1028,7 +1016,6 @@ def strategy_masks(features: pd.DataFrame) -> dict[str, pd.Series]:
         "floor_reversal_base": floor,
         "floor_reversal_regime": floor_regime_mask,
         "floor_reversal_hold20": floor,
-        "floor_reversal_regime_hold20": floor_regime_hold20,
         "distribution_warning_base": distribution,
         "distribution_warning_confirmed": distribution
         & ((features["close"] < features["ma5"]) | (features["trend_regime"] != "bull")),
@@ -1541,7 +1528,7 @@ def summarize_trades(trades: pd.DataFrame, return_column: str = "return_pct") ->
             "max_drawdown_pct": None,
             "max_drawdown_method": "equal_weight_exit_cohort_curve",
             "sleeve_max_drawdown_pct": None,
-            "sleeve_max_drawdown_method": "horizon_scaled_exit_cohort_sleeve",
+            "sleeve_max_drawdown_method": "equal_notional_exit_cohort_sleeve",
             "avg_win_pct": None,
             "avg_loss_pct": None,
             "payoff_ratio": None,
@@ -1593,6 +1580,8 @@ def summarize_trades(trades: pd.DataFrame, return_column: str = "return_pct") ->
     sleeve_divisor = max(1.0, avg_holding_days) if avg_holding_days is not None else 1.0
 
     daily_vals = np.empty(0, dtype=np.float64)
+    daily_sums = np.empty(0, dtype=np.float64)
+    n_dated_trades = 0.0
     daily_t_stat: float | None = None
     code_col = f"_code_{date_column}"
     if code_col in trades.columns:
@@ -1601,12 +1590,14 @@ def summarize_trades(trades: pd.DataFrame, return_column: str = "return_pct") ->
         if not_null_dates.any():
             c_valid = raw_codes[not_null_dates]
             r_valid = returns[not_null_dates]
+            n_dated_trades = float(len(r_valid))
             max_code = int(c_valid.max())
             if max_code < 20_000:
                 raw_counts = np.bincount(c_valid, minlength=max_code + 1)
                 nz = raw_counts > 0
                 counts = raw_counts[nz]
                 sums = np.bincount(c_valid, weights=r_valid, minlength=max_code + 1)[nz]
+                daily_sums = sums
                 daily_vals = sums / counts
                 n_groups = int(len(counts))
                 if n_groups >= 2:
@@ -1615,20 +1606,19 @@ def summarize_trades(trades: pd.DataFrame, return_column: str = "return_pct") ->
                         weights=r_valid - avg_return,
                         minlength=max_code + 1,
                     )[nz]
-                    n_cl = float(len(r_valid))
-                    var_mean = float(np.sum(cluster_sums * cluster_sums)) * (n_groups / (n_groups - 1.0)) / (n_cl * n_cl)
+                    var_mean = float(np.sum(cluster_sums * cluster_sums)) * (n_groups / (n_groups - 1.0)) / (n_dated_trades * n_dated_trades)
                     if var_mean > 1e-24:
                         daily_t_stat = avg_return / math.sqrt(var_mean)
             else:
                 _, inv = np.unique(c_valid, return_inverse=True)
                 counts = np.bincount(inv)
                 sums = np.bincount(inv, weights=r_valid)
+                daily_sums = sums
                 daily_vals = sums / counts
                 n_groups = int(len(counts))
                 if n_groups >= 2:
                     cluster_sums = np.bincount(inv, weights=r_valid - avg_return)
-                    n_cl = float(len(r_valid))
-                    var_mean = float(np.sum(cluster_sums * cluster_sums)) * (n_groups / (n_groups - 1.0)) / (n_cl * n_cl)
+                    var_mean = float(np.sum(cluster_sums * cluster_sums)) * (n_groups / (n_groups - 1.0)) / (n_dated_trades * n_dated_trades)
                     if var_mean > 1e-24:
                         daily_t_stat = avg_return / math.sqrt(var_mean)
     elif date_column in trades.columns:
@@ -1637,6 +1627,7 @@ def summarize_trades(trades: pd.DataFrame, return_column: str = "return_pct") ->
         if not_null_dates.any():
             d_valid = raw_dates[not_null_dates]
             r_valid = returns[not_null_dates]
+            n_dated_trades = float(len(r_valid))
             try:
                 _, inv = np.unique(d_valid, return_inverse=True)
             except TypeError:
@@ -1647,14 +1638,14 @@ def summarize_trades(trades: pd.DataFrame, return_column: str = "return_pct") ->
                     _, inv = np.unique(pd.Series(d_valid).astype(str).to_numpy(), return_inverse=True)
             counts = np.bincount(inv)
             sums = np.bincount(inv, weights=r_valid)
+            daily_sums = sums
             daily_vals = sums / counts
             # One-way exit-date cluster-robust t-stat (Petersen 2009):
             # numerator is trade-level avg_return so sign always matches expectancy.
             n_groups = int(len(counts))
             if n_groups >= 2:
                 cluster_sums = np.bincount(inv, weights=r_valid - avg_return)
-                n_cl = float(len(r_valid))
-                var_mean = float(np.sum(cluster_sums * cluster_sums)) * (n_groups / (n_groups - 1.0)) / (n_cl * n_cl)
+                var_mean = float(np.sum(cluster_sums * cluster_sums)) * (n_groups / (n_groups - 1.0)) / (n_dated_trades * n_dated_trades)
                 if var_mean > 1e-24:
                     daily_t_stat = avg_return / math.sqrt(var_mean)
 
@@ -1667,7 +1658,11 @@ def summarize_trades(trades: pd.DataFrame, return_column: str = "return_pct") ->
         finite_dd = dd[np.isfinite(dd)]
         max_drawdown = float(finite_dd.min()) if len(finite_dd) else None
 
-        sleeve_equity = np.cumprod(np.maximum(0.0, 1.0 + (daily_vals / sleeve_divisor) / 100.0))
+        # Equal-trade-notional 1/(H * k_bar) daily sleeve curve eliminates
+        # exit-day Simpson's Paradox: sum(sleeve_daily) == (G / H) * avg_return.
+        k_bar = n_dated_trades / float(exit_day_count)
+        sleeve_daily = daily_sums / (sleeve_divisor * k_bar)
+        sleeve_equity = np.cumprod(np.maximum(0.0, 1.0 + sleeve_daily / 100.0))
         sleeve_peaks = np.maximum.accumulate(sleeve_equity)
         with np.errstate(divide="ignore", invalid="ignore"):
             sleeve_dd = np.where(sleeve_peaks > 0.0, (sleeve_equity / sleeve_peaks - 1.0) * 100.0, np.nan)
@@ -1748,7 +1743,7 @@ def summarize_trades(trades: pd.DataFrame, return_column: str = "return_pct") ->
         "max_drawdown_pct": _finite(max_drawdown, 3),
         "max_drawdown_method": "equal_weight_exit_cohort_curve",
         "sleeve_max_drawdown_pct": _finite(sleeve_max_drawdown, 3),
-        "sleeve_max_drawdown_method": "horizon_scaled_exit_cohort_sleeve",
+        "sleeve_max_drawdown_method": "equal_notional_exit_cohort_sleeve",
         "avg_win_pct": _finite(avg_win, 3),
         "avg_loss_pct": _finite(avg_loss, 3),
         "payoff_ratio": _finite(payoff_ratio, 3),
@@ -2849,7 +2844,7 @@ def build_strategy_lab_payload(db: Session, as_of: date | None = None) -> dict[s
             },
             "win_rate_interval": "Wilson 95%",
             "max_drawdown": "equal-weight exit-date cohort curve; overlapping signals are not a deployable portfolio",
-            "sleeve_max_drawdown": "horizon-scaled (1/H) daily exit-cohort sleeve curve alongside equal-weight cohort drawdown",
+            "sleeve_max_drawdown": "equal-trade-notional 1/(H*k_bar) daily exit-cohort sleeve curve alongside equal-weight cohort drawdown",
             "price_basis": "stored OHLC; returns are price returns and may not include cash dividends",
             "missing_data": "missing factors are unavailable, never zero-filled",
             "research_data_quality": {

@@ -449,7 +449,7 @@ class StrategyLabRegressionTests(unittest.TestCase):
         wf = walk_forward_family(pd.DataFrame(rows), "breakout")
         metrics = wf["metrics"]
         self.assertIsNotNone(metrics["sleeve_max_drawdown_pct"])
-        self.assertEqual(metrics["sleeve_max_drawdown_method"], "horizon_scaled_exit_cohort_sleeve")
+        self.assertEqual(metrics["sleeve_max_drawdown_method"], "equal_notional_exit_cohort_sleeve")
         self.assertGreater(abs(metrics["max_drawdown_pct"]), abs(metrics["sleeve_max_drawdown_pct"]))
         self.assertAlmostEqual(metrics["avg_win_pct"], 4.0, places=3)
         self.assertAlmostEqual(metrics["avg_loss_pct"], -2.0, places=3)
@@ -536,6 +536,47 @@ class StrategyLabRegressionTests(unittest.TestCase):
         m1 = summarize_trades(one_per_day)
         expected_t = float(np.mean(vals) / (np.std(vals, ddof=1) / math.sqrt(len(vals))))
         self.assertAlmostEqual(m1["daily_t_stat"], expected_t, places=3)
+
+    def test_equal_notional_sleeve_mdd_eliminates_exit_day_simpsons_paradox(self):
+        from backend.services.strategy_lab import _attach_summary_codes
+
+        # (1) 1 trade/day reduces identically to daily_vals / H.
+        one_per_day = pd.DataFrame(
+            [
+                {"year": 2025, "exit_date": "2025-01-02", "return_pct": 10.0, "holding_bars": 10},
+                {"year": 2025, "exit_date": "2025-01-03", "return_pct": -20.0, "holding_bars": 10},
+                {"year": 2025, "exit_date": "2025-01-06", "return_pct": 5.0, "holding_bars": 10},
+            ]
+        )
+        m_one = summarize_trades(one_per_day)
+        m_one_coded = summarize_trades(_attach_summary_codes(one_per_day))
+        self.assertAlmostEqual(m_one["sleeve_max_drawdown_pct"], -2.0, places=3)
+        self.assertEqual(m_one["sleeve_max_drawdown_pct"], m_one_coded["sleeve_max_drawdown_pct"])
+
+        # (2) Synchronized crash day (40 trades @ -5% on 1 day vs 10 trades @ +1% across 10 days)
+        # must suffer strictly deeper equal-notional sleeve MDD than an isolated single-trade
+        # straggler (-20% on 1 quiet day vs 49 trades @ +1% across 10 days).
+        crash_rows = [
+            {"year": 2025, "exit_date": f"2025-01-{d + 1:02d}", "return_pct": 1.0, "holding_bars": 10}
+            for d in range(10)
+        ] + [
+            {"year": 2025, "exit_date": "2025-02-03", "return_pct": -5.0, "holding_bars": 10}
+            for _ in range(40)
+        ]
+        straggler_rows = [
+            {"year": 2025, "exit_date": f"2025-01-{(i % 10) + 1:02d}", "return_pct": 1.0, "holding_bars": 10}
+            for i in range(49)
+        ] + [
+            {"year": 2025, "exit_date": "2025-02-03", "return_pct": -20.0, "holding_bars": 10}
+        ]
+        crash_df = pd.DataFrame(crash_rows)
+        strag_df = pd.DataFrame(straggler_rows)
+        crash_m = summarize_trades(crash_df)
+        strag_m = summarize_trades(strag_df)
+        self.assertEqual(crash_m["sleeve_max_drawdown_pct"], summarize_trades(_attach_summary_codes(crash_df))["sleeve_max_drawdown_pct"])
+        self.assertEqual(strag_m["sleeve_max_drawdown_pct"], summarize_trades(_attach_summary_codes(strag_df))["sleeve_max_drawdown_pct"])
+        self.assertLess(crash_m["sleeve_max_drawdown_pct"], strag_m["sleeve_max_drawdown_pct"])
+        self.assertGreater(strag_m["sleeve_max_drawdown_pct"], -1.0)
 
     def test_summarize_trades_and_exit_breakdown_edge_cases(self):
         from backend.services.strategy_lab import _exit_breakdown
