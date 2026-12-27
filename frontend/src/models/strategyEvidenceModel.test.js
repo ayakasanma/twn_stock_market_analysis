@@ -1,6 +1,23 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { buildStrategyEvidence, evidenceNumber, formatProfitFactor, strategyFamilyLabel } from "./strategyEvidenceModel.js";
+import {
+  buildStockSignalMap,
+  buildStrategyEvidence,
+  computeCostSummary,
+  evidenceNumber,
+  exitReasonLabel,
+  filterAndSortSignals,
+  formatGateReason,
+  formatProfitFactor,
+  hasExecutableTradePlan,
+  isStressFragile,
+  isStressThin,
+  normalizeExitBreakdown,
+  sortHorizonEntries,
+  sortRegimeRows,
+  strategyFamilyLabel,
+  strategyRegimeLabel,
+} from "./strategyEvidenceModel.js";
 
 function family(id, overrides = {}) {
   return {
@@ -51,12 +68,13 @@ test("ranking uses selected OOS family stress evidence, never whole-history vari
 test("evidence passes rank before failures; alternative ranks and ties are deterministic", () => {
   const input = payload([
     family("veto", { metrics: { sample_count: 9999, avg_return_pct: 999 } }),
-    family("b", { metrics: { sample_count: 100, avg_return_pct: 1 } }),
-    family("a", { metrics: { sample_count: 100, avg_return_pct: 2 } }),
-    family("c", { metrics: { sample_count: 100, avg_return_pct: null } }),
+    family("b", { metrics: { sample_count: 100, avg_return_pct: 1, profit_factor: 1.2 } }),
+    family("a", { metrics: { sample_count: 100, avg_return_pct: 2, profit_factor: 1.5 } }),
+    family("c", { metrics: { sample_count: 100, avg_return_pct: null, profit_factor: null } }),
   ], { veto: { actionable: false }, a: { actionable: true }, b: { actionable: true }, c: { actionable: true } });
   assert.deepEqual(buildStrategyEvidence(input, { evidenceOnly: false, sortBy: "expectancy" }).long.map((row) => row.family), ["a", "b", "c", "veto"]);
   assert.deepEqual(buildStrategyEvidence(input, { sortBy: "samples" }).long.map((row) => row.family), ["a", "b", "c"]);
+  assert.deepEqual(buildStrategyEvidence(input, { sortBy: "pf" }).long.map((row) => row.family), ["a", "b", "c"]);
 });
 
 test("avoidance and unknown directions never enter the long shortlist", () => {
@@ -84,6 +102,9 @@ test("latest OOS fold is separate from aggregate and from training or unselected
   assert.equal(row.metrics.avgReturnPct, 1.2);
   assert.equal(row.positiveYears, 2);
   assert.equal(row.testYears, 3);
+  assert.deepEqual(row.selections.map((s) => s.year), [2024, 2025, 2026, 2027]);
+  assert.equal(row.selections[0].training.avgReturnPct, 999);
+  assert.equal(row.selections[0].test.avgReturnPct, 8);
   const aliases = family("aliases", { selections: [{ year: 2025, selected_strategy_id: "fixed", test_samples: 12, test: { avg_return_pct: 0.8 } }] });
   assert.equal(buildStrategyEvidence(payload([aliases]), { evidenceOnly: false }).long[0].latestTest.sampleCount, 12);
 });
@@ -95,11 +116,16 @@ test("missing, malformed, and wrong-scope evidence stays unknown, never zero", (
   const row = buildStrategyEvidence(payload([item]), { evidenceOnly: false }).long[0];
   assert.equal(row.metrics.sampleCount, null);
   assert.equal(row.metrics.avgReturnPct, null);
+  assert.equal(row.metrics.sleeveMaxDrawdownPct, null);
+  assert.equal(row.metrics.payoffRatio, null);
+  assert.equal(row.metrics.dailyTStat, null);
   assert.equal(row.metrics.profitFactorLabel, "未知");
   assert.equal(row.stressed, null);
   assert.equal(row.testYears, null);
   assert.equal(row.distinctStocks, null);
   assert.equal(row.latestTest, null);
+  assert.deepEqual(row.byRegime, []);
+  assert.deepEqual(row.exitBreakdown, []);
   assert.deepEqual(buildStrategyEvidence(null), { long: [], avoid: [], excludedUnknownDirectionCount: 0 });
 });
 
@@ -120,4 +146,198 @@ test("both new research family names resolve", () => {
   assert.equal(strategyFamilyLabel("trend_filtered_reversion"), "上升趨勢短線超跌");
   assert.equal(strategyFamilyLabel("annual_high_proximity"), "年度高點附近趨勢");
   assert.match(buildStrategyEvidence(payload([family("annual_high_proximity")]), { evidenceOnly: false }).long[0].hypothesis, /不代表已證明獲利/);
+});
+
+test("enriched OOS diagnostics, gate reasons, stress fragility, and exit_breakdown parse cleanly", () => {
+  const input = payload([
+    family("annual_high_proximity", {
+      metrics: {
+        sample_count: 13830, avg_return_pct: 0.811, median_return_pct: -2.831,
+        p10_return_pct: -12.761, worst_return_pct: -33.959, avg_mae_pct: -8.049, avg_mfe_pct: 13.984,
+        win_rate_pct: 41.19, win_rate_ci95: [40.37, 42.01], profit_factor: 1.148,
+        max_drawdown_pct: -99.789, sleeve_max_drawdown_pct: -17.36,
+        sleeve_max_drawdown_method: "daily_1_over_h_sleeve",
+        avg_win_pct: 12.1, avg_loss_pct: -8.2, payoff_ratio: 1.48,
+        daily_t_stat: 2.82, exit_day_count: 1820, avg_holding_days: 17.4, stability_grade: "B",
+      },
+      robustness: {
+        scope: "selected_walk_forward_test_trades", distinct_stocks: 1578,
+        positive_test_years: 6, test_years: 9, worst_test_year_return_pct: -2.511,
+        additional_round_trip_cost_pct: 0.2, stressed_avg_return_pct: 0.611,
+        stressed_profit_factor: 1.109, stressed_win_rate_pct: 40.37, cost_stress_pass: true,
+      },
+      by_regime: [
+        { regime: "bear_high_vol", sample_count: 500, avg_return_pct: -1.2 },
+        { regime: "bull_normal_vol", sample_count: 3000, avg_return_pct: 2.5 },
+        { regime: "range_high_vol", sample_count: 1000, avg_return_pct: 0.7 },
+      ],
+      exit_breakdown: [
+        { reason: "time_stop", count: 11000, share_pct: 79.5, avg_return_pct: 1.9 },
+        { reason: "risk_stop", count: 2100, share_pct: 15.2, avg_return_pct: -12.4 },
+        { reason: "gap_stop", count: 730, share_pct: 5.3, avg_return_pct: -15.1 },
+      ],
+    }),
+    family("persistent_momentum", {
+      robustness: {
+        scope: "selected_walk_forward_test_trades", distinct_stocks: 1599,
+        positive_test_years: 5, test_years: 9, worst_test_year_return_pct: -3.675,
+        additional_round_trip_cost_pct: 0.2, stressed_avg_return_pct: -0.118,
+        stressed_profit_factor: 0.982, stressed_win_rate_pct: 40.53, cost_stress_pass: false,
+      },
+    }),
+    family("signed_volume_continuation", {
+      robustness: {
+        scope: "selected_walk_forward_test_trades", distinct_stocks: 1892,
+        positive_test_years: 7, test_years: 9, worst_test_year_return_pct: -3.901,
+        additional_round_trip_cost_pct: 0.2, stressed_avg_return_pct: 0.009,
+        stressed_profit_factor: 1.002, stressed_win_rate_pct: 39.19, cost_stress_pass: true,
+      },
+    }),
+    family("breakout", { metrics: { sample_count: 9847, avg_return_pct: -0.14, profit_factor: 0.962 } }),
+  ], {
+    annual_high_proximity: { actionable: true, reason_codes: [] },
+    persistent_momentum: { actionable: true, reason_codes: [] },
+    signed_volume_continuation: { actionable: true, reason_codes: [] },
+    breakout: {
+      actionable: false,
+      reason_codes: ["out_of_sample_net_expectancy_not_positive", "out_of_sample_profit_factor_not_above_one"],
+    },
+  });
+
+  const rows = buildStrategyEvidence(input, { evidenceOnly: false }).long;
+  const ahp = rows.find((r) => r.family === "annual_high_proximity");
+  const pm = rows.find((r) => r.family === "persistent_momentum");
+  const sv = rows.find((r) => r.family === "signed_volume_continuation");
+  const brk = rows.find((r) => r.family === "breakout");
+
+  assert.equal(ahp.metrics.sleeveMaxDrawdownPct, -17.36);
+  assert.equal(ahp.metrics.payoffRatio, 1.48);
+  assert.equal(ahp.metrics.dailyTStat, 2.82);
+  assert.equal(ahp.metrics.avgHoldingDays, 17.4);
+  assert.deepEqual(ahp.byRegime.map((r) => r.regime), ["bull_normal_vol", "range_high_vol", "bear_high_vol"]);
+  assert.deepEqual(ahp.exitBreakdown.map((e) => e.reason), ["time_stop", "risk_stop", "gap_stop"]);
+  assert.equal(ahp.exitBreakdown[1].label, "風險停損");
+  assert.equal(exitReasonLabel("stop_first_same_bar"), "同根先計停損");
+  assert.equal(isStressFragile(ahp), false);
+  assert.equal(isStressThin(ahp), false);
+  assert.equal(isStressFragile(pm), true);
+  assert.equal(isStressFragile(sv), false);
+  assert.equal(isStressThin(sv), true);
+  assert.equal(brk.gate.status, "fail");
+  assert.deepEqual(brk.gate.reasonLabels, ["樣本外淨平均未大於 0%", "樣本外 PF 未大於 1.0"]);
+  assert.equal(formatGateReason("out_of_sample_sample_insufficient"), "樣本外筆數不足（需 ≥ 30 筆）");
+});
+
+test("sortHorizonEntries orders chronologically (1d..20d) and sortRegimeRows orders bull->range->bear", () => {
+  const sortedH = sortHorizonEntries({ "10d": { avg_return_pct: 1 }, "1d": { avg_return_pct: 2 }, "20d": { avg_return_pct: 3 }, "3d": { avg_return_pct: 4 }, "5d": { avg_return_pct: 5 } });
+  assert.deepEqual(sortedH.map((e) => e.horizon), ["1d", "3d", "5d", "10d", "20d"]);
+  const sortedR = sortRegimeRows([
+    { regime: "range_normal_vol" }, { regime: "bear_high_vol" }, { regime: "bull_high_vol" },
+    { regime: "bull_normal_vol" }, { regime: "bear_normal_vol" }, { regime: "range_high_vol" },
+  ]);
+  assert.deepEqual(sortedR.map((r) => r.regime), [
+    "bull_normal_vol", "bull_high_vol", "range_normal_vol", "range_high_vol", "bear_normal_vol", "bear_high_vol",
+  ]);
+  assert.equal(strategyRegimeLabel("range_high_vol"), "區間／高波動");
+});
+
+test("normalizeExitBreakdown handles both array and object payloads fail-softly", () => {
+  const fromDict = normalizeExitBreakdown({ gap_stop: { count: 10, avg_return_pct: -12 }, time_stop: { count: 90, avg_return_pct: 2.1 } });
+  assert.deepEqual(fromDict.map((x) => x.reason), ["time_stop", "gap_stop"]);
+  assert.equal(fromDict[0].sharePct, 90);
+  assert.deepEqual(normalizeExitBreakdown(null), []);
+});
+
+test("computeCostSummary computes exact explicit + round-trip slippage total", () => {
+  const summary = computeCostSummary({
+    buy_commission_pct: 0.1425,
+    sell_commission_pct: 0.1425,
+    sell_tax_pct: 0.3,
+    round_trip_explicit_cost_pct: 0.585,
+    slippage_bps_per_side: 10.0,
+  });
+  assert.equal(summary.explicitPct, 0.585);
+  assert.equal(summary.roundTripSlippagePct, 0.2);
+  assert.ok(Math.abs(summary.totalRoundTripPct - 0.785) < 1e-9);
+  assert.equal(computeCostSummary(null), null);
+});
+
+test("hasExecutableTradePlan strictly enforces evidence_gate.actionable === true", () => {
+  const valid = {
+    is_active_signal: true,
+    decision: "wait_pullback",
+    evidence_gate: { actionable: true },
+    entry: { range: [100, 105] },
+  };
+  assert.equal(hasExecutableTradePlan(valid), true);
+  assert.equal(hasExecutableTradePlan({ ...valid, evidence_gate: { actionable: false } }), false);
+  assert.equal(hasExecutableTradePlan({ ...valid, evidence_gate: { actionable: "true" } }), false);
+  assert.equal(hasExecutableTradePlan({ ...valid, evidence_gate: {} }), false);
+  assert.equal(hasExecutableTradePlan({ ...valid, evidence_gate: null }), false);
+  assert.equal(hasExecutableTradePlan({ ...valid, decision: "wait_entry_open" }), false);
+  assert.equal(hasExecutableTradePlan({ ...valid, decision: "avoid_or_reduce" }), false);
+  assert.equal(hasExecutableTradePlan({ ...valid, decision: "wait_backtest_evidence" }), false);
+  assert.equal(hasExecutableTradePlan({ ...valid, is_active_signal: false }), false);
+  assert.equal(hasExecutableTradePlan({ ...valid, entry: { range: [100, null] } }), false);
+});
+
+test("filterAndSortSignals prioritizes actionable plans before avoid/blocked and detects multi-family conflicts", () => {
+  const signals = [
+    {
+      stock_id: "3005", name: "神基", family: "distribution_warning", decision: "avoid_or_reduce",
+      evidence_gate: { actionable: true, direction: "avoid" },
+      market_view: { stance: "bullish", score: 54 },
+      technical: { day_return_pct: -2.1, ma20_gap_pct: 9.0, volume_ratio: 2.4, median_turnover_20d_million: 120 },
+      backtest: { walk_forward_market: { avg_return_pct: 0.177, profit_factor: 1.051 } },
+      entry: { range: [] },
+    },
+    {
+      stock_id: "4105", name: "東洋", family: "breakout", decision: "wait_backtest_evidence",
+      evidence_gate: { actionable: false, direction: "long" },
+      market_view: { stance: "bullish", score: 74 },
+      technical: { day_return_pct: 4.5, ma20_gap_pct: 6.2, volume_ratio: 3.1, median_turnover_20d_million: 80 },
+      backtest: { walk_forward_market: { avg_return_pct: -0.14, profit_factor: 0.962 } },
+      entry: { range: [] },
+    },
+    {
+      stock_id: "1477", name: "聚陽", family: "signed_volume_continuation", decision: "wait_pullback",
+      evidence_gate: { actionable: true, direction: "long" },
+      market_view: { stance: "bullish", score: 42 },
+      chip_confirmation: { status: "pass", pass_count: 3, required_count: 3 },
+      technical: { day_return_pct: 0.52, ma20_gap_pct: 8.2, volume_ratio: 0.21, median_turnover_20d_million: 250 },
+      backtest: { walk_forward_market: { avg_return_pct: 0.209, profit_factor: 1.036 } },
+      entry: { range: [267.15, 275.25] },
+    },
+    {
+      stock_id: "3005", name: "神基", family: "annual_high_proximity", decision: "wait_entry_open",
+      evidence_gate: { actionable: true, direction: "long" },
+      market_view: { stance: "bullish", score: 54 },
+      chip_confirmation: { status: "pass", pass_count: 3, required_count: 3 },
+      technical: { day_return_pct: -2.1, ma20_gap_pct: 9.0, volume_ratio: 2.4, median_turnover_20d_million: 120 },
+      backtest: { walk_forward_market: { avg_return_pct: 0.811, profit_factor: 1.148 } },
+      entry: { range: [] },
+    },
+  ];
+
+  const stockMap = buildStockSignalMap(signals);
+  assert.equal(stockMap.get("3005").count, 2);
+  assert.equal(stockMap.get("3005").hasConflict, true);
+  assert.equal(stockMap.get("1477").hasConflict, false);
+
+  // Default priority puts wait_pullback -> wait_entry_open -> avoid_or_reduce -> wait_backtest_evidence
+  const defaultOrder = filterAndSortSignals(signals);
+  assert.deepEqual(defaultOrder.map((s) => `${s.stock_id}:${s.decision}`), [
+    "1477:wait_pullback",
+    "3005:wait_entry_open",
+    "3005:avoid_or_reduce",
+    "4105:wait_backtest_evidence",
+  ]);
+
+  assert.equal(filterAndSortSignals(signals, { bucket: "trade_plan" }).length, 1);
+  assert.equal(filterAndSortSignals(signals, { bucket: "research_only" }).length, 1);
+  assert.equal(filterAndSortSignals(signals, { bucket: "multi_family" }).length, 2);
+  assert.equal(filterAndSortSignals(signals, { chipPassedOnly: true }).length, 2);
+  assert.equal(filterAndSortSignals(signals, { minTurnoverMillion: 200 }).length, 1);
+  assert.deepEqual(filterAndSortSignals(signals, { sortBy: "ma20_gap" }).map((s) => s.stock_id), ["4105", "1477", "3005", "3005"]);
+  assert.deepEqual(filterAndSortSignals(signals, { sortBy: "turnover" }).map((s) => s.stock_id), ["1477", "3005", "3005", "4105"]);
 });
