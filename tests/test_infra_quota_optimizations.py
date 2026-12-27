@@ -349,12 +349,14 @@ class BackfillCooldownTests(unittest.TestCase):
                     "(date TEXT, stock_id TEXT, securities_trader_id TEXT, securities_trader TEXT, price REAL, buy INTEGER, sell INTEGER)"
                 )
             )
-            conn.execute(text("INSERT INTO stock_basic VALUES ('2249')"))
+            conn.execute(text("INSERT INTO stock_basic VALUES ('2249'), ('8358')"))
             conn.execute(
                 text(
                     "INSERT INTO kline_technical VALUES "
+                    "('2026-12-22', '2249', 10, 11, 9, 10, 100),"
                     "('2026-12-23', '2249', 10, 11, 9, 10, 100),"
-                    "('2026-12-24', '2249', 10, 11, 9, 10, 100)"
+                    "('2026-12-24', '2249', 10, 11, 9, 10, 100),"
+                    "('2026-12-24', '8358', 220, 226, 215, 225, 100)"
                 )
             )
 
@@ -363,8 +365,8 @@ class BackfillCooldownTests(unittest.TestCase):
             "tasks_planned": 2,
             "tasks_skipped_existing": 0,
             "items": [
+                {"stock_id": "2249", "date": "2026-12-22", "loaded": 0, "error": "Sinotrade mainforce table is missing"},
                 {"stock_id": "2249", "date": "2026-12-23", "loaded": 0, "error": "Sinotrade mainforce table is missing"},
-                {"stock_id": "2249", "date": "2026-12-24", "loaded": 0, "error": "Sinotrade mainforce table is missing"},
             ],
         }
         with Session(engine) as db, patch(
@@ -375,12 +377,20 @@ class BackfillCooldownTests(unittest.TestCase):
         ) as loader:
             first = backfill_mainforce_batch(db, limit=10, history_days=60, min_days=60, miss_cooldown_days=30)
             self.assertEqual(first["status"], "completed")
+            self.assertEqual(first["as_of"], "2026-12-24")
+            self.assertEqual(first["history_end_date"], "2026-12-23")
+            # Stock 8358 is missing ONLY on as_of (2026-12-24) and must never be touched by tolerant backfill.
+            self.assertEqual(first["stock_ids"], ["2249"])
             self.assertEqual(first["misses_recorded"], 2)
             self.assertTrue(first["database_mutated"])
             self.assertEqual(loader.call_count, 1)
+            _, kwargs = loader.call_args
+            self.assertEqual(kwargs["start_date"], date(2026, 12, 22))
+            self.assertEqual(kwargs["end_date"], date(2026, 12, 23))
 
             second = backfill_mainforce_batch(db, limit=10, history_days=60, min_days=60, miss_cooldown_days=30)
             self.assertEqual(second["status"], "already_ready")
+            self.assertEqual(second["history_end_date"], "2026-12-23")
             self.assertEqual(second["stocks"], 0)
             self.assertEqual(second["skipped_cooldown_stocks"], 1)
             self.assertFalse(second["database_mutated"])

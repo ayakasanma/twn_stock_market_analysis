@@ -98,8 +98,18 @@ export function strategyRegimeLabel(value) {
   return REGIME_LABELS[value] || value || "未知";
 }
 
+const EXIT_POLICY_DESCRIPTIONS = {
+  avoidance_horizon: "固定觀察期避跌效益：以觀察持有期內避開下跌之幅度衡量風險警示效果（反號計入避險效益）。",
+  bracket_trailing: "預先宣告之停損與停利區間；盤中最大有利波動（MFE）達 +8% 後，自次根 K 棒起啟用移動停利，將停損上移至 max(進場價 +1% 保本下限, 區間高點回撤 7%)。",
+  time_or_emergency_stop: "固定持有期滿收盤出場，僅在觸及預先宣告之災難停損線時提前離場，不設移動停利或短線停利上限。",
+};
+
 export function strategyExitPolicyLabel(value) {
   return EXIT_POLICY_LABELS[value] || "出場規則未標示";
+}
+
+export function strategyExitPolicyDescription(policyId, rawDescription = "") {
+  return EXIT_POLICY_DESCRIPTIONS[policyId] || String(rawDescription || "");
 }
 
 export function formatGateReason(code) {

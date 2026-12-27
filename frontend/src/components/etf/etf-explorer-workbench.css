@@ -154,8 +154,8 @@
 
 .etf-list-head {
   display: grid;
-  grid-template-columns: 28px minmax(180px, 1.45fr) minmax(76px, 0.6fr) minmax(96px, 0.75fr) 72px;
-  gap: 0.65rem;
+  grid-template-columns: 24px minmax(135px, 1.35fr) minmax(68px, 0.55fr) minmax(84px, 0.7fr) 64px;
+  gap: 0.55rem;
   align-items: center;
   min-height: 42px;
   padding: 0 0.85rem;
@@ -176,8 +176,8 @@
 
 .etf-result--list {
   display: grid;
-  grid-template-columns: 28px minmax(180px, 1.45fr) minmax(76px, 0.6fr) minmax(96px, 0.75fr) 72px;
-  gap: 0.65rem;
+  grid-template-columns: 24px minmax(135px, 1.35fr) minmax(68px, 0.55fr) minmax(84px, 0.7fr) 64px;
+  gap: 0.55rem;
   align-items: center;
   min-height: 88px;
   padding: 0.75rem 0.85rem;
@@ -281,7 +281,7 @@
 .etf-holdings-card h3,
 .etf-insight-card h3 { margin: 0; font-size: 0.82rem; }
 .etf-verdict-card > p { margin: 0.55rem 0; color: var(--text-2); font-size: 0.74rem; line-height: 1.55; }
-.etf-verdict-card dl { display: grid; grid-template-columns: repeat(5, minmax(0, 1fr)); gap: 0.45rem; margin: 0; }
+.etf-verdict-card dl { display: grid; grid-template-columns: repeat(auto-fit, minmax(84px, 1fr)); gap: 0.45rem; margin: 0; }
 .etf-verdict-card dl div { padding: 0.45rem; border: 1px solid var(--border); border-radius: 7px; }
 .etf-verdict-card dt { color: var(--muted); font-size: 0.6rem; }
 .etf-verdict-card dd { margin: 0.18rem 0 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 0.7rem; font-weight: 700; }
