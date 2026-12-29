@@ -47,19 +47,76 @@ def _to_date(value: Any) -> date | None:
     return None
 
 
+def _kline_ohlc_cols(db: Session) -> tuple[str, ...]:
+    """Return which of (open, high, low) exist on kline_technical for minimal-schema compatibility."""
+    try:
+        cols = {
+            str(row[1]).lower()
+            for row in db.execute(text("PRAGMA table_info(kline_technical)")).fetchall()
+            if row and len(row) > 1 and row[1]
+        }
+    except Exception:
+        return ()
+    return tuple(c for c in ("open", "high", "low") if c in cols)
+
+
+def _kline_ohlc_positive_clause(ohlc_cols: tuple[str, ...]) -> str:
+    if not ohlc_cols:
+        return ""
+    return " " + " ".join(
+        f"AND {col} IS NOT NULL AND typeof({col}) IN ('integer', 'real') AND {col} > 0 AND {col} < 9e999"
+        for col in ohlc_cols
+    )
+
+
+def _safe_finite_float(val: Any) -> float | None:
+    if val is None or isinstance(val, bool) or (
+        type(val).__name__ in ("bool", "bool_") and getattr(type(val), "__module__", "") == "numpy"
+    ):
+        return None
+    try:
+        out = float(val)
+    except (TypeError, ValueError, OverflowError):
+        return None
+    return out if math.isfinite(out) else None
+
+
+def _sanitize_json_value(value: Any) -> Any:
+    if isinstance(value, dict):
+        return {k: _sanitize_json_value(v) for k, v in value.items()}
+    if isinstance(value, list):
+        return [_sanitize_json_value(v) for v in value]
+    if isinstance(value, float):
+        return value if math.isfinite(value) else None
+    return value
+
+
 def _latest_kline_date(db: Session) -> date | None:
-    row = db.execute(
+    ohlc_clause = _kline_ohlc_positive_clause(_kline_ohlc_cols(db))
+    rows = db.execute(
         text(
-            """
-            SELECT MAX(date) FROM kline_technical
-            WHERE close IS NOT NULL AND close > 0
-              AND volume IS NOT NULL AND volume > 0
+            f"""
+            SELECT DISTINCT date FROM kline_technical
+            WHERE date IS NOT NULL
+              AND typeof(date) = 'text'
+              AND date GLOB '[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]*'
+              AND close IS NOT NULL AND typeof(close) IN ('integer', 'real') AND close > 0 AND close < 9e999
+              AND volume IS NOT NULL AND typeof(volume) IN ('integer', 'real') AND volume > 0 AND volume < 9e999{ohlc_clause}
+            ORDER BY date DESC
             """
         )
-    ).fetchone()
-    if not row or not row[0]:
-        row = db.execute(text("SELECT MAX(date) FROM kline_technical")).fetchone()
-    return _to_date(row[0] if row else None)
+    ).fetchall()
+    for row in rows:
+        if not row or row[0] is None or isinstance(row[0], (bytes, bytearray)):
+            continue
+        raw_s = str(row[0]).strip()[:10]
+        if len(raw_s) != 10 or raw_s[4] != "-" or raw_s[7] != "-":
+            continue
+        try:
+            return date.fromisoformat(raw_s)
+        except (TypeError, ValueError, OverflowError):
+            continue
+    return None
 
 
 def _parse_tags(value: Any) -> list[str]:
@@ -72,14 +129,20 @@ def _parse_tags(value: Any) -> list[str]:
 
 def _entry_plan(close: float, ma20: float | None, score: float, day_chg: float | None) -> dict[str, Any]:
     pullback = 0.985
-    if day_chg is not None and day_chg >= 4.5:
+    if day_chg is not None and math.isfinite(day_chg) and day_chg >= 4.5:
         pullback = 0.965
-    elif ma20 and close > ma20 * 1.08:
-        pullback = 0.970
-    first = round(close * pullback, 2)
-    second = round(close * min(pullback - 0.02, 0.99), 2)
-    third = round(close * min(pullback - 0.04, 0.98), 2)
-    stop = round(min(close * 0.94, ma20 * 0.97) if ma20 and ma20 > 0 else close * 0.94, 2)
+    elif ma20 is not None and math.isfinite(ma20) and ma20 > 0.0:
+        ratio = close / ma20
+        if math.isfinite(ratio) and ratio > 1.08:
+            pullback = 0.970
+    first_raw = close * pullback
+    second_raw = close * min(pullback - 0.02, 0.99)
+    third_raw = close * min(pullback - 0.04, 0.98)
+    first = round(first_raw, 2) if math.isfinite(first_raw) else round(close, 2)
+    second = round(second_raw, 2) if math.isfinite(second_raw) else first
+    third = round(third_raw, 2) if math.isfinite(third_raw) else second
+    stop_raw = min(close * 0.94, ma20 * 0.97) if (ma20 is not None and math.isfinite(ma20) and ma20 > 0.0) else close * 0.94
+    stop = round(stop_raw, 2) if math.isfinite(stop_raw) else None
     if score >= 74:
         weights = [30, 30, 40]
     elif score >= 62:
@@ -103,13 +166,23 @@ def _reconcile_tranches(plan: dict[str, Any]) -> None:
     tranches = plan.get("tranches") or []
     if len(buy_range) != 2 or len(tranches) < 3:
         return
-    low = float(min(buy_range))
-    high = float(max(buy_range))
-    stop = plan.get("risk_stop")
-    floor = round(float(stop) * 1.005, 2) if stop is not None and float(stop) > 0 else 0.0
+    b0 = _safe_finite_float(buy_range[0])
+    b1 = _safe_finite_float(buy_range[1])
+    if b0 is None or b1 is None:
+        return
+    low = min(b0, b1)
+    high = max(b0, b1)
+    stop_f = _safe_finite_float(plan.get("risk_stop"))
+    if stop_f is not None and stop_f > 0.0:
+        floor_raw = stop_f * 1.005
+        floor = round(floor_raw, 2) if math.isfinite(floor_raw) else round(stop_f, 2)
+    else:
+        floor = 0.0
     first = round(max(high, floor), 2)
     second = round(min(first, max(low, floor)), 2)
-    third = round(min(second, max(low * 0.98, floor)), 2)
+    low_disc = low * 0.98
+    third_base = low_disc if math.isfinite(low_disc) else low
+    third = round(min(second, max(third_base, floor)), 2)
     plan["tranches"] = [
         {**tranches[0], "limit_price": first},
         {**tranches[1], "limit_price": second},
@@ -158,18 +231,26 @@ def _query_optional_ids(
 
 def build_entry_signals(
     db: Session,
-    *,
     stock_ids: list[str] | None = None,
-    as_of: date | None = None,
+    as_of: date | datetime | str | None = None,
     limit: int = 5000,
     strategy_decisions: dict[str, dict[str, Any]] | None = None,
+    valuation_map: dict[str, dict[str, Any]] | None = None,
+    use_nature_cache: bool = True,
+    group_map: dict[str, str] | None = None,
 ) -> dict[str, Any]:
     """Score entries with valuation, price location, chips and branch coverage.
 
     A missing branch history is disclosed rather than treated as a failing score,
     so a static watchlist remains useful while the scheduled backfill grows.
     """
-    as_of = as_of or _latest_kline_date(db) or date.today()
+    if as_of is not None:
+        parsed_as_of = _to_date(as_of)
+        if parsed_as_of is None:
+            raise ValueError(f"Invalid as_of date: {as_of!r}")
+        as_of = parsed_as_of
+    else:
+        as_of = _latest_kline_date(db) or date.today()
     requested = list(dict.fromkeys(str(x).strip() for x in (stock_ids or []) if str(x).strip()))
     if requested:
         stmt = text(
@@ -206,15 +287,18 @@ def build_entry_signals(
             return date.min
 
     start = _minus(as_of, 75)
+    ohlc_cols = _kline_ohlc_cols(db)
+    ohlc_select = (", " + ", ".join(ohlc_cols)) if ohlc_cols else ""
+    ohlc_clause = _kline_ohlc_positive_clause(ohlc_cols)
     k_rows = _query_optional_ids(
         db,
-        """
-        SELECT date, stock_id, close, volume, ma20, ma20_slope_pct
+        f"""
+        SELECT date, stock_id, close, volume, ma20, ma20_slope_pct{ohlc_select}
         FROM kline_technical
         WHERE date >= :start AND date <= :as_of
-          AND close IS NOT NULL AND close > 0
-          AND volume IS NOT NULL AND volume > 0
-          {id_filter}
+          AND close IS NOT NULL AND typeof(close) IN ('integer', 'real') AND close > 0 AND close < 9e999
+          AND volume IS NOT NULL AND typeof(volume) IN ('integer', 'real') AND volume > 0 AND volume < 9e999{ohlc_clause}
+          {{id_filter}}
         ORDER BY stock_id, date
         """,
         scoped,
@@ -226,90 +310,136 @@ def build_entry_signals(
         sid = str(row[1])
         if sid not in allowed or row[2] is None:
             continue
-        close_val = float(row[2])
-        vol_val = int(row[3] or 0)
-        if not math.isfinite(close_val) or close_val <= 0 or vol_val <= 0:
+        close_val = _safe_finite_float(row[2])
+        vol_raw = _safe_finite_float(row[3])
+        if close_val is None or close_val <= 0 or vol_raw is None or vol_raw <= 0:
+            continue
+        ohlc_ok = True
+        for idx_offset in range(len(ohlc_cols)):
+            ov = _safe_finite_float(row[6 + idx_offset])
+            if ov is None or ov <= 0:
+                ohlc_ok = False
+                break
+        if not ohlc_ok:
             continue
         kline_map[sid].append(
             {
                 "date": str(row[0]),
                 "close": close_val,
-                "volume": vol_val,
-                "ma20": float(row[4]) if row[4] is not None else None,
-                "ma20_slope_pct": float(row[5]) if row[5] is not None else None,
+                "volume": int(vol_raw),
+                "ma20": _safe_finite_float(row[4]),
+                "ma20_slope_pct": _safe_finite_float(row[5]),
             }
         )
 
-    theme_rows = _query_optional_ids(
-        db,
-        "SELECT stock_id, precise_group, hot_tags FROM stock_theme_cache WHERE 1=1 {id_filter}",
-        scoped,
-        {},
-    )
-    theme_map = {
-        str(r[0]): {"precise_group": str(r[1] or ""), "hot_tags": _parse_tags(r[2])}
-        for r in theme_rows
-        if r and r[0]
-    }
-    valuation_rows = _query_optional_ids(
-        db,
-        "SELECT * FROM valuation_snapshot WHERE 1=1 {id_filter}",
-        scoped,
-        {},
-    )
-    valuation_map = {str(r._mapping["stock_id"]): dict(r._mapping) for r in valuation_rows}
+    if group_map is not None:
+        theme_map = {
+            str(k): {"precise_group": str(v or ""), "hot_tags": []}
+            for k, v in group_map.items()
+        }
+    else:
+        try:
+            theme_rows = _query_optional_ids(
+                db,
+                "SELECT stock_id, precise_group, hot_tags FROM stock_theme_cache WHERE 1=1 {id_filter}",
+                scoped,
+                {},
+            )
+            theme_map = {
+                str(r[0]): {"precise_group": str(r[1] or ""), "hot_tags": _parse_tags(r[2])}
+                for r in theme_rows
+                if r and r[0]
+            }
+        except Exception:
+            theme_map = {}
 
-    inst_rows = _query_optional_ids(
-        db,
-        """
-        SELECT stock_id, date, SUM(COALESCE(buy, 0)) - SUM(COALESCE(sell, 0)) AS net
-        FROM institutional_daily
-        WHERE date > :start AND date <= :as_of {id_filter}
-        GROUP BY stock_id, date
-        ORDER BY stock_id, date
-        """,
-        scoped,
-        {"start": _minus(as_of, 20).isoformat(), "as_of": as_of_iso},
-    )
+    if valuation_map is not None:
+        resolved_valuation_map = {
+            str(k): v for k, v in valuation_map.items() if isinstance(v, dict)
+        }
+    else:
+        try:
+            valuation_rows = _query_optional_ids(
+                db,
+                "SELECT * FROM valuation_snapshot WHERE 1=1 {id_filter}",
+                scoped,
+                {},
+            )
+            resolved_valuation_map = {
+                str(r._mapping["stock_id"]): dict(r._mapping) for r in valuation_rows
+            }
+        except Exception:
+            resolved_valuation_map = {}
+
+    try:
+        inst_rows = _query_optional_ids(
+            db,
+            """
+            SELECT stock_id, date,
+                   SUM(CASE WHEN typeof(buy) IN ('integer', 'real') AND ABS(buy) < 9e999 THEN buy ELSE 0 END)
+                   - SUM(CASE WHEN typeof(sell) IN ('integer', 'real') AND ABS(sell) < 9e999 THEN sell ELSE 0 END) AS net
+            FROM institutional_daily
+            WHERE date > :start AND date <= :as_of {id_filter}
+            GROUP BY stock_id, date
+            ORDER BY stock_id, date
+            """,
+            scoped,
+            {"start": _minus(as_of, 20).isoformat(), "as_of": as_of_iso},
+        )
+    except Exception:
+        inst_rows = []
     # institutional_daily is stored in shares; decision payloads use board lots (last 6 trading sessions ~ 8 cal days).
     inst_daily: dict[str, list[float]] = defaultdict(list)
     for r in inst_rows:
         if r and r[0]:
-            inst_daily[str(r[0])].append(float(r[2] or 0) / 1000.0)
-    institution_map = {sid: sum(vals[-6:]) for sid, vals in inst_daily.items()}
+            net_v = _safe_finite_float(r[2])
+            if net_v is not None:
+                lots_v = net_v / 1000.0
+                if math.isfinite(lots_v):
+                    inst_daily[str(r[0])].append(lots_v)
+    institution_map: dict[str, float] = {}
+    for sid, vals in inst_daily.items():
+        s_val = sum(vals[-6:])
+        institution_map[sid] = s_val if math.isfinite(s_val) else 0.0
 
     # Use each ETF's latest disclosure <= as_of (ETFs disclose on staggered dates).
-    etf_rows = _query_optional_ids(
-        db,
-        """
-        SELECT h.stock_id, COUNT(DISTINCT h.etf_id)
-        FROM etf_holdings h
-        JOIN (
-          SELECT etf_id, MAX(date) AS max_date
-          FROM etf_holdings
-          WHERE date <= :as_of
-          GROUP BY etf_id
-        ) latest ON latest.etf_id = h.etf_id AND latest.max_date = h.date
-        WHERE 1=1 {id_filter}
-        GROUP BY h.stock_id
-        """,
-        scoped,
-        {"as_of": as_of_iso},
-        col="h.stock_id",
-    )
+    try:
+        etf_rows = _query_optional_ids(
+            db,
+            """
+            SELECT h.stock_id, COUNT(DISTINCT h.etf_id)
+            FROM etf_holdings h
+            JOIN (
+              SELECT etf_id, MAX(date) AS max_date
+              FROM etf_holdings
+              WHERE date <= :as_of
+              GROUP BY etf_id
+            ) latest ON latest.etf_id = h.etf_id AND latest.max_date = h.date
+            WHERE 1=1 {id_filter}
+            GROUP BY h.stock_id
+            """,
+            scoped,
+            {"as_of": as_of_iso},
+            col="h.stock_id",
+        )
+    except Exception:
+        etf_rows = []
     etf_map = {str(r[0]): int(r[1] or 0) for r in etf_rows}
 
-    branch_days_rows = _query_optional_ids(
-        db,
-        """
-        SELECT stock_id, COUNT(DISTINCT date)
-        FROM daily_chip
-        WHERE date >= :start AND date <= :as_of {id_filter}
-        GROUP BY stock_id
-        """,
-        scoped,
-        {"start": _minus(as_of, 90).isoformat(), "as_of": as_of_iso},
-    )
+    try:
+        branch_days_rows = _query_optional_ids(
+            db,
+            """
+            SELECT stock_id, COUNT(DISTINCT date)
+            FROM daily_chip
+            WHERE date >= :start AND date <= :as_of {id_filter}
+            GROUP BY stock_id
+            """,
+            scoped,
+            {"start": _minus(as_of, 90).isoformat(), "as_of": as_of_iso},
+        )
+    except Exception:
+        branch_days_rows = []
     branch_days = {str(r[0]): int(r[1] or 0) for r in branch_days_rows}
     try:
         branch_map = {
@@ -322,8 +452,11 @@ def build_entry_signals(
                 min_concentration=0.25,
                 limit=max(len(ids), 5000) if scoped else 5000,
                 stock_ids=scoped,
+                use_nature_cache=use_nature_cache,
             )
         }
+    except TypeError:
+        raise
     except Exception:
         branch_map = {}
 
@@ -333,16 +466,24 @@ def build_entry_signals(
         if len(bars) < 2:
             continue
         last = bars[-1]
-        close = float(last["close"])
-        previous = float(bars[-2]["close"])
-        day_chg = (close / previous - 1.0) * 100.0 if previous > 0 else None
-        ma20 = last.get("ma20")
+        close = _safe_finite_float(last.get("close"))
+        previous = _safe_finite_float(bars[-2].get("close"))
+        if close is None or close <= 0.0:
+            continue
+        raw_day_chg = (close / previous - 1.0) * 100.0 if (previous is not None and previous > 0.0) else None
+        day_chg = raw_day_chg if (raw_day_chg is not None and math.isfinite(raw_day_chg)) else None
+        ma20 = _safe_finite_float(last.get("ma20"))
+        if ma20 is not None and ma20 <= 0.0:
+            ma20 = None
         if ma20 is None and len(bars) >= 20:
-            ma20 = sum(float(x["close"]) for x in bars[-20:]) / 20.0
-        ma_gap = (close / ma20 - 1.0) * 100.0 if ma20 and ma20 > 0 else None
+            ma20_raw = sum(float(x["close"]) / 20.0 for x in bars[-20:])
+            ma20 = ma20_raw if (math.isfinite(ma20_raw) and ma20_raw > 0.0) else None
+        raw_ma_gap = (close / ma20 - 1.0) * 100.0 if (ma20 is not None and ma20 > 0.0) else None
+        ma_gap = raw_ma_gap if (raw_ma_gap is not None and math.isfinite(raw_ma_gap)) else None
         prev_volumes = [int(x.get("volume") or 0) for x in bars[-21:-1] if int(x.get("volume") or 0) > 0]
-        avg_volume = sum(prev_volumes) / len(prev_volumes) if prev_volumes else None
-        volume_ratio = (int(last.get("volume") or 0) / avg_volume) if avg_volume else None
+        avg_volume = (sum(prev_volumes) / len(prev_volumes)) if prev_volumes else None
+        raw_vr = (int(last.get("volume") or 0) / avg_volume) if (avg_volume is not None and avg_volume > 0.0) else None
+        volume_ratio = raw_vr if (raw_vr is not None and math.isfinite(raw_vr)) else None
 
         technical_score = 0.0
         reasons: list[str] = []
@@ -386,8 +527,8 @@ def build_entry_signals(
                 technical_score -= 2.0
                 risks.append("量能偏低")
 
-        valuation = valuation_map.get(sid, {})
-        tier = str(valuation.get("tier") or "未知")
+        valuation = resolved_valuation_map.get(sid, {})
+        tier = str(valuation.get("tier") or valuation.get("valuation_tier") or "未知")
         valuation_score = _VALUATION_SCORE.get(tier, 0.0)
         if tier in {"特價", "便宜"}:
             reasons.append(f"前瞻估值為{tier}")
@@ -453,19 +594,27 @@ def build_entry_signals(
         }
         if validation:
             chase = str(validation.get("chase") or chase)
-            validated_entry = ((validation.get("entry") or {}).get("range") or [])
+            validated_entry_raw = ((validation.get("entry") or {}).get("range") or [])
+            validated_entry = [
+                v for v in (_safe_finite_float(x) for x in validated_entry_raw) if v is not None
+            ] if isinstance(validated_entry_raw, list) else []
             validated_exit = validation.get("exit") or {}
+            validated_stop = _safe_finite_float(validated_exit.get("stop"))
+            validated_targets_raw = validated_exit.get("targets") or []
+            validated_targets = [
+                v for v in (_safe_finite_float(x) for x in validated_targets_raw) if v is not None
+            ] if isinstance(validated_targets_raw, list) else []
             if len(validated_entry) == 2:
                 plan["buy_range"] = validated_entry
-            if validated_exit.get("stop") is not None:
-                plan["risk_stop"] = validated_exit.get("stop")
-            if len(validated_entry) == 2 or validated_exit.get("stop") is not None:
+            if validated_stop is not None:
+                plan["risk_stop"] = validated_stop
+            if len(validated_entry) == 2 or validated_stop is not None:
                 _reconcile_tranches(plan)
             exit_plan = {
-                "stop": validated_exit.get("stop"),
-                "targets": validated_exit.get("targets") or [],
+                "stop": validated_stop,
+                "targets": validated_targets,
                 "time_stop_days": validated_exit.get("time_stop_days"),
-                "trailing_stop_pct": validated_exit.get("trailing_stop_pct"),
+                "trailing_stop_pct": _safe_finite_float(validated_exit.get("trailing_stop_pct")),
                 "policy": validated_exit.get("policy"),
             }
             validation_decision = str(validation.get("decision") or "")
@@ -519,14 +668,18 @@ def build_entry_signals(
                 "hot_tags": tags,
                 "as_of": last["date"],
                 "close": close,
-                "ma20": round(ma20, 2) if ma20 is not None else None,
-                "ma20_gap_pct": round(ma_gap, 2) if ma_gap is not None else None,
-                "day_chg_pct": round(day_chg, 2) if day_chg is not None else None,
-                "volume_ratio": round(volume_ratio, 2) if volume_ratio is not None else None,
+                "ma20": round(ma20, 2) if (ma20 is not None and math.isfinite(ma20)) else None,
+                "ma20_gap_pct": round(ma_gap, 2) if (ma_gap is not None and math.isfinite(ma_gap)) else None,
+                "day_chg_pct": round(day_chg, 2) if (day_chg is not None and math.isfinite(day_chg)) else None,
+                "volume_ratio": round(volume_ratio, 2) if (volume_ratio is not None and math.isfinite(volume_ratio)) else None,
                 "valuation_tier": tier,
                 "cycle_tier": valuation.get("cycle_tier"),
-                "forecast_eps": valuation.get("forecast_eps"),
-                "forecast_high_eps": valuation.get("forecast_high_eps"),
+                "forecast_eps": (
+                    _safe_finite_float(valuation.get("forecast_eps"))
+                    if _safe_finite_float(valuation.get("forecast_eps")) is not None
+                    else _safe_finite_float(valuation.get("forward_eps"))
+                ),
+                "forecast_high_eps": _safe_finite_float(valuation.get("forecast_high_eps")),
                 "forecast_confidence": valuation.get("forecast_confidence"),
                 "setup_score": setup_score,
                 "action": action,
@@ -541,8 +694,8 @@ def build_entry_signals(
                 "suggest_buy_range": plan["buy_range"],
                 "suggest_stop_loss": plan["risk_stop"],
                 "exit_plan": exit_plan,
-                "strategy_validation": validation,
-                "institutional_net_8d": round(inst_net, 0),
+                "strategy_validation": _sanitize_json_value(validation),
+                "institutional_net_8d": round(inst_net, 0) if math.isfinite(inst_net) else None,
                 "etf_holders": etf_count,
                 "branch_coverage_days": coverage_days,
                 "key_branch": branch,

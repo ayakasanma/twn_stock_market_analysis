@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from datetime import date, datetime
 import json
+import math
 import re
 from typing import Any
 from zoneinfo import ZoneInfo
@@ -19,6 +20,19 @@ _TAIPEI_TZ = ZoneInfo("Asia/Taipei")
 
 def _today() -> date:
     return datetime.now(_TAIPEI_TZ).date()
+
+
+def _coerce_date(value: date | datetime | str | None) -> date | None:
+    if value is None:
+        return None
+    if isinstance(value, datetime):
+        return value.date()
+    if isinstance(value, date):
+        return value
+    raw = str(value).strip()
+    if not raw:
+        return None
+    return datetime.fromisoformat(raw[:10]).date()
 
 
 def is_trading_day(d: date | None = None) -> bool:
@@ -128,22 +142,54 @@ def ensure_pattern_rank_tables(db: Session) -> None:
     db.commit()
 
 
+def _is_bool_like(val: Any) -> bool:
+    return isinstance(val, bool) or (
+        type(val).__name__ == "bool" and getattr(type(val), "__module__", "") == "numpy"
+    )
+
+
+def _finite_float(val: Any, default: float | None = None) -> float | None:
+    if val is None or _is_bool_like(val):
+        return default
+    try:
+        out = float(val)
+    except (TypeError, ValueError, OverflowError):
+        return default
+    return out if math.isfinite(out) else default
+
+
 def _latest_kline_date(db: Session) -> date | None:
-    row = db.execute(
+    cols = table_columns(db, "kline_technical")
+    checks = [
+        "date IS NOT NULL",
+        "typeof(date) = 'text'",
+        "date GLOB '[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]*'",
+    ]
+    for col in ("open", "high", "low", "close", "volume"):
+        if not cols or col in cols:
+            checks.append(
+                f"{col} IS NOT NULL AND typeof({col}) IN ('integer', 'real') AND {col} > 0 AND {col} < 9e999"
+            )
+    rows = db.execute(
         text(
-            """
-            SELECT MAX(date) FROM kline_technical
-            WHERE open IS NOT NULL AND high IS NOT NULL AND low IS NOT NULL AND close IS NOT NULL
-              AND open > 0 AND high > 0 AND low > 0 AND close > 0
-              AND volume IS NOT NULL AND volume > 0
+            f"""
+            SELECT DISTINCT date FROM kline_technical
+            WHERE {' AND '.join(checks)}
+            ORDER BY date DESC
             """
         )
-    ).fetchone()
-    if not row or not row[0]:
-        row = db.execute(text("SELECT MAX(date) FROM kline_technical")).fetchone()
-    if not row or not row[0]:
-        return None
-    return datetime.fromisoformat(str(row[0])[:10]).date()
+    ).fetchall()
+    for row in rows:
+        if not row or row[0] is None:
+            continue
+        raw = str(row[0]).strip()[:10]
+        if len(raw) != 10 or raw[4] != "-" or raw[7] != "-":
+            continue
+        try:
+            return date.fromisoformat(raw)
+        except (TypeError, ValueError, OverflowError):
+            continue
+    return None
 
 
 def _stock_universe(db: Session) -> list[tuple[str, str]]:
@@ -168,28 +214,23 @@ def _last_anchor_date(p: dict[str, Any]) -> str:
 
 
 def _score_pattern(p: dict[str, Any]) -> float:
-    conf = float(p.get("confidence") or 0.0)
+    conf = _finite_float(p.get("confidence"), 0.0) or 0.0
     vol_bonus = 0.04 if p.get("volume_confirmed") is True else 0.0
     src_bonus = 0.01 if p.get("source") == "rule" else 0.0
-    return round(min(1.0, conf + vol_bonus + src_bonus), 4)
+    return round(min(1.0, max(0.0, conf + vol_bonus + src_bonus)), 4)
 
 
 def _close_price(bars: list[dict[str, Any]]) -> float | None:
     if not bars:
         return None
-    try:
-        return float(bars[-1]["close"])
-    except Exception:
-        return None
+    return _finite_float(bars[-1].get("close"))
 
 
 def _last_volume(bars: list[dict[str, Any]]) -> float:
     if not bars:
         return 0.0
-    try:
-        return float(bars[-1].get("volume") or 0)
-    except Exception:
-        return 0.0
+    val = _finite_float(bars[-1].get("volume"), 0.0)
+    return val if (val is not None and val >= 0.0) else 0.0
 
 
 def _rank_bucket_key(p: dict[str, Any]) -> tuple[str, str]:
@@ -203,7 +244,7 @@ def _success_rate_weight(pattern: dict[str, Any]) -> float:
     raw = str(pattern.get("success_rate") or "")
     m = re.search(r"(\d+(?:\.\d+)?)\s*%", raw)
     if m:
-        v = float(m.group(1))
+        v = _finite_float(m.group(1), 60.0) or 60.0
         return max(0.0, min(v / 100.0, 1.0))
     if "較高" in raw or "強度高" in raw:
         return 0.7
@@ -215,49 +256,81 @@ def _success_rate_weight(pattern: dict[str, Any]) -> float:
 
 
 def _weighted_signal_score(row: Any, pattern: dict[str, Any]) -> float:
-    score = float(row.get("score") or 0.0)
-    confidence = float(row.get("confidence") or 0.0)
+    score = _finite_float(row.get("score"), 0.0) or 0.0
+    confidence = _finite_float(row.get("confidence"), 0.0) or 0.0
     success = _success_rate_weight(pattern)
-    return round(score * 0.45 + confidence * 0.40 + success * 0.15, 4)
+    weighted = score * 0.45 + confidence * 0.40 + success * 0.15
+    return round(weighted, 4) if math.isfinite(weighted) else 0.0
 
 
-def rebuild_pattern_rank_cache(
+def _is_valid_ohlcv_bar(bar: dict[str, Any]) -> bool:
+    for field in ("open", "high", "low", "close", "volume"):
+        raw = bar.get(field)
+        if raw is None:
+            return False
+        try:
+            val = float(raw)
+        except (TypeError, ValueError):
+            return False
+        if not math.isfinite(val) or val <= 0.0:
+            return False
+    return True
+
+
+def _compute_pattern_buckets(
     db: Session,
+    as_of: date,
     *,
-    as_of: date | None = None,
-    top_n: int = 20,
     stock_limit: int | None = None,
     min_volume: float = 0.0,
-) -> dict[str, Any]:
-    ensure_pattern_rank_tables(db)
-    as_of = as_of or _latest_kline_date(db)
-    if as_of is None:
-        return {"ok": False, "reason": "no_kline_data", "items_written": 0}
-
-    universe = _stock_universe(db)
+    bars_by_stock: dict[str, list[dict[str, Any]]] | None = None,
+    universe: list[tuple[str, str]] | None = None,
+) -> tuple[dict[tuple[str, str, str], list[dict[str, Any]]], int, int]:
+    """Pure read-only point-in-time pattern bucket computation (no DDL/DML)."""
+    stock_list = list(universe) if universe is not None else _stock_universe(db)
     if stock_limit:
-        universe = universe[: max(1, stock_limit)]
+        stock_list = stock_list[: max(1, stock_limit)]
 
     buckets: dict[tuple[str, str, str], list[dict[str, Any]]] = {}
     processed = 0
     skipped = 0
     as_of_iso = as_of.isoformat()
 
-    for sid, name in universe:
+    for sid, name in stock_list:
         processed += 1
-        try:
-            daily_all = get_kline_series(db, sid, limit=1050, tf="D")
-        except Exception:
-            skipped += 1
-            continue
+        if bars_by_stock is not None:
+            raw_bars: list[dict[str, Any]] = []
+            for b in bars_by_stock.get(sid) or []:
+                d_iso = str(b.get("date") or "")[:10]
+                if (
+                    len(d_iso) != 10
+                    or d_iso[4] != "-"
+                    or d_iso[7] != "-"
+                    or d_iso > as_of_iso
+                    or not _is_valid_ohlcv_bar(b)
+                ):
+                    continue
+                raw_bars.append({**b, "date": d_iso})
+            raw_bars.sort(key=lambda b: b["date"])
+            daily_all = raw_bars[-1050:]
+        else:
+            try:
+                daily_all = get_kline_series(db, sid, limit=1050, tf="D", end=as_of)
+            except Exception:
+                skipped += 1
+                continue
         if not daily_all or len(daily_all) < 40:
             skipped += 1
             continue
         # 日線與週線皆要求最新有效日與全市場 as_of 一致，避免停牌/下市舊股混入排行。
-        if str(daily_all[-1].get("date")) != as_of_iso:
+        if str(daily_all[-1].get("date") or "")[:10] != as_of_iso:
             continue
         daily_bars = daily_all[-240:]
-        weekly_bars = aggregate_kline_bars(daily_all, "W")[-200:]
+        try:
+            weekly_bars = aggregate_kline_bars(daily_all, "W")[-200:]
+        except Exception:
+            skipped += 1
+            continue
         daily_volume = _last_volume(daily_bars)
 
         for tf, bars in (("D", daily_bars), ("W", weekly_bars)):
@@ -301,12 +374,8 @@ def rebuild_pattern_rank_cache(
                 }
                 buckets.setdefault((tf, direction, pattern_id), []).append(item)
 
-    db.execute(text("DELETE FROM pattern_rank_cache WHERE as_of=:as_of"), {"as_of": as_of_iso})
-    db.execute(text("DELETE FROM pattern_rank_history WHERE as_of=:as_of"), {"as_of": as_of_iso})
-    computed_at = datetime.now().isoformat(timespec="seconds")
-    written = 0
-    history_written = 0
-    for (tf, direction, pattern_id), items in buckets.items():
+    for items in buckets.values():
+        items.sort(key=lambda x: str(x.get("stock_id") or ""))
         items.sort(
             key=lambda x: (
                 x.get("score") or 0,
@@ -316,9 +385,39 @@ def rebuild_pattern_rank_cache(
             ),
             reverse=True,
         )
+    return buckets, processed, skipped
+
+
+def rebuild_pattern_rank_cache(
+    db: Session,
+    *,
+    as_of: date | datetime | str | None = None,
+    top_n: int = 20,
+    stock_limit: int | None = None,
+    min_volume: float = 0.0,
+) -> dict[str, Any]:
+    ensure_pattern_rank_tables(db)
+    as_of_d = _coerce_date(as_of) or _latest_kline_date(db)
+    if as_of_d is None:
+        return {"ok": False, "reason": "no_kline_data", "items_written": 0}
+
+    as_of_iso = as_of_d.isoformat()
+    buckets, processed, skipped = _compute_pattern_buckets(
+        db,
+        as_of_d,
+        stock_limit=stock_limit,
+        min_volume=min_volume,
+    )
+
+    db.execute(text("DELETE FROM pattern_rank_cache WHERE as_of=:as_of"), {"as_of": as_of_iso})
+    db.execute(text("DELETE FROM pattern_rank_history WHERE as_of=:as_of"), {"as_of": as_of_iso})
+    computed_at = datetime.now().isoformat(timespec="seconds")
+    written = 0
+    history_written = 0
+    for (tf, direction, pattern_id), items in buckets.items():
         for rank_no, item in enumerate(items[:top_n], start=1):
             params = {
-                "as_of": as_of.isoformat(),
+                "as_of": as_of_iso,
                 "tf": tf,
                 "direction": direction,
                 "pattern_id": pattern_id,
@@ -393,12 +492,12 @@ def rebuild_pattern_rank_cache(
               computed_at=excluded.computed_at
             """
         ),
-        {"as_of": as_of.isoformat(), "min_volume": float(min_volume or 0), "top_n": int(top_n), "computed_at": computed_at},
+        {"as_of": as_of_iso, "min_volume": float(min_volume or 0), "top_n": int(top_n), "computed_at": computed_at},
     )
     db.commit()
     return {
         "ok": True,
-        "as_of": as_of.isoformat(),
+        "as_of": as_of_iso,
         "processed": processed,
         "skipped": skipped,
         "bucket_count": len(buckets),
@@ -462,20 +561,32 @@ def _build_weighted_rankings(rows: list[Any], top_n: int) -> list[dict[str, Any]
         direction = str(r["direction"])
         if direction not in {"bullish", "bearish"}:
             continue
-        try:
-            pattern = json.loads(r.get("pattern_json") or "{}")
-        except Exception:
-            pattern = {}
+        raw_pattern = r.get("pattern") if isinstance(r, dict) else None
+        if isinstance(raw_pattern, dict):
+            pattern = raw_pattern
+        else:
+            try:
+                parsed = json.loads(r.get("pattern_json") or "{}")
+                pattern = parsed if isinstance(parsed, dict) else {}
+            except Exception:
+                pattern = {}
         signal_score = _weighted_signal_score(r, pattern)
         for tf_key in (str(r["timeframe"]), "ALL"):
             item = ensure(tf_key, r)
-            if tf_key == "ALL" and str(r["timeframe"]) == "D" and r.get("volume") is not None:
-                item["volume"] = r.get("volume")
+            clean_vol = _finite_float(r.get("volume"))
+            if tf_key == "ALL" and str(r["timeframe"]) == "D" and clean_vol is not None:
+                item["volume"] = clean_vol
+            elif item.get("volume") is not None and _finite_float(item.get("volume")) is None:
+                item["volume"] = None
             if direction == "bullish":
-                item["bullish_score"] += signal_score
+                cand = item["bullish_score"] + signal_score
+                if math.isfinite(cand):
+                    item["bullish_score"] = cand
                 item["bullish_count"] += 1
             else:
-                item["bearish_score"] += signal_score
+                cand = item["bearish_score"] + signal_score
+                if math.isfinite(cand):
+                    item["bearish_score"] = cand
                 item["bearish_count"] += 1
             item["patterns"].append(
                 {
@@ -485,8 +596,8 @@ def _build_weighted_rankings(rows: list[Any], top_n: int) -> list[dict[str, Any]
                     "name_zh": pattern.get("name_zh") or r["pattern_id"],
                     "rank_no": r["rank_no"],
                     "score": round(signal_score, 4),
-                    "confidence": r["confidence"],
-                    "fit_score": r["score"],
+                    "confidence": _finite_float(r.get("confidence")),
+                    "fit_score": _finite_float(r.get("score")),
                     "success_weight": _success_rate_weight(pattern),
                 }
             )
@@ -497,12 +608,19 @@ def _build_weighted_rankings(rows: list[Any], top_n: int) -> list[dict[str, Any]
         for direction in ("bullish", "bearish"):
             ranked = []
             for item in base_items:
-                bullish = float(item["bullish_score"])
-                bearish = float(item["bearish_score"])
+                bullish = _finite_float(item["bullish_score"], 0.0) or 0.0
+                bearish = _finite_float(item["bearish_score"], 0.0) or 0.0
                 net = bullish - bearish if direction == "bullish" else bearish - bullish
-                if net <= 0:
+                if not math.isfinite(net) or net <= 0:
                     continue
-                pats = sorted(item["patterns"], key=lambda x: x["score"], reverse=True)[:5]
+                pats = sorted(
+                    item["patterns"],
+                    key=lambda x: (
+                        -float(x["score"]),
+                        str(x.get("timeframe") or ""),
+                        str(x.get("pattern_id") or ""),
+                    ),
+                )[:5]
                 ranked.append(
                     {
                         "stock_id": item["stock_id"],
@@ -510,13 +628,13 @@ def _build_weighted_rankings(rows: list[Any], top_n: int) -> list[dict[str, Any]
                         "weighted_score": round(net, 4),
                         "bullish_score": round(bullish, 4),
                         "bearish_score": round(bearish, 4),
-                        "volume": item.get("volume"),
+                        "volume": _finite_float(item.get("volume")),
                         "bullish_count": item["bullish_count"],
                         "bearish_count": item["bearish_count"],
                         "top_patterns": pats,
                     }
                 )
-            ranked.sort(key=lambda x: x["weighted_score"], reverse=True)
+            ranked.sort(key=lambda x: (-float(x["weighted_score"]), str(x.get("stock_id") or "")))
             sections.append(
                 {
                     "timeframe": tf_key,
@@ -559,10 +677,14 @@ def get_pattern_rankings(
         {"as_of": latest.isoformat()},
     ).fetchone()
     pool_n = max(int(top_n), MASTER_CACHE_TOP_N)
+    meta_min_vol = _finite_float(meta_row[0]) if meta_row is not None else None
+    meta_top_n = _finite_float(meta_row[1]) if meta_row is not None else None
     meta_matches = (
         meta_row is not None
-        and abs(float(meta_row[0] or 0)) < 0.0001
-        and int(meta_row[1] or 0) >= pool_n
+        and meta_min_vol is not None
+        and abs(meta_min_vol) < 0.0001
+        and meta_top_n is not None
+        and int(meta_top_n) >= pool_n
     )
     rebuilt = False
     rebuild_result: dict[str, Any] | None = None
@@ -589,11 +711,19 @@ def get_pattern_rankings(
         ),
         {"as_of": latest.isoformat(), "pool_n": pool_n},
     ).mappings().all()
-    min_vol = float(min_volume or 0.0)
-    filtered_rows = [
-        row for row in rows
-        if float(row.get("volume") or 0.0) >= (min_vol * 5.0 if str(row.get("timeframe")) == "W" else min_vol)
-    ]
+    min_vol = _finite_float(min_volume, 0.0) or 0.0
+    filtered_rows = []
+    for row in rows:
+        vol_val = _finite_float(row.get("volume"))
+        score_val = _finite_float(row.get("score"))
+        conf_val = _finite_float(row.get("confidence"))
+        if score_val is None or conf_val is None:
+            continue
+        threshold = min_vol * 5.0 if str(row.get("timeframe")) == "W" else min_vol
+        eff_vol = vol_val if vol_val is not None else 0.0
+        if (vol_val is None and threshold > 0.0) or eff_vol < threshold:
+            continue
+        filtered_rows.append(row)
 
     section_map: dict[tuple[str, str, str], dict[str, Any]] = {}
     for r in filtered_rows:
@@ -601,7 +731,8 @@ def get_pattern_rankings(
         if key not in section_map:
             pattern = {}
             try:
-                pattern = json.loads(r.get("pattern_json") or "{}")
+                parsed = json.loads(r.get("pattern_json") or "{}")
+                pattern = parsed if isinstance(parsed, dict) else {}
             except Exception:
                 pattern = {}
             section_map[key] = {
@@ -618,15 +749,15 @@ def get_pattern_rankings(
                 "rank_no": len(section_map[key]["items"]) + 1,
                 "stock_id": r["stock_id"],
                 "name": r["name"],
-                "confidence": r["confidence"],
-                "score": r["score"],
+                "confidence": _finite_float(r.get("confidence")),
+                "score": _finite_float(r.get("score")),
                 "last_anchor_date": r["last_anchor_date"],
-                "close_price": r["close_price"],
-                "volume": r.get("volume"),
-                "entry_price": r["entry_price"],
-                "target_price": r["target_price"],
-                "stop_loss": r["stop_loss"],
-                "volume_ratio": r["volume_ratio"],
+                "close_price": _finite_float(r.get("close_price")),
+                "volume": _finite_float(r.get("volume")),
+                "entry_price": _finite_float(r.get("entry_price")),
+                "target_price": _finite_float(r.get("target_price")),
+                "stop_loss": _finite_float(r.get("stop_loss")),
+                "volume_ratio": _finite_float(r.get("volume_ratio")),
                 "volume_confirmed": bool(r["volume_confirmed"]) if r["volume_confirmed"] is not None else None,
                 "source": r["source"],
             }
@@ -647,4 +778,162 @@ def get_pattern_rankings(
         "min_volume": float(min_volume or 0),
         "sections": sections,
         "weighted_rankings": weighted_rankings,
+    }
+
+
+def compute_pattern_rankings_pit(
+    db: Session,
+    as_of: date | datetime | str,
+    top_n: int = 200,
+    min_volume: float = 0,
+    *,
+    stock_limit: int | None = None,
+    bars_by_stock: dict[str, list[dict[str, Any]]] | None = None,
+    universe: list[tuple[str, str]] | None = None,
+) -> dict[str, Any]:
+    """Compute point-in-time per-pattern and weighted rankings strictly in-memory (read-only safe)."""
+    as_of_d = _coerce_date(as_of) or _latest_kline_date(db)
+    top_n_int = max(1, int(top_n))
+    pool_n = max(top_n_int, MASTER_CACHE_TOP_N)
+    min_vol = float(min_volume or 0.0)
+    if as_of_d is None:
+        return {
+            "as_of": None,
+            "top_n": top_n_int,
+            "master_top_n": pool_n,
+            "min_volume": min_vol,
+            "processed": 0,
+            "skipped": 0,
+            "bucket_count": 0,
+            "sections": [],
+            "weighted_rankings": [],
+            "stock_summary": {},
+        }
+
+    buckets, processed, skipped = _compute_pattern_buckets(
+        db,
+        as_of_d,
+        stock_limit=stock_limit,
+        min_volume=min_vol,
+        bars_by_stock=bars_by_stock,
+        universe=universe,
+    )
+
+    ranked_rows: list[dict[str, Any]] = []
+    section_map: dict[tuple[str, str, str], dict[str, Any]] = {}
+    summary_acc: dict[str, dict[str, Any]] = {}
+
+    for key in sorted(buckets.keys()):
+        tf, direction, pattern_id = key
+        items = buckets[key][:pool_n]
+        for rank_no, item in enumerate(items, start=1):
+            vol_conf = bool(item["volume_confirmed"]) if item["volume_confirmed"] is not None else None
+            pattern = item["pattern"] if isinstance(item.get("pattern"), dict) else {}
+            row = {
+                "timeframe": tf,
+                "direction": direction,
+                "pattern_id": pattern_id,
+                "rank_no": rank_no,
+                "stock_id": item["stock_id"],
+                "name": item["name"],
+                "confidence": item["confidence"],
+                "score": item["score"],
+                "last_anchor_date": item["last_anchor_date"],
+                "close_price": item["close_price"],
+                "volume": item["volume"],
+                "entry_price": item["entry_price"],
+                "target_price": item["target_price"],
+                "stop_loss": item["stop_loss"],
+                "volume_ratio": item["volume_ratio"],
+                "volume_confirmed": vol_conf,
+                "source": item["source"],
+                "name_zh": item.get("name_zh") or pattern.get("name_zh") or pattern_id,
+                "pattern": pattern,
+            }
+            ranked_rows.append(row)
+
+            if key not in section_map:
+                section_map[key] = {
+                    "timeframe": tf,
+                    "direction": direction,
+                    "pattern_id": pattern_id,
+                    "name_zh": pattern.get("name_zh") or pattern_id,
+                    "items": [],
+                }
+            if len(section_map[key]["items"]) < top_n_int:
+                section_map[key]["items"].append(
+                    {
+                        "rank_no": len(section_map[key]["items"]) + 1,
+                        "stock_id": row["stock_id"],
+                        "name": row["name"],
+                        "confidence": row["confidence"],
+                        "score": row["score"],
+                        "last_anchor_date": row["last_anchor_date"],
+                        "close_price": row["close_price"],
+                        "volume": row["volume"],
+                        "entry_price": row["entry_price"],
+                        "target_price": row["target_price"],
+                        "stop_loss": row["stop_loss"],
+                        "volume_ratio": row["volume_ratio"],
+                        "volume_confirmed": vol_conf,
+                        "source": row["source"],
+                    }
+                )
+
+            if direction in {"bullish", "bearish"}:
+                sid = str(row["stock_id"])
+                acc = summary_acc.get(sid)
+                if acc is None:
+                    acc = {
+                        "stock_id": sid,
+                        "name": row["name"],
+                        "bullish_score": 0.0,
+                        "bearish_score": 0.0,
+                        "bullish_count": 0,
+                        "bearish_count": 0,
+                        "volume": row["volume"],
+                    }
+                    summary_acc[sid] = acc
+                if tf == "D" and row["volume"] is not None:
+                    acc["volume"] = row["volume"]
+                sig_score = _weighted_signal_score(row, pattern)
+                if direction == "bullish":
+                    acc["bullish_score"] += sig_score
+                    acc["bullish_count"] += 1
+                else:
+                    acc["bearish_score"] += sig_score
+                    acc["bearish_count"] += 1
+
+    sections = list(section_map.values())
+    sections.sort(key=lambda s: (s["timeframe"], s["direction"], s["name_zh"]))
+    weighted_rankings = _build_weighted_rankings(ranked_rows, top_n_int)
+
+    stock_summary: dict[str, dict[str, Any]] = {}
+    for sid, acc in summary_acc.items():
+        bullish = float(acc["bullish_score"])
+        bearish = float(acc["bearish_score"])
+        net = bullish - bearish
+        stock_summary[sid] = {
+            "stock_id": sid,
+            "name": acc["name"],
+            "net_weighted_score": round(net, 4),
+            "bullish_score": round(bullish, 4),
+            "bearish_score": round(bearish, 4),
+            "bullish_count": int(acc["bullish_count"]),
+            "bearish_count": int(acc["bearish_count"]),
+            "volume": acc["volume"],
+            "direction": "bullish" if net > 0 else ("bearish" if net < 0 else "neutral"),
+        }
+
+    return {
+        "as_of": as_of_d.isoformat(),
+        "top_n": top_n_int,
+        "master_top_n": pool_n,
+        "min_volume": min_vol,
+        "processed": processed,
+        "skipped": skipped,
+        "bucket_count": len(buckets),
+        "sections": sections,
+        "weighted_rankings": weighted_rankings,
+        "stock_summary": stock_summary,
     }

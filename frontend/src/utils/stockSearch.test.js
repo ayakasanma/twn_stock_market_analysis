@@ -35,3 +35,16 @@ test("overseas ticker, suffix ETF, and selected display values resolve", () => {
   assert.equal(resolveStock(stocks, "NVDA NVIDIA").item?.stock_id, "NVDA");
   assert.equal(resolveStock(stocks, "00981A 主動統一台股增長").item?.stock_id, "00981A");
 });
+
+test("searchStocks and resolveStock skip null and non-object entries without throwing", () => {
+  const dirty = [null, undefined, "2330", 42, { stock_id: "2330", name: "台積電", precise_group: "晶圓代工" }];
+  const found = searchStocks(dirty, "2330");
+  assert.deepEqual(found.map((item) => item.stock_id), ["2330"]);
+  const resolved = resolveStock(dirty, "2330");
+  assert.equal(resolved.ambiguous, false);
+  assert.equal(resolved.item?.stock_id, "2330");
+  assert.equal(resolved.item?.name, "台積電");
+  assert.deepEqual(searchStocks(null, "2330"), []);
+  assert.equal(resolveStock(null, "2330").item, null);
+});
+

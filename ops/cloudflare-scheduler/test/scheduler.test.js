@@ -126,6 +126,67 @@ test("CRON_ROUTES fits within Cloudflare Workers Free 5-cron cap and fetch retur
   assert.equal(resp.headers.get("Cache-Control"), "no-store");
 });
 
+test("handleScheduled rejects Object.prototype cron keys without dispatching", async () => {
+  let called = 0;
+  const fetchImpl = async () => {
+    called += 1;
+    throw new Error("should not call fetch for unmapped prototype cron");
+  };
+  for (const badCron of ["constructor", "toString", "__proto__", "valueOf", "hasOwnProperty"]) {
+    const result = await handleScheduled(
+      { cron: badCron },
+      { GITHUB_OWNER: "ayakasanma", GITHUB_REPO: "twn_stock_market_analysis", GITHUB_TOKEN: "tok" },
+      { fetchImpl, now: new Date("2026-12-24T09:15:00.000Z") }
+    );
+    assert.equal(result.dispatched, false);
+    assert.equal(result.reason, `unmapped_cron:${badCron}`);
+  }
+  assert.equal(called, 0);
+});
+
+test("parseTwseDateIso rejects impossible calendar dates and accepts valid leap days", () => {
+  assert.equal(parseTwseDateIso("1150230"), null);
+  assert.equal(parseTwseDateIso("2026-13-45"), null);
+  assert.equal(parseTwseDateIso("2026-02-29"), null);
+  assert.equal(parseTwseDateIso("20260431"), null);
+  assert.equal(parseTwseDateIso("1150001"), null);
+  assert.equal(parseTwseDateIso("2024-02-29"), "2024-02-29");
+  assert.equal(parseTwseDateIso("1130229"), "2024-02-29");
+  assert.equal(parseTwseDateIso("20240229"), "2024-02-29");
+});
+
+test("handleScheduled falls back to main when GITHUB_REF is whitespace-only", async () => {
+  let dispatchedBody = null;
+  const fetchImpl = async (url, init = {}) => {
+    if (String(url).startsWith("https://api.github.com/")) {
+      dispatchedBody = JSON.parse(init.body);
+      return new Response(null, { status: 204 });
+    }
+    return new Response(
+      JSON.stringify([{ Date: "1150101", Name: "開國紀念日", Description: "休市" }]),
+      { status: 200, headers: { "Content-Type": "application/json" } },
+    );
+  };
+  const result = await handleScheduled(
+    { cron: "30 1 * * 6" },
+    { GITHUB_OWNER: "acme", GITHUB_REPO: "stocks", GITHUB_REF: "   ", GITHUB_TOKEN: "tok" },
+    { fetchImpl, now: new Date("2026-08-15T01:30:00Z") },
+  );
+  assert.equal(result.dispatched, true);
+  assert.equal(result.ref, "main");
+  assert.equal(dispatchedBody.ref, "main");
+
+  dispatchedBody = null;
+  const customResult = await handleScheduled(
+    { cron: "30 1 * * 6" },
+    { GITHUB_OWNER: "acme", GITHUB_REPO: "stocks", GITHUB_REF: "  release/v2  ", GITHUB_TOKEN: "tok" },
+    { fetchImpl, now: new Date("2026-08-15T01:30:00Z") },
+  );
+  assert.equal(customResult.dispatched, true);
+  assert.equal(customResult.ref, "release/v2");
+  assert.equal(dispatchedBody.ref, "release/v2");
+});
+
 test("2027-02-01 last trading day dispatches while Feb 2-10 stay closed and Feb 11 opens", async () => {
   const openapi2027 = [
     { Date: "1160101", Name: "中華民國開國紀念日", Description: "依規定放假1日。" },

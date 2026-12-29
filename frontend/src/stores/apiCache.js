@@ -20,10 +20,11 @@ export const isStaticApiMode = import.meta.env?.VITE_STATIC_API === "true";
 const STATIC_API_BASE = import.meta.env?.VITE_STATIC_API_BASE || "/static-api";
 
 export function staticApiSlug(url) {
-  const raw = String(url || "").replace(/^https?:\/\/[^/]+/i, "");
+  const raw = String(url ?? "").replace(/^https?:\/\/[^/]+/i, "");
   return raw
     .replace(/^\/+/, "")
     .replace(/[^0-9A-Za-z._-]+/g, "_")
+    .replace(/_+/g, "_")
     .replace(/^_+|_+$/g, "") || "root";
 }
 
@@ -124,7 +125,7 @@ export async function fetchJson(url, init) {
   const contentType = res.headers.get("content-type") || "";
   if (!res.ok) {
     const errBody = await res.json().catch(() => ({}));
-    const err = new Error(errBody.detail || `HTTP ${res.status}`);
+    const err = new Error(errBody?.detail || `HTTP ${res.status}`);
     err.status = res.status;
     throw err;
   }

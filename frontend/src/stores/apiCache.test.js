@@ -83,3 +83,38 @@ test("cachedFetch default fetcher forwards force reload and fetchJson rejects co
     invalidate("/api/health");
   }
 });
+
+test("fetchJson handles HTTP error with JSON null body without TypeError", async () => {
+  const originalFetch = globalThis.fetch;
+  try {
+    globalThis.fetch = async () =>
+      new Response("null", { status: 500, headers: { "Content-Type": "application/json" } });
+    await assert.rejects(
+      () => fetchJson("/api/null-error"),
+      (err) => {
+        assert.equal(err instanceof Error, true);
+        assert.equal(err.message, "HTTP 500");
+        assert.equal(err.status, 500);
+        return true;
+      },
+    );
+
+    globalThis.fetch = async () =>
+      new Response(JSON.stringify({ detail: "upstream timeout" }), {
+        status: 503,
+        headers: { "Content-Type": "application/json" },
+      });
+    await assert.rejects(
+      () => fetchJson("/api/detail-error"),
+      (err) => {
+        assert.equal(err instanceof Error, true);
+        assert.equal(err.message, "upstream timeout");
+        assert.equal(err.status, 503);
+        return true;
+      },
+    );
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+

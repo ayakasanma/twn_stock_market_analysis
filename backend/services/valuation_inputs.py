@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import json
 import hashlib
+import math
 import re
 import statistics
 import xml.etree.ElementTree as ET
@@ -336,41 +337,60 @@ def discover_forward_eps_candidates(db: Session, timeout: int = 20) -> dict[str,
     return {"discovered": discovered, "skipped": skipped, "errors": errors, "review_status": "pending"}
 
 
+def _safe_pos_float(value: Any) -> float | None:
+    if value is None or isinstance(value, bool) or (type(value).__module__ == "numpy" and type(value).__name__ in ("bool", "bool_")):
+        return None
+    try:
+        fv = float(value)
+    except (TypeError, ValueError, OverflowError):
+        return None
+    return fv if (math.isfinite(fv) and fv > 0.0) else None
+
+
 def _build_consensus_payload(target_year: int, rows: list[Any]) -> dict[str, Any] | None:
-    latest_by_institution: dict[str, Any] = {}
+    latest_by_institution: dict[str, tuple[Any, float]] = {}
     for row in rows:
         institution = str(row[3] or "").strip()
-        if institution and institution not in latest_by_institution:
-            latest_by_institution[institution] = row
-    selected = list(latest_by_institution.values())
-    if not selected:
+        if not institution or institution in latest_by_institution:
+            continue
+        eps_val = _safe_pos_float(row[2])
+        if eps_val is not None:
+            latest_by_institution[institution] = (row, eps_val)
+    valid_pairs = list(latest_by_institution.values())
+    if not valid_pairs:
         return None
-    values = [float(row[2]) for row in selected if row[2] is not None and float(row[2]) > 0]
-    if not values:
+    values = [eps_val for _, eps_val in valid_pairs]
+    sorted_vals = sorted(values)
+    n_vals = len(sorted_vals)
+    mid = n_vals // 2
+    if n_vals % 2 == 1:
+        med = sorted_vals[mid]
+    else:
+        med = sorted_vals[mid - 1] / 2.0 + sorted_vals[mid] / 2.0
+    if not math.isfinite(med) or med <= 0.0:
         return None
     sources = [
         {
             "estimate_id": row[0],
             "institution": row[3],
-            "eps": float(row[2]),
+            "eps": eps_val,
             "url": row[4],
             "title": row[5],
             "published_at": row[6],
             "notes": row[7],
         }
-        for row in selected
-        if row[2] is not None and float(row[2]) > 0
+        for row, eps_val in valid_pairs
     ]
     return {
         "target_year": target_year,
         "target_period": str(target_year),
-        "median_eps": round(float(statistics.median(values)), 4),
-        "low_eps": round(min(values), 4),
-        "high_eps": round(max(values), 4),
-        "source_count": len(values),
-        "is_recommended": len(values) >= 3,
-        "confidence": "medium" if len(values) >= 3 else "reference_only",
-        "latest_published_at": max(str(row[6]) for row in selected),
+        "median_eps": round(med, 4),
+        "low_eps": round(sorted_vals[0], 4),
+        "high_eps": round(sorted_vals[-1], 4),
+        "source_count": n_vals,
+        "is_recommended": n_vals >= 3,
+        "confidence": "medium" if n_vals >= 3 else "reference_only",
+        "latest_published_at": max(str(row[6]) for row, _ in valid_pairs),
         "sources": sources,
     }
 
@@ -437,30 +457,48 @@ def approved_consensus(db: Session, stock_id: str, as_of: date | None = None) ->
 
 
 def latest_capital(db: Session, stock_id: str) -> dict[str, Any] | None:
-    row = db.execute(
+    rows = db.execute(
         text(
             """
             SELECT date, issued_common_shares, diluted_shares, source_name, source_url
-            FROM stock_capital_snapshot WHERE stock_id=:sid
-            ORDER BY date DESC LIMIT 1
+            FROM stock_capital_snapshot
+            WHERE stock_id=:sid
+              AND (
+                (typeof(diluted_shares) IN ('integer', 'real') AND diluted_shares > 0 AND diluted_shares < 9e999)
+                OR (typeof(issued_common_shares) IN ('integer', 'real') AND issued_common_shares > 0 AND issued_common_shares < 9e999)
+              )
+            ORDER BY date DESC
             """
         ),
         {"sid": stock_id},
-    ).fetchone()
-    if not row:
+    ).fetchall()
+    for row in rows:
+        issued = _safe_pos_float(row[1])
+        diluted = _safe_pos_float(row[2])
+        if diluted is None:
+            diluted = issued
+        if issued is None and diluted is None:
+            continue
+        return {
+            "date": row[0],
+            "issued_common_shares": issued if issued is not None else diluted,
+            "diluted_shares": diluted if diluted is not None else issued,
+            "source_name": row[3],
+            "source_url": row[4],
+        }
+    return None
+
+
+def _safe_finite_float(value: Any) -> float | None:
+    if value is None or isinstance(value, bool) or (
+        type(value).__name__ == "bool" and getattr(type(value), "__module__", "") == "numpy"
+    ):
         return None
-    issued = float(row[1]) if row[1] is not None else None
-    diluted_raw = row[2] if row[2] is not None else row[1]
-    diluted = float(diluted_raw) if diluted_raw is not None else None
-    if issued is None and diluted is None:
+    try:
+        out = float(value)
+    except (TypeError, ValueError, OverflowError):
         return None
-    return {
-        "date": row[0],
-        "issued_common_shares": issued if issued is not None else diluted,
-        "diluted_shares": diluted if diluted is not None else issued,
-        "source_name": row[3],
-        "source_url": row[4],
-    }
+    return out if math.isfinite(out) else None
 
 
 def catalyst_scenarios(db: Session, stock_id: str) -> list[dict[str, Any]]:
@@ -477,21 +515,39 @@ def catalyst_scenarios(db: Session, stock_id: str) -> list[dict[str, Any]]:
     out: list[dict[str, Any]] = []
     for row in rows:
         item = dict(row._mapping)
-        shares = float(item.get("diluted_shares") or 0)
-        multiplier = (
-            float(item.get("asp") or 0)
-            * float(item.get("fx_rate") or 0)
-            * float(item.get("attribution_ratio") or 0)
-            * float(item.get("net_margin") or 0)
-        )
+        shares = _safe_finite_float(item.get("diluted_shares")) or 0.0
+        asp = _safe_finite_float(item.get("asp")) or 0.0
+        fx_rate = _safe_finite_float(item.get("fx_rate")) or 0.0
+        attribution = _safe_finite_float(item.get("attribution_ratio")) or 0.0
+        net_margin = _safe_finite_float(item.get("net_margin")) or 0.0
+        for num_key in (
+            "diluted_shares",
+            "asp",
+            "fx_rate",
+            "attribution_ratio",
+            "net_margin",
+            "units_low",
+            "units_base",
+            "units_high",
+        ):
+            if num_key in item:
+                item[num_key] = _safe_finite_float(item.get(num_key))
+        raw_mult = asp * fx_rate * attribution * net_margin
+        multiplier = raw_mult if math.isfinite(raw_mult) else None
         cases = {}
         for case in ("low", "base", "high"):
-            units = float(item.get(f"units_{case}") or 0)
-            revenue = units * float(item.get("asp") or 0) * float(item.get("fx_rate") or 0) * float(item.get("attribution_ratio") or 0)
+            units = _safe_finite_float(item.get(f"units_{case}")) or 0.0
+            raw_rev = units * asp * fx_rate * attribution
+            rev_val = round(raw_rev, 2) if math.isfinite(raw_rev) else None
+            eps_val: float | None = None
+            if shares > 0.0 and multiplier is not None:
+                raw_eps = (units * multiplier) / shares
+                if math.isfinite(raw_eps):
+                    eps_val = round(raw_eps, 4)
             cases[case] = {
                 "units": units,
-                "incremental_revenue": round(revenue, 2),
-                "incremental_eps": round(units * multiplier / shares, 4) if shares > 0 else None,
+                "incremental_revenue": rev_val,
+                "incremental_eps": eps_val,
             }
         item["cases"] = cases
         item["warning"] = "研究情境，非公司財測；不影響自動推薦估值。"
@@ -510,5 +566,13 @@ def valuation_review_queue(db: Session) -> dict[str, Any]:
             """
         )
     ).fetchall()
-    items = [dict(row._mapping) for row in rows]
+    items: list[dict[str, Any]] = []
+    for row in rows:
+        item = dict(row._mapping)
+        for key, val in list(item.items()):
+            if isinstance(val, float) and not math.isfinite(val):
+                item[key] = None
+        if "eps" in item:
+            item["eps"] = _safe_finite_float(item.get("eps"))
+        items.append(item)
     return {"generated_at": datetime.now().isoformat(timespec="seconds"), "count": len(items), "items": items}

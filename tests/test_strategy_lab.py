@@ -11,10 +11,17 @@ from pandas.testing import assert_frame_equal
 from sqlalchemy import create_engine, text
 from sqlalchemy.orm import Session
 
+import json
+
 from backend.services.strategy_lab import (
+    MARKET_VIEW_CALIBRATED_OHLCV_WEIGHTS,
+    MARKET_VIEW_CALIBRATION_ID,
+    MODEL_VERSION,
     ROUND_TRIP_COST_PCT,
     SLIPPAGE_BPS_PER_SIDE,
     STRATEGIES,
+    _MARKET_VIEW_WEIGHTS,
+    _compute_volatility_market_score,
     _managed_exit,
     _net_long_return,
     _apply_current_chip_confirmations,
@@ -25,6 +32,7 @@ from backend.services.strategy_lab import (
     _with_theme_opportunity,
     _stock_decision_rows,
     build_kline_features,
+    build_strategy_lab_payload,
     evaluate_strategy_records,
     get_strategy_lab_snapshot,
     strategy_masks,
@@ -140,42 +148,66 @@ class StrategyPointInTimeTests(unittest.TestCase):
         self.assertIn(rows[0]["market_view"]["stance"], {"bullish", "bearish"})
 
     def test_market_view_is_directional_and_missing_coverage_is_not_scored_as_zero(self):
-        features, _ = build_kline_features(_raw_kline(days=80))
-        stock = features[features["stock_id"] == "2330"]
+        # <252 bars: annual_high_proximity is unavailable and excluded from denominator (not zero-filled).
+        short_features, _ = build_kline_features(_raw_kline(days=80))
+        short_stock = short_features[short_features["stock_id"] == "2330"]
 
-        view = _market_view(stock)
+        short_view = _market_view(short_stock)
 
-        self.assertIn(view["stance"], {"bullish", "bearish"})
-        self.assertGreaterEqual(view["score"], -100.0)
-        self.assertLessEqual(view["score"], 100.0)
-        self.assertEqual(view["coverage_ratio"], 0.5)
-        self.assertEqual({driver["id"] for driver in view["drivers"]}, {"trend", "signed_volume"})
+        self.assertIn(short_view["stance"], {"bullish", "bearish"})
+        self.assertGreaterEqual(short_view["score"], -100.0)
+        self.assertLessEqual(short_view["score"], 100.0)
+        self.assertEqual(short_view["coverage_ratio"], 0.63)
+        self.assertEqual({driver["id"] for driver in short_view["drivers"]}, {"volatility"})
         self.assertEqual(
-            set(view["missing_factors"]),
-            {"industry_relative_strength", "chip", "valuation", "theme_opportunity"},
+            set(short_view["missing_factors"]),
+            {"annual_high_proximity", "theme_opportunity"},
         )
-        self.assertIn("not_probability", view["note"])
+        vol_driver = short_view["drivers"][0]
+        self.assertEqual(short_view["score"], vol_driver["score"])
+        self.assertIn("not_probability", short_view["note"])
+
+        # >=252 bars: both annual_high_proximity (0.27) and volatility (0.63) are active -> exact 0.30/0.70 ratio.
+        long_features, _ = build_kline_features(_raw_kline(days=260))
+        long_stock = long_features[long_features["stock_id"] == "2317"]
+        long_view = _market_view(long_stock)
+        by_id = {driver["id"]: driver for driver in long_view["drivers"]}
+        self.assertEqual(set(by_id), {"annual_high_proximity", "volatility"})
+        self.assertEqual(long_view["coverage_ratio"], 0.9)
+        self.assertEqual(long_view["missing_factors"], ["theme_opportunity"])
+        expected_score = round(
+            0.30 * by_id["annual_high_proximity"]["score"] + 0.70 * by_id["volatility"]["score"],
+            2,
+        )
+        self.assertAlmostEqual(long_view["score"], expected_score, places=2)
 
     def test_unrealized_theme_is_a_small_opportunity_tilt_not_trade_permission(self):
-        features, _ = build_kline_features(_raw_kline(days=80))
-        stock = features[features["stock_id"] == "2330"]
-        base = _market_view(stock)
+        theme_payload = [
+            {
+                "name": "TGV 玻璃基板",
+                "status": "qualification_and_ramp_watch",
+                "confidence": 0.8,
+            }
+        ]
+        # <252 bars: coverage advances from 0.63 -> 0.73
+        short_features, _ = build_kline_features(_raw_kline(days=80))
+        short_base = _market_view(short_features[short_features["stock_id"] == "2330"])
+        short_view = _with_theme_opportunity(short_base, theme_payload)
 
-        view = _with_theme_opportunity(
-            base,
-            [
-                {
-                    "name": "TGV 玻璃基板",
-                    "status": "qualification_and_ramp_watch",
-                    "confidence": 0.8,
-                }
-            ],
-        )
-
-        driver = next(item for item in view["drivers"] if item["id"] == "theme_opportunity")
+        driver = next(item for item in short_view["drivers"] if item["id"] == "theme_opportunity")
         self.assertGreater(driver["score"], 0)
-        self.assertEqual(view["coverage_ratio"], 0.6)
-        self.assertIn("not realized revenue", view["theme_policy"])
+        self.assertEqual(short_view["coverage_ratio"], 0.73)
+        self.assertLessEqual(short_view["coverage_ratio"], 1.0)
+        self.assertIn("not realized revenue", short_view["theme_policy"])
+
+        # >=252 bars: coverage advances from 0.90 -> 1.00 and never exceeds 1.0
+        long_features, _ = build_kline_features(_raw_kline(days=260))
+        long_base = _market_view(long_features[long_features["stock_id"] == "2317"])
+        long_view = _with_theme_opportunity(long_base, theme_payload)
+        self.assertEqual(long_base["coverage_ratio"], 0.9)
+        self.assertEqual(long_view["coverage_ratio"], 1.0)
+        self.assertLessEqual(long_view["coverage_ratio"], 1.0)
+        self.assertEqual(long_view["missing_factors"], [])
 
     def test_market_view_tie_breaker_is_deterministic_without_factor_history(self):
         view = _market_view(
@@ -564,7 +596,7 @@ class StrategyPointInTimeTests(unittest.TestCase):
 
     def test_bullish_stock_in_bear_market_keeps_a_long_watch_family(self):
         features, _ = build_kline_features(_raw_kline())
-        stock_features = features[features["stock_id"] == "2330"].copy()
+        stock_features = features[features["stock_id"] == "2317"].copy()
         stock_features["trend_regime"] = "bear"
         empty_trades = pd.DataFrame(
             columns=["stock_id", "strategy_id", "family", "optimized", "return_pct"]
@@ -579,7 +611,7 @@ class StrategyPointInTimeTests(unittest.TestCase):
             [],
             empty_trades,
             families,
-            {"2330": "台積電"},
+            {"2317": "鴻海"},
         )[0]
 
         self.assertEqual(decision["market_view"]["stance"], "bullish")
@@ -1093,6 +1125,356 @@ class StrategySnapshotTests(unittest.TestCase):
             first["source_watermark"]["company_profile_cache"]["content_sha256"],
             refreshed["source_watermark"]["company_profile_cache"]["content_sha256"],
         )
+
+    def test_pre_m3_cached_v9_snapshot_without_market_view_calibration_watermark_rebuilds(self):
+        engine = create_engine("sqlite+pysqlite:///:memory:")
+        with engine.begin() as conn:
+            conn.execute(
+                text(
+                    "CREATE TABLE kline_technical(date DATE, stock_id TEXT, open REAL, high REAL, low REAL, close REAL, volume INTEGER)"
+                )
+            )
+            conn.execute(
+                text(
+                    "INSERT INTO kline_technical VALUES('2026-07-10', '2330', 100, 101, 99, 100, 1000)"
+                )
+            )
+            conn.execute(
+                text(
+                    """
+                    CREATE TABLE strategy_lab_snapshot (
+                      as_of TEXT PRIMARY KEY,
+                      model_version TEXT NOT NULL,
+                      generated_at TEXT NOT NULL,
+                      payload_json TEXT NOT NULL
+                    )
+                    """
+                )
+            )
+            stale_pre_m3_payload = {
+                "status": "ready",
+                "model_version": MODEL_VERSION,
+                "as_of": "2026-07-10",
+                "source_watermark": {
+                    "kline_technical": {
+                        "rows": 1,
+                        "last_date": "2026-07-10",
+                        "last_rowid": 1,
+                        "value_sums": {
+                            "open": 100.0,
+                            "high": 101.0,
+                            "low": 99.0,
+                            "close": 100.0,
+                            "volume": 1000.0,
+                        },
+                        "weighted_sums": {
+                            "open": 200.0,
+                            "high": 202.0,
+                            "low": 198.0,
+                            "close": 200.0,
+                            "volume": 2000.0,
+                        },
+                    }
+                },
+            }
+            conn.execute(
+                text(
+                    """
+                    INSERT INTO strategy_lab_snapshot(as_of, model_version, generated_at, payload_json)
+                    VALUES('2026-07-10', :version, '2026-07-10T10:00:00', :payload)
+                    """
+                ),
+                {"version": MODEL_VERSION, "payload": json.dumps(stale_pre_m3_payload)},
+            )
+
+        rebuilt_payload = {"status": "ready", "model_version": MODEL_VERSION, "as_of": "2026-07-10", "rebuilt": True}
+        with Session(engine) as db, patch(
+            "backend.services.strategy_lab.build_strategy_lab_payload", return_value=rebuilt_payload
+        ) as build:
+            first = get_strategy_lab_snapshot(db, force=False)
+            second = get_strategy_lab_snapshot(db, force=False)
+
+        self.assertEqual(build.call_count, 1)
+        self.assertTrue(first["rebuilt"])
+        self.assertEqual(second, first)
+        self.assertEqual(
+            first["source_watermark"]["market_view_calibration"],
+            {"id": MARKET_VIEW_CALIBRATION_ID, "weights": dict(_MARKET_VIEW_WEIGHTS)},
+        )
+
+
+class MarketViewCalibrationM3Tests(unittest.TestCase):
+    def test_exact_calibrated_weights_and_composite_score_on_252_bar_multi_stock_fixture(self):
+        self.assertEqual(MARKET_VIEW_CALIBRATION_ID, "mv_low_vol_only_v1")
+        self.assertEqual(
+            MARKET_VIEW_CALIBRATED_OHLCV_WEIGHTS,
+            {"annual_high_proximity": 0.30, "volatility": 0.70},
+        )
+        self.assertEqual(
+            _MARKET_VIEW_WEIGHTS,
+            {"annual_high_proximity": 0.27, "volatility": 0.63, "theme_opportunity": 0.10},
+        )
+        self.assertAlmostEqual(sum(_MARKET_VIEW_WEIGHTS.values()), 1.0, places=12)
+
+        dates = pd.bdate_range("2024-01-02", periods=260)
+        rows = []
+        # 3 stocks with distinct volatilities and distinct distances from 252d high:
+        # 1101: ultra-low volatility, at 52w high (ratio=1.0 -> ahp=+100, vol=+100 -> composite=+100)
+        # 2201: medium volatility, 15% below 52w high (ratio=0.85 -> ahp=0, vol=0 -> composite=0)
+        # 3301: high volatility, 30%+ below 52w high (ratio<=0.70 -> ahp=-100, vol=-100 -> composite=-100)
+        for idx, d in enumerate(dates):
+            # 1101: smooth tiny oscillation rising into high at end
+            c1 = 100.0 + idx * 0.05
+            h1 = c1 if idx == len(dates) - 1 else c1 + 0.01
+            rows.append({"stock_id": "1101", "date": d, "open": c1, "high": h1, "low": c1 - 0.01, "close": c1, "volume": 1000})
+
+            # 2201: peak of 200.0 on bar 100, then settles around 170.0 (ratio = 170/200 = 0.85) with medium swings
+            if idx == 100:
+                c2, h2 = 170.0, 200.0
+            else:
+                c2 = 170.0 + (1.5 if idx % 2 == 0 else -1.5)
+                if idx == len(dates) - 1:
+                    c2 = 170.0
+                h2 = c2 + 0.2
+            rows.append({"stock_id": "2201", "date": d, "open": c2, "high": h2, "low": c2 - 0.2, "close": c2, "volume": 1000})
+
+            # 3301: peak of 200.0 on bar 100, ends at 120.0 (ratio = 0.60 -> clipped -100) with high swings
+            if idx == 100:
+                c3, h3 = 120.0, 200.0
+            else:
+                c3 = 120.0 + (5.0 if idx % 2 == 0 else -5.0)
+                if idx == len(dates) - 1:
+                    c3 = 120.0
+                h3 = c3 + 0.5
+            rows.append({"stock_id": "3301", "date": d, "open": c3, "high": h3, "low": c3 - 0.5, "close": c3, "volume": 1000})
+
+        features, _ = build_kline_features(pd.DataFrame(rows))
+        v1 = _market_view(features[features["stock_id"] == "1101"])
+        v2 = _market_view(features[features["stock_id"] == "2201"])
+        v3 = _market_view(features[features["stock_id"] == "3301"])
+
+        self.assertEqual(v1["coverage_ratio"], 0.9)
+        self.assertEqual(v1["missing_factors"], ["theme_opportunity"])
+        self.assertAlmostEqual(v1["score"], 100.0, places=2)
+        self.assertEqual(v1["stance"], "bullish")
+        self.assertEqual(v1["confidence"], "high")
+
+        self.assertEqual(v2["coverage_ratio"], 0.9)
+        self.assertAlmostEqual(v2["score"], 0.0, places=2)
+
+        self.assertEqual(v3["coverage_ratio"], 0.9)
+        self.assertAlmostEqual(v3["score"], -100.0, places=2)
+        self.assertEqual(v3["stance"], "bearish")
+        self.assertEqual(v3["confidence"], "high")
+
+        # Verify theme overlay advances coverage 0.90 -> 1.00 and blends at exact 90/10
+        v3_themed = _with_theme_opportunity(
+            v3,
+            [{"name": "測試題材", "status": "confirmed_product_exposure", "confidence": 1.0}],
+        )
+        self.assertEqual(v3_themed["coverage_ratio"], 1.0)
+        self.assertLessEqual(v3_themed["coverage_ratio"], 1.0)
+        self.assertAlmostEqual(v3_themed["score"], -100.0 * 0.90 + 50.0 * 0.10, places=2)
+
+    def test_volatility20_market_score_is_strictly_pit_invariant_under_future_append(self):
+        raw_base = _raw_kline(days=260, start="2024-01-02")
+        last_date = pd.Timestamp(raw_base["date"].max())
+        base_features, _ = build_kline_features(raw_base)
+
+        future_dates = pd.bdate_range(last_date + timedelta(days=1), periods=30)
+        future_rows = []
+        for sid, amp in (("2330", 8.0), ("2317", 0.5), ("2454", 12.0)):
+            for idx, d in enumerate(future_dates):
+                c = 150.0 + (amp if idx % 2 == 0 else -amp)
+                future_rows.append(
+                    {"stock_id": sid, "date": d, "open": c, "high": c + 1.0, "low": c - 1.0, "close": c, "volume": 1500}
+                )
+        expanded_features, _ = build_kline_features(
+            pd.concat([raw_base, pd.DataFrame(future_rows)], ignore_index=True)
+        )
+
+        hist_expanded = expanded_features[
+            (expanded_features["date"] <= last_date) & (expanded_features["stock_id"].isin({"2330", "2317"}))
+        ].reset_index(drop=True)
+        assert_frame_equal(
+            base_features[["stock_id", "date", "volatility20", "volatility20_market_score", "annual_high252"]].reset_index(drop=True),
+            hist_expanded[["stock_id", "date", "volatility20", "volatility20_market_score", "annual_high252"]],
+        )
+        for sid in ("2330", "2317"):
+            mv_base = _market_view(base_features[base_features["stock_id"] == sid])
+            mv_hist = _market_view(
+                hist_expanded[hist_expanded["stock_id"] == sid].assign(research_latest_bar_lag_days=0)
+            )
+            self.assertEqual(mv_base["stance"], mv_hist["stance"])
+            self.assertEqual(mv_base["score"], mv_hist["score"])
+            self.assertEqual(mv_base["coverage_ratio"], mv_hist["coverage_ratio"])
+            self.assertEqual(mv_base["drivers"], mv_hist["drivers"])
+
+    def test_volatility_market_score_exact_tie_and_single_stock_omission(self):
+        # All-equal tie across 3 stocks -> centered 0.0
+        dates_tie = pd.Series(["2026-07-10", "2026-07-10", "2026-07-10"])
+        scores_tie = _compute_volatility_market_score(
+            dates_tie,
+            np.array([2.0, 2.0, 2.0], dtype=np.float64),
+            np.array([False, False, False], dtype=bool),
+        )
+        np.testing.assert_allclose(scores_tie, np.array([0.0, 0.0, 0.0]))
+
+        # Partial tie [low, high, high] -> ranks [1.0, 2.5, 2.5] -> [+100.0, -50.0, -50.0]
+        scores_partial = _compute_volatility_market_score(
+            dates_tie,
+            np.array([1.0, 3.0, 3.0], dtype=np.float64),
+            np.array([False, False, False], dtype=bool),
+        )
+        np.testing.assert_allclose(scores_partial, np.array([100.0, -50.0, -50.0]))
+
+        # Discontinuity row excluded from cross-section; remaining m=1 stays NaN (never zero-filled)
+        scores_single = _compute_volatility_market_score(
+            pd.Series(["2026-07-10", "2026-07-10"]),
+            np.array([1.5, 4.0], dtype=np.float64),
+            np.array([False, True], dtype=bool),
+        )
+        self.assertTrue(np.isnan(scores_single).all())
+
+        # Single-stock <252d frame -> volatility omitted, not zero-filled
+        raw_one = _raw_kline(days=80)
+        raw_one = raw_one[raw_one["stock_id"] == "2330"].reset_index(drop=True)
+        feat_one, _ = build_kline_features(raw_one)
+        self.assertTrue(feat_one["volatility20_market_score"].isna().all())
+        view_one = _market_view(feat_one)
+        self.assertEqual(view_one["drivers"], [])
+        self.assertEqual(view_one["coverage_ratio"], 0.0)
+        self.assertEqual(set(view_one["missing_factors"]), {"annual_high_proximity", "volatility", "theme_opportunity"})
+
+    def test_quarantined_stock_emits_only_data_quality_fail_safe_and_suppresses_theme(self):
+        raw = _raw_kline(days=260)
+        # Inject >35% raw discontinuity on the final bar of 2330 to quarantine it
+        mask_last = (raw["stock_id"] == "2330") & (raw["date"] == raw["date"].max())
+        raw.loc[mask_last, ["open", "high", "low", "close"]] *= 1.60
+        features, _ = build_kline_features(raw)
+        stock = features[features["stock_id"] == "2330"]
+
+        view = _market_view(stock)
+        self.assertEqual(view["quality_status"], "quarantined")
+        self.assertEqual([d["id"] for d in view["drivers"]], ["data_quality"])
+        self.assertEqual(view["score"], 0.0)
+        self.assertEqual(view["coverage_ratio"], 0.0)
+        self.assertEqual(view["confidence"], "low")
+        self.assertEqual(view["stance"], "bearish")
+        self.assertEqual(view["tie_breaker"], {"used": "data_quality_fail_safe", "value": None})
+
+        themed = _with_theme_opportunity(
+            view,
+            [{"name": "題材測試", "status": "confirmed_product_exposure", "confidence": 1.0}],
+        )
+        theme_driver = next(d for d in themed["drivers"] if d["id"] == "theme_opportunity")
+        self.assertEqual(theme_driver["weight"], 0.0)
+        self.assertEqual(theme_driver["note"], "suppressed_by_data_quality_quarantine")
+        self.assertEqual(themed["score"], 0.0)
+        self.assertEqual(themed["coverage_ratio"], 0.0)
+        self.assertEqual(themed["confidence"], "low")
+        self.assertEqual(themed["stance"], "bearish")
+
+    def test_methodology_market_view_provenance_and_five_way_lockstep_invariants(self):
+        from scripts.export_static_api import EXPECTED_STRATEGY_FAMILIES
+        from scripts.ops.oci_pipeline import (
+            EXPECTED_STRATEGY_FAMILY_IDS,
+            EXPECTED_STRATEGY_MODEL_VERSION,
+            LEGACY_STRATEGY_MODEL_VERSION,
+        )
+        from scripts.ops.oci_shadow_acceptance import (
+            EXPECTED_STRATEGY_FAMILY_IDS as SHADOW_FAMILY_IDS,
+        )
+
+        # 5-way lockstep invariants & legacy v7 rollback preservation
+        self.assertEqual(MODEL_VERSION, "open-data-strategy-research-v9")
+        self.assertEqual(MODEL_VERSION, EXPECTED_STRATEGY_MODEL_VERSION)
+        self.assertEqual(LEGACY_STRATEGY_MODEL_VERSION, "warrant-brother-open-data-v7")
+        self.assertEqual(len(EXPECTED_STRATEGY_FAMILIES), 9)
+        self.assertEqual(tuple(sorted(EXPECTED_STRATEGY_FAMILIES)), EXPECTED_STRATEGY_FAMILY_IDS)
+        self.assertEqual(EXPECTED_STRATEGY_FAMILY_IDS, SHADOW_FAMILY_IDS)
+        self.assertEqual(len(STRATEGIES), 28)
+        self.assertEqual(sum(1 for item in STRATEGIES if item.id.endswith("_base")), 9)
+        self.assertEqual(tuple(sorted({item.family for item in STRATEGIES})), EXPECTED_STRATEGY_FAMILY_IDS)
+
+        # Build full payload on synthetic SQLite DB and verify methodology.market_view provenance
+        from backend.database import Base
+        import backend.models  # noqa: F401
+
+        engine = create_engine("sqlite+pysqlite:///:memory:")
+        Base.metadata.create_all(engine)
+        raw = _raw_kline(days=340, start="2024-01-02")
+        with engine.begin() as conn:
+            conn.execute(text("INSERT INTO stock_basic(stock_id, name) VALUES ('2330', '台積電'), ('2317', '鴻海')"))
+            for row in raw.itertuples(index=False):
+                conn.execute(
+                    text(
+                        "INSERT INTO kline_technical(date, stock_id, open, high, low, close, volume) "
+                        "VALUES (:d, :s, :o, :h, :l, :c, :v)"
+                    ),
+                    {
+                        "d": row.date.strftime("%Y-%m-%d"),
+                        "s": row.stock_id,
+                        "o": float(row.open),
+                        "h": float(row.high),
+                        "l": float(row.low),
+                        "c": float(row.close),
+                        "v": float(row.volume),
+                    },
+                )
+        with Session(engine) as db:
+            payload = build_strategy_lab_payload(db)
+
+        self.assertEqual(payload["status"], "ready")
+        self.assertEqual(payload["model_version"], MODEL_VERSION)
+        mv_meta = payload["methodology"]["market_view"]
+        self.assertEqual(mv_meta["calibration_id"], MARKET_VIEW_CALIBRATION_ID)
+        self.assertEqual(mv_meta["source_report"], "docs/reports/strategy_regression_analysis.md")
+        self.assertEqual(mv_meta["ohlcv_weights"], MARKET_VIEW_CALIBRATED_OHLCV_WEIGHTS)
+        self.assertEqual(mv_meta["total_weights"], _MARKET_VIEW_WEIGHTS)
+        self.assertEqual(mv_meta["theme_overlay_max_weight"], _MARKET_VIEW_WEIGHTS["theme_opportunity"])
+        self.assertEqual(
+            mv_meta["zero_weighted_legacy_factors"],
+            ["trend", "industry_relative_strength", "signed_volume"],
+        )
+        self.assertGreaterEqual(len(payload["stock_decisions"]), 2)
+        for decision in payload["stock_decisions"]:
+            driver_ids = {d["id"] for d in decision["market_view"]["drivers"]}
+            self.assertTrue({"annual_high_proximity", "volatility"}.issubset(driver_ids))
+            self.assertLessEqual(decision["market_view"]["coverage_ratio"], 1.0)
+
+    def test_float64_discontinuity_precision_and_robust_selection_score_zero_loss_threshold(self):
+        from backend.services.strategy_lab import _robust_selection_score
+
+        dates = pd.bdate_range("2025-01-02", periods=6)
+        rows = [
+            {"stock_id": "2330", "date": dates[0], "open": 100.0, "high": 101.0, "low": 99.0, "close": 100.0, "volume": 1000},
+            {"stock_id": "2330", "date": dates[1], "open": 135.0, "high": 136.0, "low": 134.0, "close": 135.0, "volume": 1000},
+            {"stock_id": "2330", "date": dates[2], "open": 100.0, "high": 101.0, "low": 99.0, "close": 100.0, "volume": 1000},
+            {"stock_id": "2330", "date": dates[3], "open": 135.000001, "high": 136.0, "low": 134.0, "close": 135.000001, "volume": 1000},
+            {"stock_id": "2330", "date": dates[4], "open": 100.0, "high": 101.0, "low": 99.0, "close": 100.0, "volume": 1000},
+            {"stock_id": "2330", "date": dates[5], "open": 64.999999, "high": 65.5, "low": 64.5, "close": 64.999999, "volume": 1000},
+        ]
+        feats, _ = build_kline_features(pd.DataFrame(rows))
+        disc = feats["research_discontinuity"].tolist()
+        self.assertFalse(disc[1])  # exact +35.0% is NOT quarantined
+        self.assertTrue(disc[3])   # +35.000001% IS quarantined in float64
+        self.assertTrue(disc[5])   # -35.000001% IS quarantined in float64
+
+        base_m = {
+            "sample_count": 60,
+            "avg_return_pct": 1.0,
+            "profit_factor": None,
+            "sleeve_max_drawdown_pct": -1.0,
+            "years_tested": 2,
+            "positive_years": 2,
+            "daily_t_stat": 1.0,
+        }
+        score_99_99 = _robust_selection_score({**base_m, "win_rate_pct": 99.99})
+        score_100 = _robust_selection_score({**base_m, "win_rate_pct": 100.0})
+        score_zero_pf = _robust_selection_score({**base_m, "win_rate_pct": 99.99, "profit_factor": 0.0})
+        self.assertAlmostEqual(score_99_99, score_zero_pf, places=9)
+        self.assertGreater(score_100 - score_99_99, 1.0)
 
 
 if __name__ == "__main__":

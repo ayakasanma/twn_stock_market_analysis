@@ -4,6 +4,7 @@ from __future__ import annotations
 import argparse
 import json
 import math
+import re
 import shutil
 import sys
 import time
@@ -73,6 +74,27 @@ EXPECTED_STRATEGY_FAMILIES = {
 }
 
 
+def _is_bool_like(value: Any) -> bool:
+    if isinstance(value, bool):
+        return True
+    t = type(value)
+    return t.__module__ == "numpy" and t.__name__ in ("bool", "bool_")
+
+
+def _strict_nonneg_int(value: Any) -> int | None:
+    if value is None or _is_bool_like(value):
+        return None
+    if isinstance(value, int):
+        return value if value >= 0 else None
+    if isinstance(value, float):
+        return int(value) if math.isfinite(value) and value >= 0 and value.is_integer() else None
+    try:
+        iv = int(str(value).strip())
+    except (TypeError, ValueError):
+        return None
+    return iv if iv >= 0 else None
+
+
 def require_current_mainforce_run(
     refresh_result: dict[str, Any] | None,
     *,
@@ -85,13 +107,18 @@ def require_current_mainforce_run(
         return None
     mainforce = refresh_result.get("mainforce") if isinstance(refresh_result, dict) else None
     current_run = mainforce.get("latest") if isinstance(mainforce, dict) else None
-    if isinstance(current_run, dict) and int(current_run.get("stocks_requested") or 0) > 0:
+    stocks_requested = (
+        _strict_nonneg_int(current_run.get("stocks_requested"))
+        if isinstance(current_run, dict)
+        else None
+    )
+    if isinstance(current_run, dict) and stocks_requested is not None and stocks_requested > 0:
         return current_run
 
     if (
         refresh_mode == "daily"
         and isinstance(current_run, dict)
-        and bool(current_run.get("reused_verified_snapshot"))
+        and current_run.get("reused_verified_snapshot") is True
     ):
         initial = (
             refresh_result.get("production_preflight")
@@ -115,11 +142,11 @@ def require_current_mainforce_run(
         def strict_evidence_ok(value: Any) -> bool:
             return (
                 isinstance(value, dict)
-                and bool(value.get("ok"))
+                and value.get("ok") is True
                 and isinstance(value.get("market"), dict)
-                and bool(value["market"].get("ok"))
+                and value["market"].get("ok") is True
                 and isinstance(value.get("mainforce"), dict)
-                and bool(value["mainforce"].get("ok"))
+                and value["mainforce"].get("ok") is True
             )
 
         if (
@@ -153,20 +180,23 @@ def require_current_etf_toolkit_run(
     etf = refresh_result.get("etf") if isinstance(refresh_result, dict) else None
     price = etf.get("price_history") if isinstance(etf, dict) else None
     dividend = etf.get("dividend_calendar") if isinstance(etf, dict) else None
-    tracked = int(etf.get("tracked_etf_count") or 0) if isinstance(etf, dict) else 0
-    covered = int(dividend.get("covered_etfs") or 0) if isinstance(dividend, dict) else 0
+    tracked = _strict_nonneg_int(etf.get("tracked_etf_count")) if isinstance(etf, dict) else None
+    covered = _strict_nonneg_int(dividend.get("covered_etfs")) if isinstance(dividend, dict) else None
     if (
         isinstance(etf, dict)
         and etf.get("status") == "success"
         and isinstance(price, dict)
-        and bool(price.get("coverage_ok"))
+        and price.get("coverage_ok") is True
         and isinstance(dividend, dict)
         and dividend.get("status") == "success"
+        and tracked is not None
         and tracked > 0
+        and covered is not None
         and covered == tracked
     ):
         return etf
-    errors = list(etf.get("errors") or []) if isinstance(etf, dict) else []
+    raw_errors = etf.get("errors") if isinstance(etf, dict) else None
+    errors = list(raw_errors) if isinstance(raw_errors, list) else []
     detail = "; ".join(str(value) for value in errors) or "missing current ETF refresh evidence"
     raise RuntimeError("production ETF freshness/coverage gate failed: " + detail)
 
@@ -344,21 +374,17 @@ def api_slug(url: str) -> str:
     ).strip("_") or "root"
 
 
-def api_slug_strict(url: str) -> str:
+_SLUG_ORIGIN_RE = re.compile(r"^https?://[^/]+", re.IGNORECASE)
+_SLUG_INVALID_RE = re.compile(r"[^0-9A-Za-z._-]+")
+_SLUG_MULTI_UNDERSCORE_RE = re.compile(r"_+")
+
+
+def api_slug_strict(url: Any) -> str:
     # Keep this in sync with frontend/src/stores/apiCache.js staticApiSlug().
-    raw = str(url)
-    if raw.startswith("http://") or raw.startswith("https://"):
-        raw = "/" + raw.split("/", 3)[-1]
-    raw = raw.lstrip("/")
-    out = []
-    for ch in raw:
-        if ch.isalnum() or ch in "._-":
-            out.append(ch)
-        else:
-            out.append("_")
-    slug = "".join(out).strip("_")
-    while "__" in slug:
-        slug = slug.replace("__", "_")
+    raw = "" if url is None else str(url)
+    raw = _SLUG_ORIGIN_RE.sub("", raw).lstrip("/")
+    slug = _SLUG_INVALID_RE.sub("_", raw)
+    slug = _SLUG_MULTI_UNDERSCORE_RE.sub("_", slug).strip("_")
     return slug or "root"
 
 
@@ -411,7 +437,9 @@ class StaticApiExporter:
         write_json(self.out_dir / file_name, payload)
         entry = {"url": url, "file": file_name, "source": source}
         if "/kline?" in url and isinstance(payload, dict):
-            if int(payload.get("count") or 0) <= 0 or not list(payload.get("bars") or []):
+            count_val = _strict_nonneg_int(payload.get("count"))
+            bars_val = payload.get("bars")
+            if count_val is None or count_val <= 0 or not isinstance(bars_val, list) or not bars_val:
                 entry["empty"] = True
         self.urls.append(entry)
         return payload
@@ -511,19 +539,23 @@ def export_etf_static_assets(
         performance = toolkit.get("performance") if isinstance(toolkit, dict) else None
         dividend = toolkit.get("dividend_calendar") if isinstance(toolkit, dict) else None
         freshness = performance.get("freshness") if isinstance(performance, dict) else None
-        items = list(performance.get("items") or []) if isinstance(performance, dict) else []
-        tracked = int(dividend.get("tracked_etf_count") or 0) if isinstance(dividend, dict) else 0
+        raw_items = performance.get("items") if isinstance(performance, dict) else None
+        items = list(raw_items) if isinstance(raw_items, list) else []
+        tracked = _strict_nonneg_int(dividend.get("tracked_etf_count")) if isinstance(dividend, dict) else None
+        covered = _strict_nonneg_int(dividend.get("covered_etf_count")) if isinstance(dividend, dict) else None
         if (
             not isinstance(toolkit_entry, dict)
             or toolkit_entry.get("source") == "fallback"
             or not isinstance(freshness, dict)
-            or not bool(freshness.get("ok"))
+            or freshness.get("ok") is not True
             or not items
+            or tracked is None
             or tracked <= 0
             or len(items) != tracked
             or not isinstance(dividend, dict)
             or dividend.get("status") != "ready"
-            or int(dividend.get("covered_etf_count") or 0) != tracked
+            or covered is None
+            or covered != tracked
         ):
             error = (
                 str(toolkit_entry.get("error") or "")
@@ -534,7 +566,7 @@ def export_etf_static_assets(
                 "production ETF toolkit static contract failed: "
                 f"source={(toolkit_entry or {}).get('source') if isinstance(toolkit_entry, dict) else 'missing'}, "
                 f"items={len(items)}, tracked={tracked}, "
-                f"price_current={bool((freshness or {}).get('ok')) if isinstance(freshness, dict) else False}, "
+                f"price_current={(freshness or {}).get('ok') is True if isinstance(freshness, dict) else False}, "
                 f"dividend_status={dividend.get('status') if isinstance(dividend, dict) else 'missing'}"
                 + (f", error={error}" if error else "")
             )
@@ -600,6 +632,23 @@ def empty_etf_exposure(stock_id: str) -> dict[str, Any]:
     }
 
 
+def _optional_finite_float(value: Any) -> float | None:
+    if value is None or isinstance(value, bool):
+        return None
+    if type(value).__module__ == "numpy" and type(value).__name__ in ("bool", "bool_"):
+        return None
+    try:
+        fv = float(value)
+    except (TypeError, ValueError, OverflowError):
+        return None
+    return fv if math.isfinite(fv) else None
+
+
+def _finite_float(value: Any, default: float = 0.0) -> float:
+    parsed = _optional_finite_float(value)
+    return parsed if parsed is not None else default
+
+
 def preload_etf_exposure_by_stock(db) -> dict[str, dict[str, Any]] | None:
     """Preload reverse ETF exposure for every held stock in two bulk queries.
 
@@ -648,7 +697,7 @@ def preload_etf_exposure_by_stock(db) -> dict[str, dict[str, Any]] | None:
               FROM etf_holdings
               GROUP BY etf_id
             ) m ON m.etf_id = h.etf_id AND m.max_date = h.date
-            ORDER BY h.stock_id, h.weight_pct DESC
+            ORDER BY h.stock_id, h.weight_pct DESC, h.etf_id
             """
         )
     ).fetchall()
@@ -671,17 +720,21 @@ def preload_etf_exposure_by_stock(db) -> dict[str, dict[str, Any]] | None:
             )
         ).fetchall()
         for eid, _d, sid, shares in prev_rows:
-            if shares is not None:
-                prev_shares[(str(eid), str(sid))] = float(shares)
+            prev_val = _optional_finite_float(shares)
+            if prev_val is not None:
+                prev_shares[(str(eid), str(sid))] = prev_val
 
     items_by_stock: dict[str, list[dict[str, Any]]] = {}
     for sid, eid, name, is_active, d, weight, shares in cur_rows:
         sid_s = str(sid)
         eid_s = str(eid)
+        cur_sh = _finite_float(shares, 0.0)
+        weight_clean = _optional_finite_float(weight)
         prev_d = prev_date_by_etf.get(eid_s)
         if prev_d is not None:
             prev_sh = prev_shares.get((eid_s, sid_s), 0.0)
-            change_shares = float(shares or 0) - prev_sh
+            raw_diff = cur_sh - prev_sh
+            change_shares: float | None = raw_diff if math.isfinite(raw_diff) else None
         else:
             change_shares = None
         items_by_stock.setdefault(sid_s, []).append(
@@ -690,35 +743,39 @@ def preload_etf_exposure_by_stock(db) -> dict[str, dict[str, Any]] | None:
                 "etf_name": name,
                 "is_active": bool(is_active),
                 "as_of": str(d),
-                "weight_pct": weight,
-                "shares": float(shares or 0),
+                "weight_pct": weight_clean,
+                "shares": cur_sh,
                 "change_shares": change_shares,
             }
         )
 
     out: dict[str, dict[str, Any]] = {}
     for sid_s, items in items_by_stock.items():
-        comparable = [row for row in items if row.get("change_shares") is not None]
-        net_change = sum(float(row.get("change_shares") or 0.0) for row in comparable)
-        buying = [row for row in comparable if float(row.get("change_shares") or 0.0) > 0]
-        selling = [row for row in comparable if float(row.get("change_shares") or 0.0) < 0]
-        ranked = sorted(items, key=lambda row: float(row.get("weight_pct") or 0.0), reverse=True)
-        top_buying = sorted(buying, key=lambda row: float(row.get("change_shares") or 0.0), reverse=True)[:5]
-        top_selling = sorted(selling, key=lambda row: float(row.get("change_shares") or 0.0))[:5]
+        items.sort(key=lambda row: (-_finite_float(row.get("weight_pct"), 0.0), str(row.get("etf_id") or "")))
+        comparable = [row for row in items if _optional_finite_float(row.get("change_shares")) is not None]
+        raw_net_change = sum(_finite_float(row.get("change_shares"), 0.0) for row in comparable)
+        net_change_fin = raw_net_change if math.isfinite(raw_net_change) else None
+        buying = [row for row in comparable if _finite_float(row.get("change_shares"), 0.0) > 0.0]
+        selling = [row for row in comparable if _finite_float(row.get("change_shares"), 0.0) < 0.0]
+        ranked = sorted(items, key=lambda row: (-_finite_float(row.get("weight_pct"), 0.0), str(row.get("etf_id") or "")))
+        top_buying = sorted(buying, key=lambda row: _finite_float(row.get("change_shares"), 0.0), reverse=True)[:5]
+        top_selling = sorted(selling, key=lambda row: _finite_float(row.get("change_shares"), 0.0))[:5]
         if not comparable:
             signal = "insufficient_history"
-        elif net_change > 0 and len(buying) >= len(selling):
+        elif net_change_fin is not None and net_change_fin > 0 and len(buying) >= len(selling):
             signal = "net_inflow"
-        elif net_change < 0 and len(selling) > len(buying):
+        elif net_change_fin is not None and net_change_fin < 0 and len(selling) > len(buying):
             signal = "net_outflow"
         else:
             signal = "mixed"
+        raw_total_weight = sum(_finite_float(row.get("weight_pct"), 0.0) for row in items)
+        total_weight_pct = round(raw_total_weight, 2) if math.isfinite(raw_total_weight) else None
         out[sid_s] = {
             "stock_id": sid_s,
             "holder_count": len(items),
             "items": items,
-            "total_weight_pct": round(sum(float(row.get("weight_pct") or 0.0) for row in items), 2),
-            "net_change_shares": round(net_change),
+            "total_weight_pct": total_weight_pct,
+            "net_change_shares": round(net_change_fin) if net_change_fin is not None else None,
             "buying_etf_count": len(buying),
             "selling_etf_count": len(selling),
             "signal": signal,
@@ -827,11 +884,11 @@ def all_market_stock_ids(db) -> list[str]:
             FROM stock_basic s
             JOIN kline_technical k ON k.stock_id = s.stock_id
             WHERE {FOUR_DIGIT_STOCK_SQL.replace('stock_id', 's.stock_id')}
-              AND k.open IS NOT NULL AND k.high IS NOT NULL
-              AND k.low IS NOT NULL AND k.close IS NOT NULL
-              AND k.volume IS NOT NULL
-              AND k.open > 0 AND k.high > 0 AND k.low > 0
-              AND k.close > 0 AND k.volume > 0
+              AND k.open IS NOT NULL AND typeof(k.open) IN ('integer', 'real') AND k.open > 0 AND k.open < 9e999
+              AND k.high IS NOT NULL AND typeof(k.high) IN ('integer', 'real') AND k.high > 0 AND k.high < 9e999
+              AND k.low IS NOT NULL AND typeof(k.low) IN ('integer', 'real') AND k.low > 0 AND k.low < 9e999
+              AND k.close IS NOT NULL AND typeof(k.close) IN ('integer', 'real') AND k.close > 0 AND k.close < 9e999
+              AND k.volume IS NOT NULL AND typeof(k.volume) IN ('integer', 'real') AND k.volume > 0 AND k.volume < 9e999
             ORDER BY CAST(s.stock_id AS INTEGER)
             """
         )
@@ -1065,77 +1122,174 @@ def validate_strategy_lab_payload(
 ) -> dict[str, Any]:
     """Do not publish a large market with a missing or empty validation snapshot."""
     if stock_count < 100:
-        return {"strategy_lab_status": str((payload or {}).get("status") or "small_dataset")}
-    status = str((payload or {}).get("status") or "")
-    variants = list((payload or {}).get("variants") or [])
-    ready_variant_items = [
-        item
-        for item in variants
-        if int(((item.get("metrics") or {}).get("sample_count") or 0)) >= 30
-    ]
+        status_small = str(payload.get("status") or "small_dataset") if isinstance(payload, dict) else "small_dataset"
+        return {"strategy_lab_status": status_small}
+    if not isinstance(payload, dict):
+        raise RuntimeError("strategy lab payload must be a JSON object")
+    status = str(payload.get("status") or "")
+    raw_variants = payload.get("variants")
+    if raw_variants is not None and not isinstance(raw_variants, list):
+        raise RuntimeError("strategy lab variants must be a JSON list")
+    variants = list(raw_variants or [])
+    if any(not isinstance(item, dict) for item in variants):
+        raise RuntimeError("strategy lab variants must contain JSON objects")
+    ready_variant_items: list[dict[str, Any]] = []
+    for item in variants:
+        metrics = item.get("metrics")
+        if metrics is not None and not isinstance(metrics, dict):
+            raise RuntimeError("strategy lab variant metrics must be a JSON object")
+        if (_strict_nonneg_int((metrics or {}).get("sample_count")) or 0) >= 30:
+            ready_variant_items.append(item)
     ready_variants = len(ready_variant_items)
-    families = list((payload or {}).get("families") or [])
-    ready_family_ids = {
-        str(item.get("family"))
-        for item in families
-        if item.get("family")
-        and int(((item.get("metrics") or {}).get("sample_count") or 0)) >= 30
-    }
-    family_ids = {str(item.get("family") or "") for item in families if item.get("family")}
+    raw_families = payload.get("families")
+    if raw_families is not None and not isinstance(raw_families, list):
+        raise RuntimeError("strategy lab families must be a JSON list")
+    families = list(raw_families or [])
+    if any(not isinstance(item, dict) for item in families):
+        raise RuntimeError("strategy lab families must contain JSON objects")
+    ready_family_ids: set[str] = set()
+    family_ids: set[str] = set()
+    for item in families:
+        metrics = item.get("metrics")
+        if metrics is not None and not isinstance(metrics, dict):
+            raise RuntimeError("strategy lab family metrics must be a JSON object")
+        fam = item.get("family")
+        if fam:
+            fam_s = str(fam)
+            family_ids.add(fam_s)
+            if (_strict_nonneg_int((metrics or {}).get("sample_count")) or 0) >= 30:
+                ready_family_ids.add(fam_s)
     missing_families = sorted(EXPECTED_STRATEGY_FAMILIES - family_ids)
     extra_families = sorted(family_ids - EXPECTED_STRATEGY_FAMILIES)
     duplicate_families = len(families) != len(family_ids)
-    decisions = list((payload or {}).get("stock_decisions") or [])
+    raw_decisions = payload.get("stock_decisions")
+    if raw_decisions is not None and not isinstance(raw_decisions, list):
+        raise RuntimeError("strategy lab stock_decisions must be a JSON list")
+    decisions = list(raw_decisions or [])
+    if any(not isinstance(item, dict) for item in decisions):
+        raise RuntimeError("strategy lab stock_decisions must contain JSON objects")
     expected_ids = {
         str(stock_id).strip().upper()
         for stock_id in (expected_stock_ids or [])
         if str(stock_id).strip()
     }
     decisions_by_stock: dict[str, dict[str, Any]] = {}
+    seen_decision_ids: set[str] = set()
+    duplicate_decision_ids: list[str] = []
     for item in decisions:
-        stock_id = str(item.get("stock_id") or "").strip().upper()
-        if stock_id and (not expected_ids or stock_id in expected_ids):
-            decisions_by_stock[stock_id] = item
+        raw_sid = item.get("stock_id")
+        if isinstance(raw_sid, str):
+            stock_id = raw_sid.strip().upper()
+        elif isinstance(raw_sid, int) and not isinstance(raw_sid, bool):
+            stock_id = str(raw_sid)
+        else:
+            stock_id = ""
+        if stock_id:
+            if stock_id in seen_decision_ids:
+                duplicate_decision_ids.append(stock_id)
+            else:
+                seen_decision_ids.add(stock_id)
+            if not expected_ids or stock_id in expected_ids:
+                decisions_by_stock[stock_id] = item
+    duplicate_decisions = bool(duplicate_decision_ids)
     decision_count = (
         len(decisions_by_stock)
         if decisions
-        else int((payload or {}).get("decision_count") or 0)
+        else (_strict_nonneg_int(payload.get("decision_count")) or 0)
     )
     allowed_decision_gaps = max(5, math.ceil(stock_count * 0.01))
     minimum_decisions = max(0, stock_count - allowed_decision_gaps)
     valid_market_views = 0
     quarantined_decisions = 0
     unsafe_quarantined: list[str] = []
-    for item in decisions_by_stock.values():
-        view = item.get("market_view") or {}
+
+    def _inspect_decision_item(item: dict[str, Any]) -> tuple[bool, bool, bool]:
+        raw_view = item.get("market_view")
+        if raw_view is not None and not isinstance(raw_view, dict):
+            raise RuntimeError("strategy lab stock_decision market_view must be a JSON object")
+        view = raw_view or {}
         score = view.get("score")
         coverage = view.get("coverage_ratio")
-        try:
-            score_valid = math.isfinite(float(score)) and -100 <= float(score) <= 100
-            coverage_valid = math.isfinite(float(coverage)) and 0 <= float(coverage) <= 1
-        except (TypeError, ValueError):
+        if _is_bool_like(score) or _is_bool_like(coverage):
             score_valid = coverage_valid = False
-        if view.get("stance") in {"bullish", "bearish"} and score_valid and coverage_valid:
-            valid_market_views += 1
-        if view.get("quality_status") == "quarantined":
-            quarantined_decisions += 1
-            entry = item.get("entry") or {}
-            exit_plan = item.get("exit") or {}
-            quality = item.get("research_quality") or view.get("quality") or {}
-            if (
-                item.get("decision") != "wait_for_signal"
-                or item.get("is_active_signal") is not False
-                or list(entry.get("range") or [])
-                or exit_plan.get("stop") is not None
-                or list(exit_plan.get("targets") or [])
-                or view.get("confidence") != "low"
-                or quality.get("status") != "quarantined"
+        else:
+            try:
+                score_f = float(score)
+                coverage_f = float(coverage)
+                score_valid = math.isfinite(score_f) and -100 <= score_f <= 100
+                coverage_valid = math.isfinite(coverage_f) and 0 <= coverage_f <= 1
+            except (TypeError, ValueError, OverflowError):
+                score_valid = coverage_valid = False
+        stance = view.get("stance")
+        mv_valid = isinstance(stance, str) and stance in {"bullish", "bearish"} and score_valid and coverage_valid
+
+        raw_rq = item.get("research_quality")
+        if raw_rq is not None and not isinstance(raw_rq, dict):
+            raise RuntimeError("strategy lab stock_decision research_quality must be a JSON object")
+        raw_vq = view.get("quality")
+        if raw_vq is not None and not isinstance(raw_vq, dict):
+            raise RuntimeError("strategy lab market_view quality must be a JSON object")
+        view_quality_status = view.get("quality_status")
+        rq_status = raw_rq.get("status") if raw_rq is not None else None
+        vq_status = raw_vq.get("status") if raw_vq is not None else None
+        is_quarantined = (
+            view_quality_status == "quarantined"
+            or rq_status == "quarantined"
+            or vq_status == "quarantined"
+        )
+        is_unsafe = False
+        if is_quarantined:
+            raw_entry = item.get("entry")
+            raw_exit = item.get("exit")
+            if (raw_entry is not None and not isinstance(raw_entry, dict)) or (
+                raw_exit is not None and not isinstance(raw_exit, dict)
             ):
-                unsafe_quarantined.append(str(item.get("stock_id") or "unknown"))
+                is_unsafe = True
+            else:
+                entry = raw_entry or {}
+                exit_plan = raw_exit or {}
+                entry_range = entry.get("range")
+                exit_targets = exit_plan.get("targets")
+                quality_statuses_consistent = (
+                    view_quality_status == "quarantined"
+                    and (raw_rq is not None or raw_vq is not None)
+                    and (raw_rq is None or rq_status == "quarantined")
+                    and (raw_vq is None or vq_status == "quarantined")
+                )
+                if (
+                    not quality_statuses_consistent
+                    or item.get("decision") != "wait_for_signal"
+                    or item.get("is_active_signal") is not False
+                    or (isinstance(entry_range, list) and len(entry_range) > 0)
+                    or (entry_range is not None and not isinstance(entry_range, list))
+                    or exit_plan.get("stop") is not None
+                    or (isinstance(exit_targets, list) and len(exit_targets) > 0)
+                    or (exit_targets is not None and not isinstance(exit_targets, list))
+                    or view.get("confidence") != "low"
+                ):
+                    is_unsafe = True
+        return mv_valid, is_quarantined, is_unsafe
+
+    # Inspect every raw decision row so duplicate or out-of-universe entries can never shadow unsafe plans.
+    for item in decisions:
+        _, _, is_unsafe = _inspect_decision_item(item)
+        if is_unsafe:
+            unsafe_quarantined.append(str(item.get("stock_id") or "unknown"))
+
+    for item in decisions_by_stock.values():
+        mv_valid, is_quarantined, _ = _inspect_decision_item(item)
+        if mv_valid:
+            valid_market_views += 1
+        if is_quarantined:
+            quarantined_decisions += 1
+
     invalid_market_views = max(decision_count - valid_market_views, 0)
-    evidence_policy = dict((payload or {}).get("evidence_policy") or {})
-    actionable_long_family_count = int(
-        evidence_policy.get("actionable_long_family_count") or 0
+    raw_policy = payload.get("evidence_policy")
+    if raw_policy is not None and not isinstance(raw_policy, dict):
+        raise RuntimeError("strategy lab evidence_policy must be a JSON object")
+    evidence_policy = dict(raw_policy or {})
+    actionable_long_family_count = (
+        _strict_nonneg_int(evidence_policy.get("actionable_long_family_count")) or 0
     )
     if (
         status != "ready"
@@ -1145,6 +1299,7 @@ def validate_strategy_lab_payload(
         or missing_families
         or extra_families
         or duplicate_families
+        or duplicate_decisions
         or decision_count < minimum_decisions
         or invalid_market_views > allowed_decision_gaps
         or unsafe_quarantined
@@ -1154,7 +1309,8 @@ def validate_strategy_lab_payload(
             f"status={status or 'missing'}, ready_variants={ready_variants}, ready_families={len(ready_family_ids)}, "
             f"actionable_long_families={actionable_long_family_count}, "
             f"missing_families={missing_families}, extra_families={extra_families}, "
-            f"duplicate_families={duplicate_families}, decisions={decision_count}/{stock_count} "
+            f"duplicate_families={duplicate_families}, duplicate_decisions={duplicate_decisions}, "
+            f"decisions={decision_count}/{stock_count} "
             f"(minimum {minimum_decisions}), valid_market_views={valid_market_views}/{decision_count}, "
             f"unsafe_quarantined={unsafe_quarantined[:5]}"
         )
@@ -1163,7 +1319,7 @@ def validate_strategy_lab_payload(
         "strategy_lab_ready_variants": ready_variants,
         "strategy_lab_family_count": len(ready_family_ids),
         "strategy_lab_family_ids": sorted(family_ids),
-        "strategy_lab_current_count": int((payload or {}).get("current_count") or 0),
+        "strategy_lab_current_count": _strict_nonneg_int((payload or {}).get("current_count")) or 0,
         "strategy_lab_actionable_long_family_count": actionable_long_family_count,
         "strategy_lab_decision_count": decision_count,
         "strategy_lab_market_view_count": valid_market_views,

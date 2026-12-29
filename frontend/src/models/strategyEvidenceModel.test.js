@@ -12,10 +12,14 @@ import {
   hasExecutableTradePlan,
   isStressFragile,
   isStressThin,
+  MARKET_DRIVER_NAMES,
+  marketDriverLabel,
   normalizeExitBreakdown,
+  selectMarketViewDrivers,
   sortHorizonEntries,
   sortRegimeRows,
   strategyExitPolicyDescription,
+  strategyExitPolicyLabel,
   strategyFamilyLabel,
   strategyRegimeLabel,
 } from "./strategyEvidenceModel.js";
@@ -349,6 +353,169 @@ test("strategyExitPolicyDescription localizes known exit policies and preserves 
   assert.match(strategyExitPolicyDescription("time_or_emergency_stop", "raw"), /災難停損線/);
   assert.equal(strategyExitPolicyDescription("custom_policy", "Custom English fallback"), "Custom English fallback");
   assert.equal(strategyExitPolicyDescription("custom_policy", null), "");
+});
+
+test("marketDriverLabel localizes calibrated and legacy market_view drivers with safe fallback", () => {
+  assert.equal(MARKET_DRIVER_NAMES.annual_high_proximity, "年度高點接近度");
+  assert.equal(MARKET_DRIVER_NAMES.volatility, "低波動防禦");
+  assert.equal(marketDriverLabel("annual_high_proximity"), "年度高點接近度");
+  assert.equal(marketDriverLabel("volatility"), "低波動防禦");
+  assert.equal(marketDriverLabel("trend"), "趨勢");
+  assert.equal(marketDriverLabel("signed_volume"), "量價延續");
+  assert.equal(marketDriverLabel("industry_relative_strength"), "產業相對強弱");
+  assert.equal(marketDriverLabel("chip"), "籌碼");
+  assert.equal(marketDriverLabel("valuation"), "估值");
+  assert.equal(marketDriverLabel("custom_alpha_factor"), "custom_alpha_factor");
+  assert.equal(marketDriverLabel(""), "");
+  assert.equal(marketDriverLabel(null), "");
+  assert.equal(marketDriverLabel(undefined), "");
+
+  for (const protoKey of ["toString", "constructor", "valueOf", "__proto__"]) {
+    const label = marketDriverLabel(protoKey);
+    assert.equal(typeof label, "string");
+    assert.equal(label, protoKey);
+  }
+});
+
+test("selectMarketViewDrivers filters non-scoring drivers, ranks by |score * weight|, and breaks ties deterministically", () => {
+  const view = {
+    drivers: [
+      { id: "theme_opportunity", weight: 0.1, score: 50 },
+      { id: "data_quality", weight: 0.0, score: null },
+      { id: "trend", weight: 0.0, score: 90 },
+      { id: "signed_volume", weight: -0.1, score: 80 },
+      { id: "chip", weight: 0.2, score: Number.NaN },
+      { id: "valuation", weight: 0.2, score: null },
+      { id: "bad_weight", weight: Number.NaN, score: 99 },
+      { id: "volatility", weight: 0.63, score: -50 }, // |impact| = 31.5
+      { id: "annual_high_proximity", weight: 0.27, score: 100 }, // |impact| = 27.0
+      { id: "zeta_tie", weight: 0.5, score: 40 }, // |impact| = 20.0
+      { id: "alpha_tie", weight: 0.5, score: -40 }, // |impact| = 20.0 (tie -> alpha_tie before zeta_tie)
+      { id: "implicit_unit_weight", score: 10 }, // weight omitted -> defaults to 1, |impact| = 10.0
+    ],
+  };
+
+  assert.deepEqual(
+    selectMarketViewDrivers(view).map((d) => d.id),
+    ["volatility", "annual_high_proximity", "alpha_tie"],
+  );
+  assert.deepEqual(
+    selectMarketViewDrivers(view, 5).map((d) => d.id),
+    ["volatility", "annual_high_proximity", "alpha_tie", "zeta_tie", "implicit_unit_weight"],
+  );
+  assert.deepEqual(selectMarketViewDrivers(view, 0), []);
+  assert.deepEqual(selectMarketViewDrivers(null), []);
+  assert.deepEqual(selectMarketViewDrivers({ drivers: null }), []);
+});
+
+test("selectMarketViewDrivers rejects empty/whitespace/nullish and padded excluded IDs and trims tie-break keys", () => {
+  const malformedView = {
+    drivers: [
+      { id: "", weight: 0.5, score: 95 },
+      { id: "   ", weight: 0.5, score: 90 },
+      { id: "\t\n", weight: 0.5, score: 85 },
+      { id: null, weight: 0.5, score: 80 },
+      { id: undefined, weight: 0.5, score: 75 },
+      { weight: 0.5, score: 70 },
+      { id: " theme_opportunity ", weight: 0.5, score: 65 },
+      { id: " data_quality ", weight: 0.5, score: 60 },
+      { id: "volatility", weight: 0.63, score: 10 },
+    ],
+  };
+  assert.deepEqual(
+    selectMarketViewDrivers(malformedView).map((d) => d.id),
+    ["volatility"],
+  );
+
+  const paddedTieDrivers = [
+    { id: "  zeta_tie  ", weight: 0.5, score: 40 },
+    { id: "alpha_tie", weight: 0.5, score: -40 },
+    { id: "  beta_tie ", weight: 0.5, score: 40 },
+  ];
+  assert.deepEqual(
+    selectMarketViewDrivers({ drivers: paddedTieDrivers }).map((d) => d.id.trim()),
+    ["alpha_tie", "beta_tie", "zeta_tie"],
+  );
+  assert.deepEqual(
+    selectMarketViewDrivers({ drivers: [...paddedTieDrivers].reverse() }).map((d) => d.id.trim()),
+    ["alpha_tie", "beta_tie", "zeta_tie"],
+  );
+});
+
+test("labelers, hypotheses, and decision priority ignore Object.prototype keys", () => {
+  for (const protoKey of ["toString", "constructor", "valueOf", "__proto__"]) {
+    assert.equal(strategyFamilyLabel(protoKey), protoKey);
+    assert.equal(strategyRegimeLabel(protoKey), protoKey);
+    assert.equal(strategyExitPolicyLabel(protoKey), "出場規則未標示");
+    assert.equal(strategyExitPolicyDescription(protoKey, "fallback desc"), "fallback desc");
+    assert.equal(formatGateReason(protoKey), protoKey);
+    assert.equal(exitReasonLabel(protoKey), protoKey);
+  }
+  const ev = buildStrategyEvidence({
+    families: [family("constructor"), family("__proto__")],
+    evidence_policy: { family_gates: {} },
+  }, { evidenceOnly: false });
+  assert.equal(ev.long.length, 2);
+  for (const row of ev.long) {
+    assert.equal(row.hypothesis, null);
+    assert.equal(typeof row.label, "string");
+  }
+
+  const ranked = filterAndSortSignals([
+    { stock_id: "2330", family: "breakout", decision: "toString", evidence_gate: { actionable: true } },
+    { stock_id: "2317", family: "breakout", decision: "buy_on_confirmation", evidence_gate: { actionable: true } },
+    { stock_id: "2454", family: "breakout", decision: "constructor", evidence_gate: { actionable: true } },
+  ], { sortBy: "priority" });
+  assert.deepEqual(ranked.map((s) => s.stock_id), ["2317", "2330", "2454"]);
+});
+
+test("multi_family filter trims stock_id and hasExecutableTradePlan rejects non-positive or inverted ranges", () => {
+  const signals = [
+    { stock_id: " 2330 ", family: "breakout", decision: "buy_on_confirmation", evidence_gate: { actionable: true } },
+    { stock_id: "2330", family: "annual_high_proximity", decision: "wait_pullback", evidence_gate: { actionable: true } },
+    { stock_id: "2317", family: "breakout", decision: "buy_on_confirmation", evidence_gate: { actionable: true } },
+  ];
+  const multi = filterAndSortSignals(signals, { bucket: "multi_family" });
+  assert.equal(multi.length, 2);
+  assert.deepEqual(multi.map((s) => s.stock_id.trim()), ["2330", "2330"]);
+
+  const baseItem = {
+    is_active_signal: true,
+    decision: "buy_on_confirmation",
+    evidence_gate: { actionable: true },
+  };
+  assert.equal(hasExecutableTradePlan({ ...baseItem, entry: { range: [98.5, 102.0] } }), true);
+  assert.equal(hasExecutableTradePlan({ ...baseItem, entry: { range: [100, 100] } }), true);
+  for (const badRange of [[-10, -5], [-1, 10], [0, 0], [0, 50], [200, 100], [Number.NaN, 100], [true, 100], [100, Number.POSITIVE_INFINITY]]) {
+    assert.equal(
+      hasExecutableTradePlan({ ...baseItem, entry: { range: badRange } }),
+      false,
+      `expected false for range ${JSON.stringify(badRange)}`,
+    );
+  }
+});
+
+test("hasExecutableTradePlan honors final_decision veto in lockstep with chartModel", () => {
+  const vetoed = {
+    is_active_signal: true,
+    decision: "buy_on_confirmation",
+    final_decision: "wait_integrated_confirmation",
+    evidence_gate: { actionable: true },
+    entry: { range: [100, 105] },
+  };
+  assert.equal(hasExecutableTradePlan(vetoed), false);
+  assert.equal(
+    hasExecutableTradePlan({ ...vetoed, final_decision: "wait_chip_confirmation" }),
+    false,
+  );
+  assert.equal(
+    hasExecutableTradePlan({ ...vetoed, final_decision: "avoid_or_reduce" }),
+    false,
+  );
+  assert.equal(
+    hasExecutableTradePlan({ ...vetoed, decision: "wait_for_signal", final_decision: "wait_pullback" }),
+    true,
+  );
 });
 
 test("hasExecutableTradePlan and trade_plan bucket suppress stale historical signals after K-line updates", () => {

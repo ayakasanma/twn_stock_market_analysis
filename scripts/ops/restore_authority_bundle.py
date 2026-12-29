@@ -50,6 +50,14 @@ class BundleError(RuntimeError):
     """Raised when a transport bundle is not safe to restore."""
 
 
+def _reject_nonstandard_json_constant(token: str) -> object:
+    raise ValueError(f"non-standard JSON constant is not allowed: {token}")
+
+
+def _loads_strict_json(raw: str) -> object:
+    return json.loads(raw, parse_constant=_reject_nonstandard_json_constant)
+
+
 def sha256_file(path: Path) -> str:
     digest = hashlib.sha256()
     with path.open("rb") as handle:
@@ -79,8 +87,8 @@ def parse_sha256s(path: Path) -> dict[str, str]:
 
 def validate_authority_metadata(path: Path) -> dict[str, str]:
     try:
-        payload = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, UnicodeError, json.JSONDecodeError) as exc:
+        payload = _loads_strict_json(path.read_text(encoding="utf-8"))
+    except (OSError, UnicodeError, ValueError, json.JSONDecodeError) as exc:
         raise BundleError("authority.json is not valid UTF-8 JSON") from exc
     if not isinstance(payload, dict):
         raise BundleError("authority.json must be an object")
@@ -218,10 +226,18 @@ def safe_extract_site(archive: Path, destination: Path) -> tuple[int, int]:
                 seen.add(relative)
                 target = destination.joinpath(*relative.parts)
                 if member.isdir():
+                    if target.is_symlink():
+                        raise BundleError(f"site archive directory collides with symlink: {relative}")
+                    if target.exists():
+                        if not target.is_dir():
+                            raise BundleError(f"site archive directory collides with file: {relative}")
+                        continue
                     target.mkdir(parents=True, exist_ok=False)
                     continue
                 if not member.isfile():
                     raise BundleError("site archive may contain only regular files/directories")
+                if target.exists() or target.is_symlink():
+                    raise BundleError(f"site archive file collides with existing path: {relative}")
                 file_count += 1
                 total_bytes += int(member.size)
                 if file_count > MAX_SITE_FILES or total_bytes > MAX_SITE_BYTES:
@@ -234,6 +250,12 @@ def safe_extract_site(archive: Path, destination: Path) -> tuple[int, int]:
         if file_count <= 0:
             raise BundleError("site archive contains no files")
         return file_count, total_bytes
+    except BundleError:
+        shutil.rmtree(destination, ignore_errors=True)
+        raise
+    except (tarfile.TarError, OSError) as exc:
+        shutil.rmtree(destination, ignore_errors=True)
+        raise BundleError(f"site archive extraction failed: {exc}") from exc
     except Exception:
         shutil.rmtree(destination, ignore_errors=True)
         raise
@@ -268,16 +290,29 @@ def validate_site_skeleton(site: Path) -> dict[str, int]:
     if not manifest_path.is_file() or manifest_path.is_symlink():
         raise BundleError("restored site lacks a regular static manifest")
     try:
-        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
-    except (OSError, UnicodeError, json.JSONDecodeError) as exc:
+        manifest = _loads_strict_json(manifest_path.read_text(encoding="utf-8"))
+    except (OSError, UnicodeError, ValueError, json.JSONDecodeError) as exc:
         raise BundleError("restored site manifest is invalid") from exc
-    try:
-        exported = int(manifest.get("exported_stock_count") or 0)
-        declared_count = int(manifest.get("count") or 0)
-    except (TypeError, ValueError) as exc:
-        raise BundleError("restored site manifest counts are invalid") from exc
+    if not isinstance(manifest, dict):
+        raise BundleError("restored site manifest must be an object")
+    raw_exported = manifest.get("exported_stock_count")
+    raw_count = manifest.get("count")
+    if (
+        isinstance(raw_exported, bool)
+        or not isinstance(raw_exported, int)
+        or isinstance(raw_count, bool)
+        or not isinstance(raw_count, int)
+    ):
+        raise BundleError("restored site manifest counts are invalid")
+    exported = raw_exported
+    declared_count = raw_count
     urls = manifest.get("urls")
-    if exported < 1800 or not isinstance(urls, list) or declared_count != len(urls):
+    if (
+        exported < 1800
+        or not isinstance(urls, list)
+        or len(urls) <= 0
+        or declared_count != len(urls)
+    ):
         raise BundleError("restored site fails the manifest bootstrap gate")
     return {"exported_stock_count": exported, "manifest_url_count": len(urls)}
 
@@ -286,7 +321,10 @@ def restore_bundle(bundle: Path, database: Path, site: Path) -> dict[str, object
     if bundle.is_symlink():
         raise BundleError("bundle root must not be a symbolic link")
     absolute_bundle = bundle.absolute()
-    bundle = bundle.resolve(strict=True)
+    try:
+        bundle = bundle.resolve(strict=True)
+    except OSError as exc:
+        raise BundleError(f"bundle root is missing or unreadable: {bundle}") from exc
     if bundle != absolute_bundle:
         raise BundleError("bundle path may not traverse a symbolic link")
     database = database.resolve(strict=False)

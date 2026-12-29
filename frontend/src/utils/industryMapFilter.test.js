@@ -252,3 +252,24 @@ test("sanitizeMapSegments returns immutable verified-only segments with external
   assert.equal(rawSegments[0].stocks.length, 3);
   assert.ok(verifiedPrimaryStock.profile.external_reference_summary);
 });
+
+test("isVerifiedMapStock rejects boolean and non-finite confidence while accepting finite >= 0.7", () => {
+  const base = {
+    stock_id: "2330",
+    source: "curated",
+    review_status: "verified_primary",
+    sources: [{ title: "TSMC", url: "https://www.tsmc.com" }],
+  };
+  assert.equal(isVerifiedMapStock({ ...base, confidence: true }), false);
+  assert.equal(isVerifiedMapStock({ ...base, confidence: false }), false);
+  assert.equal(isVerifiedMapStock({ ...base, confidence: Infinity }), false);
+  assert.equal(isVerifiedMapStock({ ...base, confidence: -Infinity }), false);
+  assert.equal(isVerifiedMapStock({ ...base, confidence: NaN }), false);
+  assert.equal(isVerifiedMapStock({ ...base, confidence: "" }), false);
+  assert.equal(isVerifiedMapStock({ ...base, confidence: null }), false);
+  assert.equal(isVerifiedMapStock({ ...base, confidence: 0.69 }), false);
+  // Positive controls
+  assert.equal(isVerifiedMapStock({ ...base, confidence: 0.7 }), true);
+  assert.equal(isVerifiedMapStock({ ...base, confidence: 0.95 }), true);
+});
+

@@ -36,12 +36,14 @@ ROUND_TRIP_COST_PCT = BUY_COMMISSION_PCT + SELL_COMMISSION_PCT + SELL_TAX_PCT
 ADDITIONAL_STRESS_COST_PCT = 0.20
 NEXT_OPEN_RESEARCH_FAMILIES = {"trend_filtered_reversion", "annual_high_proximity"}
 
+MARKET_VIEW_CALIBRATION_ID = "mv_low_vol_only_v1"
+MARKET_VIEW_CALIBRATED_OHLCV_WEIGHTS = {
+    "annual_high_proximity": 0.30,
+    "volatility": 0.70,
+}
 _MARKET_VIEW_WEIGHTS = {
-    "trend": 0.35,
-    "industry_relative_strength": 0.20,
-    "signed_volume": 0.15,
-    "chip": 0.10,
-    "valuation": 0.10,
+    "annual_high_proximity": 0.27,
+    "volatility": 0.63,
     "theme_opportunity": 0.10,
 }
 
@@ -259,9 +261,166 @@ STRATEGIES: tuple[StrategyDefinition, ...] = (
 def _finite(value: Any, digits: int = 4) -> float | None:
     try:
         number = float(value)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return None
     return round(number, digits) if math.isfinite(number) else None
+
+
+def _finite_raw(value: Any) -> float | None:
+    try:
+        number = float(value)
+    except (TypeError, ValueError, OverflowError):
+        return None
+    return number if math.isfinite(number) else None
+
+
+def _safe_mean_np(arr: np.ndarray) -> float | None:
+    if len(arr) == 0:
+        return None
+    with np.errstate(over="ignore", divide="ignore", invalid="ignore"):
+        val = float(arr.mean())
+        if math.isfinite(val):
+            return val
+        val = float(np.sum(arr / float(len(arr))))
+        return val if math.isfinite(val) else None
+
+
+def _canonical_iso_date(value: Any) -> str | None:
+    if value is None or isinstance(value, (bool, bytes, bytearray)):
+        return None
+    if isinstance(value, pd.Timestamp):
+        if pd.isna(value):
+            return None
+        return value.date().isoformat()
+    if isinstance(value, np.datetime64):
+        ts = pd.Timestamp(value)
+        if pd.isna(ts):
+            return None
+        return ts.date().isoformat()
+    if isinstance(value, datetime):
+        return value.date().isoformat()
+    if isinstance(value, date):
+        return value.isoformat()
+    if isinstance(value, str):
+        s = value.strip()
+        if (
+            len(s) >= 10
+            and s[4] == "-"
+            and s[7] == "-"
+            and s[:4].isdigit()
+            and s[5:7].isdigit()
+            and s[8:10].isdigit()
+            and (len(s) == 10 or s[10] in (" ", "T"))
+        ):
+            prefix = s[:10]
+            try:
+                date.fromisoformat(prefix)
+            except (ValueError, OverflowError):
+                return None
+            return prefix
+        return None
+    try:
+        if pd.isna(value):
+            return None
+    except (TypeError, ValueError):
+        pass
+    return None
+
+
+def _coerce_canonical_dates(values: Any) -> pd.Series:
+    """Coerce dates/timestamps safely to midnight datetime64[ns], turning invalid calendar dates into NaT."""
+    series = values if isinstance(values, pd.Series) else pd.Series(values)
+    if series.empty:
+        return pd.Series(pd.NaT, index=series.index, dtype="datetime64[ns]")
+    if pd.api.types.is_datetime64_any_dtype(series):
+        ts = series.dt.tz_localize(None) if getattr(series.dt, "tz", None) is not None else series
+        return ts.dt.normalize().astype("datetime64[ns]")
+    try:
+        unique_vals = pd.unique(series)
+        mapping: dict[Any, pd.Timestamp] = {}
+        for val in unique_vals:
+            iso = _canonical_iso_date(val)
+            if iso is None:
+                continue
+            ts = pd.to_datetime(iso, format="%Y-%m-%d", errors="coerce")
+            if pd.notna(ts):
+                mapping[val] = ts
+        if not mapping:
+            return pd.Series(pd.NaT, index=series.index, dtype="datetime64[ns]")
+        mapped = series.map(mapping)
+        return pd.to_datetime(mapped, errors="coerce").astype("datetime64[ns]")
+    except TypeError:
+        parsed = [_canonical_iso_date(v) for v in series.tolist()]
+        return pd.to_datetime(
+            pd.Series(parsed, index=series.index), format="%Y-%m-%d", errors="coerce"
+        ).astype("datetime64[ns]")
+
+
+def _compute_volatility_market_score(
+    dates: pd.Series | np.ndarray,
+    volatility20: pd.Series | np.ndarray,
+    discontinuity: pd.Series | np.ndarray,
+) -> np.ndarray:
+    """Compute strictly PIT same-date defensive low-volatility scores in [-100, +100].
+
+    Matches the M2b walk-forward promoted ``mv_low_vol_only`` factor formula:
+    on each trading date, across all non-discontinuity rows with finite
+    ``volatility20`` (requiring ``m >= 2``), assign 1-based ascending average-tie
+    ranks (lowest volatility -> rank 1 -> +100.0; median -> 0.0; highest -> -100.0).
+    Dates with fewer than 2 valid stocks or rows with non-finite/quarantined
+    volatility stay NaN (never zero-filled).
+    """
+    vol20 = np.asarray(volatility20, dtype=np.float64)
+    n_rows = int(vol20.size)
+    out = np.full(n_rows, np.nan, dtype=np.float64)
+    if n_rows < 2:
+        return out
+    disc = np.asarray(discontinuity, dtype=bool)
+    dt_vals = _coerce_canonical_dates(dates).to_numpy(dtype="datetime64[ns]").view(np.int64)
+    nat_sentinel = np.iinfo(np.int64).min
+    valid_global = (~disc) & np.isfinite(vol20) & (dt_vals != nat_sentinel)
+    if int(valid_global.sum()) < 2:
+        return out
+
+    valid_idx = np.flatnonzero(valid_global)
+    valid_dates = dt_vals[valid_idx]
+    valid_vols = vol20[valid_idx]
+    order_d = np.argsort(valid_dates, kind="mergesort")
+    sorted_dates = valid_dates[order_d]
+    sorted_idx = valid_idx[order_d]
+    sorted_vols = valid_vols[order_d]
+
+    date_changed = np.empty(sorted_dates.size + 1, dtype=bool)
+    date_changed[0] = True
+    date_changed[-1] = True
+    if sorted_dates.size > 1:
+        date_changed[1:-1] = sorted_dates[1:] != sorted_dates[:-1]
+    bounds = np.flatnonzero(date_changed)
+
+    for s_i, e_i in zip(bounds[:-1], bounds[1:]):
+        m_v = int(e_i - s_i)
+        if m_v < 2:
+            continue
+        ok_rows = sorted_idx[s_i:e_i]
+        vals = sorted_vols[s_i:e_i]
+        ord_v = vals.argsort(kind="mergesort")
+        sa = vals[ord_v]
+        ranks = np.empty(m_v, dtype=np.float64)
+        eq_adj = sa[1:] == sa[:-1]
+        if not eq_adj.any():
+            ranks[ord_v] = np.arange(1.0, m_v + 1.0, dtype=np.float64)
+        else:
+            diff = np.empty(m_v + 1, dtype=bool)
+            diff[0] = True
+            diff[m_v] = True
+            diff[1:m_v] = ~eq_adj
+            bnds = np.flatnonzero(diff)
+            st_b = bnds[:-1]
+            en_b = bnds[1:]
+            avg_r = 0.5 * (st_b + en_b + 1.0)
+            ranks[ord_v] = np.repeat(avg_r, en_b - st_b)
+        out[ok_rows] = (1.0 - 2.0 * (ranks - 1.0) / float(m_v - 1)) * 100.0
+    return out
 
 
 def _json_ready(value: Any) -> Any:
@@ -371,10 +530,12 @@ def _research_quality(stock_history: pd.DataFrame) -> dict[str, Any]:
 def _market_view(stock_history: pd.DataFrame) -> dict[str, Any]:
     """Return a deterministic OHLCV inclination, independent of trade permission.
 
-    The score uses only factors available at the latest bar and renormalizes by
-    their available weights. Missing industry, chip, and valuation factors do
-    not become zero scores. This is a directional view, not a probability and
-    never bypasses the walk-forward evidence gate.
+    Uses the M2b walk-forward calibrated OHLCV factors (30% annual_high_proximity,
+    70% defensive low-volatility cross-sectional rank, scaled to 0.27/0.63 of the
+    1.00 budget alongside the optional 0.10 theme_opportunity overlay). Renormalizes
+    strictly over available positive-weight factors so missing factors never become
+    zero scores. This is a directional view, not a probability, and never bypasses
+    the walk-forward evidence gate.
     """
     if stock_history.empty:
         return {
@@ -404,63 +565,40 @@ def _market_view(stock_history: pd.DataFrame) -> dict[str, Any]:
     latest = history.iloc[-1]
     drivers: list[dict[str, Any]] = []
 
-    trend_components: list[tuple[str, float, float]] = []
     close = _finite(latest.get("close"), 8)
-    ma20 = _finite(latest.get("ma20"), 8)
-    ma60 = _finite(latest.get("ma60"), 8)
-    if not quality_quarantined and close is not None and ma20 is not None and ma20 > 0:
-        value = (close / ma20 - 1.0) * 100.0
-        score = _scaled_market_view_component(value, 8.0)
-        if score is not None:
-            trend_components.append(("close_vs_ma20_pct", value, score))
-    if not quality_quarantined and ma20 is not None and ma60 is not None and ma60 > 0:
-        value = (ma20 / ma60 - 1.0) * 100.0
-        score = _scaled_market_view_component(value, 8.0)
-        if score is not None:
-            trend_components.append(("ma20_vs_ma60_pct", value, score))
-    for component_id, column, full_scale in (
-        ("ma20_slope_pct", "ma20_slope_pct", 0.5),
-        ("return_20d_pct", "ret20_pct", 15.0),
+    close_raw = _finite_raw(latest.get("close"))
+    annual_high252_raw = _finite_raw(latest.get("annual_high252"))
+    if (
+        not quality_quarantined
+        and close_raw is not None
+        and annual_high252_raw is not None
+        and annual_high252_raw > 0.0
     ):
-        value = None if quality_quarantined else _finite(latest.get(column), 8)
-        score = _scaled_market_view_component(value, full_scale)
-        if value is not None and score is not None:
-            trend_components.append((component_id, value, score))
-    if trend_components:
-        trend_score = sum(item[2] for item in trend_components) / len(trend_components)
+        ratio = close_raw / annual_high252_raw
+        ahp_raw_score = max(-100.0, min(100.0, (ratio - 0.85) / 0.15 * 100.0))
         drivers.append(
             {
-                "id": "trend",
-                "weight": _MARKET_VIEW_WEIGHTS["trend"],
-                "score": _finite(trend_score, 2),
-                "components": [
-                    {"id": component_id, "value": _finite(value, 4), "score": _finite(score, 2)}
-                    for component_id, value, score in trend_components
-                ],
+                "id": "annual_high_proximity",
+                "weight": _MARKET_VIEW_WEIGHTS["annual_high_proximity"],
+                "score": _finite(ahp_raw_score, 2),
+                "components": {
+                    "close_to_annual_high252": _finite(ratio, 4),
+                },
             }
         )
 
-    if not quality_quarantined and {"close", "volume"}.issubset(history.columns):
-        recent = history.iloc[-21:]
-        recent_close = pd.to_numeric(recent["close"], errors="coerce").to_numpy(dtype=np.float64)
-        recent_volume = pd.to_numeric(recent["volume"], errors="coerce").to_numpy(dtype=np.float64)
-        if len(recent_close) >= 2:
-            close_change = np.diff(recent_close)
-            vol_tail = recent_volume[1:]
-            valid_signed = np.isfinite(close_change) & np.isfinite(vol_tail) & (vol_tail > 0.0)
-            obs = int(valid_signed.sum())
-            if obs >= 5:
-                valid_volume = vol_tail[valid_signed]
-                signed_ratio = float((np.sign(close_change[valid_signed]) * valid_volume).sum() / valid_volume.sum())
-                drivers.append(
-                    {
-                        "id": "signed_volume",
-                        "weight": _MARKET_VIEW_WEIGHTS["signed_volume"],
-                        "score": _finite(signed_ratio * 100.0, 2),
-                        "observations": obs,
-                        "signed_volume_ratio": _finite(signed_ratio, 4),
-                    }
-                )
+    vol_score_raw = _finite_raw(latest.get("volatility20_market_score"))
+    if not quality_quarantined and vol_score_raw is not None:
+        drivers.append(
+            {
+                "id": "volatility",
+                "weight": _MARKET_VIEW_WEIGHTS["volatility"],
+                "score": _finite(vol_score_raw, 2),
+                "components": {
+                    "volatility20": _finite(latest.get("volatility20"), 4),
+                },
+            }
+        )
 
     if quality_quarantined:
         drivers.append(
@@ -679,13 +817,18 @@ def build_kline_features(
         raise ValueError(f"missing kline columns: {sorted(missing)}")
     df = raw.copy()
     df["stock_id"] = df["stock_id"].astype(str)
-    df["date"] = pd.to_datetime(df["date"])
+    df["date"] = _coerce_canonical_dates(df["date"])
     for column in ["open", "high", "low", "close", "volume"]:
         df[column] = pd.to_numeric(df[column], errors="coerce")
-    df = df.dropna(subset=["date", "open", "high", "low", "close", "volume"]).sort_values(["stock_id", "date"])
+    df = df.dropna(subset=["date", "open", "high", "low", "close", "volume"])
     ohlcv = df[["open", "high", "low", "close", "volume"]].to_numpy(dtype=np.float64)
     valid_mask = np.isfinite(ohlcv).all(axis=1) & (ohlcv > 0).all(axis=1)
-    df = df.loc[valid_mask].copy().reset_index(drop=True)
+    df = (
+        df.loc[valid_mask]
+        .sort_values(["stock_id", "date"], kind="mergesort")
+        .drop_duplicates(subset=["stock_id", "date"], keep="last")
+        .reset_index(drop=True)
+    )
     if df.empty:
         empty_market = pd.DataFrame(
             columns=[
@@ -723,12 +866,13 @@ def build_kline_features(
         gap_days[1:] = np.where(same_stock, delta_days, np.nan)
     has_prev_date = np.isfinite(gap_days)
     df["research_gap_calendar_days"] = gap_days.astype(np.float32)
-    raw_ret = ((close_arr / raw_prev_close - 1.0) * 100.0).astype(np.float32)
-    df["research_raw_return_pct"] = raw_ret
-    disc_arr = has_prev_date & (
-        (df["research_gap_calendar_days"].to_numpy() > RESEARCH_MAX_CONSECUTIVE_GAP_DAYS)
-        | (np.abs(raw_ret) > RESEARCH_MAX_ABS_RAW_RETURN_PCT)
-    )
+    with np.errstate(over="ignore", divide="ignore", invalid="ignore"):
+        raw_ret_f64 = (close_arr / raw_prev_close - 1.0) * 100.0
+        df["research_raw_return_pct"] = raw_ret_f64.astype(np.float32)
+        disc_arr = has_prev_date & (
+            (gap_days > RESEARCH_MAX_CONSECUTIVE_GAP_DAYS)
+            | (np.abs(raw_ret_f64) > (RESEARCH_MAX_ABS_RAW_RETURN_PCT + 1e-9))
+        )
     df["research_discontinuity"] = disc_arr
 
     stock_starts = np.flatnonzero(stock_changed)
@@ -809,14 +953,15 @@ def build_kline_features(
     df["avg20_volume"] = _series_rolling(shifted_vol, seg_key_series, 20, 15, "mean")
     df["volume_ratio"] = df["volume"] / df["avg20_volume"].replace(0, np.nan)
 
-    traded_value_million = close_arr * vol_arr / 1000.0
-    shifted_traded_value = pd.Series(_seg_shift(traded_value_million, seg_key, 1), index=df.index)
-    df["median20_traded_value_million"] = _series_rolling(shifted_traded_value, seg_key_series, 20, 15, "median")
+    with np.errstate(over="ignore", divide="ignore", invalid="ignore"):
+        traded_value_million = close_arr * (vol_arr / 1000.0)
+        shifted_traded_value = pd.Series(_seg_shift(traded_value_million, seg_key, 1), index=df.index)
+        df["median20_traded_value_million"] = _series_rolling(shifted_traded_value, seg_key_series, 20, 15, "median")
 
-    signed_volume = pd.Series(np.sign(day_ret) * vol_arr, index=df.index)
-    signed_sum20 = _series_rolling(signed_volume, seg_key_series, 20, 15, "sum")
-    volume_sum20 = _series_rolling(df["volume"], seg_key_series, 20, 15, "sum")
-    df["signed_volume20"] = signed_sum20 / volume_sum20.replace(0, np.nan)
+        signed_volume = pd.Series(np.sign(day_ret) * vol_arr, index=df.index)
+        signed_sum20 = _series_rolling(signed_volume, seg_key_series, 20, 15, "sum")
+        volume_sum20 = _series_rolling(df["volume"], seg_key_series, 20, 15, "sum")
+        df["signed_volume20"] = signed_sum20 / volume_sum20.replace(0, np.nan)
 
     std20 = close_series.rolling(20, min_periods=20).std().where(seg_pos >= 19)
     df["boll_upper"] = df["ma20"] + std20 * 2.0
@@ -830,6 +975,11 @@ def build_kline_features(
     true_range = pd.Series(np.fmax(tr_hl, np.fmax(tr_hc, tr_lc)), index=df.index)
     df["atr14"] = _series_rolling(true_range, seg_key_series, 14, 10, "mean")
     df["volatility20"] = _series_rolling(df["day_return_pct"], seg_key_series, 20, 15, "std")
+    df["volatility20_market_score"] = _compute_volatility_market_score(
+        df["date"],
+        df["volatility20"],
+        disc_arr,
+    )
 
     shifted_ma_gap = pd.Series(_seg_shift(ma20_gap, seg_key, 1), index=df.index)
     rolled_q10 = shifted_ma_gap.groupby(seg_key_series, sort=False).rolling(252, min_periods=120).quantile(0.10)
@@ -1039,10 +1189,24 @@ def strategy_masks(features: pd.DataFrame) -> dict[str, pd.Series]:
 
 
 def _net_long_return(entry_open: float, exit_price: float) -> float:
+    if (
+        not isinstance(entry_open, (int, float))
+        or not isinstance(exit_price, (int, float))
+        or isinstance(entry_open, bool)
+        or isinstance(exit_price, bool)
+        or not math.isfinite(entry_open)
+        or not math.isfinite(exit_price)
+        or entry_open <= 0.0
+        or exit_price <= 0.0
+    ):
+        return float("nan")
     slippage = SLIPPAGE_BPS_PER_SIDE / 10000.0
-    effective_entry = entry_open * (1.0 + slippage)
-    effective_exit = exit_price * (1.0 - slippage)
-    return (effective_exit / effective_entry - 1.0) * 100.0 - ROUND_TRIP_COST_PCT
+    ratio = exit_price / entry_open
+    if not math.isfinite(ratio):
+        return float("nan")
+    slip_factor = (1.0 - slippage) / (1.0 + slippage)
+    net = (ratio * slip_factor - 1.0) * 100.0 - ROUND_TRIP_COST_PCT
+    return net if math.isfinite(net) else float("nan")
 
 
 def _managed_exit(
@@ -1233,8 +1397,15 @@ def evaluate_strategy_records(
 
     # Align masks to features without sorting/copying when already sorted by (stock_id, date).
     sids_raw = features["stock_id"].astype(str).to_numpy()
-    dates_raw = pd.to_datetime(features["date"])
-    dates_ns = dates_raw.to_numpy()
+    dates_raw = _coerce_canonical_dates(features["date"])
+    if dates_raw.isna().any():
+        valid_dates_mask = dates_raw.notna().to_numpy()
+        if not valid_dates_mask.any():
+            return pd.DataFrame(), skipped
+        features = features.loc[valid_dates_mask]
+        sids_raw = sids_raw[valid_dates_mask]
+        dates_raw = dates_raw.loc[valid_dates_mask]
+    dates_ns = dates_raw.to_numpy(dtype="datetime64[ns]")
     already_sorted = bool(
         len(sids_raw) <= 1
         or (
@@ -1308,6 +1479,7 @@ def evaluate_strategy_records(
 
     slip_buy = 1.0 + SLIPPAGE_BPS_PER_SIDE / 10000.0
     slip_sell = 1.0 - SLIPPAGE_BPS_PER_SIDE / 10000.0
+    slip_factor = slip_sell / slip_buy
 
     for g_start, g_end in zip(slice_starts, slice_ends):
         stock_id = str(sids_arr[g_start])
@@ -1361,37 +1533,66 @@ def evaluate_strategy_records(
                     skipped["invalid_entry"] += 1
                     continue
                 entry_open = round(raw_entry_open, 8)
-                previous_close = g_closes[signal_idx]
-                if (
-                    is_long
-                    and entry_open >= previous_close * 1.095
-                    and g_highs[entry_idx] == g_lows[entry_idx]
-                ):
-                    skipped["limit_locked"] += 1
+                if not math.isfinite(entry_open) or entry_open <= 0.0:
+                    skipped["invalid_entry"] += 1
                     continue
+                previous_close = g_closes[signal_idx]
+                if is_long and math.isfinite(previous_close) and previous_close > 0.0 and g_highs[entry_idx] == g_lows[entry_idx]:
+                    limit_thr = previous_close * 1.095
+                    is_limit_up = (
+                        entry_open >= limit_thr
+                        if math.isfinite(limit_thr)
+                        else (entry_open / previous_close) >= 1.095
+                    )
+                    if is_limit_up:
+                        skipped["limit_locked"] += 1
+                        continue
 
                 # Consume cooldown only once a trade actually enters (never on skipped signals).
                 last_entered_idx = signal_idx
-                effective_entry = entry_open * slip_buy
                 for horizon in HORIZONS:
                     h_idx = signal_idx + horizon
                     exit_close = g_closes[h_idx]
                     if is_avoid:
-                        col_horizon_ret[horizon].append(-((exit_close / entry_open - 1.0) * 100.0))
+                        if math.isfinite(exit_close) and exit_close > 0.0:
+                            raw_r = -((exit_close / entry_open - 1.0) * 100.0)
+                            col_horizon_ret[horizon].append(raw_r if math.isfinite(raw_r) else float("nan"))
+                        else:
+                            col_horizon_ret[horizon].append(float("nan"))
                     else:
-                        col_horizon_ret[horizon].append(
-                            ((exit_close * slip_sell) / effective_entry - 1.0) * 100.0 - ROUND_TRIP_COST_PCT
-                        )
+                        if math.isfinite(exit_close) and exit_close > 0.0:
+                            ratio = exit_close / entry_open
+                            if math.isfinite(ratio):
+                                net_h = (ratio * slip_factor - 1.0) * 100.0 - ROUND_TRIP_COST_PCT
+                                col_horizon_ret[horizon].append(net_h if math.isfinite(net_h) else float("nan"))
+                            else:
+                                col_horizon_ret[horizon].append(float("nan"))
+                        else:
+                            col_horizon_ret[horizon].append(float("nan"))
                     col_horizon_exit[horizon].append(g_dates[h_idx])
 
                 prim_end = signal_idx + primary_horizon + 1
                 if is_avoid:
-                    forward_return = (g_closes[prim_end - 1] / entry_open - 1.0) * 100.0
-                    managed_return = -forward_return
+                    prim_close = g_closes[prim_end - 1]
+                    if math.isfinite(prim_close) and prim_close > 0.0:
+                        forward_return = (prim_close / entry_open - 1.0) * 100.0
+                        managed_return = -forward_return if math.isfinite(forward_return) else float("nan")
+                    else:
+                        managed_return = float("nan")
                     exit_date = g_dates[prim_end - 1]
                     exit_reason = "avoidance_horizon"
-                    mfe = (max(g_highs[entry_idx:prim_end]) / entry_open - 1.0) * 100.0
-                    mae = (min(g_lows[entry_idx:prim_end]) / entry_open - 1.0) * 100.0
+                    win_lows = [v for v in g_lows[entry_idx:prim_end] if math.isfinite(v) and v > 0.0]
+                    win_highs = [v for v in g_highs[entry_idx:prim_end] if math.isfinite(v) and v > 0.0]
+                    if win_lows:
+                        raw_mfe = (1.0 - min(win_lows) / entry_open) * 100.0
+                        mfe = raw_mfe if math.isfinite(raw_mfe) else float("nan")
+                    else:
+                        mfe = float("nan")
+                    if win_highs:
+                        raw_mae = (1.0 - max(win_highs) / entry_open) * 100.0
+                        mae = raw_mae if math.isfinite(raw_mae) else float("nan")
+                    else:
+                        mae = float("nan")
                     holding_bars = primary_horizon
                 else:
                     exit_price, exit_date, exit_reason, mfe, mae, holding_bars = _managed_exit_arrays_core(
@@ -1405,9 +1606,7 @@ def evaluate_strategy_records(
                         entry_open,
                         definition,
                     )
-                    managed_return = (
-                        ((exit_price * slip_sell) / effective_entry - 1.0) * 100.0 - ROUND_TRIP_COST_PCT
-                    )
+                    managed_return = _net_long_return(entry_open, exit_price)
 
                 col_strategy_id.append(strategy_id)
                 col_family.append(family)
@@ -1481,7 +1680,7 @@ def _encode_sorted_date_column(series: pd.Series) -> np.ndarray:
     try:
         _, inv = np.unique(d_valid, return_inverse=True)
     except TypeError:
-        parsed = pd.to_datetime(d_valid, errors="coerce")
+        parsed = _coerce_canonical_dates(d_valid)
         if parsed.notna().all():
             _, inv = np.unique(parsed.to_numpy(dtype="datetime64[ns]"), return_inverse=True)
         else:
@@ -1546,7 +1745,88 @@ def summarize_trades(trades: pd.DataFrame, return_column: str = "return_pct") ->
     if n_valid == 0:
         return summarize_trades(pd.DataFrame())
     returns = ret_all[valid_mask]
-    avg_return = float(returns.mean())
+
+    def _safe_mean_np(arr: np.ndarray) -> float | None:
+        if len(arr) == 0:
+            return None
+        with np.errstate(over="ignore", divide="ignore", invalid="ignore"):
+            val = float(arr.mean())
+            if math.isfinite(val):
+                return val
+            val = float(np.sum(arr / float(len(arr))))
+            return val if math.isfinite(val) else None
+
+    def _safe_quantile_np(arr: np.ndarray, q: float) -> float | None:
+        if len(arr) == 0:
+            return None
+        with np.errstate(over="ignore", divide="ignore", invalid="ignore"):
+            max_abs = float(np.max(np.abs(arr)))
+            if max_abs > 1e150 and math.isfinite(max_abs):
+                val = float(np.quantile(arr / max_abs, q)) * max_abs
+            else:
+                val = float(np.quantile(arr, q))
+            return val if math.isfinite(val) else None
+
+    def _safe_max_drawdown_pct(daily_ret_pct: np.ndarray) -> float | None:
+        if len(daily_ret_pct) == 0:
+            return None
+        with np.errstate(over="ignore", divide="ignore", invalid="ignore"):
+            growth = np.maximum(0.0, 1.0 + daily_ret_pct / 100.0)
+            equity = np.cumprod(growth)
+            if np.all(np.isfinite(equity)):
+                # Start high-water mark at initial capital (1.0) so first-period losses
+                # and day-1 wipeouts are measured from 1.0 rather than equity[0].
+                peaks = np.maximum(1.0, np.maximum.accumulate(equity))
+                dd = np.where(peaks > 0.0, (equity / peaks - 1.0) * 100.0, np.nan)
+                finite_dd = dd[np.isfinite(dd)]
+                return float(finite_dd.min()) if len(finite_dd) else None
+            if np.any(growth == 0.0):
+                return -100.0
+            if np.all(growth > 0.0):
+                log_eq = np.cumsum(np.log(growth))
+                if np.all(np.isfinite(log_eq)):
+                    log_peaks = np.maximum(0.0, np.maximum.accumulate(log_eq))
+                    dd = np.expm1(log_eq - log_peaks) * 100.0
+                    finite_dd = dd[np.isfinite(dd)]
+                    return float(finite_dd.min()) if len(finite_dd) else None
+            return None
+
+    def _petersen_t_stat(
+        group_idx: np.ndarray,
+        r_vec: np.ndarray,
+        mean_val: float,
+        n_groups_val: int,
+        n_trades_val: float,
+        *,
+        minlength: int | None = None,
+        nz_mask: np.ndarray | None = None,
+    ) -> float | None:
+        if n_groups_val < 2 or not math.isfinite(mean_val):
+            return None
+        with np.errstate(over="ignore", divide="ignore", invalid="ignore"):
+            scale = max(float(np.max(np.abs(r_vec))), abs(mean_val))
+            if not math.isfinite(scale) or scale <= 0.0:
+                return None
+            weights = (r_vec / scale) - (mean_val / scale)
+            if minlength is not None:
+                cluster_sums_s = np.bincount(group_idx, weights=weights, minlength=minlength)
+                if nz_mask is not None:
+                    cluster_sums_s = cluster_sums_s[nz_mask]
+            else:
+                cluster_sums_s = np.bincount(group_idx, weights=weights)
+            var_mean_s = (
+                float(np.sum(cluster_sums_s * cluster_sums_s))
+                * (n_groups_val / (n_groups_val - 1.0))
+                / (n_trades_val * n_trades_val)
+            )
+            if math.isfinite(var_mean_s) and var_mean_s > 1e-24:
+                cand_t = (mean_val / scale) / math.sqrt(var_mean_s)
+                if math.isfinite(cand_t):
+                    return cand_t
+        return None
+
+    avg_return_opt = _safe_mean_np(returns)
+    avg_return = avg_return_opt if avg_return_opt is not None else 0.0
 
     pos_mask = returns > 0.0
     neg_mask = returns < 0.0
@@ -1554,15 +1834,24 @@ def summarize_trades(trades: pd.DataFrame, return_column: str = "return_pct") ->
     lower, upper = wilson_interval(wins, n_valid)
     pos_vals = returns[pos_mask]
     neg_vals = returns[neg_mask]
-    positive_sum = float(pos_vals.sum()) if len(pos_vals) else 0.0
-    negative_sum = abs(float(neg_vals.sum())) if len(neg_vals) else 0.0
-    avg_win = float(pos_vals.mean()) if len(pos_vals) else None
-    avg_loss = float(neg_vals.mean()) if len(neg_vals) else None
-    payoff_ratio = (
-        avg_win / abs(avg_loss)
-        if avg_win is not None and avg_loss is not None and abs(avg_loss) > 0.0
-        else None
-    )
+    with np.errstate(over="ignore", divide="ignore", invalid="ignore"):
+        pf_scale = float(np.max(np.abs(returns)))
+        if pf_scale > 0.0 and math.isfinite(pf_scale):
+            positive_sum_s = float((pos_vals / pf_scale).sum()) if len(pos_vals) else 0.0
+            negative_sum_s = abs(float((neg_vals / pf_scale).sum())) if len(neg_vals) else 0.0
+        else:
+            positive_sum_s = 0.0
+            negative_sum_s = 0.0
+    avg_win = _safe_mean_np(pos_vals) if len(pos_vals) else None
+    avg_loss = _safe_mean_np(neg_vals) if len(neg_vals) else None
+    with np.errstate(over="ignore", divide="ignore", invalid="ignore"):
+        payoff_ratio = (
+            avg_win / abs(avg_loss)
+            if avg_win is not None and avg_loss is not None and abs(avg_loss) > 0.0
+            else None
+        )
+        if payoff_ratio is not None and not math.isfinite(payoff_ratio):
+            payoff_ratio = None
 
     date_column = "exit_date"
     if return_column.startswith("return_") and return_column.endswith("_pct"):
@@ -1576,7 +1865,7 @@ def summarize_trades(trades: pd.DataFrame, return_column: str = "return_pct") ->
         bars_arr = pd.to_numeric(trades["holding_bars"], errors="coerce").to_numpy(dtype=np.float64)[valid_mask]
         valid_bars = bars_arr[np.isfinite(bars_arr) & (bars_arr > 0.0)]
         if len(valid_bars):
-            avg_holding_days = float(valid_bars.mean())
+            avg_holding_days = _safe_mean_np(valid_bars)
     sleeve_divisor = max(1.0, avg_holding_days) if avg_holding_days is not None else 1.0
 
     daily_vals = np.empty(0, dtype=np.float64)
@@ -1592,35 +1881,32 @@ def summarize_trades(trades: pd.DataFrame, return_column: str = "return_pct") ->
             r_valid = returns[not_null_dates]
             n_dated_trades = float(len(r_valid))
             max_code = int(c_valid.max())
-            if max_code < 20_000:
-                raw_counts = np.bincount(c_valid, minlength=max_code + 1)
-                nz = raw_counts > 0
-                counts = raw_counts[nz]
-                sums = np.bincount(c_valid, weights=r_valid, minlength=max_code + 1)[nz]
-                daily_sums = sums
-                daily_vals = sums / counts
-                n_groups = int(len(counts))
-                if n_groups >= 2:
-                    cluster_sums = np.bincount(
-                        c_valid,
-                        weights=r_valid - avg_return,
-                        minlength=max_code + 1,
-                    )[nz]
-                    var_mean = float(np.sum(cluster_sums * cluster_sums)) * (n_groups / (n_groups - 1.0)) / (n_dated_trades * n_dated_trades)
-                    if var_mean > 1e-24:
-                        daily_t_stat = avg_return / math.sqrt(var_mean)
-            else:
-                _, inv = np.unique(c_valid, return_inverse=True)
-                counts = np.bincount(inv)
-                sums = np.bincount(inv, weights=r_valid)
-                daily_sums = sums
-                daily_vals = sums / counts
-                n_groups = int(len(counts))
-                if n_groups >= 2:
-                    cluster_sums = np.bincount(inv, weights=r_valid - avg_return)
-                    var_mean = float(np.sum(cluster_sums * cluster_sums)) * (n_groups / (n_groups - 1.0)) / (n_dated_trades * n_dated_trades)
-                    if var_mean > 1e-24:
-                        daily_t_stat = avg_return / math.sqrt(var_mean)
+            with np.errstate(over="ignore", divide="ignore", invalid="ignore"):
+                r_scale = float(np.max(np.abs(r_valid)))
+                use_scale = r_scale > 1e150 and math.isfinite(r_scale)
+                w_r = (r_valid / r_scale) if use_scale else r_valid
+                if max_code < 20_000:
+                    raw_counts = np.bincount(c_valid, minlength=max_code + 1)
+                    nz = raw_counts > 0
+                    counts = raw_counts[nz]
+                    sums_w = np.bincount(c_valid, weights=w_r, minlength=max_code + 1)[nz]
+                    daily_vals = (sums_w / counts) * r_scale if use_scale else (sums_w / counts)
+                    daily_sums = sums_w * r_scale if use_scale else sums_w
+                    n_groups = int(len(counts))
+                    daily_t_stat = _petersen_t_stat(
+                        c_valid, r_valid, avg_return, n_groups, n_dated_trades,
+                        minlength=max_code + 1, nz_mask=nz,
+                    )
+                else:
+                    _, inv = np.unique(c_valid, return_inverse=True)
+                    counts = np.bincount(inv)
+                    sums_w = np.bincount(inv, weights=w_r)
+                    daily_vals = (sums_w / counts) * r_scale if use_scale else (sums_w / counts)
+                    daily_sums = sums_w * r_scale if use_scale else sums_w
+                    n_groups = int(len(counts))
+                    daily_t_stat = _petersen_t_stat(
+                        inv, r_valid, avg_return, n_groups, n_dated_trades,
+                    )
     elif date_column in trades.columns:
         raw_dates = trades[date_column].to_numpy()[valid_mask]
         not_null_dates = ~pd.isna(raw_dates)
@@ -1631,45 +1917,35 @@ def summarize_trades(trades: pd.DataFrame, return_column: str = "return_pct") ->
             try:
                 _, inv = np.unique(d_valid, return_inverse=True)
             except TypeError:
-                parsed = pd.to_datetime(d_valid, errors="coerce")
+                parsed = _coerce_canonical_dates(d_valid)
                 if parsed.notna().all():
                     _, inv = np.unique(parsed.to_numpy(dtype="datetime64[ns]"), return_inverse=True)
                 else:
                     _, inv = np.unique(pd.Series(d_valid).astype(str).to_numpy(), return_inverse=True)
-            counts = np.bincount(inv)
-            sums = np.bincount(inv, weights=r_valid)
-            daily_sums = sums
-            daily_vals = sums / counts
-            # One-way exit-date cluster-robust t-stat (Petersen 2009):
-            # numerator is trade-level avg_return so sign always matches expectancy.
-            n_groups = int(len(counts))
-            if n_groups >= 2:
-                cluster_sums = np.bincount(inv, weights=r_valid - avg_return)
-                var_mean = float(np.sum(cluster_sums * cluster_sums)) * (n_groups / (n_groups - 1.0)) / (n_dated_trades * n_dated_trades)
-                if var_mean > 1e-24:
-                    daily_t_stat = avg_return / math.sqrt(var_mean)
+            with np.errstate(over="ignore", divide="ignore", invalid="ignore"):
+                r_scale = float(np.max(np.abs(r_valid)))
+                use_scale = r_scale > 1e150 and math.isfinite(r_scale)
+                w_r = (r_valid / r_scale) if use_scale else r_valid
+                counts = np.bincount(inv)
+                sums_w = np.bincount(inv, weights=w_r)
+                daily_vals = (sums_w / counts) * r_scale if use_scale else (sums_w / counts)
+                daily_sums = sums_w * r_scale if use_scale else sums_w
+                # One-way exit-date cluster-robust t-stat (Petersen 2009):
+                # numerator is trade-level avg_return so sign always matches expectancy.
+                n_groups = int(len(counts))
+                daily_t_stat = _petersen_t_stat(
+                    inv, r_valid, avg_return, n_groups, n_dated_trades,
+                )
 
     exit_day_count = int(len(daily_vals))
     if exit_day_count:
-        equity = np.cumprod(np.maximum(0.0, 1.0 + daily_vals / 100.0))
-        # Start high-water mark at initial capital (1.0) so first-period losses
-        # and day-1 wipeouts are measured from 1.0 rather than equity[0].
-        peaks = np.maximum(1.0, np.maximum.accumulate(equity))
-        with np.errstate(divide="ignore", invalid="ignore"):
-            dd = np.where(peaks > 0.0, (equity / peaks - 1.0) * 100.0, np.nan)
-        finite_dd = dd[np.isfinite(dd)]
-        max_drawdown = float(finite_dd.min()) if len(finite_dd) else None
-
+        max_drawdown = _safe_max_drawdown_pct(daily_vals)
         # Equal-trade-notional 1/(H * k_bar) daily sleeve curve eliminates
         # exit-day Simpson's Paradox: sum(sleeve_daily) == (G / H) * avg_return.
         k_bar = n_dated_trades / float(exit_day_count)
-        sleeve_daily = daily_sums / (sleeve_divisor * k_bar)
-        sleeve_equity = np.cumprod(np.maximum(0.0, 1.0 + sleeve_daily / 100.0))
-        sleeve_peaks = np.maximum(1.0, np.maximum.accumulate(sleeve_equity))
-        with np.errstate(divide="ignore", invalid="ignore"):
-            sleeve_dd = np.where(sleeve_peaks > 0.0, (sleeve_equity / sleeve_peaks - 1.0) * 100.0, np.nan)
-        finite_sdd = sleeve_dd[np.isfinite(sleeve_dd)]
-        sleeve_max_drawdown = float(finite_sdd.min()) if len(finite_sdd) else None
+        with np.errstate(over="ignore", divide="ignore", invalid="ignore"):
+            sleeve_daily = daily_sums / (sleeve_divisor * k_bar)
+        sleeve_max_drawdown = _safe_max_drawdown_pct(sleeve_daily)
     else:
         max_drawdown = None
         sleeve_max_drawdown = None
@@ -1681,14 +1957,18 @@ def summarize_trades(trades: pd.DataFrame, return_column: str = "return_pct") ->
         valid_yr = raw_yc >= 0
         if valid_yr.any():
             yc = raw_yc[valid_yr]
-            max_yc = int(yc.max())
-            if max_yc < 10_000:
-                yr_counts_full = np.bincount(yc, minlength=max_yc + 1)
-                nz_y = yr_counts_full > 0
-                yr_means = np.bincount(yc, weights=returns[valid_yr], minlength=max_yc + 1)[nz_y] / yr_counts_full[nz_y]
-            else:
-                _, yr_inv = np.unique(yc, return_inverse=True)
-                yr_means = np.bincount(yr_inv, weights=returns[valid_yr]) / np.bincount(yr_inv)
+            r_yr = returns[valid_yr]
+            with np.errstate(over="ignore", divide="ignore", invalid="ignore"):
+                yr_scale = float(np.max(np.abs(r_yr)))
+                w_yr = (r_yr / yr_scale) if (yr_scale > 1e150 and math.isfinite(yr_scale)) else r_yr
+                max_yc = int(yc.max())
+                if max_yc < 10_000:
+                    yr_counts_full = np.bincount(yc, minlength=max_yc + 1)
+                    nz_y = yr_counts_full > 0
+                    yr_means = np.bincount(yc, weights=w_yr, minlength=max_yc + 1)[nz_y] / yr_counts_full[nz_y]
+                else:
+                    _, yr_inv = np.unique(yc, return_inverse=True)
+                    yr_means = np.bincount(yr_inv, weights=w_yr) / np.bincount(yr_inv)
             years_tested = int(len(yr_means))
             positive_years = int((yr_means > 0.0).sum())
     elif "year" in trades.columns:
@@ -1696,18 +1976,25 @@ def summarize_trades(trades: pd.DataFrame, return_column: str = "return_pct") ->
         valid_yr = np.isfinite(raw_years)
         if valid_yr.any():
             yr_ints = raw_years[valid_yr].astype(np.int64)
-            _, yr_inv = np.unique(yr_ints, return_inverse=True)
-            yr_counts = np.bincount(yr_inv)
-            yr_sums = np.bincount(yr_inv, weights=returns[valid_yr])
-            yr_means = yr_sums / yr_counts
+            r_yr = returns[valid_yr]
+            with np.errstate(over="ignore", divide="ignore", invalid="ignore"):
+                yr_scale = float(np.max(np.abs(r_yr)))
+                w_yr = (r_yr / yr_scale) if (yr_scale > 1e150 and math.isfinite(yr_scale)) else r_yr
+                _, yr_inv = np.unique(yr_ints, return_inverse=True)
+                yr_counts = np.bincount(yr_inv)
+                yr_sums = np.bincount(yr_inv, weights=w_yr)
+                yr_means = yr_sums / yr_counts
             years_tested = int(len(yr_means))
             positive_years = int((yr_means > 0.0).sum())
 
-    profit_factor = positive_sum / negative_sum if negative_sum > 0 else None
+    with np.errstate(over="ignore", divide="ignore", invalid="ignore"):
+        profit_factor = positive_sum_s / negative_sum_s if negative_sum_s > 0.0 else None
+        if profit_factor is not None and not math.isfinite(profit_factor):
+            profit_factor = None
     effective_pf = (
         profit_factor
         if profit_factor is not None
-        else (math.inf if positive_sum > 0 else 0.0)
+        else (math.inf if positive_sum_s > 0.0 else 0.0)
     )
     if n_valid >= 100 and years_tested >= 3 and avg_return > 0 and effective_pf >= 1.15 and positive_years / years_tested >= 0.60:
         grade = "A"
@@ -1723,13 +2010,13 @@ def summarize_trades(trades: pd.DataFrame, return_column: str = "return_pct") ->
         mfe_arr = pd.to_numeric(trades["mfe_pct"], errors="coerce").to_numpy(dtype=np.float64)[valid_mask]
         mfe_valid = mfe_arr[np.isfinite(mfe_arr)]
         if len(mfe_valid):
-            avg_mfe = float(mfe_valid.mean())
+            avg_mfe = _safe_mean_np(mfe_valid)
     avg_mae = None
     if "mae_pct" in trades.columns:
         mae_arr = pd.to_numeric(trades["mae_pct"], errors="coerce").to_numpy(dtype=np.float64)[valid_mask]
         mae_valid = mae_arr[np.isfinite(mae_arr)]
         if len(mae_valid):
-            avg_mae = float(mae_valid.mean())
+            avg_mae = _safe_mean_np(mae_valid)
 
     return {
         "sample_count": n_valid,
@@ -1737,9 +2024,9 @@ def summarize_trades(trades: pd.DataFrame, return_column: str = "return_pct") ->
         "win_count": wins,
         "win_rate_pct": _finite(wins / n_valid * 100.0, 2),
         "win_rate_ci95": [_finite(lower * 100.0 if lower is not None else None, 2), _finite(upper * 100.0 if upper is not None else None, 2)],
-        "avg_return_pct": _finite(avg_return, 3),
-        "median_return_pct": _finite(float(np.median(returns)), 3),
-        "p10_return_pct": _finite(float(np.quantile(returns, 0.10)), 3),
+        "avg_return_pct": _finite(avg_return_opt, 3),
+        "median_return_pct": _finite(_safe_quantile_np(returns, 0.50), 3),
+        "p10_return_pct": _finite(_safe_quantile_np(returns, 0.10), 3),
         "worst_return_pct": _finite(float(returns.min()), 3),
         "profit_factor": _finite(profit_factor, 3),
         "max_drawdown_pct": _finite(max_drawdown, 3),
@@ -1779,7 +2066,7 @@ def _robust_selection_score(metric: dict[str, Any]) -> float:
     raw_pf = metric.get("profit_factor")
     if raw_pf is not None:
         profit_factor = min(3.0, float(raw_pf))
-    elif avg_return > 0 and win_rate >= 99.99:
+    elif avg_return > 0 and win_rate >= 100.0:
         # All-winning sample (zero losing trades) has undefined PF=inf; cap bonus cleanly.
         profit_factor = 3.0
     else:
@@ -1823,18 +2110,37 @@ def _walk_forward_robustness(trades: pd.DataFrame, direction: str) -> dict[str, 
     """
     values = pd.to_numeric(trades.get("return_pct", pd.Series(dtype=float)), errors="coerce")
     values = values.replace([np.inf, -np.inf], np.nan).dropna()
-    yearly = (
-        values.groupby(trades.loc[values.index, "year"]).mean()
-        if not values.empty else pd.Series(dtype=float)
-    )
-    stressed = values - ADDITIONAL_STRESS_COST_PCT if direction == "long" else pd.Series(dtype=float)
-    loss = abs(float(stressed[stressed < 0].sum()))
-    stressed_avg = _finite(stressed.mean() if len(stressed) else None, 3)
-    stressed_pf = _finite(float(stressed[stressed > 0].sum()) / loss if loss > 0 else None, 3)
-    stressed_wr = _finite(float((stressed > 0).mean()) * 100 if len(stressed) else None, 2)
+    yearly_vals: list[float] = []
+    if not values.empty and "year" in trades.columns:
+        years_series = trades.loc[values.index, "year"]
+        for _, grp in values.groupby(years_series, sort=False):
+            m_yr = _safe_mean_np(grp.to_numpy(dtype=np.float64))
+            if m_yr is not None and math.isfinite(m_yr):
+                yearly_vals.append(m_yr)
+    with np.errstate(over="ignore", divide="ignore", invalid="ignore"):
+        if direction == "long" and not values.empty:
+            stressed_arr = values.to_numpy(dtype=np.float64) - ADDITIONAL_STRESS_COST_PCT
+            stressed_arr = stressed_arr[np.isfinite(stressed_arr)]
+        else:
+            stressed_arr = np.empty(0, dtype=np.float64)
+        stressed_avg = _finite(_safe_mean_np(stressed_arr), 3) if len(stressed_arr) else None
+        stressed_pf: float | None = None
+        if len(stressed_arr):
+            pos_vals = stressed_arr[stressed_arr > 0]
+            neg_vals = stressed_arr[stressed_arr < 0]
+            if len(neg_vals):
+                pf_scale = float(np.max(np.abs(stressed_arr)))
+                if pf_scale > 0.0 and math.isfinite(pf_scale):
+                    pos_sum_s = float((pos_vals / pf_scale).sum()) if len(pos_vals) else 0.0
+                    neg_sum_s = abs(float((neg_vals / pf_scale).sum()))
+                    if neg_sum_s > 0.0 and math.isfinite(pos_sum_s) and math.isfinite(neg_sum_s):
+                        stressed_pf = _finite(pos_sum_s / neg_sum_s, 3)
+            stressed_wr = _finite(float((stressed_arr > 0).mean()) * 100.0, 2)
+        else:
+            stressed_wr = None
     if direction == "long":
         cost_stress_pass: bool | None = bool(
-            len(stressed) > 0
+            len(stressed_arr) > 0
             and stressed_avg is not None
             and stressed_avg > 0
             and (
@@ -1847,9 +2153,9 @@ def _walk_forward_robustness(trades: pd.DataFrame, direction: str) -> dict[str, 
     return {
         "scope": "selected_walk_forward_test_trades",
         "distinct_stocks": int(trades.loc[values.index, "stock_id"].nunique()) if len(values) else 0,
-        "test_years": int(len(yearly)),
-        "positive_test_years": int((yearly > 0).sum()),
-        "worst_test_year_return_pct": _finite(yearly.min() if len(yearly) else None, 3),
+        "test_years": int(len(yearly_vals)),
+        "positive_test_years": int(sum(1 for val in yearly_vals if val > 0.0)),
+        "worst_test_year_return_pct": _finite(min(yearly_vals) if yearly_vals else None, 3),
         "additional_round_trip_cost_pct": ADDITIONAL_STRESS_COST_PCT if direction == "long" else None,
         "stress_method": "additional_net_return_haircut" if direction == "long" else "not_a_short_trade",
         "stressed_avg_return_pct": stressed_avg,
@@ -1878,7 +2184,7 @@ def _exit_breakdown(trades: pd.DataFrame) -> list[dict[str, Any]]:
                 "reason": str(reason),
                 "count": cnt,
                 "share_pct": _finite(cnt / total * 100.0, 2),
-                "avg_return_pct": _finite(float(group_ret.mean()), 3),
+                "avg_return_pct": _finite(_safe_mean_np(group_ret.to_numpy(dtype=np.float64)), 3),
             }
         )
     rows.sort(key=lambda item: (-int(item["count"]), str(item["reason"])))
@@ -1917,7 +2223,7 @@ def walk_forward_family(
     years = sorted(int(year) for year in family_trades["year"].dropna().unique())
     by_strategy: list[tuple[str, pd.DataFrame, np.ndarray, np.ndarray]] = []
     for strategy_id, group in family_trades.groupby("strategy_id", sort=False):
-        obs_exit_ns = pd.to_datetime(group["exit_date"], errors="coerce").to_numpy(dtype="datetime64[ns]")
+        obs_exit_ns = _coerce_canonical_dates(group["exit_date"]).to_numpy(dtype="datetime64[ns]")
         yr_vals = pd.to_numeric(group["year"], errors="coerce").to_numpy(dtype=np.float64)
         by_strategy.append((str(strategy_id), group, obs_exit_ns, yr_vals))
     by_strategy_map = {sid: (group, yr_vals) for sid, group, _, yr_vals in by_strategy}
@@ -2109,8 +2415,15 @@ def _stock_slices(features: pd.DataFrame) -> tuple[pd.DataFrame, np.ndarray, lis
     if features.empty:
         return features, np.empty(0, dtype=object), [], []
     sids_raw = features["stock_id"].astype(str).to_numpy()
-    dates_raw = pd.to_datetime(features["date"])
-    dates_ns = dates_raw.to_numpy()
+    dates_raw = _coerce_canonical_dates(features["date"])
+    if dates_raw.isna().any():
+        valid_dates_mask = dates_raw.notna().to_numpy()
+        if not valid_dates_mask.any():
+            return features.iloc[0:0], np.empty(0, dtype=object), [], []
+        features = features.loc[valid_dates_mask]
+        sids_raw = sids_raw[valid_dates_mask]
+        dates_raw = dates_raw.loc[valid_dates_mask]
+    dates_ns = dates_raw.to_numpy(dtype="datetime64[ns]")
     already_sorted = bool(
         len(sids_raw) <= 1
         or (
@@ -2242,11 +2555,11 @@ def _current_signal_rows(
                     )
                     entry_low = max(breakout_floor, close * 0.99)
                     entry_high = min(close * 1.01, close + atr * 0.5)
-                    if entry_low <= entry_high:
+                    if math.isfinite(entry_low) and math.isfinite(entry_high) and entry_low <= entry_high:
                         decision = "buy_on_confirmation"
                         chase = "chase_allowed"
                     else:
-                        # If breakout floor sits above entry_high (e.g. faded below prior60_high),
+                        # If breakout floor sits above entry_high (or entry_high overflows),
                         # fall back cleanly to a non-inverted pullback band.
                         decision = "wait_pullback"
                         chase = "pullback_only"
@@ -2257,21 +2570,28 @@ def _current_signal_rows(
                     chase = "pullback_only"
                     centre = ma20 or close * 0.97
                     entry_low, entry_high = centre * 0.99, centre * 1.02
-                if entry_low > entry_high:
-                    entry_low, entry_high = entry_high, entry_low
-                entry_mid = (entry_low + entry_high) / 2.0
-                stop = entry_mid * (1.0 - definition.stop_pct / 100.0)
-                targets = (
-                    [entry_mid * (1.0 + definition.target_pct / 100.0)]
-                    if definition.target_pct > 0
-                    else []
-                )
-                entry_range = [entry_low, entry_high]
-                risk_reward = (
-                    definition.target_pct / max(definition.stop_pct, 1e-9)
-                    if definition.target_pct > 0
-                    else None
-                )
+                if math.isfinite(entry_low) and math.isfinite(entry_high):
+                    if entry_low > entry_high:
+                        entry_low, entry_high = entry_high, entry_low
+                    entry_mid = entry_low * 0.5 + entry_high * 0.5
+                    stop_val = entry_mid * (1.0 - definition.stop_pct / 100.0)
+                    stop = stop_val if math.isfinite(stop_val) else None
+                    if definition.target_pct > 0:
+                        target_val = entry_mid * (1.0 + definition.target_pct / 100.0)
+                        targets = [target_val] if math.isfinite(target_val) else []
+                    else:
+                        targets = []
+                    entry_range = [entry_low, entry_high]
+                    risk_reward = (
+                        definition.target_pct / max(definition.stop_pct, 1e-9)
+                        if definition.target_pct > 0 and targets and stop is not None
+                        else None
+                    )
+                else:
+                    entry_range = []
+                    stop = None
+                    targets = []
+                    risk_reward = None
             technical_decision = decision
             evidence_gate = dict(family_gates[definition.family])
             if not evidence_gate["actionable"]:
@@ -2281,6 +2601,10 @@ def _current_signal_rows(
                 stop = None
                 targets = []
                 risk_reward = None
+            finite_entry_range = [v for v in (_finite(value, 2) for value in entry_range) if v is not None]
+            if len(finite_entry_range) != 2:
+                finite_entry_range = []
+            finite_targets = [v for v in (_finite(value, 2) for value in targets) if v is not None]
             history_positions = trade_groups.get((sid, definition.id))
             stock_history = trades.iloc[history_positions] if history_positions is not None else trades.iloc[0:0]
             current.append(
@@ -2298,8 +2622,8 @@ def _current_signal_rows(
                     "technical_decision": technical_decision,
                     "chase": chase,
                     "entry": {
-                        "range": [_finite(value, 2) for value in entry_range],
-                        "valid_bars": 3 if entry_range else 0,
+                        "range": finite_entry_range,
+                        "valid_bars": 3 if finite_entry_range else 0,
                         "trigger": (
                             "收盤條件成立；回測使用下一交易日開盤。尚無真實成交價，不提供月線掛單價或保證成交；先確認近期籌碼與開盤流動性。"
                             if definition.family in NEXT_OPEN_RESEARCH_FAMILIES else None
@@ -2313,7 +2637,7 @@ def _current_signal_rows(
                     } if definition.family in NEXT_OPEN_RESEARCH_FAMILIES else None,
                     "exit": {
                         "stop": _finite(stop, 2),
-                        "targets": [_finite(value, 2) for value in targets],
+                        "targets": finite_targets,
                         "time_stop_days": definition.primary_horizon if evidence_gate["actionable"] else None,
                         "trailing_stop_pct": (
                             7.0
@@ -2513,30 +2837,41 @@ def _apply_current_chip_confirmations(
     trust_map = bulk_trust_metrics(db, as_of)
     output: list[dict[str, Any]] = []
     for original in decisions:
+        def _clean_factor(val: Any) -> float | None:
+            if val is None or isinstance(val, bool) or (
+                type(val).__name__ == "bool" and getattr(type(val), "__module__", "") == "numpy"
+            ):
+                return None
+            try:
+                f = float(val)
+            except (TypeError, ValueError, OverflowError):
+                return None
+            return f if math.isfinite(f) else None
+
         item = dict(original)
         sid = str(item.get("stock_id") or "")
-        branch_net = (branch_map.get(sid) or {}).get(5)
+        branch_net = _clean_factor((branch_map.get(sid) or {}).get(5))
         retail = retail_map.get(sid) or {}
-        retail_change = retail.get("small_people_change") if retail.get("available") else None
+        retail_change = _clean_factor(retail.get("small_people_change")) if retail.get("available") else None
         custodian = custodian_map.get(sid) or {}
-        custodian_change = custodian.get("delta")
-        trust_net_2d = (trust_map.get(sid) or {}).get("net_2d_lots")
+        custodian_change = _clean_factor(custodian.get("delta"))
+        trust_net_2d = _clean_factor((trust_map.get(sid) or {}).get("net_2d_lots"))
         states = [
             {
                 "id": "main_5d_buy",
-                "state": "unknown" if branch_net is None else "pass" if float(branch_net) > 0 else "fail",
+                "state": "unknown" if branch_net is None else "pass" if branch_net > 0 else "fail",
                 "value": _finite(branch_net, 2),
                 "source": "broker_branch",
             },
             {
                 "id": "retail_selling",
-                "state": "unknown" if retail_change is None else "pass" if float(retail_change) < 0 else "fail",
+                "state": "unknown" if retail_change is None else "pass" if retail_change < 0 else "fail",
                 "value": _finite(retail_change, 0),
                 "source": "tdcc_small_accounts_levels_1_5",
             },
             {
                 "id": "custodian_accounts_decreasing",
-                "state": "unknown" if custodian_change is None else "pass" if float(custodian_change) < 0 else "fail",
+                "state": "unknown" if custodian_change is None else "pass" if custodian_change < 0 else "fail",
                 "value": _finite(custodian_change, 0),
                 "source": "tdcc_total_accounts",
             },
@@ -2555,8 +2890,8 @@ def _apply_current_chip_confirmations(
         exit_triggered = bool(
             branch_net is not None
             and trust_net_2d is not None
-            and float(branch_net) < 0
-            and float(trust_net_2d) < 0
+            and branch_net < 0
+            and trust_net_2d < 0
         )
         item["exit_alert"] = {
             "triggered": exit_triggered,
@@ -2564,13 +2899,13 @@ def _apply_current_chip_confirmations(
             "factors": [
                 {
                     "id": "main_5d_sell",
-                    "state": "unknown" if branch_net is None else "pass" if float(branch_net) < 0 else "fail",
+                    "state": "unknown" if branch_net is None else "pass" if branch_net < 0 else "fail",
                     "value": _finite(branch_net, 2),
                     "source": "broker_branch",
                 },
                 {
                     "id": "trust_2d_sell",
-                    "state": "unknown" if trust_net_2d is None else "pass" if float(trust_net_2d) < 0 else "fail",
+                    "state": "unknown" if trust_net_2d is None else "pass" if trust_net_2d < 0 else "fail",
                     "value": _finite(trust_net_2d, 2),
                     "source": "institutional_daily",
                 },
@@ -2598,22 +2933,52 @@ def _apply_current_chip_confirmations(
     return output
 
 
+def _latest_valid_kline_date(db: Session) -> date | None:
+    try:
+        cols = {
+            str(r[1])
+            for r in db.execute(text("PRAGMA table_info(kline_technical)")).fetchall()
+            if r and len(r) > 1 and r[1]
+        }
+    except Exception:
+        cols = set()
+    checks = [
+        "date IS NOT NULL",
+        "typeof(date) = 'text'",
+        "date GLOB '[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]*'",
+    ]
+    for col in ("open", "high", "low", "close", "volume"):
+        if not cols or col in cols:
+            checks.append(
+                f"{col} IS NOT NULL AND typeof({col}) IN ('integer', 'real') AND {col} > 0 AND {col} < 9e999"
+            )
+    rows = db.execute(
+        text(
+            f"""
+            SELECT DISTINCT date FROM kline_technical
+            WHERE {' AND '.join(checks)}
+            ORDER BY date DESC
+            """
+        )
+    ).fetchall()
+    for row in rows:
+        if not row or row[0] is None or isinstance(row[0], (bytes, bytearray)):
+            continue
+        raw = str(row[0]).strip()[:10]
+        if len(raw) != 10 or raw[4] != "-" or raw[7] != "-":
+            continue
+        try:
+            return date.fromisoformat(raw)
+        except (TypeError, ValueError, OverflowError):
+            continue
+    return None
+
+
 def build_strategy_lab_payload(db: Session, as_of: date | None = None) -> dict[str, Any]:
     if as_of is None:
-        row = db.execute(
-            text(
-                """
-                SELECT MAX(date) FROM kline_technical
-                WHERE open IS NOT NULL AND high IS NOT NULL
-                  AND low IS NOT NULL AND close IS NOT NULL
-                  AND open>0 AND high>0 AND low>0 AND close>0
-                  AND volume IS NOT NULL AND volume>0
-                """
-            )
-        ).fetchone()
-        if not row or row[0] is None:
+        as_of = _latest_valid_kline_date(db)
+        if as_of is None:
             return {"status": "unavailable", "reason": "no_kline_data", "model_version": MODEL_VERSION}
-        as_of = row[0] if isinstance(row[0], date) else date.fromisoformat(str(row[0])[:10])
     start = as_of - timedelta(days=365 * 10 + 180)
     query = text(
         """
@@ -2621,19 +2986,22 @@ def build_strategy_lab_payload(db: Session, as_of: date | None = None) -> dict[s
         FROM kline_technical k
         JOIN stock_basic s ON s.stock_id=k.stock_id
         WHERE k.date BETWEEN :start AND :end
+          AND typeof(k.date) = 'text'
+          AND k.date GLOB '[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]*'
           AND LENGTH(k.stock_id)=4
           AND k.stock_id GLOB '[0-9][0-9][0-9][0-9]'
-          AND k.open IS NOT NULL AND k.high IS NOT NULL
-          AND k.low IS NOT NULL AND k.close IS NOT NULL
-          AND k.open>0 AND k.high>0 AND k.low>0 AND k.close>0
-          AND k.volume IS NOT NULL AND k.volume>0
+          AND k.open IS NOT NULL AND typeof(k.open) IN ('integer', 'real') AND k.open>0 AND k.open<9e999
+          AND k.high IS NOT NULL AND typeof(k.high) IN ('integer', 'real') AND k.high>0 AND k.high<9e999
+          AND k.low IS NOT NULL AND typeof(k.low) IN ('integer', 'real') AND k.low>0 AND k.low<9e999
+          AND k.close IS NOT NULL AND typeof(k.close) IN ('integer', 'real') AND k.close>0 AND k.close<9e999
+          AND k.volume IS NOT NULL AND typeof(k.volume) IN ('integer', 'real') AND k.volume>0 AND k.volume<9e999
         ORDER BY k.stock_id, k.date
         """
     )
     raw = pd.read_sql_query(
         query,
         db.connection(),
-        params={"start": start.isoformat(), "end": as_of.isoformat()},
+        params={"start": start.isoformat(), "end": f"{as_of.isoformat()}~"},
     )
     if raw.empty:
         return {"status": "unavailable", "reason": "no_eligible_kline_data", "model_version": MODEL_VERSION}
@@ -2861,6 +3229,18 @@ def build_strategy_lab_payload(db: Session, as_of: date | None = None) -> dict[s
                 "factors": ["broker_branch_5d_net_buy", "tdcc_small_accounts_decrease", "tdcc_total_accounts_decrease"],
                 "history_boundary": "recent overlay only; excluded from long-horizon technical metrics",
             },
+            "market_view": {
+                "calibration_id": MARKET_VIEW_CALIBRATION_ID,
+                "source_report": "docs/reports/strategy_regression_analysis.md",
+                "ohlcv_weights": dict(MARKET_VIEW_CALIBRATED_OHLCV_WEIGHTS),
+                "total_weights": dict(_MARKET_VIEW_WEIGHTS),
+                "theme_overlay_max_weight": _MARKET_VIEW_WEIGHTS["theme_opportunity"],
+                "zero_weighted_legacy_factors": [
+                    "trend",
+                    "industry_relative_strength",
+                    "signed_volume",
+                ],
+            },
         },
         "coverage": {
             "kline_rows": int(len(raw)),
@@ -2967,17 +3347,25 @@ def _strategy_source_watermark(db: Session) -> dict[str, dict[str, Any]]:
     for table_name, columns in value_columns.items():
         if not inspector.has_table(table_name):
             continue
+        existing_cols = {
+            str(r[1])
+            for r in db.execute(text(f"PRAGMA table_info({table_name})")).fetchall()
+            if r and len(r) > 1 and r[1]
+        }
+        active_cols = tuple(c for c in columns if not existing_cols or c in existing_cols)
+        if not active_cols:
+            continue
         sum_sql = ", ".join(
-            f"ROUND(COALESCE(SUM(CAST({column} AS REAL)),0),6) AS {column}_sum"
-            for column in columns
+            f"ROUND(COALESCE(SUM(CASE WHEN typeof({column}) IN ('integer', 'real') AND ABS({column}) < 9e999 THEN CAST({column} AS REAL) ELSE 0.0 END),0),6) AS {column}_sum"
+            for column in active_cols
         )
         weighted_sql = ", ".join(
-            f"ROUND(COALESCE(SUM(((rowid % 1000003)+1)*COALESCE(CAST({column} AS REAL),0)),0),6) AS {column}_weighted"
-            for column in columns
+            f"ROUND(COALESCE(SUM(((rowid % 1000003)+1)*CASE WHEN typeof({column}) IN ('integer', 'real') AND ABS({column}) < 9e999 THEN CAST({column} AS REAL) ELSE 0.0 END),0),6) AS {column}_weighted"
+            for column in active_cols
         )
         row = db.execute(
             text(
-                f"SELECT COUNT(*) AS rows_n, MAX(date) AS last_date, MAX(rowid) AS last_rowid, "
+                f"SELECT COUNT(*) AS rows_n, MAX(CASE WHEN typeof(date) = 'text' THEN date ELSE NULL END) AS last_date, MAX(rowid) AS last_rowid, "
                 f"{sum_sql}, {weighted_sql} FROM {table_name}"
             )
         ).fetchone()
@@ -2986,12 +3374,12 @@ def _strategy_source_watermark(db: Session) -> dict[str, dict[str, Any]]:
             "last_date": str(row[1])[:10] if row and row[1] is not None else None,
             "last_rowid": int(row[2] or 0) if row else 0,
             "value_sums": {
-                column: float(row[3 + idx] or 0.0) if row else 0.0
-                for idx, column in enumerate(columns)
+                column: _finite(row[3 + idx], 6) if row else 0.0
+                for idx, column in enumerate(active_cols)
             },
             "weighted_sums": {
-                column: float(row[3 + len(columns) + idx] or 0.0) if row else 0.0
-                for idx, column in enumerate(columns)
+                column: _finite(row[3 + len(active_cols) + idx], 6) if row else 0.0
+                for idx, column in enumerate(active_cols)
             },
         }
     if inspector.has_table("company_profile_cache"):
@@ -3018,25 +3406,19 @@ def _strategy_source_watermark(db: Session) -> dict[str, dict[str, Any]]:
             "rows": len(profile_rows),
             "content_sha256": digest.hexdigest(),
         }
-    return output
+    output["market_view_calibration"] = {
+        "id": MARKET_VIEW_CALIBRATION_ID,
+        "weights": dict(_MARKET_VIEW_WEIGHTS),
+    }
+    return _json_ready(output)
 
 
 def get_strategy_lab_snapshot(db: Session, force: bool = False) -> dict[str, Any]:
     ensure_strategy_lab_table(db)
-    latest = db.execute(
-        text(
-            """
-                SELECT MAX(date) FROM kline_technical
-                WHERE open IS NOT NULL AND high IS NOT NULL
-                  AND low IS NOT NULL AND close IS NOT NULL
-                  AND open>0 AND high>0 AND low>0 AND close>0
-                  AND volume IS NOT NULL AND volume>0
-            """
-        )
-    ).scalar_one_or_none()
-    if latest is None:
+    latest_d = _latest_valid_kline_date(db)
+    if latest_d is None:
         return {"status": "unavailable", "reason": "no_kline_data", "model_version": MODEL_VERSION}
-    as_of = str(latest)[:10]
+    as_of = latest_d.isoformat()
     source_watermark = _strategy_source_watermark(db)
     if not force:
         cached = db.execute(
@@ -3055,10 +3437,12 @@ def get_strategy_lab_snapshot(db: Session, force: bool = False) -> dict[str, Any
                     return cached_payload
             except Exception:
                 pass
-    payload = {
-        **build_strategy_lab_payload(db, date.fromisoformat(as_of)),
-        "source_watermark": source_watermark,
-    }
+    payload = _json_ready(
+        {
+            **build_strategy_lab_payload(db, latest_d),
+            "source_watermark": source_watermark,
+        }
+    )
     encoded = json.dumps(payload, ensure_ascii=False, separators=(",", ":"), allow_nan=False)
     db.execute(
         text(

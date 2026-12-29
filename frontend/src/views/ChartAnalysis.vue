@@ -774,6 +774,10 @@ import {
   resolveManifestKlineDate,
   selectAnalysisPatternsForTimeframe,
 } from "../models/chartModel.js";
+import {
+  marketDriverLabel,
+  selectMarketViewDrivers,
+} from "../models/strategyEvidenceModel.js";
 import { isPsValuation } from "../models/valuationModel.js";
 import StockSearch from "../components/StockSearch.vue";
 import FactorStateBadges from "../components/FactorStateBadges.vue";
@@ -853,7 +857,7 @@ const activeSupplyView = computed(() => {
     };
   }
   const sid = selectedSegmentId.value || sc.active_segment_id || sc.primary_segment?.id;
-  const view = (sc.views && sid && sc.views[sid]) || null;
+  const view = (sc.views && typeof sc.views === "object" && typeof sid === "string" && Object.hasOwn(sc.views, sid) ? sc.views[sid] : null) || null;
   if (view) return view;
   return {
     stage: sc.stage || "",
@@ -897,9 +901,12 @@ let patternOverlays = [];
 let patternMarkers = [];
 let branchMarkers = [];
 
+function ownLookup(table, key, fallback = "") {
+  return typeof key === "string" && Object.hasOwn(table, key) ? table[key] : fallback;
+}
 function tfLabel(t) { return t === "D" ? "日" : t === "W" ? "週" : "月"; }
 function catLabel(c) {
-  return { reversal: "反轉", continuation: "整理", bilateral: "雙向", candlestick: "K線組合" }[c] || c;
+  return ownLookup({ reversal: "反轉", continuation: "整理", bilateral: "雙向", candlestick: "K線組合" }, c, c);
 }
 function dirLabel(d) { return d === "bullish" ? "看多" : d === "bearish" ? "看空" : "雙向"; }
 
@@ -972,11 +979,11 @@ function fmtNumber(v, digits = 2) {
 }
 
 function strategyDecisionLabel(value) {
-  return ({ buy_on_confirmation: "確認後分批買進", wait_entry_open: "等待隔日開盤確認", wait_pullback: "等待回檔條件", wait_chip_confirmation: "等待籌碼確認", wait_backtest_evidence: "等待樣本外證據", wait_integrated_confirmation: "等待綜合條件確認", avoid_or_reduce: "避開／減碼", wait_for_signal: "等待策略觸發" })[value] || "策略觀察";
+  return ownLookup({ buy_on_confirmation: "確認後分批買進", wait_entry_open: "等待隔日開盤確認", wait_pullback: "等待回檔條件", wait_chip_confirmation: "等待籌碼確認", wait_backtest_evidence: "等待樣本外證據", wait_integrated_confirmation: "等待綜合條件確認", avoid_or_reduce: "避開／減碼", wait_for_signal: "等待策略觸發" }, value, "策略觀察");
 }
 
 function strategyChaseLabel(value) {
-  return ({ chase_allowed: "突破初段可分批評估", pullback_only: "以回檔條件為主", do_not_chase: "等待更合適的觸發條件" })[value] || "等待確認";
+  return ownLookup({ chase_allowed: "突破初段可分批評估", pullback_only: "以回檔條件為主", do_not_chase: "等待更合適的觸發條件" }, value, "等待確認");
 }
 
 function strategyMarketViewLabel(value) {
@@ -988,30 +995,15 @@ function strategyMarketViewClass(value) {
 }
 
 function strategyMarketConfidenceLabel(value) {
-  return ({ high: "高信心", medium: "中等信心", low: "低信心" })[value] || "信心待補";
+  return ownLookup({ high: "高信心", medium: "中等信心", low: "低信心" }, value, "信心待補");
 }
 
 function topStrategyViewDrivers(view) {
-  return (view?.drivers || [])
-    .filter((driver) => !["theme_opportunity", "data_quality"].includes(String(driver?.id || "")) && driver?.score != null && Number.isFinite(Number(driver.score)))
-    .sort((left, right) => {
-      const leftWeight = left?.weight != null && Number.isFinite(Number(left.weight)) ? Number(left.weight) : 1;
-      const rightWeight = right?.weight != null && Number.isFinite(Number(right.weight)) ? Number(right.weight) : 1;
-      const leftImpact = Math.abs(Number(left.score) * leftWeight);
-      const rightImpact = Math.abs(Number(right.score) * rightWeight);
-      return rightImpact - leftImpact;
-    })
-    .slice(0, 3);
+  return selectMarketViewDrivers(view, 3);
 }
 
 function strategyDriverLabel(value) {
-  return ({
-    trend: "趨勢",
-    signed_volume: "量價延續",
-    industry_relative_strength: "產業相對強弱",
-    chip: "籌碼",
-    valuation: "估值",
-  })[value] || value || "方向因子";
+  return marketDriverLabel(value) || "方向因子";
 }
 
 function strategyDriverSummary(driver) {
@@ -1038,26 +1030,26 @@ function strategyUsesTimeExit(decision) {
 }
 
 function strategyThemeStatusLabel(value) {
-  return ({
+  return ownLookup({
     confirmed_product_exposure: "已確認產品曝險",
     company_disclosed: "公司已揭露",
     qualification_and_ramp_watch: "驗證／放量觀察",
     market_narrative_watch: "市場題材觀察",
-  })[value] || "題材觀察";
+  }, value, "題材觀察");
 }
 
 function strategyWatchCondition(decision) {
   const trigger = String(decision?.entry?.trigger || "").trim();
   if (trigger) return trigger;
   const finalDecision = decision?.final_decision || decision?.decision;
-  return ({
+  return ownLookup({
     wait_chip_confirmation: "等待近期分點買超與集保集中條件同時確認。",
     wait_backtest_evidence: "等待同策略的樣本外淨期望與獲利因子通過執行門檻。",
     wait_entry_open: "收盤訊號成立；隔日開盤成交價尚未知，先確認籌碼與流動性，不使用未回測的月線掛單。",
     wait_integrated_confirmation: "等待價格、估值與籌碼的綜合條件改善。",
     avoid_or_reduce: "等待出貨警示解除，再重新檢查趨勢與籌碼。",
     wait_for_signal: "等待所選策略的價格與成交量條件成立。",
-  })[finalDecision] || "等待下一個可驗證的策略條件成立。";
+  }, finalDecision, "等待下一個可驗證的策略條件成立。");
 }
 
 function strategyQualitySummary(view) {
@@ -1084,11 +1076,11 @@ function strategyQualitySummary(view) {
 }
 
 function strategyFamilyLabel(value) {
-  return ({ breakout: "量價突破", boll_squeeze: "布林收斂突破", ma20_pullback: "月線回檔", floor_reversal: "地板反轉", distribution_warning: "出貨警示", persistent_momentum: "報酬持續性動能", signed_volume_continuation: "Signed-volume 量價延續", trend_filtered_reversion: "上升趨勢短線超跌", annual_high_proximity: "年度高點附近趨勢" })[value] || value || "策略";
+  return ({ breakout: "量價突破", boll_squeeze: "布林收斂突破", ma20_pullback: "月線回檔", floor_reversal: "地板反轉", distribution_warning: "出貨警示", persistent_momentum: "報酬持續性動能", signed_volume_continuation: "Signed-volume 量價延續", trend_filtered_reversion: "上升趨勢短線超跌", annual_high_proximity: "年度高點附近趨勢" })[typeof value === "string" && !(value in Object.prototype) ? value : ""] || value || "策略";
 }
 
 function strategyRegimeLabel(value) {
-  return ({ bull_normal_vol: "多頭／常態波動", bull_high_vol: "多頭／高波動", range_normal_vol: "區間／常態波動", range_high_vol: "區間／高波動", bear_normal_vol: "空頭／常態波動", bear_high_vol: "空頭／高波動" })[value] || value || "盤勢未知";
+  return ownLookup({ bull_normal_vol: "多頭／常態波動", bull_high_vol: "多頭／高波動", range_normal_vol: "區間／常態波動", range_high_vol: "區間／高波動", bear_normal_vol: "空頭／常態波動", bear_high_vol: "空頭／高波動" }, value, value || "盤勢未知");
 }
 
 function strategyRange(values) {
@@ -1100,16 +1092,16 @@ function strategyTargets(values) {
 }
 
 function strategyDecisionClass(value) {
-  return ({ buy_on_confirmation: "decision-buy", wait_entry_open: "decision-wait", wait_pullback: "decision-wait", wait_chip_confirmation: "decision-wait", wait_backtest_evidence: "decision-wait", wait_integrated_confirmation: "decision-wait", avoid_or_reduce: "decision-avoid", wait_for_signal: "decision-wait" })[value] || "";
+  return ownLookup({ buy_on_confirmation: "decision-buy", wait_entry_open: "decision-wait", wait_pullback: "decision-wait", wait_chip_confirmation: "decision-wait", wait_backtest_evidence: "decision-wait", wait_integrated_confirmation: "decision-wait", avoid_or_reduce: "decision-avoid", wait_for_signal: "decision-wait" }, value, "");
 }
 
 function profileSourceLabel(value) {
-  return ({
+  return ownLookup({
     curated: "第一方證據已覆核",
     official_website: "公司官網摘要",
     reference: "外部參考（未逐檔覆核）",
     taxonomy_fallback: "產業分類暫補",
-  })[value] || "來源待覆核";
+  }, value, "來源待覆核");
 }
 
 function profileDateLabel(value) {
@@ -1125,12 +1117,12 @@ function profileProductsLabel(value) {
 }
 
 function themeStatusLabel(value) {
-  return ({
+  return ownLookup({
     company_disclosed: "公司已揭露",
     confirmed_product_exposure: "產品曝險已確認",
     qualification_and_ramp_watch: "驗證／放量觀察",
     market_narrative_watch: "市場題材觀察",
-  })[value] || "題材待覆核";
+  }, value, "題材待覆核");
 }
 
 function themeStatusClass(value) {
@@ -1157,33 +1149,33 @@ function signedInteger(v) {
 }
 
 function etfSignalLabel(value) {
-  return {
+  return ownLookup({
     net_inflow: "最新可比快照：持有此股的 ETF 合計加碼。",
     net_outflow: "最新可比快照：持有此股的 ETF 合計減碼。",
     mixed: "ETF 加減碼方向分歧。",
     insufficient_history: "ETF 快照不足兩期，目前只顯示持倉，不判定進出。",
-  }[value] || "ETF 進出資料待更新。";
+  }, value, "ETF 進出資料待更新。");
 }
 
 function warrantSignalLabel(value) {
-  return {
+  return ownLookup({
     call_activity_anomaly: "認購權證活動顯著放大，偏多資金代理升溫",
     put_activity_anomaly: "認售權證活動顯著放大，避險或偏空代理升溫",
     two_way_activity_anomaly: "認購與認售雙向活動同時放大",
     activity_watch: "權證成交活動高於近期一般水準",
     normal: "權證活動在近期一般範圍",
     baseline: "正在建立近期權證比較基準",
-  }[value] || "尚無權證活動判定";
+  }, value, "尚無權證活動判定");
 }
 
 function branchNatureLabel(value) {
-  return {
+  return ownLookup({
     foreign: "外資券商通道",
     swing: "波段型分點",
     next_day: "隔日沖型",
     retail: "零售通路型",
     accumulate: "累積型",
-  }[value] || "一般分點";
+  }, value, "一般分點");
 }
 
 function branchActionLabel(row) {
@@ -1195,7 +1187,7 @@ function branchActionLabel(row) {
 }
 
 function cbSignalLabel(value) {
-  return { potential_dilution: "轉換壓力偏高", watch: "接近轉換區", low: "轉換壓力低" }[value] || "觀察";
+  return ownLookup({ potential_dilution: "轉換壓力偏高", watch: "接近轉換區", low: "轉換壓力低" }, value, "觀察");
 }
 
 function metricTone(v, positiveGood = true) {
@@ -1208,46 +1200,46 @@ function metricTone(v, positiveGood = true) {
 }
 
 function trendLabel(value) {
-  return {
+  return ownLookup({
     strong_up: "強勢多頭",
     up: "多頭",
     neutral: "盤整",
     down: "空頭",
     strong_down: "強勢空頭",
     pending: "待更新",
-  }[value] || value || "盤整";
+  }, value, value || "盤整");
 }
 
 function transmissionTypeLabel(value) {
-  return {
+  return ownLookup({
     cost_pressure: "成本壓力",
     pass_through: "轉嫁能力",
     momentum_drag: "動能拖累",
     demand_pull: "需求拉動",
     insufficient: "證據不足",
     neutral: "中性觀察",
-  }[value] || "傳導訊號";
+  }, value, "傳導訊號");
 }
 
 function transmissionDirectionLabel(value) {
-  return {
+  return ownLookup({
     upstream_rising: "上游偏強",
     upstream_bearish: "上游偏弱",
     demand_rising: "需求偏強",
     unknown: "方向待確認",
     insufficient_upstream: "上游訊號不足",
-  }[value] || value || "";
+  }, value, value || "");
 }
 
 function supplyEventLabel(value) {
-  return {
+  return ownLookup({
     price_increase: "漲價",
     price_decrease: "降價",
     shortage: "缺貨",
     capacity_expansion: "擴產",
     inventory_adjustment: "庫存",
     demand_signal: "需求",
-  }[value] || "事件";
+  }, value, "事件");
 }
 
 function globalLeaderChartLink(leader) {
@@ -1394,7 +1386,7 @@ const valuationTierClass = computed(() => {
   return "tone-neutral";
 });
 const bestPattern = computed(() => patterns.value?.[0] || null);
-const forecastMethodText = computed(() => ({
+const forecastMethodText = computed(() => ownLookup({
   ttm: "近四季 TTM",
   ytd_annualized: "公告季度年化",
   reported_run_rate: "公告單季 run-rate",
@@ -1403,7 +1395,7 @@ const forecastMethodText = computed(() => ({
   cyclical_revenue_run_rate: "景氣循環營收動能校正",
   analyst_consensus: "經覆核次年度法人共識",
   peer_ps: "同業 P/S 替代估值",
-}[valuationSnapshot.value?.forecast_method] || "前瞻 EPS 模型"));
+}, valuationSnapshot.value?.forecast_method, "前瞻 EPS 模型"));
 
 function applyStockAnalysisPayload(payload, targetTf) {
   analysis.value = payload || null;
@@ -2306,7 +2298,7 @@ function addPatternLine(points, color, opts = {}) {
 }
 
 const DIR_COLOR = { bullish: "#34c759", bearish: "#ff3b30", both: "#0071e3" };
-function colorOf(p) { return DIR_COLOR[p.direction || "both"]; }
+function colorOf(p) { return ownLookup(DIR_COLOR, p?.direction, DIR_COLOR.both); }
 
 function drawPattern(p) {
   if (!chart || !p || !p.anchors || !p.anchors.length) return;

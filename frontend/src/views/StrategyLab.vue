@@ -1216,6 +1216,8 @@ import {
   hasExecutableTradePlan,
   isStressFragile,
   isStressThin,
+  marketDriverLabel as resolveMarketDriverLabel,
+  selectMarketViewDrivers,
   signalDirection,
   sortHorizonEntries,
   sortRegimeRows,
@@ -1332,7 +1334,7 @@ const signalCounts = computed(() => {
 });
 
 const signalCountsByFamily = computed(() => {
-  const counts = {};
+  const counts = Object.create(null);
   for (const item of allSignals.value) {
     if (!item?.family) continue;
     counts[item.family] = (counts[item.family] || 0) + 1;
@@ -1378,7 +1380,9 @@ const filteredSignals = computed(() =>
     dateContext: signalDateContext.value,
   })
 );
-const filteredUniqueStockCount = computed(() => new Set(filteredSignals.value.map((s) => s.stock_id)).size);
+const filteredUniqueStockCount = computed(
+  () => new Set(filteredSignals.value.map((s) => String(s?.stock_id || "").trim()).filter(Boolean)).size
+);
 const visibleSignals = computed(() => filteredSignals.value.slice(0, signalLimit.value));
 const remainingSignalCount = computed(() => Math.max(0, filteredSignals.value.length - visibleSignals.value.length));
 const hasActiveSignalFilter = computed(() => Boolean(
@@ -1477,22 +1481,25 @@ function formatTurnover(millions) {
   if (n >= 100) return `${(n / 100).toFixed(2)} 億`;
   return `${n.toFixed(0)} 百萬`;
 }
+function ownLookup(table, key, fallback = "") {
+  return typeof key === "string" && Object.hasOwn(table, key) ? table[key] : fallback;
+}
 function decisionLabel(value) {
-  return ({
+  return ownLookup({
     buy_on_confirmation: "確認後買進",
     wait_pullback: "等待回檔條件",
     wait_chip_confirmation: "等待籌碼確認",
     wait_backtest_evidence: "等待樣本外證據",
     wait_entry_open: "等待隔日開盤",
     avoid_or_reduce: "避開／減碼",
-  })[value] || value || "觀察";
+  }, value, value || "觀察");
 }
 function chaseLabel(value) {
-  return ({
+  return ownLookup({
     chase_allowed: "突破初段可分批評估",
     pullback_only: "以回檔條件為主",
     do_not_chase: "等待更合適的觸發條件",
-  })[value] || "等待確認";
+  }, value, "等待確認");
 }
 function itemDateStatus(item) {
   return assessStrategyDecisionDate(item, signalDateContext.value);
@@ -1507,19 +1514,12 @@ function strategyExecutionLabel(item) {
   return hasStrategyTradePlan(item) ? chaseLabel(item.chase) : "方向保留，等待執行條件";
 }
 function marketViewLabel(value) { return value === "bullish" ? "偏多研究觀點" : value === "bearish" ? "偏空研究觀點" : "方向資料不足"; }
-function marketConfidenceLabel(value) { return ({ high: "高信心", medium: "中等信心", low: "低信心" })[value] || "信心待補"; }
+function marketConfidenceLabel(value) { return ownLookup({ high: "高信心", medium: "中等信心", low: "低信心" }, value, "信心待補"); }
 function marketViewDrivers(view) {
-  return (view?.drivers || [])
-    .filter((driver) => !["theme_opportunity", "data_quality"].includes(String(driver?.id || "")) && finite(driver?.score) != null)
-    .sort((left, right) => marketDriverImpact(right) - marketDriverImpact(left))
-    .slice(0, 3);
-}
-function marketDriverImpact(driver) {
-  const weight = finite(driver?.weight) ?? 1;
-  return Math.abs((finite(driver?.score) ?? 0) * weight);
+  return selectMarketViewDrivers(view, 3);
 }
 function marketDriverLabel(value) {
-  return ({ trend: "趨勢", signed_volume: "量價延續", industry_relative_strength: "產業相對強弱", chip: "籌碼", valuation: "估值" })[value] || value || "方向因子";
+  return resolveMarketDriverLabel(value) || "方向因子";
 }
 function marketDriverSummary(driver) {
   const score = finite(driver?.score) ?? 0;
@@ -1543,33 +1543,33 @@ function variantKindLabel(item) {
   return item?.optimized ? "條件優化" : "基線";
 }
 function marketThemeStatusLabel(value) {
-  return ({
+  return ownLookup({
     confirmed_product_exposure: "已確認產品曝險",
     company_disclosed: "公司已揭露",
     qualification_and_ramp_watch: "驗證／放量觀察",
     market_narrative_watch: "市場題材觀察",
-  })[value] || "題材觀察";
+  }, value, "題材觀察");
 }
 function strategyWatchCondition(item) {
   const trigger = String(item?.entry?.trigger || "").trim();
   if (trigger) return trigger;
-  return ({
+  return ownLookup({
     wait_chip_confirmation: "等待近期分點買超與集保集中條件同時確認。",
     wait_backtest_evidence: "等待同策略的樣本外淨期望與獲利因子通過執行門檻。",
     wait_entry_open: "收盤後訊號已成立，等待隔日實際開盤價，再評估風險；今日沒有可執行價位。",
     avoid_or_reduce: "等待出貨警示解除，再重新檢查趨勢與籌碼。",
     wait_for_signal: "等待所選策略的價格與成交量條件成立。",
-  })[item?.decision] || "等待下一個可驗證的策略條件成立。";
+  }, item?.decision, "等待下一個可驗證的策略條件成立。");
 }
 function decisionTone(value) {
-  return ({
+  return ownLookup({
     buy_on_confirmation: "decision-buy",
     wait_pullback: "decision-wait",
     wait_chip_confirmation: "decision-wait",
     wait_backtest_evidence: "decision-wait",
     wait_entry_open: "decision-wait",
     avoid_or_reduce: "decision-avoid",
-  })[value] || "";
+  }, value, "");
 }
 function profitFactor(metrics) {
   const label = formatProfitFactor(metrics);
@@ -1600,10 +1600,10 @@ function yearDots(row) {
     }));
 }
 function foldReasonLabel(reason) {
-  return ({
+  return ownLookup({
     training_sample_insufficient: "首年訓練樣本不足（不選模）",
     no_candidate_ready: "無可用候選版本",
-  })[reason] || reason || "未選模";
+  }, reason, reason || "未選模");
 }
 function returnBarWidth(value) {
   const n = finite(value);
@@ -1611,7 +1611,7 @@ function returnBarWidth(value) {
   return `${Math.min(100, Math.max(4, Math.abs(n) * 20))}%`;
 }
 function stockSignalMeta(stockId) {
-  return stockSignalMap.value.get(String(stockId || "")) || null;
+  return stockSignalMap.value.get(String(stockId || "").trim()) || null;
 }
 function filterByStock(stockId) {
   signalBucket.value = "all";
@@ -1661,7 +1661,7 @@ function inspectVariantBreakdown(variantId) {
   tab.value = "breakdowns";
 }
 function sourceRole(value) {
-  return ({
+  return ownLookup({
     pocket: "基礎籌碼條件",
     main_trust: "主力＋投信",
     branch: "關鍵分點",
@@ -1680,7 +1680,7 @@ function sourceRole(value) {
     transaction_tax: "官方證交稅依據",
     backtest_overfitting: "回測過度擬合研究",
     anomaly_trading_costs: "交易成本與異象研究",
-  })[value] || value || "方法來源";
+  }, value, value || "方法來源");
 }
 
 function applyRequestedFamily(requested) {

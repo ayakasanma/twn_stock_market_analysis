@@ -92,12 +92,16 @@ function count(value) {
   return number != null && Number.isInteger(number) && number >= 0 ? number : null;
 }
 
+function own(map, key) {
+  return typeof key === "string" && Object.hasOwn(map, key) ? map[key] : undefined;
+}
+
 export function strategyFamilyLabel(family) {
-  return FAMILY_NAMES[family] || family || "未知家族";
+  return own(FAMILY_NAMES, family) || family || "未知家族";
 }
 
 export function strategyRegimeLabel(value) {
-  return REGIME_LABELS[value] || value || "未知";
+  return own(REGIME_LABELS, value) || value || "未知";
 }
 
 const EXIT_POLICY_DESCRIPTIONS = {
@@ -107,19 +111,62 @@ const EXIT_POLICY_DESCRIPTIONS = {
 };
 
 export function strategyExitPolicyLabel(value) {
-  return EXIT_POLICY_LABELS[value] || "出場規則未標示";
+  return own(EXIT_POLICY_LABELS, value) || "出場規則未標示";
 }
 
 export function strategyExitPolicyDescription(policyId, rawDescription = "") {
-  return EXIT_POLICY_DESCRIPTIONS[policyId] || String(rawDescription || "");
+  return own(EXIT_POLICY_DESCRIPTIONS, policyId) || String(rawDescription || "");
 }
 
 export function formatGateReason(code) {
-  return GATE_REASON_LABELS[code] || String(code || "未通過證據門檻");
+  return own(GATE_REASON_LABELS, code) || String(code || "未通過證據門檻");
 }
 
 export function exitReasonLabel(reason) {
-  return EXIT_REASON_LABELS[reason] || String(reason || "其他出場");
+  return own(EXIT_REASON_LABELS, reason) || String(reason || "其他出場");
+}
+
+export const MARKET_DRIVER_NAMES = {
+  annual_high_proximity: "年度高點接近度",
+  volatility: "低波動防禦",
+  trend: "趨勢",
+  signed_volume: "量價延續",
+  industry_relative_strength: "產業相對強弱",
+  chip: "籌碼",
+  valuation: "估值",
+};
+
+const EXCLUDED_MARKET_DRIVER_IDS = new Set(["theme_opportunity", "data_quality"]);
+
+export function marketDriverLabel(value) {
+  const key = String(value ?? "");
+  return Object.hasOwn(MARKET_DRIVER_NAMES, key) ? MARKET_DRIVER_NAMES[key] : key;
+}
+
+export function selectMarketViewDrivers(view, limit = 3) {
+  const maxItems = Number.isInteger(limit) && limit >= 0 ? limit : 3;
+  if (maxItems === 0) return [];
+  const drivers = Array.isArray(view?.drivers) ? view.drivers : [];
+  return drivers
+    .filter((driver) => {
+      const id = String(driver?.id ?? "").trim();
+      if (!id || EXCLUDED_MARKET_DRIVER_IDS.has(id)) return false;
+      if (evidenceNumber(driver?.score) == null) return false;
+      const rawWeight = driver?.weight;
+      const weight = rawWeight == null ? 1 : evidenceNumber(rawWeight);
+      return weight != null && weight > 0;
+    })
+    .sort((left, right) => {
+      const leftWeight = left?.weight == null ? 1 : evidenceNumber(left?.weight);
+      const rightWeight = right?.weight == null ? 1 : evidenceNumber(right?.weight);
+      const leftImpact = Math.abs(evidenceNumber(left?.score) * leftWeight);
+      const rightImpact = Math.abs(evidenceNumber(right?.score) * rightWeight);
+      if (rightImpact !== leftImpact) return rightImpact - leftImpact;
+      const leftId = String(left.id ?? "").trim();
+      const rightId = String(right.id ?? "").trim();
+      return leftId < rightId ? -1 : leftId > rightId ? 1 : 0;
+    })
+    .slice(0, maxItems);
 }
 
 export function formatProfitFactor(metrics) {
@@ -322,7 +369,7 @@ function familyModel(family, gates) {
   return {
     family: family.family,
     label: strategyFamilyLabel(family.family),
-    hypothesis: HYPOTHESES[family.family] || null,
+    hypothesis: own(HYPOTHESES, family.family) || null,
     direction: family.direction,
     status: family.status || family.metrics?.status || null,
     // This is only the server's evidence verdict, never a permission to trade.
@@ -393,16 +440,22 @@ export function buildStrategyEvidence(payload, { evidenceOnly = true, sortBy = "
 /** Strictly enforces server evidence_gate.actionable === true and date consistency before exposing trade levels. */
 export function hasExecutableTradePlan(item, dateContext = null) {
   const values = item?.entry?.range;
-  const baseValid = Boolean(
-    item
-    && item.is_active_signal !== false
-    && item.evidence_gate?.actionable === true
-    && ["buy_on_confirmation", "wait_pullback"].includes(item.final_decision || item.decision)
-    && Array.isArray(values)
-    && values.length === 2
-    && values.every((value) => evidenceNumber(value) != null)
-  );
-  if (!baseValid) return false;
+  const effectiveDecision = item?.final_decision || item?.decision;
+  if (
+    !item
+    || item.is_active_signal === false
+    || item.evidence_gate?.actionable !== true
+    || !["buy_on_confirmation", "wait_pullback"].includes(effectiveDecision)
+    || !Array.isArray(values)
+    || values.length !== 2
+  ) {
+    return false;
+  }
+  const low = evidenceNumber(values[0]);
+  const high = evidenceNumber(values[1]);
+  if (low == null || high == null || low <= 0 || high <= 0 || low > high) {
+    return false;
+  }
   return assessStrategyDecisionDate(item, dateContext).isConsistent;
 }
 
@@ -459,7 +512,7 @@ export function filterAndSortSignals(signals, options = {}) {
     if (bucket === "chip_wait" && !(actionable && item.decision === "wait_chip_confirmation")) return false;
     if (bucket === "avoid" && !(actionable && item.decision === "avoid_or_reduce")) return false;
     if (bucket === "research_only" && actionable) return false;
-    if (bucket === "multi_family" && (stockMap.get(String(item.stock_id || ""))?.count || 0) < 2) return false;
+    if (bucket === "multi_family" && (stockMap.get(String(item.stock_id || "").trim())?.count || 0) < 2) return false;
     if (bucket === "exit_alert" && !item.exit_alert?.triggered) return false;
 
     if (family && item.family !== family) return false;
@@ -476,7 +529,7 @@ export function filterAndSortSignals(signals, options = {}) {
   });
 
   const decisionRank = (item) => {
-    const base = DECISION_PRIORITY[item?.decision] ?? 6;
+    const base = own(DECISION_PRIORITY, item?.decision) ?? 6;
     return item?.evidence_gate?.actionable === true ? base : Math.max(base, 5);
   };
   const stockKey = (item) => String(item?.stock_id || "");
