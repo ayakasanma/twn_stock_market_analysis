@@ -499,7 +499,7 @@ class OciPipelineAndOpsHardeningTests(unittest.TestCase):
         self.assertIn("diff -u /tmp/strategy-cache-before.sha256 /tmp/strategy-cache-after.sha256", research_wf)
 
         watchdog_wf = (ROOT / ".github" / "workflows" / "daily-refresh-watchdog.yml").read_text(encoding="utf-8")
-        self.assertIn('[ "${taipei_dow}" -eq 3 ]', watchdog_wf)
+        self.assertIn('[ "${session_dow}" -eq 3 ]', watchdog_wf)
 
         # Validate bash syntax of every OCI shell script.
         for script in sorted((ROOT / "ops" / "oci").rglob("*.sh")):

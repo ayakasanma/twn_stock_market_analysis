@@ -30,6 +30,10 @@
     <div class="card">
       <h2>快速建倉建議</h2>
       <p class="muted">以估值、價格位置、法人／ETF 與關鍵分點共同評分；分點資料不足會標示，不會直接排除。</p>
+      <p v-if="watchlistHistoricalBanner" class="historical-banner" role="status">
+        <strong>{{ watchlistHistoricalBanner.title }}</strong>
+        <span>{{ watchlistHistoricalBanner.detail }}</span>
+      </p>
       <div v-if="scanResult.length" class="table-wrap">
         <table>
           <thead>
@@ -55,13 +59,23 @@
               <strong :class="r.setup_score >= 78 ? 'positive' : (r.setup_score >= 66 ? 'warn' : 'muted')">
                 {{ r.setup_score?.toFixed(1) }}
               </strong>
-              <span>{{ r.action }}</span>
+              <span v-if="rowDateStatus(r).isHistorical" class="warn">歷史：{{ r.action }}</span>
+              <span v-else>{{ r.action }}</span>
             </td>
             <td class="validation-cell">
-              <strong v-if="hasExecutablePlan(r)" :class="chaseClass(r.chase)">{{ chaseLabel(r.chase) }}</strong>
+              <template v-if="rowDateStatus(r).isHistorical">
+                <strong class="warn">{{ r.strategy_validation?.is_active_signal === false ? "策略待更新" : "歷史訊號" }}</strong>
+                <small class="warn">{{ rowDateStatus(r).detail }}</small>
+              </template>
+              <template v-else-if="!rowDateStatus(r).isConsistent && r.strategy_validation">
+                <strong class="muted">{{ rowDateStatus(r).label || "日期未對齊" }}</strong>
+                <small class="warn">{{ rowDateStatus(r).detail }}</small>
+              </template>
+              <strong v-else-if="hasExecutablePlan(r)" :class="chaseClass(r.chase)">{{ chaseLabel(r.chase) }}</strong>
               <strong v-else class="muted">目前無可執行進場計畫</strong>
               <template v-if="r.strategy_validation">
                 <span>{{ strategyFamilyLabel(r.strategy_validation.family) }}</span>
+                <small v-if="!rowDateStatus(r).isHistorical && rowDateStatus(r).strategyDate">策略日 {{ rowDateStatus(r).strategyDate }}</small>
                 <small v-if="r.strategy_validation.is_active_signal === false" class="warn">目前未觸發，只顯示條件式歷史</small>
                 <small>樣本外 n={{ fmtInt(r.strategy_validation.backtest?.walk_forward_market?.sample_count) }}</small>
                 <small>{{ r.strategy_validation.family === "distribution_warning" ? "避跌效益" : "淨平均" }} <b :class="metricClass(r.strategy_validation.backtest?.walk_forward_market?.avg_return_pct)">{{ pct(r.strategy_validation.backtest?.walk_forward_market?.avg_return_pct) }}</b> · 勝率 {{ pct(r.strategy_validation.backtest?.walk_forward_market?.win_rate_pct) }}</small>
@@ -83,7 +97,9 @@
                 </small>
               </template>
               <template v-else>
-                <strong class="muted">不提供進場價</strong>
+                <strong :class="rowDateStatus(r).isHistorical ? 'warn' : 'muted'">
+                  {{ rowDateStatus(r).isHistorical ? "歷史訊號（不提供進場價）" : "不提供進場價" }}
+                </strong>
                 <small>{{ executionBlockReason(r) }}</small>
               </template>
             </td>
@@ -145,9 +161,14 @@
 </template>
 
 <script setup>
-import { ref, shallowRef, onMounted } from "vue";
-import { cachedFetch, fetchJson, invalidate, isStaticApiMode } from "../stores/apiCache";
-import { isWatchlistPlanExecutable } from "../models/chartModel.js";
+import { computed, ref, shallowRef, onMounted } from "vue";
+import { cachedFetch, fetchJson, fetchStaticManifest, invalidate, isStaticApiMode } from "../stores/apiCache";
+import {
+  assessWatchlistRowDate,
+  isWatchlistPlanExecutable,
+  normalizeIsoDate,
+  resolveManifestKlineDate,
+} from "../models/chartModel.js";
 import { strategyFamilyLabel } from "../models/strategyEvidenceModel.js";
 import StockSearch from "../components/StockSearch.vue";
 
@@ -163,6 +184,35 @@ const historyLoading = ref(false);
 const scanLoading = ref(false);
 const scanResult = shallowRef([]);
 const entrySignals = shallowRef({});
+const entrySignalsAsOf = ref("");
+const scanAsOf = ref("");
+const manifest = shallowRef(null);
+
+const manifestKlineDate = computed(() => resolveManifestKlineDate(manifest.value));
+const watchlistDateContext = computed(() => ({
+  latestKlineDate: manifestKlineDate.value,
+  payloadAsOf: scanAsOf.value || entrySignalsAsOf.value || null,
+}));
+const watchlistHistoricalBanner = computed(() => {
+  const kDate = manifestKlineDate.value;
+  const sDate = normalizeIsoDate(scanAsOf.value || entrySignalsAsOf.value);
+  if (kDate && sDate && kDate > sDate) {
+    return {
+      title: `歷史訊號（策略日 ${sDate}，K 線已更新至 ${kDate}）`,
+      detail: "最新收盤 K 線已更新，完整盤後建倉與策略資料尚未重算；以下舊日期訊號僅供歷史檢視，暫不顯示可執行進場價位。",
+    };
+  }
+  const historicalRow = scanResult.value
+    .map((row) => rowDateStatus(row))
+    .find((status) => status.isHistorical);
+  if (historicalRow) {
+    return {
+      title: historicalRow.detail || "歷史訊號提醒",
+      detail: "部分標的的策略基準日落後於最新 K 線日；舊日期訊號僅供歷史檢視，已停用可執行進場價位。",
+    };
+  }
+  return null;
+});
 
 function normalizeStockId(v) {
   return String(v || "")
@@ -192,6 +242,7 @@ function saveStaticWatchlist(ids) {
 async function loadEntrySignals(force = false) {
   const url = "/api/market/entry-signals?limit=5000";
   const payload = await cachedFetch(url, () => fetchJson(url, { force }), { force });
+  entrySignalsAsOf.value = payload?.as_of || "";
   entrySignals.value = Object.fromEntries(
     (payload.items || []).map((item) => [String(item.stock_id), item])
   );
@@ -265,10 +316,15 @@ async function migrateLegacyWatchlistIfNeeded() {
 async function initPage() {
   error.value = "";
   if (isStaticApiMode) {
-    try {
-      await loadEntrySignals();
-    } catch (e) {
-      error.value = e?.message || "載入全市場建倉資料失敗";
+    const [signalsRes, manifestRes] = await Promise.allSettled([
+      loadEntrySignals(),
+      fetchStaticManifest(),
+    ]);
+    if (signalsRes.status === "rejected") {
+      error.value = signalsRes.reason?.message || "載入全市場建倉資料失敗";
+    }
+    if (manifestRes.status === "fulfilled" && manifestRes.value) {
+      manifest.value = manifestRes.value;
     }
   }
   await migrateLegacyWatchlistIfNeeded();
@@ -396,18 +452,25 @@ async function scanBuildCandidates() {
   try {
     const ids = watchlist.value.map((x) => x.stock_id).join(",");
     if (isStaticApiMode) {
-      if (!Object.keys(entrySignals.value).length) await loadEntrySignals();
+      const tasks = [];
+      if (!Object.keys(entrySignals.value).length) tasks.push(loadEntrySignals());
+      if (!manifest.value) {
+        tasks.push(fetchStaticManifest().then((m) => { if (m) manifest.value = m; }));
+      }
+      if (tasks.length) await Promise.all(tasks);
+      scanAsOf.value = entrySignalsAsOf.value || "";
       scanResult.value = ids
         .split(",")
         .map((id) => entrySignals.value[id])
         .filter(Boolean)
         .sort((a, b) => Number(b.setup_score || 0) - Number(a.setup_score || 0));
-      message.value = `評估完成：${scanResult.value.length} 檔候選（每日靜態快取更新）。`;
+      message.value = `評估完成：${scanResult.value.length} 檔候選（基準日 ${entrySignalsAsOf.value || "-"}，每日靜態快取更新）。`;
       return;
     }
     const data = await fetchJson(
       `/api/watchlist/build-candidates?stock_ids=${encodeURIComponent(ids)}&lookback_days=180&limit=${Math.max(50, watchlist.value.length)}`
     );
+    scanAsOf.value = data.as_of || "";
     scanResult.value = data.items || [];
     message.value = `掃描完成：${scanResult.value.length} 檔候選（基準日 ${data.as_of || "-"}）。`;
   } catch (e) {
@@ -453,12 +516,26 @@ function metricClass(value) {
   return !Number.isFinite(n) ? "muted" : n > 0 ? "positive" : n < 0 ? "negative" : "";
 }
 
+function rowDateStatus(row) {
+  return assessWatchlistRowDate(row, watchlistDateContext.value);
+}
+
 function hasExecutablePlan(row) {
-  return isWatchlistPlanExecutable(row);
+  return isWatchlistPlanExecutable(row, watchlistDateContext.value);
 }
 
 function executionBlockReason(row) {
   if (!row?.strategy_validation) return "今日沒有經回測且已觸發的策略訊號";
+  const dateStatus = rowDateStatus(row);
+  if (dateStatus.isHistorical) {
+    if (row.strategy_validation.is_active_signal === false) {
+      return `盤後策略基準日 ${dateStatus.strategyDate}（K 線已更新至 ${dateStatus.latestKlineDate}），當日未觸發訊號`;
+    }
+    return dateStatus.detail || "歷史訊號，待完整盤後分析更新";
+  }
+  if (!dateStatus.isConsistent) {
+    return dateStatus.detail || "策略與 K 線日期未對齊，暫不提供進場價";
+  }
   if (row.strategy_validation.evidence_gate?.actionable !== true || row.strategy_validation.decision === "wait_backtest_evidence") {
     return "樣本外淨期望／PF 門檻尚未通過或未知";
   }
@@ -490,6 +567,22 @@ onMounted(initPage);
   display: flex;
   flex-direction: column;
   gap: 1rem;
+}
+.historical-banner {
+  display: grid;
+  gap: 0.2rem;
+  margin: 0.65rem 0 0.85rem;
+  padding: 0.6rem 0.75rem;
+  border-left: 3px solid var(--warn);
+  border-radius: 6px;
+  background: var(--warn-weak);
+  color: var(--warn);
+  font-size: 0.82rem;
+  line-height: 1.48;
+}
+.historical-banner span {
+  color: var(--text-2);
+  font-size: 0.76rem;
 }
 .watchlist table { min-width: 1320px; }
 .table-wrap {

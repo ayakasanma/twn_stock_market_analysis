@@ -2,11 +2,12 @@
 from __future__ import annotations
 
 import logging
+import threading
 import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import date, timedelta
 from io import StringIO
-from typing import Iterable
+from typing import Any, Iterable
 
 import pandas as pd
 import requests
@@ -20,6 +21,14 @@ urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
 logger = logging.getLogger(__name__)
 
 _UA = {"User-Agent": "Mozilla/5.0 (ChipSoftware/1.0)", "Accept": "*/*"}
+# Bound concurrent requests to www.tpex.org.tw so 35-day overlap refreshes do
+# not trigger self-inflicted timeout bursts on TPEx endpoints.
+_TPEX_HTTP_SEMAPHORE = threading.Semaphore(2)
+
+MIN_PROBE_TWSE_KLINE_STOCKS = 500
+MIN_PROBE_TPEX_KLINE_STOCKS = 400
+MIN_PROBE_TWSE_INSTITUTIONAL_STOCKS = 400
+MIN_PROBE_TPEX_INSTITUTIONAL_STOCKS = 300
 
 _KLINE_UPSERT_SQL = """
 INSERT INTO kline_technical(date, stock_id, open, high, low, close, volume)
@@ -30,6 +39,19 @@ ON CONFLICT(date, stock_id) DO UPDATE SET
   low=excluded.low,
   close=excluded.close,
   volume=excluded.volume
+WHERE
+  (excluded.open IS NOT NULL AND excluded.high IS NOT NULL
+   AND excluded.low IS NOT NULL AND excluded.close IS NOT NULL
+   AND excluded.open > 0 AND excluded.high > 0
+   AND excluded.low > 0 AND excluded.close > 0
+   AND excluded.volume IS NOT NULL AND excluded.volume > 0)
+  OR NOT (
+    kline_technical.open IS NOT NULL AND kline_technical.high IS NOT NULL
+    AND kline_technical.low IS NOT NULL AND kline_technical.close IS NOT NULL
+    AND kline_technical.open > 0 AND kline_technical.high > 0
+    AND kline_technical.low > 0 AND kline_technical.close > 0
+    AND kline_technical.volume IS NOT NULL AND kline_technical.volume > 0
+  )
 """
 
 _INSTITUTIONAL_UPSERT_SQL = """
@@ -48,6 +70,50 @@ ON CONFLICT(date, stock_id, holding_shares_level) DO UPDATE SET
   unit=excluded.unit,
   percent=excluded.percent
 """
+
+
+def _http_get_json_with_retry(
+    url: str,
+    *,
+    params: dict[str, Any] | None = None,
+    timeout: int = 25,
+    retries: int = 2,
+    backoff_seconds: float = 1.5,
+    semaphore: threading.Semaphore | None = None,
+) -> Any:
+    attempts = max(1, int(retries or 1))
+    last_exc: Exception | None = None
+    for attempt in range(attempts):
+        try:
+            if semaphore is not None:
+                with semaphore:
+                    resp = requests.get(
+                        url,
+                        params=params,
+                        headers=_UA,
+                        timeout=timeout,
+                        verify=False,
+                    )
+            else:
+                resp = requests.get(
+                    url,
+                    params=params,
+                    headers=_UA,
+                    timeout=timeout,
+                    verify=False,
+                )
+            raise_for_status = getattr(resp, "raise_for_status", None)
+            if callable(raise_for_status):
+                raise_for_status()
+            return resp.json()
+        except (requests.RequestException, ValueError) as exc:
+            last_exc = exc
+            if attempt + 1 >= attempts:
+                raise
+            time.sleep(backoff_seconds * (attempt + 1))
+    if last_exc is not None:
+        raise last_exc
+    return None
 
 
 def _daterange(start: date, end: date, *, skip_weekends: bool = True) -> Iterable[date]:
@@ -87,14 +153,13 @@ def _shares_to_lots(raw: str | int | float | None) -> int:
 
 
 def _fetch_twse_daily_ohlcv(d: date, *, extra_stock_ids: set[str] | None = None) -> list[dict]:
-    j = requests.get(
+    j = _http_get_json_with_retry(
         "https://www.twse.com.tw/exchangeReport/MI_INDEX",
         params={"response": "json", "date": d.strftime("%Y%m%d"), "type": "ALLBUT0999"},
-        headers=_UA,
         timeout=25,
-        verify=False,
-    ).json()
-    if j.get("stat") != "OK":
+        retries=2,
+    )
+    if not isinstance(j, dict) or j.get("stat") != "OK":
         return []
     tables = j.get("tables") or []
     if len(tables) < 9:
@@ -122,14 +187,13 @@ def _fetch_twse_daily_ohlcv(d: date, *, extra_stock_ids: set[str] | None = None)
 
 
 def _fetch_twse_institutional(d: date) -> list[InstitutionalDaily]:
-    j = requests.get(
+    j = _http_get_json_with_retry(
         "https://www.twse.com.tw/fund/T86",
         params={"response": "json", "date": d.strftime("%Y%m%d"), "selectType": "ALLBUT0999"},
-        headers=_UA,
         timeout=25,
-        verify=False,
-    ).json()
-    if j.get("stat") != "OK":
+        retries=2,
+    )
+    if not isinstance(j, dict) or j.get("stat") != "OK":
         return []
     rows = j.get("data") or []
     out: list[InstitutionalDaily] = []
@@ -160,13 +224,15 @@ def _fetch_twse_institutional(d: date) -> list[InstitutionalDaily]:
 
 def _fetch_tpex_institutional(d: date) -> list[InstitutionalDaily]:
     """Fetch TPEx listed-stock institutional detail for one trading date."""
-    payload = requests.get(
+    payload = _http_get_json_with_retry(
         "https://www.tpex.org.tw/www/zh-tw/insti/dailyTrade",
         params={"type": "Daily", "sect": "EW", "date": d.strftime("%Y/%m/%d")},
-        headers=_UA,
         timeout=35,
-        verify=False,
-    ).json()
+        retries=2,
+        semaphore=_TPEX_HTTP_SEMAPHORE,
+    )
+    if not isinstance(payload, dict):
+        return []
     tables = payload.get("tables") or []
     rows = tables[0].get("data") if tables else []
     out: list[InstitutionalDaily] = []
@@ -226,28 +292,49 @@ def _parse_tpex_roc_date(raw: str) -> date | None:
         return None
 
 
-def _fetch_tpex_daily_ohlcv_range(start: date, end: date) -> list[dict]:
-    rows = []
+def _fetch_tpex_daily_ohlcv_parsed() -> list[tuple[date, dict]]:
+    """Fetch and date-parse raw TPEx OpenAPI daily close quotes with bounded retry."""
+    rows: Any = []
     for attempt in range(3):
         try:
-            rows = requests.get(
-                "https://www.tpex.org.tw/openapi/v1/tpex_mainboard_daily_close_quotes",
-                headers=_UA,
-                timeout=45,
-                verify=False,
-            ).json()
+            with _TPEX_HTTP_SEMAPHORE:
+                resp = requests.get(
+                    "https://www.tpex.org.tw/openapi/v1/tpex_mainboard_daily_close_quotes",
+                    headers=_UA,
+                    timeout=45,
+                    verify=False,
+                )
+            raise_for_status = getattr(resp, "raise_for_status", None)
+            if callable(raise_for_status):
+                raise_for_status()
+            rows = resp.json()
+            if not isinstance(rows, list):
+                raise ValueError(f"unexpected TPEx OpenAPI payload type: {type(rows).__name__}")
             break
-        except Exception:
+        except Exception as exc:
+            logger.warning("TPEx daily OHLCV fetch failed (attempt %d/3): %s", attempt + 1, exc)
             if attempt == 2:
                 return []
             time.sleep(1.5 * (attempt + 1))
+
     parsed: list[tuple[date, dict]] = []
     for r in rows:
+        if not isinstance(r, dict):
+            continue
         d = _parse_tpex_roc_date(str(r.get("Date", "")))
         if d is None:
             continue
         parsed.append((d, r))
+    return parsed
 
+
+def _extract_tpex_ohlcv_from_parsed(
+    parsed: list[tuple[date, dict]],
+    start: date,
+    end: date,
+    *,
+    allow_fallback: bool = True,
+) -> list[dict]:
     out: list[dict] = []
     for d, r in parsed:
         if d < start or d > end:
@@ -268,7 +355,7 @@ def _fetch_tpex_daily_ohlcv_range(start: date, end: date) -> list[dict]:
             }
         )
     # 若指定區間剛好沒有資料，回退到「最新可得交易日」（限 end 前 7 日內）
-    if not out and parsed:
+    if allow_fallback and not out and parsed:
         latest = max(d for d, _ in parsed if d <= end) if any(d <= end for d, _ in parsed) else None
         if latest is not None and (end - latest).days <= 7:
             for d, r in parsed:
@@ -289,6 +376,11 @@ def _fetch_tpex_daily_ohlcv_range(start: date, end: date) -> list[dict]:
                     }
                 )
     return out
+
+
+def _fetch_tpex_daily_ohlcv_range(start: date, end: date) -> list[dict]:
+    parsed = _fetch_tpex_daily_ohlcv_parsed()
+    return _extract_tpex_ohlcv_from_parsed(parsed, start, end, allow_fallback=True)
 
 
 def _month_first(d: date) -> date:
@@ -500,6 +592,249 @@ def _tracked_etf_ids(db: Session) -> set[str]:
         return set()
 
 
+def _is_valid_positive_four_digit_ohlcv(row: dict[str, Any]) -> bool:
+    sid = str(row.get("stock_id") or "").strip()
+    if not (sid.isdigit() and len(sid) == 4):
+        return False
+    try:
+        o = row.get("open")
+        h = row.get("high")
+        l = row.get("low")
+        c = row.get("close")
+        v = row.get("volume")
+        return (
+            o is not None
+            and h is not None
+            and l is not None
+            and c is not None
+            and v is not None
+            and float(o) > 0
+            and float(h) > 0
+            and float(l) > 0
+            and float(c) > 0
+            and float(v) > 0
+        )
+    except (TypeError, ValueError):
+        return False
+
+
+def _institutional_orm_to_dicts(rows: Iterable[InstitutionalDaily]) -> list[dict[str, Any]]:
+    out: list[dict[str, Any]] = []
+    for r in rows:
+        out.append(
+            {
+                "date": r.date.isoformat() if isinstance(r.date, date) else str(r.date),
+                "stock_id": r.stock_id,
+                "name": r.name,
+                "buy": r.buy,
+                "sell": r.sell,
+            }
+        )
+    return out
+
+
+def _probe_market_close_sources_with_cache(
+    target_date: date,
+    *,
+    require_institutional: bool = False,
+    check_twse_kline: bool = True,
+    check_tpex_kline: bool = True,
+    check_twse_institutional: bool | None = None,
+    check_tpex_institutional: bool | None = None,
+    extra_stock_ids: set[str] | None = None,
+    min_twse_kline_stocks: int = MIN_PROBE_TWSE_KLINE_STOCKS,
+    min_tpex_kline_stocks: int = MIN_PROBE_TPEX_KLINE_STOCKS,
+    min_twse_institutional_stocks: int = MIN_PROBE_TWSE_INSTITUTIONAL_STOCKS,
+    min_tpex_institutional_stocks: int = MIN_PROBE_TPEX_INSTITUTIONAL_STOCKS,
+) -> tuple[dict[str, Any], dict[str, Any]]:
+    """Probe TWSE/TPEx target-date publication before launching multi-day batch fetches.
+
+    Returns ``(probe_summary, prefetched)`` so a passing probe's target-date
+    payloads can be reused directly in ``load_twse_public_data`` without making
+    duplicate HTTP requests.
+    """
+    target_iso = target_date.isoformat()
+    probe_twse_inst = require_institutional if check_twse_institutional is None else bool(check_twse_institutional)
+    probe_tpex_inst = require_institutional if check_tpex_institutional is None else bool(check_tpex_institutional)
+
+    sources: dict[str, dict[str, Any]] = {}
+    prefetched: dict[str, Any] = {
+        "twse_kline": {},
+        "twse_institutional": {},
+        "tpex_institutional": {},
+        "tpex_parsed": None,
+    }
+    failures: list[str] = []
+
+    if check_twse_kline:
+        try:
+            twse_rows = _fetch_twse_daily_ohlcv(target_date, extra_stock_ids=extra_stock_ids)
+            valid_twse = sum(1 for row in twse_rows if _is_valid_positive_four_digit_ohlcv(row))
+            ready_twse = valid_twse >= max(1, int(min_twse_kline_stocks))
+            if twse_rows:
+                prefetched["twse_kline"][target_date] = twse_rows
+            sources["twse_kline"] = {
+                "ready": ready_twse,
+                "status": "ready" if ready_twse else ("not_published" if valid_twse == 0 else "insufficient_coverage"),
+                "target_date": target_iso,
+                "valid_stocks": valid_twse,
+                "min_required": int(min_twse_kline_stocks),
+            }
+            if not ready_twse:
+                failures.append(
+                    f"twse_kline_{sources['twse_kline']['status']}:{valid_twse}/{min_twse_kline_stocks}"
+                )
+        except Exception as exc:
+            sources["twse_kline"] = {
+                "ready": False,
+                "status": "error",
+                "target_date": target_iso,
+                "valid_stocks": 0,
+                "min_required": int(min_twse_kline_stocks),
+                "error": str(exc)[:300],
+            }
+            failures.append(f"twse_kline_error:{str(exc)[:120]}")
+
+    if check_tpex_kline:
+        try:
+            parsed = _fetch_tpex_daily_ohlcv_parsed()
+            observed_dates = sorted({d.isoformat() for d, _ in parsed})
+            latest_tpex = observed_dates[-1] if observed_dates else None
+            tpex_target_rows = _extract_tpex_ohlcv_from_parsed(
+                parsed,
+                target_date,
+                target_date,
+                allow_fallback=False,
+            )
+            valid_tpex = sum(1 for row in tpex_target_rows if _is_valid_positive_four_digit_ohlcv(row))
+            ready_tpex = valid_tpex >= max(1, int(min_tpex_kline_stocks))
+            if parsed:
+                prefetched["tpex_parsed"] = parsed
+            if ready_tpex:
+                tpex_status = "ready"
+            elif latest_tpex and latest_tpex < target_iso:
+                tpex_status = "stale_date"
+            elif not parsed:
+                tpex_status = "unavailable"
+            else:
+                tpex_status = "insufficient_coverage"
+            sources["tpex_kline"] = {
+                "ready": ready_tpex,
+                "status": tpex_status,
+                "target_date": target_iso,
+                "latest_date": latest_tpex,
+                "observed_dates": observed_dates[-5:],
+                "valid_stocks": valid_tpex,
+                "min_required": int(min_tpex_kline_stocks),
+            }
+            if not ready_tpex:
+                detail = f"latest={latest_tpex}" if latest_tpex else f"{valid_tpex}/{min_tpex_kline_stocks}"
+                failures.append(f"tpex_kline_{tpex_status}:{detail}")
+        except Exception as exc:
+            sources["tpex_kline"] = {
+                "ready": False,
+                "status": "error",
+                "target_date": target_iso,
+                "latest_date": None,
+                "observed_dates": [],
+                "valid_stocks": 0,
+                "min_required": int(min_tpex_kline_stocks),
+                "error": str(exc)[:300],
+            }
+            failures.append(f"tpex_kline_error:{str(exc)[:120]}")
+
+    if probe_twse_inst:
+        try:
+            twse_inst = _institutional_orm_to_dicts(_fetch_twse_institutional(target_date))
+            twse_inst_stocks = len({row["stock_id"] for row in twse_inst})
+            ready_twse_inst = twse_inst_stocks >= max(1, int(min_twse_institutional_stocks))
+            if twse_inst:
+                prefetched["twse_institutional"][target_date] = twse_inst
+            sources["twse_institutional"] = {
+                "ready": ready_twse_inst,
+                "status": "ready" if ready_twse_inst else ("not_published" if twse_inst_stocks == 0 else "insufficient_coverage"),
+                "target_date": target_iso,
+                "stocks": twse_inst_stocks,
+                "min_required": int(min_twse_institutional_stocks),
+            }
+            if not ready_twse_inst:
+                failures.append(
+                    f"twse_institutional_{sources['twse_institutional']['status']}:{twse_inst_stocks}/{min_twse_institutional_stocks}"
+                )
+        except Exception as exc:
+            sources["twse_institutional"] = {
+                "ready": False,
+                "status": "error",
+                "target_date": target_iso,
+                "stocks": 0,
+                "min_required": int(min_twse_institutional_stocks),
+                "error": str(exc)[:300],
+            }
+            failures.append(f"twse_institutional_error:{str(exc)[:120]}")
+
+    if probe_tpex_inst:
+        try:
+            tpex_inst = _institutional_orm_to_dicts(_fetch_tpex_institutional(target_date))
+            tpex_inst_stocks = len({row["stock_id"] for row in tpex_inst})
+            ready_tpex_inst = tpex_inst_stocks >= max(1, int(min_tpex_institutional_stocks))
+            if tpex_inst:
+                prefetched["tpex_institutional"][target_date] = tpex_inst
+            sources["tpex_institutional"] = {
+                "ready": ready_tpex_inst,
+                "status": "ready" if ready_tpex_inst else ("not_published" if tpex_inst_stocks == 0 else "insufficient_coverage"),
+                "target_date": target_iso,
+                "stocks": tpex_inst_stocks,
+                "min_required": int(min_tpex_institutional_stocks),
+            }
+            if not ready_tpex_inst:
+                failures.append(
+                    f"tpex_institutional_{sources['tpex_institutional']['status']}:{tpex_inst_stocks}/{min_tpex_institutional_stocks}"
+                )
+        except Exception as exc:
+            sources["tpex_institutional"] = {
+                "ready": False,
+                "status": "error",
+                "target_date": target_iso,
+                "stocks": 0,
+                "min_required": int(min_tpex_institutional_stocks),
+                "error": str(exc)[:300],
+            }
+            failures.append(f"tpex_institutional_error:{str(exc)[:120]}")
+
+    overall_ready = all(info.get("ready") for info in sources.values()) if sources else True
+    summary = {
+        "ready": overall_ready,
+        "target_date": target_iso,
+        "reason": "ready" if overall_ready else (failures[0] if failures else "source_not_ready"),
+        "failures": failures,
+        "sources": sources,
+    }
+    return summary, prefetched
+
+
+def probe_market_close_sources(
+    target_date: date,
+    *,
+    require_institutional: bool = False,
+    check_twse_kline: bool = True,
+    check_tpex_kline: bool = True,
+    check_twse_institutional: bool | None = None,
+    check_tpex_institutional: bool | None = None,
+    extra_stock_ids: set[str] | None = None,
+) -> dict[str, Any]:
+    """Probe TWSE/TPEx target-date publication without persisting to SQLite."""
+    summary, _ = _probe_market_close_sources_with_cache(
+        target_date,
+        require_institutional=require_institutional,
+        check_twse_kline=check_twse_kline,
+        check_tpex_kline=check_tpex_kline,
+        check_twse_institutional=check_twse_institutional,
+        check_tpex_institutional=check_tpex_institutional,
+        extra_stock_ids=extra_stock_ids,
+    )
+    return summary
+
+
 def _fetch_twse_day_bundle(
     d: date,
     *,
@@ -514,35 +849,73 @@ def _fetch_twse_day_bundle(
     # 法人部分另外包一份 dict（避免把 ORM 物件帶出執行緒）
     inst_rows: list[dict] = []
     try:
-        for r in _fetch_twse_institutional(d):
-            inst_rows.append(
-                {
-                    "date": r.date.isoformat() if isinstance(r.date, date) else str(r.date),
-                    "stock_id": r.stock_id,
-                    "name": r.name,
-                    "buy": r.buy,
-                    "sell": r.sell,
-                }
-            )
+        inst_rows.extend(_institutional_orm_to_dicts(_fetch_twse_institutional(d)))
     except Exception as exc:
         logger.warning("TWSE institutional fetch failed for %s: %s", d, exc)
     try:
-        for r in _fetch_tpex_institutional(d):
-            inst_rows.append(
-                {
-                    "date": r.date.isoformat() if isinstance(r.date, date) else str(r.date),
-                    "stock_id": r.stock_id,
-                    "name": r.name,
-                    "buy": r.buy,
-                    "sell": r.sell,
-                }
-            )
+        inst_rows.extend(_institutional_orm_to_dicts(_fetch_tpex_institutional(d)))
     except Exception as exc:
         logger.warning("TPEx institutional fetch failed for %s: %s", d, exc)
     return d, ohlcv, inst_rows
 
 
-def load_twse_public_data(db: Session, start: date, end: date, max_workers: int = 6) -> dict:
+def _fetch_twse_day_bundle_selective(
+    d: date,
+    *,
+    extra_stock_ids: set[str] | None = None,
+    fetch_twse_kline: bool = True,
+    fetch_twse_institutional: bool = True,
+    fetch_tpex_institutional: bool = True,
+    prefetched_kline: list[dict] | None = None,
+    prefetched_twse_inst: list[dict] | None = None,
+    prefetched_tpex_inst: list[dict] | None = None,
+) -> tuple[date, list[dict], list[dict]]:
+    if prefetched_kline is not None:
+        ohlcv = list(prefetched_kline)
+    elif fetch_twse_kline:
+        try:
+            ohlcv = _fetch_twse_daily_ohlcv(d, extra_stock_ids=extra_stock_ids)
+        except Exception as exc:
+            logger.warning("TWSE daily OHLCV fetch failed for %s: %s", d, exc)
+            ohlcv = []
+    else:
+        ohlcv = []
+
+    inst_rows: list[dict] = []
+    if prefetched_twse_inst is not None:
+        inst_rows.extend(prefetched_twse_inst)
+    elif fetch_twse_institutional:
+        try:
+            inst_rows.extend(_institutional_orm_to_dicts(_fetch_twse_institutional(d)))
+        except Exception as exc:
+            logger.warning("TWSE institutional fetch failed for %s: %s", d, exc)
+
+    if prefetched_tpex_inst is not None:
+        inst_rows.extend(prefetched_tpex_inst)
+    elif fetch_tpex_institutional:
+        try:
+            inst_rows.extend(_institutional_orm_to_dicts(_fetch_tpex_institutional(d)))
+        except Exception as exc:
+            logger.warning("TPEx institutional fetch failed for %s: %s", d, exc)
+
+    return d, ohlcv, inst_rows
+
+
+def load_twse_public_data(
+    db: Session,
+    start: date,
+    end: date,
+    max_workers: int = 6,
+    *,
+    fetch_twse_kline: bool = True,
+    fetch_tpex_kline: bool = True,
+    fetch_twse_institutional: bool = True,
+    fetch_tpex_institutional: bool = True,
+    prefetched_twse_kline: dict[date, list[dict]] | None = None,
+    prefetched_twse_institutional: dict[date, list[dict]] | None = None,
+    prefetched_tpex_institutional: dict[date, list[dict]] | None = None,
+    prefetched_tpex_parsed: list[tuple[date, dict]] | None = None,
+) -> dict:
     from backend.services.bulk_write import upsert_many
 
     kline_upsert = 0
@@ -550,16 +923,56 @@ def load_twse_public_data(db: Session, start: date, end: date, max_workers: int 
     touched: set[str] = set()
     mutated_dates: set[date] = set()
     days = list(_daterange(start, end, skip_weekends=True))
-    extra_etf_ids = _tracked_etf_ids(db)
+    extra_etf_ids = _tracked_etf_ids(db) if fetch_twse_kline else set()
+    end_iso = end.isoformat()
+    pref_kline = prefetched_twse_kline or {}
+    pref_twse_inst = prefetched_twse_institutional or {}
+    pref_tpex_inst = prefetched_tpex_institutional or {}
+
+    need_day_bundles = bool(
+        days
+        and (
+            fetch_twse_kline
+            or fetch_twse_institutional
+            or fetch_tpex_institutional
+            or pref_kline
+            or pref_twse_inst
+            or pref_tpex_inst
+        )
+    )
+    use_default_bundle = bool(fetch_twse_kline and fetch_twse_institutional and fetch_tpex_institutional)
 
     # 並行抓取每日資料，再在主執行緒序列化寫入 DB
     bundles: list[tuple[date, list[dict], list[dict]]] = []
-    if days:
+    if need_day_bundles:
         with ThreadPoolExecutor(max_workers=max(1, min(max_workers, 8))) as pool:
-            futures = [
-                pool.submit(_fetch_twse_day_bundle, d, extra_stock_ids=extra_etf_ids or None)
-                for d in days
-            ]
+            futures = []
+            for d in days:
+                has_prefetched = (
+                    d in pref_kline or d in pref_twse_inst or d in pref_tpex_inst
+                )
+                if use_default_bundle and not has_prefetched:
+                    futures.append(
+                        pool.submit(
+                            _fetch_twse_day_bundle,
+                            d,
+                            extra_stock_ids=extra_etf_ids or None,
+                        )
+                    )
+                else:
+                    futures.append(
+                        pool.submit(
+                            _fetch_twse_day_bundle_selective,
+                            d,
+                            extra_stock_ids=extra_etf_ids or None,
+                            fetch_twse_kline=fetch_twse_kline,
+                            fetch_twse_institutional=fetch_twse_institutional,
+                            fetch_tpex_institutional=fetch_tpex_institutional,
+                            prefetched_kline=pref_kline.get(d),
+                            prefetched_twse_inst=pref_twse_inst.get(d),
+                            prefetched_tpex_inst=pref_tpex_inst.get(d),
+                        )
+                    )
             for fut in as_completed(futures):
                 try:
                     bundles.append(fut.result())
@@ -570,6 +983,8 @@ def load_twse_public_data(db: Session, start: date, end: date, max_workers: int 
     bundles.sort(key=lambda t: t[0])
     kline_batch: list[dict] = []
     inst_batch: list[dict] = []
+    target_twse_kline_stocks: set[str] = set()
+    target_inst_stocks: set[str] = set()
     for d, ohlcv, inst in bundles:
         for x in ohlcv:
             touched.add(x["stock_id"])
@@ -579,6 +994,8 @@ def load_twse_public_data(db: Session, start: date, end: date, max_workers: int 
                 d_iso = row_date.isoformat()
             else:
                 d_iso = str(row_date)[:10]
+            if d_iso == end_iso and _is_valid_positive_four_digit_ohlcv(x):
+                target_twse_kline_stocks.add(str(x["stock_id"]).strip())
             kline_batch.append(
                 {
                     "date": d_iso,
@@ -603,6 +1020,10 @@ def load_twse_public_data(db: Session, start: date, end: date, max_workers: int 
                     mutated_dates.add(date.fromisoformat(d_iso))
                 except ValueError:
                     pass
+            if d_iso == end_iso:
+                sid_s = str(row["stock_id"]).strip()
+                if sid_s.isdigit() and len(sid_s) == 4:
+                    target_inst_stocks.add(sid_s)
             inst_batch.append(
                 {
                     "date": d_iso,
@@ -628,8 +1049,19 @@ def load_twse_public_data(db: Session, start: date, end: date, max_workers: int 
         inst_batch.clear()
 
     # TPEX 公開歷史日線（不含法人）
-    tpex_ohlcv = _fetch_tpex_daily_ohlcv_range(start, end)
+    tpex_ohlcv: list[dict] = []
+    if prefetched_tpex_parsed is not None and fetch_tpex_kline:
+        tpex_ohlcv = _extract_tpex_ohlcv_from_parsed(
+            prefetched_tpex_parsed,
+            start,
+            end,
+            allow_fallback=True,
+        )
+    elif fetch_tpex_kline:
+        tpex_ohlcv = _fetch_tpex_daily_ohlcv_range(start, end)
     tpex_batch: list[dict] = []
+    tpex_dates_seen: set[str] = set()
+    target_tpex_kline_stocks: set[str] = set()
     for x in tpex_ohlcv:
         touched.add(x["stock_id"])
         row_date = x["date"]
@@ -642,6 +1074,9 @@ def load_twse_public_data(db: Session, start: date, end: date, max_workers: int 
                 mutated_dates.add(date.fromisoformat(d_iso))
             except ValueError:
                 pass
+        tpex_dates_seen.add(d_iso)
+        if d_iso == end_iso and _is_valid_positive_four_digit_ohlcv(x):
+            target_tpex_kline_stocks.add(str(x["stock_id"]).strip())
         tpex_batch.append(
             {
                 "date": d_iso,
@@ -680,6 +1115,10 @@ def load_twse_public_data(db: Session, start: date, end: date, max_workers: int 
         "institutional_upserted": inst_upsert,
         "indicator_rows_updated": ind_updated,
         "stocks_touched": len(touched),
+        "tpex_latest_date": max(tpex_dates_seen) if tpex_dates_seen else None,
+        "target_twse_kline_stocks": len(target_twse_kline_stocks),
+        "target_tpex_kline_stocks": len(target_tpex_kline_stocks),
+        "target_institutional_stocks_fetched": len(target_inst_stocks),
         "start": str(start),
         "end": str(end),
     }

@@ -111,12 +111,27 @@
 
     <section
       v-if="!isGlobal && analysis?.strategy_decision"
-      :class="['card', 'strategy-decision-card', strategyDecisionClass(analysis.strategy_decision.final_decision || analysis.strategy_decision.decision)]"
+      :class="[
+        'card',
+        'strategy-decision-card',
+        (strategyDateStatus.isHistorical || !strategyDateStatus.isConsistent)
+          ? 'decision-historical'
+          : strategyDecisionClass(analysis.strategy_decision.final_decision || analysis.strategy_decision.decision),
+      ]"
     >
       <div class="strategy-decision-head">
         <div>
-          <p class="eyebrow">DIRECTIONAL VIEW · BACKTESTED EXECUTION</p>
+          <div class="strategy-eyebrow-row">
+            <p class="eyebrow">DIRECTIONAL VIEW · BACKTESTED EXECUTION</p>
+            <span v-if="strategyDateStatus.isHistorical" class="strategy-historical-pill">
+              {{ analysis.strategy_decision.is_active_signal === false ? "歷史判定（待更新）" : "歷史訊號" }}
+            </span>
+            <span v-else-if="!strategyDateStatus.isConsistent" class="strategy-historical-pill">
+              {{ strategyDateStatus.label || "日期未對齊" }}
+            </span>
+          </div>
           <h3 v-if="strategyMarketView" :class="strategyMarketViewClass(strategyMarketView.stance)">{{ strategyMarketViewLabel(strategyMarketView.stance) }}</h3>
+          <h3 v-else-if="strategyDateStatus.isHistorical">{{ analysis.strategy_decision.is_active_signal === false ? "歷史策略判定" : "歷史訊號" }}（{{ strategyDecisionLabel(analysis.strategy_decision.final_decision || analysis.strategy_decision.decision) }}）</h3>
           <h3 v-else>{{ strategyDecisionLabel(analysis.strategy_decision.final_decision || analysis.strategy_decision.decision) }}</h3>
           <p v-if="strategyMarketView">
             方向分數 {{ fmtNumber(strategyMarketView.score, 0) }} · {{ strategyMarketConfidenceLabel(strategyMarketView.confidence) }}
@@ -135,20 +150,53 @@
             <strong>題材機會：{{ strategyThemeOpportunity.name }}</strong>
             <span>{{ strategyThemeStatusLabel(strategyThemeOpportunity.status) }} · 僅作當前機會加權，不代表已實現營收</span>
           </p>
-          <p>{{ strategyFamilyLabel(analysis.strategy_decision.family) }} · {{ analysis.strategy_decision.signal_date ? `訊號日 ${analysis.strategy_decision.signal_date}` : "目前未觸發" }} · {{ strategyRegimeLabel(analysis.strategy_decision.regime) }}</p>
+          <p>
+            {{ strategyFamilyLabel(analysis.strategy_decision.family) }}
+            · 策略日 {{ strategyDateStatus.strategyDate || analysis.strategy_decision.as_of || analysis.as_of || "—" }}
+            · {{ analysis.strategy_decision.signal_date ? `訊號日 ${analysis.strategy_decision.signal_date}` : "目前未觸發" }}
+            · {{ strategyRegimeLabel(analysis.strategy_decision.regime) }}
+          </p>
         </div>
         <div class="strategy-decision-action">
-          <strong>{{ strategyDecisionLabel(analysis.strategy_decision.final_decision || analysis.strategy_decision.decision) }}</strong>
+          <strong v-if="strategyDateStatus.isHistorical">
+            {{ analysis.strategy_decision.is_active_signal === false ? "歷史判定" : "歷史訊號" }}（原：{{ strategyDecisionLabel(analysis.strategy_decision.final_decision || analysis.strategy_decision.decision) }}）
+          </strong>
+          <strong v-else-if="!strategyDateStatus.isConsistent">
+            {{ strategyDateStatus.label || "日期未對齊" }}（原：{{ strategyDecisionLabel(analysis.strategy_decision.final_decision || analysis.strategy_decision.decision) }}）
+          </strong>
+          <strong v-else>{{ strategyDecisionLabel(analysis.strategy_decision.final_decision || analysis.strategy_decision.decision) }}</strong>
           <small v-if="strategyExecutionActive">{{ strategyChaseLabel(analysis.strategy_decision.integrated?.chase || analysis.strategy_decision.chase) }}</small>
+          <small v-else-if="strategyDateStatus.isHistorical">策略日 {{ strategyDateStatus.strategyDate }}，K 線已更新至 {{ strategyDateStatus.latestKlineDate }}；不作為可執行進場價</small>
+          <small v-else-if="!strategyDateStatus.isConsistent">{{ strategyDateStatus.detail || "策略與 K 線日期未對齊，目前不提供可執行價位" }}</small>
           <small v-else>目前不提供進場、停損或目標價</small>
           <router-link :to="{ path: '/strategies', query: { family: analysis.strategy_decision.family } }">查看完整回測</router-link>
         </div>
       </div>
+      <div v-if="strategyDateStatus.isHistorical" class="strategy-historical-banner" role="status">
+        <strong>{{ strategyDateStatus.detail }}</strong>
+        <span>最新 K 線已更新至 {{ strategyDateStatus.latestKlineDate }}，但完整盤後策略基準日仍為 {{ strategyDateStatus.strategyDate }}；此判定僅供歷史檢視，不可直接視為最新可執行進場或停損指令。</span>
+      </div>
+      <div v-else-if="!strategyDateStatus.isConsistent" class="strategy-historical-banner" role="status">
+        <strong>{{ strategyDateStatus.detail || "策略與 K 線日期未對齊，已鎖定為非可執行狀態" }}</strong>
+        <span>在策略基準日與最新 K 線日確認一致前，不顯示可執行進場、停損或目標價。</span>
+      </div>
       <div class="strategy-decision-grid">
         <div v-if="!strategyExecutionActive" class="strategy-watch-condition">
-          <span>下一步觀察條件</span>
-          <strong>{{ strategyWatchCondition(analysis.strategy_decision) }}</strong>
-          <small>方向觀點仍會每日更新；執行門檻未通過時不顯示進場、停損或目標價。</small>
+          <template v-if="strategyDateStatus.isHistorical">
+            <span>歷史訊號狀態</span>
+            <strong>{{ strategyDateStatus.detail }}</strong>
+            <small>原策略基準日為 {{ strategyDateStatus.strategyDate }}，待完整盤後分析更新至 {{ strategyDateStatus.latestKlineDate }} 後再重新評估；目前不顯示可執行進場、停損或目標價。</small>
+          </template>
+          <template v-else-if="!strategyDateStatus.isConsistent">
+            <span>日期一致檢核</span>
+            <strong>{{ strategyDateStatus.detail || "策略與 K 線日期未對齊" }}</strong>
+            <small>為避免誤用跨日策略價位，日期確認一致前不顯示進場、停損或目標價。</small>
+          </template>
+          <template v-else>
+            <span>下一步觀察條件</span>
+            <strong>{{ strategyWatchCondition(analysis.strategy_decision) }}</strong>
+            <small>方向觀點仍會每日更新；執行門檻未通過時不顯示進場、停損或目標價。</small>
+          </template>
         </div>
         <div v-if="strategyExecutionActive">
           <span>{{ (analysis.strategy_decision.final_decision || analysis.strategy_decision.decision) === "buy_on_confirmation" ? "建議進場區" : "條件觀察區" }}</span>
@@ -186,7 +234,9 @@
         <small>近期籌碼通過 {{ analysis.strategy_decision.chip_confirmation.pass_count }}/{{ analysis.strategy_decision.chip_confirmation.required_count }}；缺資料不算通過，也不納入長期技術回測。</small>
       </div>
       <div v-if="analysis.strategy_decision.exit_alert?.triggered" class="strategy-exit-alert">
-        <strong>主力與投信同步轉賣：避開新倉，持股檢查減碼／出場</strong>
+        <strong>
+          {{ strategyDateStatus.isHistorical ? `歷史出場警戒（策略日 ${strategyDateStatus.strategyDate}）：當時主力與投信同步轉賣，請待最新完整分析更新` : "主力與投信同步轉賣：避開新倉，持股檢查減碼／出場" }}
+        </strong>
         <FactorStateBadges :items="analysis.strategy_decision.exit_alert.factors" />
       </div>
       <div v-if="analysis.strategy_decision.integrated" class="strategy-integrated-line">
@@ -194,7 +244,7 @@
         <span>估值 {{ analysis.strategy_decision.integrated.valuation_tier || "未知" }}</span>
         <span v-if="analysis.strategy_decision.integrated.risk_flags?.length">風險：{{ analysis.strategy_decision.integrated.risk_flags.join("、") }}</span>
       </div>
-      <p class="strategy-decision-note">訊號在收盤後成立、下一交易日開盤進場，已計交易成本；分點與集保仍只依其實際覆蓋期判讀。若目前未觸發，本卡只顯示等待條件，不製造進場價。</p>
+      <p class="strategy-decision-note">訊號在收盤後成立、下一交易日開盤進場，已計交易成本；分點與集保仍只依其實際覆蓋期判讀。若目前未觸發或 K 線日期已領先策略基準日，本卡不製造可執行進場價。</p>
     </section>
 
     <div class="card chart-wrap analysis-chart-card">
@@ -714,11 +764,14 @@
 import { ref, shallowRef, onMounted, onUnmounted, nextTick, watch, computed } from "vue";
 import { useRoute, useRouter } from "vue-router";
 import { createChart, ColorType, LineStyle } from "lightweight-charts";
-import { cachedFetch, fetchJson, isStaticApiMode } from "../stores/apiCache";
+import { cachedFetch, fetchJson, fetchStaticManifest, isStaticApiMode } from "../stores/apiCache";
 import {
+  assessStrategyDecisionDate,
   isStrategyDecisionExecutable,
   mergeChartMarkers,
   normalizeChartBars,
+  resolveLatestKlineBarDate,
+  resolveManifestKlineDate,
   selectAnalysisPatternsForTimeframe,
 } from "../models/chartModel.js";
 import { isPsValuation } from "../models/valuationModel.js";
@@ -734,6 +787,8 @@ const chartEl = ref(null);
 const loading = ref(false);
 const error = ref("");
 const bars = shallowRef([]);
+const stockLatestKlineDate = ref(null);
+const manifest = shallowRef(null);
 const name = ref("");
 const metaLine = ref("");
 const themeInfo = ref(null);
@@ -765,7 +820,19 @@ const selectedSegmentId = ref("");
 const strategyMarketView = computed(() => analysis.value?.strategy_decision?.market_view || null);
 const strategyViewDrivers = computed(() => topStrategyViewDrivers(strategyMarketView.value));
 const strategyThemeOpportunity = computed(() => strategyThemeFromView(strategyMarketView.value));
-const strategyExecutionActive = computed(() => isStrategyDecisionExecutable(analysis.value?.strategy_decision));
+const manifestKlineDate = computed(() => resolveManifestKlineDate(manifest.value));
+const latestBarDate = computed(() => resolveLatestKlineBarDate(bars.value) || stockLatestKlineDate.value);
+const strategyDateContext = computed(() => ({
+  latestKlineDate: latestBarDate.value,
+  marketKlineDate: manifestKlineDate.value,
+  analysisAsOf: analysis.value?.as_of,
+}));
+const strategyDateStatus = computed(() =>
+  assessStrategyDecisionDate(analysis.value?.strategy_decision, strategyDateContext.value)
+);
+const strategyExecutionActive = computed(() =>
+  isStrategyDecisionExecutable(analysis.value?.strategy_decision, strategyDateContext.value)
+);
 const hasSpeculativeThemes = computed(() => (supplyChain.value?.themes || []).some((theme) =>
   ["qualification_and_ramp_watch", "market_narrative_watch"].includes(theme?.status)
 ));
@@ -2013,6 +2080,7 @@ async function loadKline(forceOrItem = false, options = {}) {
   if (isNewStock) {
     name.value = "";
     bars.value = [];
+    stockLatestKlineDate.value = null;
     metaLine.value = "";
     themeInfo.value = null;
     isGlobal.value = false;
@@ -2066,6 +2134,9 @@ async function loadKline(forceOrItem = false, options = {}) {
     const limit = targetTf === "M" ? 120 : (targetTf === "W" ? 200 : 360);
     const url = `/api/stocks/${encodeURIComponent(id)}/kline?limit=${limit}&tf=${targetTf}`;
     const klinePromise = cachedFetch(`kline:${id}:${targetTf}:${limit}`, () => fetchJson(url, { force, signal }), { force });
+    const manifestPromise = isStaticApiMode && (force || !manifest.value)
+      ? fetchStaticManifest({ force })
+      : null;
     const needAnalysisFetch = (isNewStock || force || !analysis.value) && /^\d{4}$/.test(id);
     const parallelAnalysisPromise = needAnalysisFetch
       ? fetchStockAnalysis(id, force, signal).then(
@@ -2077,6 +2148,8 @@ async function loadKline(forceOrItem = false, options = {}) {
     const json = await klinePromise;
     if (seq !== loadSeq || unmounted) return;
     bars.value = json.bars || [];
+    const loadedBarDate = resolveLatestKlineBarDate(bars.value);
+    if (loadedBarDate) stockLatestKlineDate.value = loadedBarDate;
     name.value = json.name || "";
     isGlobal.value = Boolean(json.is_global);
     globalMarket.value = json.market || "";
@@ -2086,6 +2159,10 @@ async function loadKline(forceOrItem = false, options = {}) {
     loadedStockId = id;
     loadedTf = targetTf;
     saveLastView();
+    if (manifestPromise) {
+      const m = await manifestPromise;
+      if (seq === loadSeq && !unmounted && m) manifest.value = m;
+    }
 
     if (!isGlobal.value) {
       if (parallelAnalysisPromise) {
@@ -2824,6 +2901,12 @@ onUnmounted(() => {
 .strategy-decision-card.decision-buy { border-top-color: var(--positive); }
 .strategy-decision-card.decision-wait { border-top-color: var(--warn); }
 .strategy-decision-card.decision-avoid { border-top-color: var(--negative); }
+.strategy-decision-card.decision-historical { border-top-color: var(--warn); background: color-mix(in srgb, var(--card) 94%, var(--warn-weak)); }
+.strategy-eyebrow-row { display: flex; align-items: center; flex-wrap: wrap; gap: .4rem; }
+.strategy-eyebrow-row .eyebrow { margin: 0; }
+.strategy-historical-pill { display: inline-flex; align-items: center; padding: .14rem .48rem; border-radius: 999px; background: var(--warn-weak); color: var(--warn); border: 1px solid color-mix(in srgb, var(--warn) 35%, transparent); font-size: .66rem; font-weight: 800; line-height: 1.2; }
+.strategy-historical-banner { display: grid; gap: .2rem; margin-top: .7rem; padding: .58rem .7rem; border-left: 3px solid var(--warn); border-radius: 6px; background: var(--warn-weak); color: var(--warn); font-size: .74rem; line-height: 1.48; }
+.strategy-historical-banner span { color: var(--text-2); font-size: .7rem; }
 .strategy-decision-head { display: flex; justify-content: space-between; gap: 1rem; align-items: flex-start; }
 .strategy-decision-head h3 { margin: 0; font-size: 1.05rem; }
 .strategy-decision-head h3.strategy-view-bullish,

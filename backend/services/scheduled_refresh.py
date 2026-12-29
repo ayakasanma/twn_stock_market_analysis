@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import math
+import re
 import statistics
 from datetime import date, datetime, time, timedelta
 from typing import Any, Iterable
@@ -21,7 +22,18 @@ TWSE_HOLIDAY_SCHEDULE_URL = "https://openapi.twse.com.tw/v1/holidaySchedule/holi
 TWSE_RWD_HOLIDAY_SCHEDULE_URL = (
     "https://www.twse.com.tw/rwd/zh/holidaySchedule/holidaySchedule"
 )
-_CLOSED_MARKERS = ("休市", "無交易", "放假", "補假", "停止交易")
+_CLOSED_MARKERS = ("休市", "無交易", "放假", "補假", "停止交易", "不交易")
+_OPEN_NAME_MARKERS = ("最後交易日", "開始交易日")
+_OPEN_DESC_MARKERS = ("最後交易", "開始交易")
+_SAME_DAY_MARKERS = ("當日", "本日")
+_CLAUSE_SPLIT_RE = re.compile(r"(?:<br\s*/?>|\r\n|\r|\n|[。；;])+", re.IGNORECASE)
+_MONTH_DAY_RANGE_RE = re.compile(
+    r"(\d{1,2})\s*月\s*(\d{1,2})\s*日\s*[至到~～\-]\s*(?:(\d{1,2})\s*月\s*)?(\d{1,2})\s*日"
+)
+_MONTH_DAY_LIST_RE = re.compile(
+    r"(\d{1,2})\s*月\s*(\d{1,2})\s*日?\s*[、及與和]\s*(\d{1,2})\s*日"
+)
+_MONTH_DAY_RE = re.compile(r"(\d{1,2})\s*月\s*(\d{1,2})\s*日")
 _MAINFORCE_ROW_FLOOR_SQL = f"""
     CASE
       WHEN k.volume >= {LATEST_SNAPSHOT_MIN_ROWS} THEN {LATEST_SNAPSHOT_MIN_ROWS}
@@ -160,6 +172,69 @@ def fetch_twse_holiday_rows_for_year(
         ) from rwd_exc
 
 
+def _clause_applies_to_date(reference: date, clause: str) -> bool:
+    """Return True if a closed-market description clause applies to ``reference``."""
+    if any(marker in clause for marker in _SAME_DAY_MARKERS):
+        return True
+    ref_md = (reference.month, reference.day)
+    has_explicit_date = False
+    for match in _MONTH_DAY_RANGE_RE.finditer(clause):
+        has_explicit_date = True
+        start_md = (int(match.group(1)), int(match.group(2)))
+        end_month = int(match.group(3)) if match.group(3) else start_md[0]
+        end_md = (end_month, int(match.group(4)))
+        if start_md <= end_md:
+            if start_md <= ref_md <= end_md:
+                return True
+        elif ref_md >= start_md or ref_md <= end_md:
+            return True
+    for match in _MONTH_DAY_LIST_RE.finditer(clause):
+        has_explicit_date = True
+        month = int(match.group(1))
+        if (month, int(match.group(2))) == ref_md or (month, int(match.group(3))) == ref_md:
+            return True
+    for match in _MONTH_DAY_RE.finditer(clause):
+        has_explicit_date = True
+        if (int(match.group(1)), int(match.group(2))) == ref_md:
+            return True
+    # When explicit dates are named and none covers ``reference``, the clause is
+    # informational about other dates (e.g. 2027-02-01 noting 2/2 and 2/3 have
+    # no trading). Without explicit dates, fail closed.
+    return not has_explicit_date
+
+
+def is_closed_twse_calendar_row(reference: date, row: dict[str, Any]) -> bool:
+    """Return True if a matched TWSE holiday-schedule row marks ``reference`` closed."""
+    name = str(row.get("Name") or "").strip()
+    description = str(row.get("Description") or "").strip()
+    if any(marker in name for marker in _CLOSED_MARKERS):
+        return True
+    if not any(marker in name for marker in _OPEN_NAME_MARKERS):
+        return any(marker in description for marker in _CLOSED_MARKERS)
+
+    # Row Name explicitly marks an open trading day (e.g. 最後交易日 / 開始交易日).
+    # Only treat it as closed if a clause in Description closes ``reference`` itself
+    # (as in legacy 2021-2022 settlement-only rows such as 2022-01-27).
+    clauses: list[str] = []
+    for chunk in _CLAUSE_SPLIT_RE.split(description):
+        chunk = chunk.strip()
+        if not chunk:
+            continue
+        if any(m in chunk for m in _OPEN_DESC_MARKERS) and any(
+            m in chunk for m in _CLOSED_MARKERS
+        ):
+            clauses.extend(part.strip() for part in re.split(r"[，,]+", chunk) if part.strip())
+        else:
+            clauses.append(chunk)
+
+    for clause in clauses:
+        if any(marker in clause for marker in _CLOSED_MARKERS) and _clause_applies_to_date(
+            reference, clause
+        ):
+            return True
+    return False
+
+
 def market_session_from_calendar_rows(reference: date, rows: Iterable[dict[str, Any]]) -> dict[str, Any]:
     """Resolve a TWSE session from its official annual open/close calendar."""
     matched: list[dict[str, Any]] = []
@@ -177,12 +252,7 @@ def market_session_from_calendar_rows(reference: date, rows: Iterable[dict[str, 
             "reason": "weekday_default" if default_open else "weekend_default",
         }
 
-    description = " ".join(
-        str(row.get(key) or "")
-        for row in matched
-        for key in ("Name", "Description")
-    )
-    closed = any(marker in description for marker in _CLOSED_MARKERS)
+    closed = any(is_closed_twse_calendar_row(reference, row) for row in matched)
     return {
         "date": reference.isoformat(),
         "is_trading_day": not closed,

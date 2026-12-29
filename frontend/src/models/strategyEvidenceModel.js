@@ -1,3 +1,5 @@
+import { assessStrategyDecisionDate } from "./chartModel.js";
+
 const FAMILY_NAMES = {
   breakout: "量價突破",
   boll_squeeze: "布林收斂突破",
@@ -388,18 +390,20 @@ export function buildStrategyEvidence(payload, { evidenceOnly = true, sortBy = "
   };
 }
 
-/** Strictly enforces server evidence_gate.actionable === true before exposing trade levels. */
-export function hasExecutableTradePlan(item) {
+/** Strictly enforces server evidence_gate.actionable === true and date consistency before exposing trade levels. */
+export function hasExecutableTradePlan(item, dateContext = null) {
   const values = item?.entry?.range;
-  return Boolean(
+  const baseValid = Boolean(
     item
     && item.is_active_signal !== false
     && item.evidence_gate?.actionable === true
-    && ["buy_on_confirmation", "wait_pullback"].includes(item.decision)
+    && ["buy_on_confirmation", "wait_pullback"].includes(item.final_decision || item.decision)
     && Array.isArray(values)
     && values.length === 2
     && values.every((value) => evidenceNumber(value) != null)
   );
+  if (!baseValid) return false;
+  return assessStrategyDecisionDate(item, dateContext).isConsistent;
 }
 
 export function signalDirection(item) {
@@ -439,6 +443,7 @@ export function filterAndSortSignals(signals, options = {}) {
     minTurnoverMillion = null,
     query = "",
     sortBy = "priority",
+    dateContext = null,
   } = options;
   const list = Array.isArray(signals) ? signals : [];
   const stockMap = buildStockSignalMap(list);
@@ -449,7 +454,7 @@ export function filterAndSortSignals(signals, options = {}) {
     if (!item || typeof item !== "object") return false;
     const actionable = item.evidence_gate?.actionable === true;
     if (bucket === "actionable" && !actionable) return false;
-    if (bucket === "trade_plan" && !hasExecutableTradePlan(item)) return false;
+    if (bucket === "trade_plan" && !hasExecutableTradePlan(item, dateContext)) return false;
     if (bucket === "watch_open" && !(actionable && item.decision === "wait_entry_open")) return false;
     if (bucket === "chip_wait" && !(actionable && item.decision === "wait_chip_confirmation")) return false;
     if (bucket === "avoid" && !(actionable && item.decision === "avoid_or_reduce")) return false;

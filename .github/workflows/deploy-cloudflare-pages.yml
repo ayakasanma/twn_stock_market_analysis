@@ -56,10 +56,14 @@ jobs:
       WRANGLER_VERSION: "4.112.0"
 
     steps:
-      - name: Preflight weekday holiday guard
+      - name: Preflight weekday holiday and already-succeeded guard
         id: preflight
         env:
           EVENT_NAME: ${{ github.event_name }}
+          SCHEDULE_CRON: ${{ github.event.schedule }}
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
         run: |
           set -euo pipefail
           if [ "${EVENT_NAME}" != "schedule" ]; then
@@ -69,24 +73,30 @@ jobs:
           fi
 
           taipei_dow="$(TZ=Asia/Taipei date +%u)"
-          if [ "${taipei_dow}" -eq 6 ]; then
+          if [ "${SCHEDULE_CRON}" = "30 1 * * 6" ] || { [ -z "${SCHEDULE_CRON}" ] && [ "${taipei_dow}" -eq 6 ]; }; then
             echo "should_run=true" >> "${GITHUB_OUTPUT}"
             echo "is_saturday_schedule=true" >> "${GITHUB_OUTPUT}"
             exit 0
           fi
           echo "is_saturday_schedule=false" >> "${GITHUB_OUTPUT}"
 
-          session_check="$(python3 - <<'PY'
-          import json, urllib.request
-          from datetime import date, datetime
+          preflight_json="$(python3 - <<'PY'
+          import json, re, urllib.request
+          from datetime import date, datetime, time, timedelta, timezone
           from zoneinfo import ZoneInfo
 
-          today = datetime.now(ZoneInfo("Asia/Taipei")).date()
-          if today.weekday() >= 5:
-              print(f"RUN:weekend_schedule:{today.isoformat()}")
-              raise SystemExit(0)
-
-          CLOSED = ("休市", "無交易", "放假", "補假", "停止交易")
+          TAIPEI = ZoneInfo("Asia/Taipei")
+          CUTOFF_CLOCK = time(17, 0)
+          CLOSED = ("休市", "無交易", "放假", "補假", "停止交易", "不交易")
+          OPEN_NAMES = ("最後交易日", "開始交易日")
+          OPEN_DESC = ("最後交易", "開始交易")
+          SAME_DAY = ("當日", "本日")
+          CLAUSE_SPLIT_RE = re.compile(r"(?:<br\s*/?>|\r\n|\r|\n|[。；;])+", re.IGNORECASE)
+          RANGE_RE = re.compile(
+              r"(\d{1,2})\s*月\s*(\d{1,2})\s*日\s*[至到~～\-]\s*(?:(\d{1,2})\s*月\s*)?(\d{1,2})\s*日"
+          )
+          LIST_RE = re.compile(r"(\d{1,2})\s*月\s*(\d{1,2})\s*日?\s*[、及與和]\s*(\d{1,2})\s*日")
+          MD_RE = re.compile(r"(\d{1,2})\s*月\s*(\d{1,2})\s*日")
 
           def parse_date(raw):
               s = str(raw or "").strip()
@@ -97,6 +107,63 @@ jobs:
               if len(s) == 8 and s.isdigit():
                   return date(int(s[:4]), int(s[4:6]), int(s[6:8]))
               return None
+
+          def clause_applies(ref, clause):
+              if any(m in clause for m in SAME_DAY):
+                  return True
+              ref_md = (ref.month, ref.day)
+              has_date = False
+              for m in RANGE_RE.finditer(clause):
+                  has_date = True
+                  s_md = (int(m.group(1)), int(m.group(2)))
+                  e_md = (int(m.group(3)) if m.group(3) else s_md[0], int(m.group(4)))
+                  if (s_md <= ref_md <= e_md) if s_md <= e_md else (ref_md >= s_md or ref_md <= e_md):
+                      return True
+              for m in LIST_RE.finditer(clause):
+                  has_date = True
+                  mo = int(m.group(1))
+                  if (mo, int(m.group(2))) == ref_md or (mo, int(m.group(3))) == ref_md:
+                      return True
+              for m in MD_RE.finditer(clause):
+                  has_date = True
+                  if (int(m.group(1)), int(m.group(2))) == ref_md:
+                      return True
+              return not has_date
+
+          def is_closed_row(ref, row):
+              name = str(row.get("Name") or "").strip()
+              desc = str(row.get("Description") or "").strip()
+              if any(m in name for m in CLOSED):
+                  return True
+              if not any(m in name for m in OPEN_NAMES):
+                  return any(m in desc for m in CLOSED)
+              clauses = []
+              for chunk in CLAUSE_SPLIT_RE.split(desc):
+                  chunk = chunk.strip()
+                  if not chunk:
+                      continue
+                  if any(m in chunk for m in OPEN_DESC) and any(m in chunk for m in CLOSED):
+                      clauses.extend(p.strip() for p in re.split(r"[，,]+", chunk) if p.strip())
+                  else:
+                      clauses.append(chunk)
+              return any(
+                  any(m in c for m in CLOSED) and clause_applies(ref, c)
+                  for c in clauses
+              )
+
+          def resolve_session_and_cutoff(now_taipei, cutoff_clock=CUTOFF_CLOCK):
+              local_now = now_taipei.astimezone(TAIPEI)
+              session_date = (
+                  local_now.date()
+                  if local_now.time().replace(tzinfo=None) >= cutoff_clock
+                  else local_now.date() - timedelta(days=1)
+              )
+              cutoff_utc = (
+                  datetime.combine(session_date, cutoff_clock, tzinfo=TAIPEI)
+                  .astimezone(timezone.utc)
+                  .strftime("%Y-%m-%dT%H:%M:%SZ")
+              )
+              return session_date, cutoff_utc
 
           def fetch_rows(year):
               try:
@@ -131,28 +198,57 @@ jobs:
                       })
               return out
 
-          try:
-              rows = fetch_rows(today.year)
-              matched = [
-                  row for row in rows
-                  if isinstance(row, dict) and parse_date(row.get("Date")) == today
-              ]
-              desc = " ".join(
-                  f"{row.get('Name') or ''} {row.get('Description') or ''}" for row in matched
-              )
-              if matched and any(marker in desc for marker in CLOSED):
-                  print(f"SKIP:official_holiday:{today.isoformat()}")
-                  raise SystemExit(0)
-          except Exception as exc:
-              print(f"RUN:calendar_fallback:{exc}")
-              raise SystemExit(0)
-          print(f"RUN:trading_day:{today.isoformat()}")
+          def evaluate_session(session_date, rows_fetcher=fetch_rows):
+              if session_date.weekday() >= 5:
+                  return f"SKIP:weekend:{session_date.isoformat()}"
+              try:
+                  rows = rows_fetcher(session_date.year)
+                  matched = [
+                      row for row in rows
+                      if isinstance(row, dict) and parse_date(row.get("Date")) == session_date
+                  ]
+                  if matched and any(is_closed_row(session_date, row) for row in matched):
+                      return f"SKIP:official_holiday:{session_date.isoformat()}"
+              except Exception as exc:
+                  return f"RUN:calendar_fallback:{exc}"
+              return f"RUN:trading_day:{session_date.isoformat()}"
+
+          if __name__ == "__main__":
+              session_date, cutoff_utc = resolve_session_and_cutoff(datetime.now(TAIPEI))
+              print(json.dumps({
+                  "session_date": session_date.isoformat(),
+                  "cutoff_utc": cutoff_utc,
+                  "session_check": evaluate_session(session_date),
+              }))
           PY
           )"
-          echo "Session check: ${session_check}"
+          session_check="$(jq -r '.session_check' <<<"${preflight_json}")"
+          cutoff_utc="$(jq -r '.cutoff_utc' <<<"${preflight_json}")"
+          echo "Session check: ${session_check} (cutoff_utc=${cutoff_utc})"
           if [[ "${session_check}" == SKIP:* ]]; then
             echo "should_run=false" >> "${GITHUB_OUTPUT}"
             echo "Skipped weekday full deploy (${session_check})" >> "${GITHUB_STEP_SUMMARY}"
+            exit 0
+          fi
+
+          already_ok="$(gh run list \
+            --workflow deploy-cloudflare-pages.yml \
+            --branch "${DEFAULT_BRANCH}" \
+            --limit 20 \
+            --json conclusion,createdAt,displayTitle \
+            | jq -r --arg since "${cutoff_utc}" '
+              any(.[];
+                .createdAt >= $since
+                and .conclusion == "success"
+                and (
+                  ((.displayTitle // "") | startswith("pages:twn-stock-market-analysis mode:daily"))
+                  or ((.displayTitle // "") | startswith("pages:twn-stock-market-analysis mode:full"))
+                )
+              )
+            ')"
+          if [ "${already_ok}" = "true" ]; then
+            echo "should_run=false" >> "${GITHUB_OUTPUT}"
+            echo "Skipped redundant weekday full deploy: a production daily/full run already succeeded since ${cutoff_utc}." >> "${GITHUB_STEP_SUMMARY}"
             exit 0
           fi
           echo "should_run=true" >> "${GITHUB_OUTPUT}"
@@ -205,12 +301,32 @@ jobs:
           # Only consider skipping Saturday full export if Friday's production
           # deploy already succeeded on the default branch AND TDCC's latest
           # weekly snapshot date is already present in SQLite.
-          friday_date="$(TZ=Asia/Taipei date -d 'yesterday' +%F)"
-          friday_cutoff="$(date -u -d "TZ=\"Asia/Taipei\" ${friday_date} 17:00:00" +%Y-%m-%dT%H:%M:%SZ)"
+          friday_cutoff="$(python3 - <<'PY'
+          from datetime import datetime, time, timedelta, timezone
+          from zoneinfo import ZoneInfo
+
+          TAIPEI = ZoneInfo("Asia/Taipei")
+
+          def resolve_friday_cutoff_utc(now_taipei):
+              local_now = now_taipei.astimezone(TAIPEI)
+              days_since_friday = (local_now.weekday() - 4) % 7
+              if days_since_friday == 0:
+                  days_since_friday = 7
+              friday_date = local_now.date() - timedelta(days=days_since_friday)
+              return (
+                  datetime.combine(friday_date, time(17, 0), tzinfo=TAIPEI)
+                  .astimezone(timezone.utc)
+                  .strftime("%Y-%m-%dT%H:%M:%SZ")
+              )
+
+          if __name__ == "__main__":
+              print(resolve_friday_cutoff_utc(datetime.now(TAIPEI)))
+          PY
+          )"
           friday_ok="$(gh run list \
             --workflow deploy-cloudflare-pages.yml \
             --branch "${DEFAULT_BRANCH}" \
-            --limit 15 \
+            --limit 20 \
             --json conclusion,createdAt,displayTitle \
             | jq -r --arg since "${friday_cutoff}" --arg marker "pages:twn-stock-market-analysis mode:" \
             'any(.[]; .createdAt >= $since and .conclusion == "success" and ((.displayTitle // "") | startswith($marker)))')"
@@ -298,7 +414,9 @@ jobs:
         run: npm ci
 
       - name: Export static API cache
+        id: export-static
         if: steps.preflight.outputs.should_run == 'true' && steps.tdcc-gate.outputs.should_export == 'true'
+        continue-on-error: true
         env:
           REFRESH_MODE: ${{ inputs.refresh_mode }}
           FINMIND_TOKEN: ${{ secrets.FINMIND_TOKEN }}
@@ -307,7 +425,76 @@ jobs:
           MODE="${REFRESH_MODE:-daily}"
           python scripts/export_static_api.py --refresh-mode "${MODE}" --out frontend/public/static-api \
             --min-stock-count 1800 --required-stock-id 8358 --require-production-freshness \
-            --stock-workers 1
+            --stock-workers 1 --checkpoint-report artifacts/deploy-refresh-checkpoint.json
+
+      - name: Evaluate validated SQLite checkpoint on export failure
+        id: export-checkpoint
+        if: steps.preflight.outputs.should_run == 'true' && steps.tdcc-gate.outputs.should_export == 'true' && steps.export-static.outcome != 'success'
+        run: |
+          set -euo pipefail
+          save_cp="$(python - <<'PY'
+          import json, sqlite3
+          from pathlib import Path
+
+          def evaluate_export_checkpoint(report_path, db_path):
+              if not report_path.is_file() or not db_path.is_file() or db_path.stat().st_size <= 0:
+                  return False, "missing_report_or_db"
+              try:
+                  report = json.loads(report_path.read_text(encoding="utf-8"))
+              except Exception:
+                  return False, "invalid_report_json"
+              if not isinstance(report, dict) or report.get("database_checkpoint_ready") is not True:
+                  return False, "checkpoint_not_ready"
+              try:
+                  conn = sqlite3.connect(str(db_path))
+                  try:
+                      rows = conn.execute("PRAGMA quick_check").fetchall()
+                  finally:
+                      conn.close()
+              except Exception:
+                  return False, "sqlite_open_or_check_error"
+              if rows != [("ok",)]:
+                  return False, "sqlite_quick_check_failed"
+              return True, "ready"
+
+          if __name__ == "__main__":
+              ok, reason = evaluate_export_checkpoint(
+                  Path("artifacts/deploy-refresh-checkpoint.json"),
+                  Path("chip_strategy.db"),
+              )
+              print(f"{'true' if ok else 'false'} {reason}")
+          PY
+          )"
+          save_flag="${save_cp%% *}"
+          save_reason="${save_cp#* }"
+          echo "Export failure SQLite checkpoint: save_checkpoint=${save_flag} (${save_reason})"
+          echo "save_checkpoint=${save_flag}" >> "${GITHUB_OUTPUT}"
+
+      - name: Save validated SQLite checkpoint on downstream failure
+        if: steps.export-checkpoint.outputs.save_checkpoint == 'true'
+        uses: actions/cache/save@v5
+        with:
+          path: |
+            chip_strategy.db
+            chip_strategy.db-shm
+            chip_strategy.db-wal
+          key: static-market-db-${{ github.run_id }}-${{ github.run_attempt }}
+
+      - name: Upload export checkpoint diagnostics
+        if: always() && steps.preflight.outputs.should_run == 'true' && steps.tdcc-gate.outputs.should_export == 'true'
+        continue-on-error: true
+        uses: actions/upload-artifact@v6
+        with:
+          name: deploy-export-checkpoint-${{ github.run_id }}-${{ github.run_attempt }}
+          path: artifacts/deploy-refresh-checkpoint.json
+          retention-days: 14
+          if-no-files-found: ignore
+
+      - name: Enforce export exit status
+        if: steps.preflight.outputs.should_run == 'true' && steps.tdcc-gate.outputs.should_export == 'true' && steps.export-static.outcome != 'success'
+        run: |
+          echo "Static export failed (outcome=${{ steps.export-static.outcome }}); aborting before frontend build and deploy." >&2
+          exit 1
 
       - name: Build static frontend
         if: steps.preflight.outputs.should_run == 'true' && steps.tdcc-gate.outputs.should_export == 'true'
