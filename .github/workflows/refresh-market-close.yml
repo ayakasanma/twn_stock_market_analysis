@@ -45,17 +45,23 @@ jobs:
             exit 0
           fi
 
-          session_check="$(python3 - <<'PY'
-          import json, urllib.request
-          from datetime import date, datetime
+          preflight_json="$(python3 - <<'PY'
+          import json, re, urllib.request
+          from datetime import date, datetime, time, timedelta, timezone
           from zoneinfo import ZoneInfo
 
-          today = datetime.now(ZoneInfo("Asia/Taipei")).date()
-          if today.weekday() >= 5:
-              print(f"SKIP:weekend:{today.isoformat()}")
-              raise SystemExit(0)
-
-          CLOSED = ("休市", "無交易", "放假", "補假", "停止交易")
+          TAIPEI = ZoneInfo("Asia/Taipei")
+          CUTOFF_CLOCK = time(13, 30)
+          CLOSED = ("休市", "無交易", "放假", "補假", "停止交易", "不交易")
+          OPEN_NAMES = ("最後交易日", "開始交易日")
+          OPEN_DESC = ("最後交易", "開始交易")
+          SAME_DAY = ("當日", "本日")
+          CLAUSE_SPLIT_RE = re.compile(r"(?:<br\s*/?>|\r\n|\r|\n|[。；;])+", re.IGNORECASE)
+          RANGE_RE = re.compile(
+              r"(\d{1,2})\s*月\s*(\d{1,2})\s*日\s*[至到~～\-]\s*(?:(\d{1,2})\s*月\s*)?(\d{1,2})\s*日"
+          )
+          LIST_RE = re.compile(r"(\d{1,2})\s*月\s*(\d{1,2})\s*日?\s*[、及與和]\s*(\d{1,2})\s*日")
+          MD_RE = re.compile(r"(\d{1,2})\s*月\s*(\d{1,2})\s*日")
 
           def parse_date(raw):
               s = str(raw or "").strip()
@@ -66,6 +72,63 @@ jobs:
               if len(s) == 8 and s.isdigit():
                   return date(int(s[:4]), int(s[4:6]), int(s[6:8]))
               return None
+
+          def clause_applies(ref, clause):
+              if any(m in clause for m in SAME_DAY):
+                  return True
+              ref_md = (ref.month, ref.day)
+              has_date = False
+              for m in RANGE_RE.finditer(clause):
+                  has_date = True
+                  s_md = (int(m.group(1)), int(m.group(2)))
+                  e_md = (int(m.group(3)) if m.group(3) else s_md[0], int(m.group(4)))
+                  if (s_md <= ref_md <= e_md) if s_md <= e_md else (ref_md >= s_md or ref_md <= e_md):
+                      return True
+              for m in LIST_RE.finditer(clause):
+                  has_date = True
+                  mo = int(m.group(1))
+                  if (mo, int(m.group(2))) == ref_md or (mo, int(m.group(3))) == ref_md:
+                      return True
+              for m in MD_RE.finditer(clause):
+                  has_date = True
+                  if (int(m.group(1)), int(m.group(2))) == ref_md:
+                      return True
+              return not has_date
+
+          def is_closed_row(ref, row):
+              name = str(row.get("Name") or "").strip()
+              desc = str(row.get("Description") or "").strip()
+              if any(m in name for m in CLOSED):
+                  return True
+              if not any(m in name for m in OPEN_NAMES):
+                  return any(m in desc for m in CLOSED)
+              clauses = []
+              for chunk in CLAUSE_SPLIT_RE.split(desc):
+                  chunk = chunk.strip()
+                  if not chunk:
+                      continue
+                  if any(m in chunk for m in OPEN_DESC) and any(m in chunk for m in CLOSED):
+                      clauses.extend(p.strip() for p in re.split(r"[，,]+", chunk) if p.strip())
+                  else:
+                      clauses.append(chunk)
+              return any(
+                  any(m in c for m in CLOSED) and clause_applies(ref, c)
+                  for c in clauses
+              )
+
+          def resolve_session_and_cutoff(now_taipei, cutoff_clock=CUTOFF_CLOCK):
+              local_now = now_taipei.astimezone(TAIPEI)
+              session_date = (
+                  local_now.date()
+                  if local_now.time().replace(tzinfo=None) >= cutoff_clock
+                  else local_now.date() - timedelta(days=1)
+              )
+              cutoff_utc = (
+                  datetime.combine(session_date, cutoff_clock, tzinfo=TAIPEI)
+                  .astimezone(timezone.utc)
+                  .strftime("%Y-%m-%dT%H:%M:%SZ")
+              )
+              return session_date, cutoff_utc
 
           def fetch_rows(year):
               try:
@@ -100,37 +163,43 @@ jobs:
                       })
               return out
 
-          try:
-              rows = fetch_rows(today.year)
-              matched = [
-                  row for row in rows
-                  if isinstance(row, dict) and parse_date(row.get("Date")) == today
-              ]
-              desc = " ".join(
-                  f"{row.get('Name') or ''} {row.get('Description') or ''}" for row in matched
-              )
-              if matched and any(marker in desc for marker in CLOSED):
-                  print(f"SKIP:official_holiday:{today.isoformat()}")
-                  raise SystemExit(0)
-          except Exception as exc:
-              print(f"RUN:calendar_fallback:{exc}")
-              raise SystemExit(0)
-          print(f"RUN:trading_day:{today.isoformat()}")
+          def evaluate_session(session_date, rows_fetcher=fetch_rows):
+              if session_date.weekday() >= 5:
+                  return f"SKIP:weekend:{session_date.isoformat()}"
+              try:
+                  rows = rows_fetcher(session_date.year)
+                  matched = [
+                      row for row in rows
+                      if isinstance(row, dict) and parse_date(row.get("Date")) == session_date
+                  ]
+                  if matched and any(is_closed_row(session_date, row) for row in matched):
+                      return f"SKIP:official_holiday:{session_date.isoformat()}"
+              except Exception as exc:
+                  return f"RUN:calendar_fallback:{exc}"
+              return f"RUN:trading_day:{session_date.isoformat()}"
+
+          if __name__ == "__main__":
+              session_date, cutoff_utc = resolve_session_and_cutoff(datetime.now(TAIPEI))
+              print(json.dumps({
+                  "session_date": session_date.isoformat(),
+                  "cutoff_utc": cutoff_utc,
+                  "session_check": evaluate_session(session_date),
+              }))
           PY
           )"
-          echo "Session check: ${session_check}"
+          session_check="$(jq -r '.session_check' <<<"${preflight_json}")"
+          cutoff_utc="$(jq -r '.cutoff_utc' <<<"${preflight_json}")"
+          echo "Session check: ${session_check} (cutoff_utc=${cutoff_utc})"
           if [[ "${session_check}" == SKIP:* ]]; then
             echo "should_run=false" >> "${GITHUB_OUTPUT}"
             echo "Skipped market-close refresh (${session_check})" >> "${GITHUB_STEP_SUMMARY}"
             exit 0
           fi
 
-          taipei_date="$(TZ=Asia/Taipei date +%F)"
-          cutoff_utc="$(date -u -d "TZ=\"Asia/Taipei\" ${taipei_date} 13:30:00" +%Y-%m-%dT%H:%M:%SZ)"
           already_ok="$(gh run list \
             --workflow refresh-market-close.yml \
             --branch "${DEFAULT_BRANCH}" \
-            --limit 10 \
+            --limit 20 \
             --json conclusion,createdAt \
             | jq -r --arg since "${cutoff_utc}" 'any(.[]; .createdAt >= $since and .conclusion == "success")')"
           if [ "${already_ok}" = "true" ]; then
@@ -166,7 +235,7 @@ jobs:
 
       - name: Restore SQLite market cache
         if: steps.preflight.outputs.should_run == 'true'
-        uses: actions/cache@v5
+        uses: actions/cache/restore@v5
         with:
           path: |
             chip_strategy.db
@@ -221,6 +290,54 @@ jobs:
             --min-institutional-stocks 1600 \
             --output artifacts/market-close-refresh.json
 
+      - name: Evaluate validated SQLite checkpoint
+        id: db-checkpoint
+        if: steps.preflight.outputs.should_run == 'true'
+        run: |
+          set -euo pipefail
+          save_db="$(python - <<'PY'
+          import json, sqlite3
+          from pathlib import Path
+
+          def evaluate_checkpoint(report_path, db_path):
+              if not report_path.is_file() or not db_path.is_file() or db_path.stat().st_size <= 0:
+                  return False, "missing_report_or_db"
+              report = json.loads(report_path.read_text(encoding="utf-8"))
+              conn = sqlite3.connect(str(db_path))
+              try:
+                  rows = conn.execute("PRAGMA quick_check").fetchall()
+              finally:
+                  conn.close()
+              if rows != [("ok",)]:
+                  raise RuntimeError("chip_strategy.db failed PRAGMA quick_check")
+              stage_saved = (
+                  report.get("status") == "success" and not report.get("skipped_refresh")
+              ) or bool(report.get("database_checkpoint_ready"))
+              return stage_saved, ("ready" if stage_saved else "skipped_unchanged")
+
+          if __name__ == "__main__":
+              ok, reason = evaluate_checkpoint(
+                  Path("artifacts/market-close-refresh.json"),
+                  Path("chip_strategy.db"),
+              )
+              print(f"{'true' if ok else 'false'} {reason}")
+          PY
+          )"
+          save_flag="${save_db%% *}"
+          save_reason="${save_db#* }"
+          echo "Validated SQLite checkpoint: save_db=${save_flag} (${save_reason})"
+          echo "save_db=${save_flag}" >> "${GITHUB_OUTPUT}"
+
+      - name: Save validated SQLite market cache
+        if: steps.preflight.outputs.should_run == 'true' && steps.db-checkpoint.outputs.save_db == 'true'
+        uses: actions/cache/save@v5
+        with:
+          path: |
+            chip_strategy.db
+            chip_strategy.db-shm
+            chip_strategy.db-wal
+          key: static-market-db-${{ github.run_id }}-${{ github.run_attempt }}
+
       - name: Patch Taiwan K-lines into the cached Pages snapshot
         if: steps.preflight.outputs.should_run == 'true'
         run: |
@@ -265,7 +382,7 @@ jobs:
           if-no-files-found: ignore
 
       - name: Retain recent market database caches
-        if: steps.preflight.outputs.should_run == 'true'
+        if: always() && !cancelled() && steps.preflight.outputs.should_run == 'true' && (success() || steps.db-checkpoint.outputs.save_db == 'true')
         continue-on-error: true
         env:
           GH_TOKEN: ${{ github.token }}

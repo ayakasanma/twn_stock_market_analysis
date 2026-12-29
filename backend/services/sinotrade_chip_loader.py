@@ -1,10 +1,12 @@
 from __future__ import annotations
 
 import math
+import os
 import re
 import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import date, datetime, timedelta
+from typing import Any, Sequence
 from urllib.parse import urlparse, parse_qs
 
 import requests
@@ -22,6 +24,15 @@ SINO_ZCO_RANGE_URL = "https://stockchannelnew.sinotrade.com.tw/z/zc/zco/zco.djht
 _HEADERS = {"User-Agent": "Mozilla/5.0 stock-analysis-mainforce-loader"}
 LATEST_SNAPSHOT_MIN_ROWS = 8
 SNAPSHOT_ROW_FLOOR_POLICY = "min(8,max(1,floor(kline_volume_lots)))"
+DEFAULT_MAINFORCE_PROBE_STOCKS: tuple[str, ...] = (
+    "2330",  # TSMC (TWSE liquid flagship)
+    "2317",  # Hon Hai (TWSE liquid flagship)
+    "2454",  # MediaTek (TWSE liquid flagship)
+    "2308",  # Delta Electronics (TWSE liquid)
+    "8358",  # Co-Tech (TPEx required stock)
+    "3293",  # IGS (TPEx liquid)
+)
+DEFAULT_MAINFORCE_PROBE_MIN_BATCH_SIZE = 20
 urllib3.disable_warnings(InsecureRequestWarning)
 
 
@@ -263,6 +274,298 @@ def _fetch_sinotrade_mainforce_by_date(stock_id: str, d: date) -> tuple[date | N
     return _parse_mainforce_html(text)
 
 
+def resolve_mainforce_probe_stocks(
+    candidate_stock_ids: Sequence[str] | None = None,
+    sentinel_stock_ids: Sequence[str] | None = None,
+    *,
+    max_sentinels: int = 6,
+) -> list[str]:
+    """Choose a deterministic liquid sentinel set for pre-batch date probing.
+
+    Uses explicit ``sentinel_stock_ids`` when supplied, otherwise parses
+    ``DATA_REFRESH_MAINFORCE_PROBE_STOCKS`` or falls back to
+    ``DEFAULT_MAINFORCE_PROBE_STOCKS``. When ``candidate_stock_ids`` is given,
+    sentinels present in the candidate universe come first, padded from the
+    front of ``candidate_stock_ids`` (typically sorted by volume DESC) up to
+    ``max_sentinels``.
+    """
+    limit = max(1, int(max_sentinels or 1))
+    if sentinel_stock_ids is not None:
+        raw_sentinels = [str(s).strip() for s in sentinel_stock_ids if str(s).strip()]
+    else:
+        env_raw = os.getenv("DATA_REFRESH_MAINFORCE_PROBE_STOCKS", "").strip()
+        if env_raw:
+            raw_sentinels = [part.strip() for part in env_raw.split(",") if part.strip()]
+        else:
+            raw_sentinels = list(DEFAULT_MAINFORCE_PROBE_STOCKS)
+    configured = list(dict.fromkeys(raw_sentinels))
+
+    if candidate_stock_ids is None:
+        return configured[:limit]
+
+    candidates = list(dict.fromkeys(str(s).strip() for s in candidate_stock_ids if str(s).strip()))
+    if not candidates:
+        return []
+    candidate_set = set(candidates)
+    selected = [sid for sid in configured if sid in candidate_set]
+    target_size = min(len(candidates), limit)
+    for sid in candidates:
+        if len(selected) >= target_size:
+            break
+        if sid not in selected:
+            selected.append(sid)
+    return selected[:target_size]
+
+
+def _fetch_single_latest_snapshot(
+    sid: str,
+    *,
+    request_attempt: int,
+    expected_trade_date: date | None = None,
+    trade_date_override: date | None = None,
+) -> dict[str, Any]:
+    try:
+        trade_date, items = _fetch_sinotrade_mainforce(sid)
+        source_trade_date = str(trade_date) if trade_date is not None else None
+        if expected_trade_date is not None and trade_date != expected_trade_date:
+            return {
+                "stock_id": sid,
+                "loaded": 0,
+                "skipped": "untrusted_snapshot_wrong_date",
+                "source_trade_date": source_trade_date,
+                "expected_trade_date": expected_trade_date.isoformat(),
+                "received_rows": len(items),
+                "request_attempts": request_attempt,
+                "items": [],
+            }
+        d = trade_date_override or trade_date
+        if d is None:
+            return {
+                "stock_id": sid,
+                "loaded": 0,
+                "error": "無法解析交易日",
+                "request_attempts": request_attempt,
+                "items": [],
+            }
+        return {
+            "stock_id": sid,
+            "trade_date": str(d),
+            "source_trade_date": source_trade_date,
+            "loaded": len(items),
+            "request_attempts": request_attempt,
+            "items": items,
+        }
+    except requests.RequestException as exc:
+        return {
+            "stock_id": sid,
+            "loaded": 0,
+            "error": str(exc),
+            "request_attempts": request_attempt,
+            "retryable_transport_error": True,
+            "items": [],
+        }
+    except Exception as exc:
+        return {
+            "stock_id": sid,
+            "loaded": 0,
+            "error": str(exc),
+            "request_attempts": request_attempt,
+            "items": [],
+        }
+
+
+def _probe_sinotrade_mainforce_with_cache(
+    expected_trade_date: date,
+    sentinel_stock_ids: Sequence[str] | None = None,
+    *,
+    candidate_stock_ids: Sequence[str] | None = None,
+    trade_date_override: date | None = None,
+    min_matches: int | None = None,
+    max_workers: int = 3,
+    network_attempts: int = 2,
+) -> tuple[dict[str, Any], dict[str, dict[str, Any]]]:
+    sentinels = resolve_mainforce_probe_stocks(
+        candidate_stock_ids=candidate_stock_ids,
+        sentinel_stock_ids=sentinel_stock_ids,
+    )
+    expected_iso = expected_trade_date.isoformat()
+    if not sentinels:
+        return (
+            {
+                "ready": True,
+                "reason": "no_sentinels",
+                "expected_trade_date": expected_iso,
+                "sentinels": [],
+                "required_matches": 0,
+                "matched_stocks": [],
+                "stale_stocks": [],
+                "future_stocks": [],
+                "missing_date_stocks": [],
+                "failed_stocks": [],
+                "observed_date_counts": {},
+                "observed_dates": [],
+                "items": [],
+            },
+            {},
+        )
+
+    attempt_limit = max(1, min(int(network_attempts or 1), 2))
+    workers = max(1, min(len(sentinels), int(max_workers or 1), 4))
+
+    def _run_batch(batch_ids: list[str], req_attempt: int) -> dict[str, dict[str, Any]]:
+        results: dict[str, dict[str, Any]] = {}
+        with ThreadPoolExecutor(max_workers=min(workers, len(batch_ids))) as pool:
+            futures = {
+                pool.submit(
+                    _fetch_single_latest_snapshot,
+                    sid,
+                    request_attempt=req_attempt,
+                    expected_trade_date=expected_trade_date,
+                    trade_date_override=trade_date_override,
+                ): sid
+                for sid in batch_ids
+            }
+            for future in as_completed(futures):
+                res = future.result()
+                results[res["stock_id"]] = res
+        return results
+
+    prefetched = _run_batch(sentinels, 1)
+    for req_attempt in range(2, attempt_limit + 1):
+        retry_ids = [
+            sid
+            for sid in sentinels
+            if prefetched.get(sid, {}).get("retryable_transport_error")
+        ]
+        if not retry_ids:
+            break
+        time.sleep(float(req_attempt - 1))
+        prefetched.update(_run_batch(retry_ids, req_attempt))
+
+    matched_stocks: list[str] = []
+    stale_stocks: list[str] = []
+    future_stocks: list[str] = []
+    missing_date_stocks: list[str] = []
+    empty_or_untrusted_stocks: list[str] = []
+    failed_stocks: list[str] = []
+    observed_date_counts: dict[str, int] = {}
+    probe_items: list[dict[str, Any]] = []
+
+    for sid in sentinels:
+        res = prefetched[sid]
+        src_raw = res.get("source_trade_date")
+        src_date: date | None = None
+        if src_raw:
+            try:
+                src_date = date.fromisoformat(str(src_raw)[:10])
+            except ValueError:
+                src_date = None
+        if src_date is not None:
+            iso = src_date.isoformat()
+            observed_date_counts[iso] = observed_date_counts.get(iso, 0) + 1
+
+        if res.get("error"):
+            failed_stocks.append(sid)
+            status = "error"
+        elif src_date == expected_trade_date:
+            valid_items, snapshot_issue = _validated_snapshot_items(
+                res.get("items"),
+                min_rows=1,
+            )
+            if snapshot_issue is None and valid_items:
+                matched_stocks.append(sid)
+                status = "matched"
+            else:
+                empty_or_untrusted_stocks.append(sid)
+                status = snapshot_issue or "empty_snapshot"
+        elif src_date is not None and src_date < expected_trade_date:
+            stale_stocks.append(sid)
+            status = "stale_date"
+        elif src_date is not None and src_date > expected_trade_date:
+            future_stocks.append(sid)
+            status = "future_date"
+        else:
+            missing_date_stocks.append(sid)
+            status = "missing_date"
+
+        item_summary: dict[str, Any] = {
+            "stock_id": sid,
+            "status": status,
+            "source_trade_date": src_date.isoformat() if src_date is not None else None,
+            "request_attempts": int(res.get("request_attempts") or 1),
+        }
+        if res.get("error"):
+            item_summary["error"] = str(res["error"])[:300]
+        else:
+            item_summary["received_rows"] = int(
+                res.get("received_rows") if res.get("skipped") else len(res.get("items") or [])
+            )
+        probe_items.append(item_summary)
+
+    total = len(sentinels)
+    required_matches = (
+        max(1, min(total, int(min_matches)))
+        if min_matches is not None
+        else min(2, total)
+    )
+    ready = len(matched_stocks) >= required_matches and len(matched_stocks) >= len(stale_stocks)
+    if ready:
+        reason = "ready"
+    elif not matched_stocks and stale_stocks:
+        reason = "upstream_stale_date"
+    elif matched_stocks and len(stale_stocks) > len(matched_stocks):
+        reason = "upstream_partial_rollover"
+    elif not matched_stocks and empty_or_untrusted_stocks:
+        reason = "upstream_empty_or_untrusted"
+    elif not matched_stocks and future_stocks:
+        reason = "upstream_date_mismatch"
+    elif not matched_stocks and len(failed_stocks) == total:
+        reason = "upstream_unreachable"
+    elif not matched_stocks and missing_date_stocks:
+        reason = "upstream_missing_date"
+    else:
+        reason = "upstream_insufficient_matches"
+
+    summary = {
+        "ready": ready,
+        "reason": reason,
+        "expected_trade_date": expected_iso,
+        "sentinels": sentinels,
+        "required_matches": required_matches,
+        "matched_stocks": matched_stocks,
+        "stale_stocks": stale_stocks,
+        "future_stocks": future_stocks,
+        "missing_date_stocks": missing_date_stocks,
+        "empty_or_untrusted_stocks": empty_or_untrusted_stocks,
+        "failed_stocks": failed_stocks,
+        "observed_date_counts": dict(sorted(observed_date_counts.items())),
+        "observed_dates": sorted(observed_date_counts.keys()),
+        "items": probe_items,
+    }
+    return summary, prefetched
+
+
+def probe_sinotrade_mainforce_date(
+    expected_trade_date: date,
+    sentinel_stock_ids: Sequence[str] | None = None,
+    *,
+    candidate_stock_ids: Sequence[str] | None = None,
+    min_matches: int | None = None,
+    max_workers: int = 3,
+    network_attempts: int = 2,
+) -> dict[str, Any]:
+    """Probe a small liquid sentinel set to confirm Sinotrade has rolled over."""
+    summary, _ = _probe_sinotrade_mainforce_with_cache(
+        expected_trade_date,
+        sentinel_stock_ids=sentinel_stock_ids,
+        candidate_stock_ids=candidate_stock_ids,
+        min_matches=min_matches,
+        max_workers=max_workers,
+        network_attempts=network_attempts,
+    )
+    return summary
+
+
 def load_sinotrade_daily_chip(
     db: Session,
     stock_ids: list[str],
@@ -272,85 +575,174 @@ def load_sinotrade_daily_chip(
     minimum_rows_by_stock: dict[str, int] | None = None,
     expected_trade_date: date | None = None,
     network_attempts: int = 2,
+    probe_before_batch: bool | None = None,
+    probe_stock_ids: Sequence[str] | None = None,
+    probe_min_batch_size: int = DEFAULT_MAINFORCE_PROBE_MIN_BATCH_SIZE,
 ) -> dict:
     """
     從永豐主力進出頁抓取多檔分點並寫入 daily_chip。
     """
-    ids = [str(sid).strip() for sid in stock_ids if str(sid).strip()]
+    ids = list(dict.fromkeys(str(sid).strip() for sid in stock_ids if str(sid).strip()))
     row_floors = {
         str(stock_id): max(1, min(LATEST_SNAPSHOT_MIN_ROWS, int(value or 1)))
         for stock_id, value in (minimum_rows_by_stock or {}).items()
     }
     request_attempt_limit = max(1, min(int(network_attempts or 1), 2))
+    initial_workers = max(1, min(int(max_workers or 1), 12))
 
-    def fetch_one(sid: str, request_attempt: int) -> dict:
-        try:
-            trade_date, items = _fetch_sinotrade_mainforce(sid)
-            source_trade_date = str(trade_date) if trade_date is not None else None
-            if expected_trade_date is not None and trade_date != expected_trade_date:
-                return {
-                    "stock_id": sid,
-                    "loaded": 0,
-                    "skipped": "untrusted_snapshot_wrong_date",
-                    "source_trade_date": source_trade_date,
-                    "expected_trade_date": expected_trade_date.isoformat(),
-                    "received_rows": len(items),
-                    "request_attempts": request_attempt,
-                    "items": [],
-                }
-            d = trade_date_override or trade_date
-            if d is None:
-                return {
-                    "stock_id": sid,
-                    "loaded": 0,
-                    "error": "無法解析交易日",
-                    "request_attempts": request_attempt,
-                    "items": [],
-                }
-            return {
-                "stock_id": sid,
-                "trade_date": str(d),
-                "source_trade_date": source_trade_date,
-                "loaded": len(items),
-                "request_attempts": request_attempt,
-                "items": items,
+    row_floor_counts = {
+        str(floor): sum(
+            1
+            for sid in ids
+            if row_floors.get(sid, LATEST_SNAPSHOT_MIN_ROWS) == floor
+        )
+        for floor in range(1, LATEST_SNAPSHOT_MIN_ROWS + 1)
+    }
+    row_floor_counts = {key: value for key, value in row_floor_counts.items() if value}
+
+    should_probe = False
+    if expected_trade_date is not None and ids:
+        if probe_before_batch is not None:
+            should_probe = bool(probe_before_batch)
+        else:
+            should_probe = len(ids) >= max(1, int(probe_min_batch_size or 1))
+
+    source_probe: dict[str, Any] | None = None
+    fetched_by_stock: dict[str, dict[str, Any]] = {}
+    if should_probe and expected_trade_date is not None:
+        source_probe, prefetched = _probe_sinotrade_mainforce_with_cache(
+            expected_trade_date,
+            sentinel_stock_ids=probe_stock_ids,
+            candidate_stock_ids=ids,
+            trade_date_override=trade_date_override,
+            max_workers=min(3, initial_workers),
+            network_attempts=request_attempt_limit,
+        )
+        if not source_probe["ready"]:
+            probe_details: list[dict[str, Any]] = []
+            for sid in source_probe["sentinels"]:
+                res = prefetched.get(sid) or {}
+                minimum_rows = row_floors.get(sid, LATEST_SNAPSHOT_MIN_ROWS)
+                if res.get("error"):
+                    probe_details.append(
+                        {
+                            "stock_id": sid,
+                            "loaded": 0,
+                            "error": res["error"],
+                            "minimum_rows": minimum_rows,
+                            "request_attempts": int(res.get("request_attempts") or 1),
+                        }
+                    )
+                elif res.get("skipped"):
+                    probe_details.append(
+                        {
+                            "stock_id": sid,
+                            "loaded": 0,
+                            "skipped": res["skipped"],
+                            "source_trade_date": res.get("source_trade_date"),
+                            "expected_trade_date": res.get("expected_trade_date"),
+                            "received_rows": int(res.get("received_rows") or 0),
+                            "minimum_rows": minimum_rows,
+                            "request_attempts": int(res.get("request_attempts") or 1),
+                        }
+                    )
+            probe_failures = sorted(
+                (row for row in probe_details if row.get("error")),
+                key=lambda row: str(row.get("stock_id") or ""),
+            )
+            probe_skipped = sorted(
+                (row for row in probe_details if row.get("skipped")),
+                key=lambda row: str(row.get("stock_id") or ""),
+            )
+            probe_retried_stocks = sum(
+                1
+                for row in prefetched.values()
+                if int(row.get("request_attempts") or 1) > 1
+            )
+            aborted_output: dict[str, Any] = {
+                "status": "source_not_ready",
+                "aborted_before_batch": True,
+                "source_probe": source_probe,
+                "probe_source_date_counts": dict(source_probe["observed_date_counts"]),
+                "loaded_total": 0,
+                "stocks_requested": len(ids),
+                "stocks_loaded": 0,
+                "min_loaded_rows": 0,
+                "minimum_snapshot_rows": LATEST_SNAPSHOT_MIN_ROWS,
+                "maximum_network_attempts_per_stock": request_attempt_limit,
+                "stocks_retried": probe_retried_stocks,
+                "retry_recovered_stocks": 0,
+                # An aborted probe persists zero stocks, so every retried sentinel
+                # counts as unrecovered to preserve stocks_retried == recovered + failed.
+                "retry_failed_stocks": probe_retried_stocks,
+                "row_floor_policy": SNAPSHOT_ROW_FLOOR_POLICY,
+                "stocks_with_adaptive_floor": sum(
+                    1
+                    for sid in ids
+                    if row_floors.get(sid, LATEST_SNAPSHOT_MIN_ROWS) < LATEST_SNAPSHOT_MIN_ROWS
+                ),
+                "row_floor_counts": row_floor_counts,
+                "full_density_stocks": 0,
+                "sparse_valid_stocks": 0,
+                "untrusted_default_floor_stocks": sum(
+                    1
+                    for row in probe_skipped
+                    if int(row.get("minimum_rows") or LATEST_SNAPSHOT_MIN_ROWS)
+                    >= LATEST_SNAPSHOT_MIN_ROWS
+                ),
+                "untrusted_adaptive_floor_stocks": sum(
+                    1
+                    for row in probe_skipped
+                    if int(row.get("minimum_rows") or LATEST_SNAPSHOT_MIN_ROWS)
+                    < LATEST_SNAPSHOT_MIN_ROWS
+                ),
+                "stocks_below_required_rows": 0,
+                "source_date_counts": {},
+                "trade_dates": [],
+                "stocks_empty_or_untrusted": len(probe_skipped),
+                "skipped_count": len(probe_skipped),
+                "skipped": probe_skipped[:50],
+                "failed_count": len(probe_failures),
+                "failed": probe_failures[:50],
             }
-        except requests.RequestException as exc:
-            return {
-                "stock_id": sid,
-                "loaded": 0,
-                "error": str(exc),
-                "request_attempts": request_attempt,
-                "retryable_transport_error": True,
-                "items": [],
-            }
-        except Exception as exc:
-            return {
-                "stock_id": sid,
-                "loaded": 0,
-                "error": str(exc),
-                "request_attempts": request_attempt,
-                "items": [],
-            }
+            if include_details:
+                aborted_output["items"] = probe_details
+            return aborted_output
+
+        # Reuse sentinel fetches already collected during the passing probe.
+        id_set = set(ids)
+        for sid, res in prefetched.items():
+            if sid in id_set:
+                fetched_by_stock[sid] = res
 
     def fetch_batch(batch_ids: list[str], *, workers: int, request_attempt: int) -> list[dict]:
+        if not batch_ids:
+            return []
         batch_results: list[dict] = []
         with ThreadPoolExecutor(max_workers=max(1, min(int(workers or 1), 12))) as pool:
-            futures = [pool.submit(fetch_one, sid, request_attempt) for sid in batch_ids]
+            futures = [
+                pool.submit(
+                    _fetch_single_latest_snapshot,
+                    sid,
+                    request_attempt=request_attempt,
+                    expected_trade_date=expected_trade_date,
+                    trade_date_override=trade_date_override,
+                )
+                for sid in batch_ids
+            ]
             for future in as_completed(futures):
                 batch_results.append(future.result())
         return batch_results
 
-    initial_workers = max(1, min(int(max_workers or 1), 12))
-    fetched_by_stock = {
-        result["stock_id"]: result
-        for result in fetch_batch(ids, workers=initial_workers, request_attempt=1)
-    }
+    remaining_ids = [sid for sid in ids if sid not in fetched_by_stock]
+    for result in fetch_batch(remaining_ids, workers=initial_workers, request_attempt=1):
+        fetched_by_stock[result["stock_id"]] = result
     for request_attempt in range(2, request_attempt_limit + 1):
         retry_ids = sorted(
             sid
             for sid, result in fetched_by_stock.items()
             if result.get("retryable_transport_error")
+            and int(result.get("request_attempts") or 1) < request_attempt
         )
         if not retry_ids:
             break
@@ -364,7 +756,7 @@ def load_sinotrade_daily_chip(
             request_attempt=request_attempt,
         ):
             fetched_by_stock[result["stock_id"]] = result
-    fetched = list(fetched_by_stock.values())
+    fetched = [fetched_by_stock[sid] for sid in ids if sid in fetched_by_stock]
 
     loaded_total = 0
     details: list[dict] = []
@@ -480,15 +872,6 @@ def load_sinotrade_daily_chip(
         if int(row.get("loaded") or 0) > 0
     ]
     loaded_details = [row for row in details if int(row.get("loaded") or 0) > 0]
-    row_floor_counts = {
-        str(floor): sum(
-            1
-            for sid in ids
-            if row_floors.get(sid, LATEST_SNAPSHOT_MIN_ROWS) == floor
-        )
-        for floor in range(1, LATEST_SNAPSHOT_MIN_ROWS + 1)
-    }
-    row_floor_counts = {key: value for key, value in row_floor_counts.items() if value}
     output = {
         "loaded_total": loaded_total,
         "stocks_requested": len(ids),
@@ -553,6 +936,9 @@ def load_sinotrade_daily_chip(
         "failed_count": len(failures),
         "failed": failures[:50],
     }
+    if source_probe is not None:
+        output["aborted_before_batch"] = False
+        output["source_probe"] = source_probe
     if include_details:
         output["items"] = details
     return output

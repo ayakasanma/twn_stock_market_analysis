@@ -13,6 +13,36 @@ on:
         description: Number of stocks to backfill in this run
         required: false
         default: "240"
+      target_dates:
+        description: Explicit historical trading dates to repair (YYYY-MM-DD, comma-separated; must be < as_of)
+        required: false
+        default: ""
+        type: string
+      gap_lookback_sessions:
+        description: Recent historical trading sessions to audit for market-wide gaps (0 disables auto gap repair)
+        required: false
+        default: "20"
+        type: string
+      gap_max_sessions:
+        description: Maximum auto-detected incomplete recent sessions to repair per run
+        required: false
+        default: "2"
+        type: string
+      gap_stock_limit:
+        description: Optional per-session stock cap during gap repair (0 = all missing stocks within budget)
+        required: false
+        default: "0"
+        type: string
+      ignore_cooldown:
+        description: Bypass mainforce_history_miss cooldown entries for targeted/gap dates
+        required: false
+        default: false
+        type: boolean
+      audit_only:
+        description: Audit recent historical mainforce coverage without fetching or mutating SQLite
+        required: false
+        default: false
+        type: boolean
 
 permissions:
   contents: read
@@ -74,6 +104,12 @@ jobs:
         env:
           STOCK_LIMIT: ${{ inputs.stock_limit }}
           SCHEDULE_CRON: ${{ github.event.schedule }}
+          TARGET_DATES: ${{ inputs.target_dates }}
+          GAP_LOOKBACK_SESSIONS: ${{ inputs.gap_lookback_sessions }}
+          GAP_MAX_SESSIONS: ${{ inputs.gap_max_sessions }}
+          GAP_STOCK_LIMIT: ${{ inputs.gap_stock_limit }}
+          IGNORE_COOLDOWN: ${{ inputs.ignore_cooldown }}
+          AUDIT_ONLY: ${{ inputs.audit_only }}
         run: |
           set -euo pipefail
           LIMIT="${STOCK_LIMIT:-}"
@@ -84,13 +120,55 @@ jobs:
               LIMIT="60"
             fi
           fi
-          python scripts/backfill_mainforce.py \
-            --limit "${LIMIT}" \
-            --history-days 60 \
-            --min-days 60 \
+          cmd=(
+            python scripts/backfill_mainforce.py
+            --limit "${LIMIT}"
+            --history-days 60
+            --min-days 60
+            --gap-lookback-sessions "${GAP_LOOKBACK_SESSIONS:-20}"
+            --gap-max-sessions "${GAP_MAX_SESSIONS:-2}"
+            --gap-stock-limit "${GAP_STOCK_LIMIT:-0}"
             --output artifacts/mainforce-backfill.json
+          )
+          if [ -n "${TARGET_DATES:-}" ]; then
+            cmd+=(--target-dates "${TARGET_DATES}")
+          fi
+          if [ "${IGNORE_COOLDOWN:-false}" = "true" ]; then
+            cmd+=(--ignore-cooldown)
+          fi
+          if [ "${AUDIT_ONLY:-false}" = "true" ]; then
+            cmd+=(--audit-only)
+          fi
+          "${cmd[@]}"
+
           mutated="$(python -c 'import json; d = json.load(open("artifacts/mainforce-backfill.json")); print("true" if d.get("database_mutated") else "false")')"
           echo "database_mutated=${mutated}" >> "${GITHUB_OUTPUT}"
+
+          python - <<'PY' >> "${GITHUB_STEP_SUMMARY}"
+          import json
+          from pathlib import Path
+
+          report = json.loads(Path("artifacts/mainforce-backfill.json").read_text(encoding="utf-8"))
+          detected = report.get("gap_sessions_detected") or []
+          repairs = report.get("gap_repair_summary") or []
+          remaining = ((report.get("audit_after") or {}).get("incomplete_dates")) or []
+          print("## Mainforce history backfill summary")
+          print("")
+          print(f"- Mode: `{report.get('mode') or report.get('status')}` (status: `{report.get('status')}`)")
+          print(f"- As-of: `{report.get('as_of')}` | Database mutated: `{bool(report.get('database_mutated'))}`")
+          print(f"- Gap sessions detected: `{', '.join(detected) if detected else 'none'}`")
+          if repairs:
+              print("- Gap repair summary:")
+              for item in repairs:
+                  print(
+                      f"  - `{item.get('date')}` ({item.get('reason')}, cooldown=`{item.get('cooldown_policy')}`): "
+                      f"before={item.get('coverage_before')}/{item.get('kline_stocks')}, "
+                      f"after={item.get('coverage_after')}, targeted={item.get('stocks_targeted')}, "
+                      f"loaded={item.get('tasks_loaded')}, failed={item.get('tasks_failed')}, "
+                      f"rows={item.get('rows_inserted')}"
+                  )
+          print(f"- Remaining incomplete dates (`audit_after.incomplete_dates`): `{', '.join(remaining) if remaining else 'none'}`")
+          PY
 
       - name: Save updated SQLite market cache
         if: steps.backfill.outputs.database_mutated == 'true'
@@ -101,6 +179,16 @@ jobs:
             chip_strategy.db-shm
             chip_strategy.db-wal
           key: static-market-db-${{ github.run_id }}-${{ github.run_attempt }}
+
+      - name: Upload backfill diagnostics
+        if: always()
+        continue-on-error: true
+        uses: actions/upload-artifact@v6
+        with:
+          name: mainforce-backfill-${{ github.run_id }}-${{ github.run_attempt }}
+          path: artifacts/mainforce-backfill.json
+          retention-days: 14
+          if-no-files-found: ignore
 
       - name: Retain recent market database caches
         if: steps.backfill.outputs.database_mutated == 'true'

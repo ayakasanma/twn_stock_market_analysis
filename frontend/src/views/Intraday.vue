@@ -303,14 +303,19 @@
 
           <section v-if="!spotlightIsIndex" class="strategy-check-panel" aria-label="盤後策略價位對照">
             <div class="strategy-check-head">
-              <h4>盤後策略價位對照</h4>
+              <div>
+                <h4>盤後策略價位對照</h4>
+                <small v-if="spotlightStrategyDateLabel" :class="['strategy-ref-date', { stale: spotlightStrategyStatus.isHistorical }]">
+                  {{ spotlightStrategyDateLabel }}
+                </small>
+              </div>
               <span :class="['status-pill', `pill-${spotlightStrategyStatus.tone}`]">
                 {{ spotlightStrategyStatus.label }}
               </span>
             </div>
 
             <template v-if="spotlightSignal">
-              <p v-if="spotlightStrategyStatus.detail" class="strategy-detail">{{ spotlightStrategyStatus.detail }}</p>
+              <p v-if="spotlightStrategyStatus.detail" :class="['strategy-detail', { stale: spotlightStrategyStatus.isHistorical }]">{{ spotlightStrategyStatus.detail }}</p>
 
               <dl v-if="spotlightStrategyStatus.buyRange" class="strategy-levels">
                 <div>
@@ -396,6 +401,10 @@
           <span class="tab-count">{{ tab.count }}</span>
         </button>
       </div>
+
+      <p v-if="isPostCloseStrategyHistorical" class="strategy-stale-note" role="status">
+        歷史訊號（策略日 {{ postCloseStrategyDate }}，K 線已更新至 {{ manifestKlineDate }}）：目前盤後完整分析尚未重算，表內策略狀態僅標示歷史訊號，不提供即時買點價位線。
+      </p>
 
       <div v-if="activeMonitorTab === 'watchlist' && !monitorRows.length" class="empty-monitor">
         <p>目前尚無自選股。可在上方個股區點擊「☆ 加入自選」，或前往 <router-link to="/watchlist">自選股頁面</router-link> 管理清單。</p>
@@ -573,7 +582,12 @@ import StockSearch from "../components/StockSearch.vue";
 import IntradaySparkline from "../components/IntradaySparkline.vue";
 import IntradayChart from "../components/IntradayChart.vue";
 import IntradayOrderBook from "../components/IntradayOrderBook.vue";
-import { cachedFetch, fetchJson, invalidate, isStaticApiMode } from "../stores/apiCache";
+import { cachedFetch, fetchJson, fetchStaticManifest, invalidate, isStaticApiMode } from "../stores/apiCache";
+import {
+  isWatchlistPlanExecutable,
+  normalizeIsoDate,
+  resolveManifestKlineDate,
+} from "../models/chartModel.js";
 import {
   computeIntradayRangePosition,
   estimateIntradayVolume,
@@ -653,6 +667,8 @@ const userToggledPoll = ref(false);
 
 const stockIndexItems = shallowRef([]);
 const entrySignalsMap = shallowRef({});
+const entrySignalsAsOf = ref("");
+const manifest = shallowRef(null);
 const risingItems = shallowRef([]);
 const highRiskItems = shallowRef([]);
 const postCloseLoaded = ref(false);
@@ -779,14 +795,32 @@ const spotlightStockId = computed(() => spotlightParts.value.code);
 const spotlightIsIndex = computed(() => spotlightStockId.value === "t00" || spotlightStockId.value === "o00");
 const spotlightQuote = computed(() => quotesMap.value[spotlightKey.value] || null);
 const spotlightEffectivePrice = computed(() => effectivePrice(spotlightQuote.value));
+const manifestKlineDate = computed(() => resolveManifestKlineDate(manifest.value));
+const postCloseStrategyDate = computed(() => normalizeIsoDate(entrySignalsAsOf.value));
+const isPostCloseStrategyHistorical = computed(() => Boolean(
+  manifestKlineDate.value && postCloseStrategyDate.value && manifestKlineDate.value > postCloseStrategyDate.value,
+));
+const strategyDateContext = computed(() => ({
+  latestKlineDate: manifestKlineDate.value,
+  payloadAsOf: entrySignalsAsOf.value || null,
+}));
 const spotlightSignal = computed(() =>
   spotlightIsIndex.value ? null : (entrySignalsMap.value[spotlightStockId.value] || null),
 );
 const spotlightStrategyStatus = computed(() =>
   spotlightIsIndex.value
-    ? { state: "none", label: "", tone: "flat", buyRange: null, riskStop: null, targets: [] }
-    : evaluateStrategyPriceStatus(spotlightEffectivePrice.value, spotlightSignal.value),
+    ? { state: "none", label: "", tone: "flat", buyRange: null, riskStop: null, targets: [], isHistorical: false, strategyDate: null, latestKlineDate: null }
+    : evaluateStrategyPriceStatus(spotlightEffectivePrice.value, spotlightSignal.value, strategyDateContext.value),
 );
+const spotlightStrategyDateLabel = computed(() => {
+  const status = spotlightStrategyStatus.value;
+  if (!spotlightSignal.value || status.state === "none") return "";
+  if (status.isHistorical && status.strategyDate && status.latestKlineDate) {
+    return `策略日 ${status.strategyDate} · K 線已更新至 ${status.latestKlineDate}`;
+  }
+  const sDate = status.strategyDate || normalizeIsoDate(spotlightSignal.value?.as_of) || postCloseStrategyDate.value;
+  return sDate ? `盤後策略日 ${sDate}` : "";
+});
 const spotlightDisplayCode = computed(() => {
   if (spotlightStockId.value === "t00") return "TAIEX";
   if (spotlightStockId.value === "o00") return "TPEx";
@@ -832,11 +866,12 @@ const tradingViewUrl = computed(() => {
 const strategyFocusItems = computed(() => {
   const list = Object.values(entrySignalsMap.value || {});
   if (!list.length) return [];
+  const ctx = strategyDateContext.value;
   return [...list]
     .filter((item) => normalizeIntradayStockId(item?.stock_id))
     .sort((a, b) => {
-      const aAct = a?.strategy_validation?.evidence_gate?.actionable === true ? 1 : 0;
-      const bAct = b?.strategy_validation?.evidence_gate?.actionable === true ? 1 : 0;
+      const aAct = isWatchlistPlanExecutable(a, ctx) ? 1 : 0;
+      const bAct = isWatchlistPlanExecutable(b, ctx) ? 1 : 0;
       if (aAct !== bAct) return bAct - aAct;
       return (b?.setup_score ?? -1) - (a?.setup_score ?? -1);
     })
@@ -885,6 +920,7 @@ const monitorTabs = computed(() => [
 
 const monitorRows = computed(() => {
   const entries = monitorTabLists.value[activeMonitorTab.value] || [];
+  const ctx = strategyDateContext.value;
   return entries.map((entry) => {
     const q = quotesMap.value[entry.key] || null;
     const price = effectivePrice(q);
@@ -902,7 +938,7 @@ const monitorRows = computed(() => {
       bid_ratio_pct: q?.bid_ratio_pct ?? null,
       rangePct: computeIntradayRangePosition(price, q?.low, q?.high),
       est: estimateIntradayVolume(q?.volume_lots, now.value, q?.trade_date),
-      strategyStatus: evaluateStrategyPriceStatus(price, signal),
+      strategyStatus: evaluateStrategyPriceStatus(price, signal, ctx),
       valuationTier: signal?.valuation_tier || "",
     };
   });
@@ -1094,7 +1130,7 @@ async function loadWatchlist() {
 }
 
 async function loadPostCloseContext() {
-  const [indexRes, signalsRes, risingRes, highRiskRes] = await Promise.allSettled([
+  const [indexRes, signalsRes, risingRes, highRiskRes, manifestRes] = await Promise.allSettled([
     cachedFetch("/api/market/stock-index", () => fetchJson("/api/market/stock-index")),
     cachedFetch("/api/market/entry-signals?limit=5000", () => fetchJson("/api/market/entry-signals?limit=5000")),
     cachedFetch("/api/screen/rising?min_volume=1000", () => fetchJson("/api/screen/rising?min_volume=1000")),
@@ -1102,12 +1138,14 @@ async function loadPostCloseContext() {
       "/api/screen/high-risk?lookback=5&rise_threshold=10&min_volume=1000",
       () => fetchJson("/api/screen/high-risk?lookback=5&rise_threshold=10&min_volume=1000"),
     ),
+    fetchStaticManifest(),
   ]);
   if (unmounted) return;
   if (indexRes.status === "fulfilled" && Array.isArray(indexRes.value?.items)) {
     stockIndexItems.value = indexRes.value.items;
   }
   if (signalsRes.status === "fulfilled" && Array.isArray(signalsRes.value?.items)) {
+    entrySignalsAsOf.value = signalsRes.value?.as_of || "";
     entrySignalsMap.value = Object.fromEntries(
       signalsRes.value.items.map((item) => [String(item.stock_id), item]),
     );
@@ -1117,6 +1155,9 @@ async function loadPostCloseContext() {
   }
   if (highRiskRes.status === "fulfilled" && Array.isArray(highRiskRes.value?.items)) {
     highRiskItems.value = highRiskRes.value.items;
+  }
+  if (manifestRes.status === "fulfilled" && manifestRes.value) {
+    manifest.value = manifestRes.value;
   }
   await loadWatchlist();
   if (unmounted) return;
@@ -1831,10 +1872,21 @@ onUnmounted(() => {
 .strategy-check-head {
   display: flex;
   justify-content: space-between;
-  align-items: center;
+  align-items: flex-start;
   gap: 0.5rem;
 }
 .strategy-check-head h4 { margin: 0; font-size: 0.88rem; }
+.strategy-ref-date {
+  display: block;
+  margin-top: 0.14rem;
+  font-size: 0.69rem;
+  color: var(--muted);
+  font-variant-numeric: tabular-nums;
+}
+.strategy-ref-date.stale {
+  color: var(--warn);
+  font-weight: 600;
+}
 .status-pill {
   display: inline-block;
   padding: 0.16rem 0.5rem;
@@ -1852,6 +1904,22 @@ onUnmounted(() => {
   margin: 0;
   font-size: 0.78rem;
   color: var(--text-2);
+  line-height: 1.45;
+}
+.strategy-detail.stale {
+  padding: 0.45rem 0.6rem;
+  border-radius: 8px;
+  background: var(--warn-weak);
+  color: var(--warn);
+}
+.strategy-stale-note {
+  margin: 0.55rem 0 0;
+  padding: 0.55rem 0.7rem;
+  border-left: 3px solid var(--warn);
+  border-radius: 8px;
+  background: var(--warn-weak);
+  color: var(--warn);
+  font-size: 0.76rem;
   line-height: 1.45;
 }
 .strategy-levels {

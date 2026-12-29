@@ -91,6 +91,164 @@ class ScheduledRefreshCalendarTests(unittest.TestCase):
         )
         self.assertEqual(target, date(2026, 7, 20))
 
+    def test_twse_2027_last_trading_day_feb01_is_open_while_settlement_and_lny_days_closed(self):
+        # Official TWSE 2027 (ROC 116) OpenAPI rows (with <br>) and RWD rows (with \r\n).
+        openapi_rows_2027 = [
+            {"Date": "1160101", "Name": "中華民國開國紀念日", "Description": "依規定放假1日。"},
+            {"Date": "1160104", "Name": "國曆新年開始交易日", "Description": "國曆新年開始交易。"},
+            {
+                "Date": "1160201",
+                "Name": "農曆春節前最後交易日",
+                "Description": "農曆春節前最後交易。<br>2月2日及2月3日市場無交易，僅辦理結算交割作業。<br>",
+            },
+            {"Date": "1160202", "Name": "市場無交易，僅辦理結算交割作業。", "Description": ""},
+            {"Date": "1160203", "Name": "市場無交易，僅辦理結算交割作業。", "Description": ""},
+            *[
+                {
+                    "Date": f"11602{day:02d}",
+                    "Name": "農曆除夕及春節",
+                    "Description": (
+                        "依規定於2月4日至2月10日放假7日。"
+                        "2月6日及2月7日(初一及初二)適逢例假日，於2月9日（星期二）及2月10日（星期三）補假。"
+                    ),
+                }
+                for day in range(4, 11)
+            ],
+            {"Date": "1160211", "Name": "農曆春節後開始交易日", "Description": "農曆春節後開始交易。"},
+            {
+                "Date": "1160301",
+                "Name": "和平紀念日",
+                "Description": "和平紀念日為2月28日適逢星期日，於3月1日（星期一）補假1日。",
+            },
+            {
+                "Date": "1161231",
+                "Name": "117年中華民國開國紀念日",
+                "Description": "中華民國開國紀念日為117年1月1日適逢星期六，於116年12月31日（星期五）補假1日。",
+            },
+        ]
+        rwd_rows_2027 = [
+            {
+                **row,
+                "Description": row["Description"].replace("<br>", "\r\n"),
+            }
+            for row in openapi_rows_2027
+        ]
+
+        for label, rows in (("openapi", openapi_rows_2027), ("rwd", rwd_rows_2027)):
+            with self.subTest(format=label):
+                feb01 = market_session_from_calendar_rows(date(2027, 2, 1), rows)
+                self.assertTrue(feb01["is_trading_day"])
+                self.assertEqual(feb01["reason"], "official_open")
+
+                jan04 = market_session_from_calendar_rows(date(2027, 1, 4), rows)
+                self.assertTrue(jan04["is_trading_day"])
+                self.assertEqual(jan04["reason"], "official_open")
+
+                feb11 = market_session_from_calendar_rows(date(2027, 2, 11), rows)
+                self.assertTrue(feb11["is_trading_day"])
+                self.assertEqual(feb11["reason"], "official_open")
+
+                for closed_day in (
+                    date(2027, 1, 1),
+                    *(date(2027, 2, d) for d in range(2, 11)),
+                    date(2027, 3, 1),
+                    date(2027, 12, 31),
+                ):
+                    res = market_session_from_calendar_rows(closed_day, rows)
+                    self.assertFalse(res["is_trading_day"], closed_day.isoformat())
+                    self.assertEqual(res["reason"], "official_closed", closed_day.isoformat())
+
+        # resolve_scheduled_target on 2027-02-01 after close and 2027-02-02 must both resolve to 2027-02-01.
+        resolver = lambda d: market_session_from_calendar_rows(d, openapi_rows_2027)
+        target_feb01, _ = resolve_scheduled_target(
+            "market-close",
+            now=datetime(2027, 2, 1, 14, 0, tzinfo=ZoneInfo("Asia/Taipei")),
+            session_resolver=resolver,
+        )
+        self.assertEqual(target_feb01, date(2027, 2, 1))
+        target_feb02, _ = resolve_scheduled_target(
+            "market-close",
+            now=datetime(2027, 2, 2, 14, 0, tzinfo=ZoneInfo("Asia/Taipei")),
+            session_resolver=resolver,
+        )
+        self.assertEqual(target_feb02, date(2027, 2, 1))
+
+    def test_twse_legacy_settlement_rows_and_edge_wordings(self):
+        # Legacy 2022 format reused Name="農曆春節前最後交易日" on closed settlement-only days
+        # whose Description explicitly names the row's own date as having no trading.
+        legacy_2022 = [
+            {"Date": "1110126", "Name": "農曆春節前最後交易日", "Description": "農曆春節前最後交易。"},
+            {"Date": "1110127", "Name": "農曆春節前最後交易日", "Description": "1月27日市場無交易，僅辦理結算交割作業。"},
+            {"Date": "1110128", "Name": "農曆春節前最後交易日", "Description": "1月28日市場無交易，僅辦理結算交割作業。"},
+        ]
+        self.assertTrue(market_session_from_calendar_rows(date(2022, 1, 26), legacy_2022)["is_trading_day"])
+        self.assertFalse(market_session_from_calendar_rows(date(2022, 1, 27), legacy_2022)["is_trading_day"])
+        self.assertFalse(market_session_from_calendar_rows(date(2022, 1, 28), legacy_2022)["is_trading_day"])
+
+        # 2023 format matches 2027's multiline Description wording.
+        rows_2023 = [
+            {
+                "Date": "1120117",
+                "Name": "農曆春節前最後交易日",
+                "Description": "農曆春節前最後交易。\r\n1月18日及1月19日市場無交易，僅辦理結算交割作業。",
+            },
+            {"Date": "1120118", "Name": "市場無交易，僅辦理結算交割作業", "Description": ""},
+            {"Date": "1120119", "Name": "市場無交易，僅辦理結算交割作業", "Description": ""},
+        ]
+        self.assertTrue(market_session_from_calendar_rows(date(2023, 1, 17), rows_2023)["is_trading_day"])
+        self.assertFalse(market_session_from_calendar_rows(date(2023, 1, 18), rows_2023)["is_trading_day"])
+        self.assertFalse(market_session_from_calendar_rows(date(2023, 1, 19), rows_2023)["is_trading_day"])
+
+        # Edge cases: single-sentence comma split, date ranges, same-day markers, and dateless fail-closed.
+        self.assertTrue(
+            market_session_from_calendar_rows(
+                date(2027, 2, 1),
+                [
+                    {
+                        "Date": "1160201",
+                        "Name": "農曆春節前最後交易日",
+                        "Description": "2月1日為農曆春節前最後交易日，2月2日至2月3日市場無交易。",
+                    }
+                ],
+            )["is_trading_day"]
+        )
+        self.assertFalse(
+            market_session_from_calendar_rows(
+                date(2027, 2, 1),
+                [
+                    {
+                        "Date": "1160201",
+                        "Name": "農曆春節前最後交易日",
+                        "Description": "2月1日至2月3日停止交易。",
+                    }
+                ],
+            )["is_trading_day"]
+        )
+        self.assertFalse(
+            market_session_from_calendar_rows(
+                date(2027, 2, 1),
+                [
+                    {
+                        "Date": "1160201",
+                        "Name": "農曆春節前最後交易日",
+                        "Description": "當日因颱風休市。",
+                    }
+                ],
+            )["is_trading_day"]
+        )
+        self.assertFalse(
+            market_session_from_calendar_rows(
+                date(2027, 2, 1),
+                [
+                    {
+                        "Date": "1160201",
+                        "Name": "農曆春節前最後交易日",
+                        "Description": "市場無交易，僅辦理結算交割作業。",
+                    }
+                ],
+            )["is_trading_day"]
+        )
+
 
 class ScheduledRefreshValidationTests(unittest.TestCase):
     def _snapshot(self) -> dict:

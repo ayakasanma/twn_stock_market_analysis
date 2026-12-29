@@ -24,6 +24,12 @@ from backend.services.industry_taxonomy import audit_industry_taxonomy, build_st
 from backend.services.price_transmission import refresh_segment_metrics
 from backend.services.pattern_ranker import get_pattern_rankings
 from backend.services.public_data_loader import (
+    MIN_PROBE_TPEX_INSTITUTIONAL_STOCKS,
+    MIN_PROBE_TPEX_KLINE_STOCKS,
+    MIN_PROBE_TWSE_INSTITUTIONAL_STOCKS,
+    MIN_PROBE_TWSE_KLINE_STOCKS,
+    _probe_market_close_sources_with_cache,
+    _tracked_etf_ids,
     load_custodian_tdcc,
     load_custodian_tdcc_history,
     load_twse_public_data,
@@ -49,7 +55,13 @@ from backend.services.sinotrade_market_loader import (
     load_stock_list_free,
 )
 from backend.services.sinotrade_market_loader import load_real_eps_sinotrade
-from backend.services.scheduled_refresh import production_freshness_report
+from backend.services.scheduled_refresh import (
+    production_freshness_report,
+    resolve_scheduled_target,
+    scheduled_data_snapshot,
+    validate_mainforce_snapshot,
+    validate_market_close_snapshot,
+)
 from backend.services.sql_compat import FOUR_DIGIT_STOCK_SQL
 from backend.services.stock_theme import rebuild_stock_theme_cache, secondary_refine_theme_cache
 from backend.services.company_profile import rebuild_company_profile_cache
@@ -279,8 +291,8 @@ def ensure_base_dataset(
     return result
 
 
-def _today_market_already_audited(db: Session, latest: date, today: date) -> bool:
-    if latest < today:
+def _today_market_already_audited(db: Session, latest: date, reference_date: date) -> bool:
+    if latest < reference_date:
         return False
     try:
         kline_n = int(
@@ -298,7 +310,7 @@ def _today_market_already_audited(db: Session, latest: date, today: date) -> boo
                       AND k.volume IS NOT NULL AND k.volume > 0
                     """
                 ),
-                {"d": latest.isoformat()},
+                {"d": reference_date.isoformat()},
             ).scalar()
             or 0
         )
@@ -306,10 +318,169 @@ def _today_market_already_audited(db: Session, latest: date, today: date) -> boo
             return False
         audit_row = db.execute(text("SELECT MAX(run_at) FROM data_quality_audit")).fetchone()
         latest_audit = str(audit_row[0] or "")[:10] if audit_row and audit_row[0] else ""
-        return latest_audit >= today.isoformat()
+        return latest_audit >= reference_date.isoformat()
     except Exception:
         db.rollback()
         return False
+
+
+def target_exchange_coverage(db: Session, target_date: date) -> dict[str, Any]:
+    """Count valid target-date K-line and institutional stocks split by TWSE/TPEx."""
+    target_iso = target_date.isoformat()
+    valid_candle = """
+        k.open IS NOT NULL AND k.high IS NOT NULL
+        AND k.low IS NOT NULL AND k.close IS NOT NULL
+        AND k.volume IS NOT NULL
+        AND k.open > 0 AND k.high > 0 AND k.low > 0 AND k.close > 0
+        AND k.volume > 0
+    """
+    four_digit = FOUR_DIGIT_STOCK_SQL.replace("stock_id", "s.stock_id")
+    kline_by_type: dict[str, int] = {}
+    inst_by_type: dict[str, int] = {}
+    has_exchange_type = True
+    try:
+        for market_type, count in db.execute(
+            text(
+                f"""
+                SELECT LOWER(COALESCE(s.type, '')) AS market_type,
+                       COUNT(DISTINCT k.stock_id) AS stocks_n
+                FROM kline_technical k
+                JOIN stock_basic s ON s.stock_id = k.stock_id
+                WHERE k.date = :d AND {four_digit} AND {valid_candle}
+                GROUP BY LOWER(COALESCE(s.type, ''))
+                """
+            ),
+            {"d": target_iso},
+        ).fetchall():
+            kline_by_type[str(market_type or "")] = int(count or 0)
+        for market_type, count in db.execute(
+            text(
+                f"""
+                SELECT LOWER(COALESCE(s.type, '')) AS market_type,
+                       COUNT(DISTINCT i.stock_id) AS stocks_n
+                FROM institutional_daily i
+                JOIN kline_technical k ON k.stock_id = i.stock_id AND k.date = i.date
+                JOIN stock_basic s ON s.stock_id = i.stock_id
+                WHERE i.date = :d AND {four_digit} AND {valid_candle}
+                GROUP BY LOWER(COALESCE(s.type, ''))
+                """
+            ),
+            {"d": target_iso},
+        ).fetchall():
+            inst_by_type[str(market_type or "")] = int(count or 0)
+    except Exception:
+        db.rollback()
+        has_exchange_type = False
+
+    return {
+        "date": target_iso,
+        "has_exchange_type": has_exchange_type,
+        "twse_kline_stocks": int(kline_by_type.get("twse", 0)),
+        "tpex_kline_stocks": int(kline_by_type.get("tpex", 0)),
+        "total_kline_stocks": sum(kline_by_type.values()),
+        "twse_institutional_stocks": int(inst_by_type.get("twse", 0)),
+        "tpex_institutional_stocks": int(inst_by_type.get("tpex", 0)),
+        "total_institutional_stocks": sum(inst_by_type.values()),
+    }
+
+
+def selective_market_target_fetch(
+    db: Session,
+    target_date: date,
+    *,
+    require_institutional: bool = True,
+    max_workers: int = 4,
+    min_stock_count: int = 1800,
+    min_kline_ratio: float = 0.95,
+    min_institutional_ratio: float = 0.90,
+    min_kline_stocks: int = 1800,
+    min_institutional_stocks: int = 1600,
+) -> dict[str, Any]:
+    """Fetch only missing target-session TWSE/TPEx feeds without re-fetching validated data.
+
+    If SQLite already passes the strict ``validate_market_close_snapshot`` gate
+    for ``target_date`` (including institutional when required), returns a
+    reuse summary without issuing redundant HTTP calls. Otherwise fetches only
+    the missing exchange/feed(s) for ``target_date``.
+    """
+    snapshot = scheduled_data_snapshot(db, target_date)
+    validation = validate_market_close_snapshot(
+        snapshot,
+        min_stock_count=min_stock_count,
+        min_kline_ratio=min_kline_ratio,
+        min_institutional_ratio=min_institutional_ratio,
+        min_kline_stocks=min_kline_stocks,
+        min_institutional_stocks=min_institutional_stocks,
+        require_institutional=require_institutional,
+    )
+    cov = target_exchange_coverage(db, target_date)
+    if validation["ok"]:
+        return {
+            "status": "reused_validated_snapshot",
+            "reused_validated_snapshot": True,
+            "target_date": target_date.isoformat(),
+            "kline_upserted": 0,
+            "kline_tpex_upserted": 0,
+            "institutional_upserted": 0,
+            "coverage": cov,
+            "validation": validation,
+        }
+
+    kline_only = validate_market_close_snapshot(
+        snapshot,
+        min_stock_count=min_stock_count,
+        min_kline_ratio=min_kline_ratio,
+        min_institutional_ratio=min_institutional_ratio,
+        min_kline_stocks=min_kline_stocks,
+        min_institutional_stocks=min_institutional_stocks,
+        require_institutional=False,
+    )
+    if kline_only["ok"]:
+        fetch_twse_kline = False
+        fetch_tpex_kline = False
+    elif cov["has_exchange_type"]:
+        fetch_twse_kline = cov["twse_kline_stocks"] < MIN_PROBE_TWSE_KLINE_STOCKS
+        fetch_tpex_kline = cov["tpex_kline_stocks"] < MIN_PROBE_TPEX_KLINE_STOCKS
+        if not fetch_twse_kline and not fetch_tpex_kline:
+            fetch_twse_kline = True
+            fetch_tpex_kline = True
+    else:
+        fetch_twse_kline = True
+        fetch_tpex_kline = True
+
+    if not require_institutional:
+        fetch_twse_inst = False
+        fetch_tpex_inst = False
+    elif cov["has_exchange_type"]:
+        fetch_twse_inst = cov["twse_institutional_stocks"] < MIN_PROBE_TWSE_INSTITUTIONAL_STOCKS
+        fetch_tpex_inst = cov["tpex_institutional_stocks"] < MIN_PROBE_TPEX_INSTITUTIONAL_STOCKS
+        if not fetch_twse_inst and not fetch_tpex_inst:
+            fetch_twse_inst = True
+            fetch_tpex_inst = True
+    else:
+        fetch_twse_inst = True
+        fetch_tpex_inst = True
+
+    loaded = load_twse_public_data(
+        db,
+        target_date,
+        target_date,
+        max_workers=max_workers,
+        fetch_twse_kline=fetch_twse_kline,
+        fetch_tpex_kline=fetch_tpex_kline,
+        fetch_twse_institutional=fetch_twse_inst,
+        fetch_tpex_institutional=fetch_tpex_inst,
+    )
+    loaded["status"] = "selective_target_refresh"
+    loaded["reused_validated_snapshot"] = False
+    loaded["feeds_requested"] = {
+        "twse_kline": fetch_twse_kline,
+        "tpex_kline": fetch_tpex_kline,
+        "twse_institutional": fetch_twse_inst,
+        "tpex_institutional": fetch_tpex_inst,
+    }
+    loaded["coverage_before"] = cov
+    return loaded
 
 
 def catch_up_market_data(
@@ -317,6 +488,9 @@ def catch_up_market_data(
     progress_cb: Progress | None = None,
     *,
     prefer_short_overlap: bool = False,
+    expected_target: date | None = None,
+    probe_target_sources: bool = False,
+    prefetched_target: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     from backend.services.scheduled_refresh import taipei_today
 
@@ -325,11 +499,47 @@ def catch_up_market_data(
     if latest is None:
         return {"status": "empty_db"}
 
-    today = taipei_today()
-    target = max(latest, today)
-    gap_days = max(0, (today - latest).days)
+    reference_target = expected_target or taipei_today()
+    target = max(latest, reference_target)
+    gap_days = max(0, (reference_target - latest).days)
+
+    source_probe: dict[str, Any] | None = None
+    prefetched = prefetched_target
+    if probe_target_sources and prefetched is None:
+        cov = target_exchange_coverage(db, reference_target)
+        need_twse_probe = (
+            not cov["has_exchange_type"]
+            or cov["twse_kline_stocks"] < MIN_PROBE_TWSE_KLINE_STOCKS
+        )
+        need_tpex_probe = (
+            not cov["has_exchange_type"]
+            or cov["tpex_kline_stocks"] < MIN_PROBE_TPEX_KLINE_STOCKS
+        )
+        if need_twse_probe or need_tpex_probe:
+            _report(progress_cb, f"探測 {reference_target} TWSE/TPEx 收盤來源", 64)
+            source_probe, prefetched = _probe_market_close_sources_with_cache(
+                reference_target,
+                require_institutional=False,
+                check_twse_kline=need_twse_probe,
+                check_tpex_kline=need_tpex_probe,
+                extra_stock_ids=_tracked_etf_ids(db) or None,
+            )
+            if not source_probe["ready"]:
+                return {
+                    "status": "source_not_ready",
+                    "aborted_before_batch": True,
+                    "source_probe": source_probe,
+                    "latest_before": str(latest),
+                    "target": str(target),
+                    "kline_upserted": 0,
+                    "kline_tpex_upserted": 0,
+                    "institutional_upserted": 0,
+                    "indicator_rows_updated": 0,
+                    "stocks_touched": 0,
+                }
+
     if gap_days <= 35:
-        if prefer_short_overlap and _today_market_already_audited(db, latest, today):
+        if prefer_short_overlap and _today_market_already_audited(db, latest, reference_target):
             overlap = 5
             status = "market_short_overlap_refresh"
         else:
@@ -342,11 +552,26 @@ def catch_up_market_data(
         start = latest + timedelta(days=1)
         status = "market_catch_up"
     _report(progress_cb, f"補齊並校正行情 {start} 至 {target}", 65)
-    result = load_twse_public_data(db, start, target, max_workers=settings.data_refresh_max_workers)
+    if prefetched is not None:
+        result = load_twse_public_data(
+            db,
+            start,
+            target,
+            max_workers=settings.data_refresh_max_workers,
+            prefetched_twse_kline=prefetched.get("twse_kline") or None,
+            prefetched_twse_institutional=prefetched.get("twse_institutional") or None,
+            prefetched_tpex_institutional=prefetched.get("tpex_institutional") or None,
+            prefetched_tpex_parsed=prefetched.get("tpex_parsed"),
+        )
+    else:
+        result = load_twse_public_data(db, start, target, max_workers=settings.data_refresh_max_workers)
     result["status"] = status
     result["latest_before"] = str(latest)
     result["target"] = str(target)
     result["overlap_days"] = overlap
+    if source_probe is not None:
+        result["aborted_before_batch"] = False
+        result["source_probe"] = source_probe
     return result
 
 
@@ -412,6 +637,7 @@ def refresh_mainforce(
     *,
     aggressive_history: bool = False,
     verified_latest_snapshot: dict[str, Any] | None = None,
+    expected_target: date | None = None,
 ) -> dict[str, Any]:
     settings = get_settings()
     reuse_target = (
@@ -469,19 +695,35 @@ def refresh_mainforce(
             # A strict wide preflight cannot normally have an empty active
             # universe.  Fail back to the established repair path rather than
             # turning malformed reuse evidence into a silent skip.
-            latest_result = refresh_mainforce_latest(db, progress_cb=progress_cb)
+            latest_result = (
+                refresh_mainforce_latest(db, progress_cb=progress_cb, as_of=expected_target)
+                if expected_target is not None
+                else refresh_mainforce_latest(db, progress_cb=progress_cb)
+            )
     else:
-        latest_result = refresh_mainforce_latest(db, progress_cb=progress_cb)
+        latest_result = (
+            refresh_mainforce_latest(db, progress_cb=progress_cb, as_of=expected_target)
+            if expected_target is not None
+            else refresh_mainforce_latest(db, progress_cb=progress_cb)
+        )
     ids = list(latest_result.pop("stock_ids", []))
     if not ids:
         return latest_result
 
     latest = latest_result["latest"]
     low_density_cleanup = latest_result.get("low_density_cleanup")
+    if isinstance(latest, dict) and latest.get("aborted_before_batch"):
+        return {
+            "latest": latest,
+            "history": None,
+            "low_density_cleanup": low_density_cleanup,
+            "universe_stocks": len(ids),
+            "history_backfill_stocks": 0,
+        }
 
     from backend.services.scheduled_refresh import taipei_today
 
-    as_of = reuse_target or latest_kline_date(db) or taipei_today()
+    as_of = reuse_target or expected_target or latest_kline_date(db) or taipei_today()
     min_days = max(5, int(settings.data_refresh_mainforce_min_history_days or 60))
     history_days = max(min_days, int(settings.data_refresh_mainforce_history_days or 60))
     history_start = as_of - timedelta(days=history_days * 2)
@@ -532,6 +774,8 @@ def refresh_mainforce_latest(
     progress_cb: Progress | None = None,
     *,
     as_of: date | None = None,
+    probe_before_batch: bool | None = None,
+    probe_stock_ids: list[str] | tuple[str, ...] | None = None,
 ) -> dict[str, Any]:
     """Refresh the latest broker snapshot only, without the historical backfill."""
     from backend.services.scheduled_refresh import taipei_today
@@ -568,13 +812,20 @@ def refresh_mainforce_latest(
         target_date,
         minimum_rows_by_stock=minimum_rows_by_stock,
     )
+    loader_kwargs: dict[str, Any] = {
+        "max_workers": _latest_mainforce_worker_count(settings.data_refresh_max_workers),
+        "include_details": False,
+        "minimum_rows_by_stock": minimum_rows_by_stock,
+        "expected_trade_date": target_date,
+    }
+    if probe_before_batch is not None:
+        loader_kwargs["probe_before_batch"] = probe_before_batch
+    if probe_stock_ids is not None:
+        loader_kwargs["probe_stock_ids"] = probe_stock_ids
     latest = load_sinotrade_daily_chip(
         db,
         ids,
-        max_workers=_latest_mainforce_worker_count(settings.data_refresh_max_workers),
-        include_details=False,
-        minimum_rows_by_stock=minimum_rows_by_stock,
-        expected_trade_date=target_date,
+        **loader_kwargs,
     )
     return {
         "latest": latest,
@@ -879,10 +1130,27 @@ def run_refresh_pipeline(
     mode: str = "daily",
     progress_cb: Progress | None = None,
     mainforce_reuse_preflight: dict[str, Any] | None = None,
+    fail_fast_on_production_freshness: bool = False,
+    expected_target: date | None = None,
 ) -> dict[str, Any]:
     mode = (mode or "daily").strip().lower()
     started_at = datetime.now().isoformat(timespec="seconds")
     result: dict[str, Any] = {"mode": mode, "started_at": started_at}
+
+    pipeline_target = expected_target or (
+        _to_date(mainforce_reuse_preflight.get("target_date"))
+        if isinstance(mainforce_reuse_preflight, dict)
+        else None
+    )
+    if (
+        fail_fast_on_production_freshness
+        and pipeline_target is None
+        and mode in {"daily", "full", "bootstrap"}
+    ):
+        try:
+            pipeline_target, _ = resolve_scheduled_target("final-validate")
+        except Exception:
+            pipeline_target = None
 
     _report(progress_cb, "檢查資料庫", 2)
     result["base_dataset"] = ensure_base_dataset(
@@ -902,7 +1170,15 @@ def run_refresh_pipeline(
             db,
             progress_cb=progress_cb,
             prefer_short_overlap=(mode == "daily"),
+            expected_target=pipeline_target,
+            probe_target_sources=bool(
+                fail_fast_on_production_freshness and pipeline_target is not None
+            ),
         )
+        if fail_fast_on_production_freshness and isinstance(result["market"], dict) and result["market"].get("aborted_before_batch"):
+            result["aborted_stage"] = "market_source_probe"
+            result["finished_at"] = datetime.now().isoformat(timespec="seconds")
+            return result
 
     if mode in {"daily", "full", "bootstrap"}:
         _report(progress_cb, "稽核 K 線成交量與價格欄位", 70)
@@ -911,6 +1187,42 @@ def run_refresh_pipeline(
             fix=True,
             lookback_days=2000 if mode in {"full", "bootstrap"} else 60,
         )
+
+    if (
+        fail_fast_on_production_freshness
+        and pipeline_target is not None
+        and mode in {"daily", "full", "bootstrap"}
+    ):
+        market_snapshot = scheduled_data_snapshot(db, pipeline_target)
+        market_gate = validate_market_close_snapshot(
+            market_snapshot,
+            require_institutional=True,
+        )
+        if not market_gate["ok"]:
+            _report(progress_cb, f"單日補齊缺失收盤與法人來源 {pipeline_target}", 71)
+            recovery = selective_market_target_fetch(
+                db,
+                pipeline_target,
+                require_institutional=True,
+                max_workers=get_settings().data_refresh_max_workers,
+            )
+            result["market_target_recovery"] = recovery
+            if int(recovery.get("kline_upserted") or 0) > 0 or int(recovery.get("kline_tpex_upserted") or 0) > 0:
+                result["data_quality_recovery"] = audit_and_repair_kline_data(
+                    db,
+                    fix=True,
+                    lookback_days=7,
+                )
+            market_snapshot = scheduled_data_snapshot(db, pipeline_target)
+            market_gate = validate_market_close_snapshot(
+                market_snapshot,
+                require_institutional=True,
+            )
+        result["market_freshness_gate"] = market_gate
+        if not market_gate["ok"]:
+            result["aborted_stage"] = "market_freshness_gate"
+            result["finished_at"] = datetime.now().isoformat(timespec="seconds")
+            return result
 
     if mode in {"daily", "full", "bootstrap"}:
         reuse_check = (
@@ -927,7 +1239,21 @@ def run_refresh_pipeline(
             verified_latest_snapshot=(
                 reuse_check if isinstance(reuse_check, dict) and reuse_check.get("ok") else None
             ),
+            expected_target=pipeline_target,
         )
+        if fail_fast_on_production_freshness and pipeline_target is not None:
+            mf_latest = (result.get("mainforce") or {}).get("latest")
+            if isinstance(mf_latest, dict) and mf_latest.get("aborted_before_batch"):
+                result["aborted_stage"] = "mainforce_source_probe"
+                result["finished_at"] = datetime.now().isoformat(timespec="seconds")
+                return result
+            if not (isinstance(mf_latest, dict) and mf_latest.get("reused_verified_snapshot")):
+                mf_gate = validate_mainforce_snapshot(scheduled_data_snapshot(db, pipeline_target))
+                result["mainforce_freshness_gate"] = mf_gate
+                if not mf_gate["ok"]:
+                    result["aborted_stage"] = "mainforce_freshness_gate"
+                    result["finished_at"] = datetime.now().isoformat(timespec="seconds")
+                    return result
 
     if mode in {"daily", "full", "bootstrap"}:
         result["etf"] = refresh_etf_holdings(db, progress_cb=progress_cb)

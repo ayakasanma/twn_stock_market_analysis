@@ -17,6 +17,9 @@
       <p v-if="payload?.status && payload.status !== 'ready'" class="status-warning">
         策略快照尚未就緒：{{ payload.reason || payload.status }}。請勿把目前篩選名單視為已驗證勝率。
       </p>
+      <p v-if="ready && isSnapshotHistorical" class="status-warning" role="status">
+        歷史訊號（策略日 {{ strategySnapshotDate }}，K 線已更新至 {{ manifestKlineDate }}）：最新收盤 K 線已更新，完整策略快照尚未完成重算；以下清單僅供歷史檢視，暫不顯示可執行交易價位。
+      </p>
       <div v-if="ready" class="hero-kpis">
         <div>
           <span>目前盤勢</span>
@@ -29,7 +32,7 @@
           </small>
         </div>
         <div>
-          <span>今日有效訊號</span>
+          <span>{{ isSnapshotHistorical ? "歷史有效訊號" : "今日有效訊號" }}</span>
           <strong class="num">{{ integer(payload.current_count) }} <em class="kpi-sub">（{{ integer(uniqueSignalStocksCount) }} 檔）</em></strong>
           <small class="num">
             門檻通過 {{ integer(signalCounts.actionable) }}（計畫 {{ integer(signalCounts.tradePlan) }} · 避開 {{ integer(signalCounts.avoid) }}）· 觀察 {{ integer(signalCounts.researchOnly) }}
@@ -156,7 +159,12 @@
             v-for="item in visibleSignals"
             :key="`${item.stock_id}-${item.strategy_id}`"
             class="card signal-card"
-            :class="[decisionTone(item.decision), { 'signal-blocked': item.evidence_gate?.actionable !== true }]"
+            :class="[
+              itemDateStatus(item).isHistorical || !itemDateStatus(item).isConsistent
+                ? 'decision-historical'
+                : decisionTone(item.decision),
+              { 'signal-blocked': item.evidence_gate?.actionable !== true || !itemDateStatus(item).isConsistent },
+            ]"
           >
             <div class="signal-head">
               <div class="signal-identity">
@@ -172,11 +180,14 @@
                 <p class="signal-meta">
                   {{ familyLabel(item.family) }}
                   <span v-if="item.strategy_id" class="code-tag">{{ item.strategy_id }}</span>
-                  · {{ item.signal_date }}（{{ item.signal_age_bars }} 根前）
+                  · 訊號日 {{ item.signal_date }}（{{ item.signal_age_bars }} 根前）
+                  <template v-if="item.as_of"> · 策略日 {{ item.as_of }}</template>
                 </p>
               </div>
               <div class="signal-badges">
-                <span class="decision-badge">{{ decisionLabel(item.decision) }}</span>
+                <span v-if="itemDateStatus(item).isHistorical" class="historical-badge">歷史訊號</span>
+                <span v-else-if="!itemDateStatus(item).isConsistent" class="historical-badge">{{ itemDateStatus(item).label || "日期未對齊" }}</span>
+                <span class="decision-badge">{{ itemDateStatus(item).isHistorical ? `原：${decisionLabel(item.decision)}` : decisionLabel(item.decision) }}</span>
                 <button
                   v-if="stockSignalMeta(item.stock_id)?.hasConflict"
                   type="button"
@@ -254,11 +265,11 @@
               <small class="num">近期籌碼 {{ item.chip_confirmation.pass_count }}/{{ item.chip_confirmation.required_count }}；缺資料不算通過</small>
             </div>
             <div v-if="item.exit_alert?.triggered" class="exit-alert">
-              <strong>主力與投信同步轉賣：持股應檢查減碼／出場</strong>
+              <strong>{{ itemDateStatus(item).isHistorical ? `歷史出場警戒（策略日 ${itemDateStatus(item).strategyDate}）：當時主力與投信同步轉賣` : "主力與投信同步轉賣：持股應檢查減碼／出場" }}</strong>
               <FactorStateBadges :items="item.exit_alert.factors" />
             </div>
 
-            <!-- HARD INVARIANT: trade plan prices ONLY render when hasStrategyTradePlan(item) (evidence_gate.actionable === true) -->
+            <!-- HARD INVARIANT: trade plan prices ONLY render when hasStrategyTradePlan(item) (evidence_gate.actionable === true && date consistent) -->
             <div v-if="hasStrategyTradePlan(item)" class="trade-plan num">
               <div>
                 <span>{{ item.decision === "buy_on_confirmation" ? "建議區" : "條件觀察區" }}</span>
@@ -277,15 +288,33 @@
               </div>
             </div>
             <div v-else class="watch-condition">
-              <span>下一步觀察條件</span>
-              <strong>{{ strategyWatchCondition(item) }}</strong>
-              <small v-if="item.evidence_gate?.actionable === true && item.research_execution">
-                研究規則（非執行價）：隔日開盤進場 · 持有 {{ item.research_execution.holding_sessions || "-" }} 交易日 · 災難停損 {{ pct(item.research_execution.stop_pct) }}（尚未成交，不顯示價位）
-              </small>
-              <small v-else>方向觀點仍會更新；執行門檻或進場條件未滿足時不顯示交易價位。</small>
+              <template v-if="itemDateStatus(item).isHistorical">
+                <span>歷史訊號狀態</span>
+                <strong>{{ itemDateStatus(item).detail }}</strong>
+                <small>最新 K 線已更新至 {{ itemDateStatus(item).latestKlineDate }}，舊日期策略僅供歷史參考，不顯示可執行交易價位。</small>
+              </template>
+              <template v-else-if="!itemDateStatus(item).isConsistent">
+                <span>日期一致檢核</span>
+                <strong>{{ itemDateStatus(item).detail || "策略與 K 線日期未對齊" }}</strong>
+                <small>日期確認一致前不顯示可執行交易價位。</small>
+              </template>
+              <template v-else>
+                <span>下一步觀察條件</span>
+                <strong>{{ strategyWatchCondition(item) }}</strong>
+                <small v-if="item.evidence_gate?.actionable === true && item.research_execution">
+                  研究規則（非執行價）：隔日開盤進場 · 持有 {{ item.research_execution.holding_sessions || "-" }} 交易日 · 災難停損 {{ pct(item.research_execution.stop_pct) }}（尚未成交，不顯示價位）
+                </small>
+                <small v-else>方向觀點仍會更新；執行門檻或進場條件未滿足時不顯示交易價位。</small>
+              </template>
             </div>
 
-            <div v-if="!hasStrategyTradePlan(item) && item.decision === 'avoid_or_reduce'" class="avoid-note">
+            <div v-if="!hasStrategyTradePlan(item) && itemDateStatus(item).isHistorical" class="avoid-note">
+              {{ itemDateStatus(item).detail }}；請待完整盤後分析更新後再檢視可執行計畫。
+            </div>
+            <div v-else-if="!hasStrategyTradePlan(item) && !itemDateStatus(item).isConsistent" class="avoid-note">
+              {{ itemDateStatus(item).detail || "策略與最新 K 線日期未對齊，已鎖定為非可執行狀態。" }}
+            </div>
+            <div v-else-if="!hasStrategyTradePlan(item) && item.decision === 'avoid_or_reduce'" class="avoid-note">
               短線出貨風險成立，不提供反向做空績效，也不應把空手報酬誤列為獲利。
             </div>
             <div v-else-if="!hasStrategyTradePlan(item) && item.decision === 'wait_backtest_evidence'" class="avoid-note">
@@ -1169,8 +1198,13 @@
 <script setup>
 import { computed, onMounted, ref, shallowRef, watch } from "vue";
 import { useRoute } from "vue-router";
-import { cachedFetch, fetchJson, isStaticApiMode } from "../stores/apiCache";
+import { cachedFetch, fetchJson, fetchStaticManifest, isStaticApiMode } from "../stores/apiCache";
 import FactorStateBadges from "../components/FactorStateBadges.vue";
+import {
+  assessStrategyDecisionDate,
+  normalizeIsoDate,
+  resolveManifestKlineDate,
+} from "../models/chartModel.js";
 import {
   buildStockSignalMap,
   buildStrategyEvidence,
@@ -1195,6 +1229,7 @@ const route = useRoute();
 const loading = ref(false);
 const error = ref("");
 const payload = shallowRef(null);
+const manifest = shallowRef(null);
 const tab = ref("signals");
 
 // Tab 1 (Signals) state
@@ -1220,6 +1255,15 @@ const breakdownFamily = ref("");
 const selectedVariantId = ref("");
 
 const ready = computed(() => payload.value?.status === "ready");
+const manifestKlineDate = computed(() => resolveManifestKlineDate(manifest.value));
+const strategySnapshotDate = computed(() => normalizeIsoDate(payload.value?.as_of));
+const isSnapshotHistorical = computed(() => Boolean(
+  manifestKlineDate.value && strategySnapshotDate.value && manifestKlineDate.value > strategySnapshotDate.value
+));
+const signalDateContext = computed(() => ({
+  latestKlineDate: manifestKlineDate.value,
+  payloadAsOf: payload.value?.as_of || null,
+}));
 const allSignals = computed(() => Array.isArray(payload.value?.current_signals) ? payload.value.current_signals : []);
 const stockSignalMap = computed(() => buildStockSignalMap(allSignals.value));
 const uniqueSignalStocksCount = computed(() => stockSignalMap.value.size);
@@ -1245,7 +1289,7 @@ const stressSolidLongCount = computed(() =>
 );
 
 const tabs = computed(() => [
-  { id: "signals", label: "今日決策", badge: ready.value ? payload.value.current_count : null },
+  { id: "signals", label: isSnapshotHistorical.value ? "歷史訊號" : "今日決策", badge: ready.value ? payload.value.current_count : null },
   { id: "validation", label: "樣本外驗證", badge: ready.value ? `${actionableFamilyCount.value}/${(payload.value?.families || []).length}` : null },
   { id: "breakdowns", label: "逐年／盤勢", badge: null },
   { id: "method", label: "方法與限制", badge: null },
@@ -1259,11 +1303,12 @@ const signalCounts = computed(() => {
   let avoid = 0;
   let researchOnly = 0;
   let exitAlert = 0;
+  const ctx = signalDateContext.value;
   for (const item of allSignals.value) {
     const isAct = item?.evidence_gate?.actionable === true;
     if (isAct) actionable += 1;
     else researchOnly += 1;
-    if (hasExecutableTradePlan(item)) tradePlan += 1;
+    if (hasExecutableTradePlan(item, ctx)) tradePlan += 1;
     if (isAct && item.decision === "wait_entry_open") watchOpen += 1;
     if (isAct && item.decision === "wait_chip_confirmation") chipWait += 1;
     if (isAct && item.decision === "avoid_or_reduce") avoid += 1;
@@ -1330,6 +1375,7 @@ const filteredSignals = computed(() =>
     minTurnoverMillion: signalLiquidOnly.value ? 20 : null,
     query: signalQuery.value,
     sortBy: signalSort.value,
+    dateContext: signalDateContext.value,
   })
 );
 const filteredUniqueStockCount = computed(() => new Set(filteredSignals.value.map((s) => s.stock_id)).size);
@@ -1448,8 +1494,18 @@ function chaseLabel(value) {
     do_not_chase: "等待更合適的觸發條件",
   })[value] || "等待確認";
 }
-function hasStrategyTradePlan(item) { return hasExecutableTradePlan(item); }
-function strategyExecutionLabel(item) { return hasStrategyTradePlan(item) ? chaseLabel(item.chase) : "方向保留，等待執行條件"; }
+function itemDateStatus(item) {
+  return assessStrategyDecisionDate(item, signalDateContext.value);
+}
+function hasStrategyTradePlan(item) {
+  return hasExecutableTradePlan(item, signalDateContext.value);
+}
+function strategyExecutionLabel(item) {
+  const dateStatus = itemDateStatus(item);
+  if (dateStatus.isHistorical) return dateStatus.detail || "歷史訊號，暫不提供可執行價位";
+  if (!dateStatus.isConsistent) return dateStatus.detail || "日期未對齊，暫不提供可執行價位";
+  return hasStrategyTradePlan(item) ? chaseLabel(item.chase) : "方向保留，等待執行條件";
+}
 function marketViewLabel(value) { return value === "bullish" ? "偏多研究觀點" : value === "bearish" ? "偏空研究觀點" : "方向資料不足"; }
 function marketConfidenceLabel(value) { return ({ high: "高信心", medium: "中等信心", low: "低信心" })[value] || "信心待補"; }
 function marketViewDrivers(view) {
@@ -1651,7 +1707,12 @@ async function load(force = false) {
   error.value = "";
   try {
     const url = !isStaticApiMode && force ? "/api/market/strategy-lab?force=true" : "/api/market/strategy-lab";
-    payload.value = await cachedFetch("/api/market/strategy-lab", () => fetchJson(url, { force }), { force });
+    const [labData, manifestData] = await Promise.all([
+      cachedFetch("/api/market/strategy-lab", () => fetchJson(url, { force }), { force }),
+      isStaticApiMode ? fetchStaticManifest({ force }) : Promise.resolve(null),
+    ]);
+    payload.value = labData;
+    if (manifestData) manifest.value = manifestData;
     if (allEvidenceRows.value.length) {
       if (!focusedFamily.value) focusedFamily.value = allEvidenceRows.value[0].family;
       if (!breakdownFamily.value) breakdownFamily.value = allEvidenceRows.value[0].family;
@@ -1742,7 +1803,9 @@ onMounted(() => load(false));
 .signal-card.decision-buy { border-top-color: var(--positive); }
 .signal-card.decision-wait { border-top-color: var(--warn); }
 .signal-card.decision-avoid { border-top-color: var(--negative); }
+.signal-card.decision-historical { border-top-color: var(--warn); background: color-mix(in srgb, var(--card) 95%, var(--warn-weak)); }
 .signal-card.signal-blocked { border-top-color: var(--muted); }
+.signal-card.decision-historical.signal-blocked { border-top-color: var(--warn); }
 .signal-head, .table-head { display: flex; justify-content: space-between; gap: .75rem; align-items: flex-start; }
 .signal-identity { min-width: 0; }
 .signal-title-row { display: flex; align-items: center; flex-wrap: wrap; gap: .45rem; }
@@ -1754,10 +1817,12 @@ onMounted(() => load(false));
 .signal-meta { margin: .2rem 0 0; color: var(--muted); font-size: .71rem; line-height: 1.4; overflow-wrap: anywhere; }
 .code-tag { display: inline-block; padding: .04rem .35rem; border-radius: 5px; background: var(--panel); color: var(--text-2); font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: .65rem; font-weight: 600; }
 .signal-badges { display: flex; flex-direction: column; align-items: flex-end; gap: .25rem; flex-shrink: 0; }
+.historical-badge { display: inline-flex; align-items: center; padding: .16rem .48rem; border-radius: 999px; background: var(--warn-weak); color: var(--warn); border: 1px solid color-mix(in srgb, var(--warn) 35%, transparent); font-size: .66rem; font-weight: 800; white-space: nowrap; }
 .decision-badge, .variant-badge, .gate-pill { display: inline-flex; align-items: center; padding: .18rem .5rem; border-radius: 999px; background: var(--panel-2); color: var(--text-2); font-size: .68rem; font-weight: 700; white-space: nowrap; }
 .decision-buy .decision-badge { background: var(--positive-weak); color: var(--positive); }
 .decision-wait .decision-badge { background: var(--warn-weak); color: var(--warn); }
 .decision-avoid .decision-badge { background: var(--negative-weak); color: var(--negative); }
+.decision-historical .decision-badge { background: var(--panel-2); color: var(--muted); }
 .variant-badge.optimized { background: var(--accent-weak); color: var(--accent); }
 .gate-pill.pass { background: var(--positive-weak); color: var(--positive); }
 .gate-pill.avoid-pass { background: var(--lab-teal-weak); color: var(--lab-teal); }

@@ -16,7 +16,15 @@ export const TWSE_OPENAPI_HOLIDAY_URL =
 export const TWSE_RWD_HOLIDAY_URL =
   "https://www.twse.com.tw/rwd/zh/holidaySchedule/holidaySchedule";
 
-const CLOSED_MARKERS = ["休市", "無交易", "放假", "補假", "停止交易"];
+const CLOSED_MARKERS = ["休市", "無交易", "放假", "補假", "停止交易", "不交易"];
+const OPEN_NAME_MARKERS = ["最後交易日", "開始交易日"];
+const OPEN_DESC_MARKERS = ["最後交易", "開始交易"];
+const SAME_DAY_MARKERS = ["當日", "本日"];
+const CLAUSE_SPLIT_RE = /(?:<br\s*\/?>|\r\n|\r|\n|[。；;])+/i;
+const MONTH_DAY_RANGE_RE =
+  /(\d{1,2})\s*月\s*(\d{1,2})\s*日\s*[至到~～-]\s*(?:(\d{1,2})\s*月\s*)?(\d{1,2})\s*日/g;
+const MONTH_DAY_LIST_RE = /(\d{1,2})\s*月\s*(\d{1,2})\s*日?\s*[、及與和]\s*(\d{1,2})\s*日/g;
+const MONTH_DAY_RE = /(\d{1,2})\s*月\s*(\d{1,2})\s*日/g;
 
 export const CRON_ROUTES = Object.freeze({
   "55 5 * * 1-5": {
@@ -143,6 +151,81 @@ export async function fetchTwseCalendarRowsForYear(year, fetchImpl = fetch) {
   return { rows: normalized, source: "twse_rwd_year" };
 }
 
+function clauseAppliesToDate(month, day, clause) {
+  if (SAME_DAY_MARKERS.some((marker) => clause.includes(marker))) {
+    return true;
+  }
+  const refMd = month * 100 + day;
+  let hasExplicitDate = false;
+  for (const match of clause.matchAll(MONTH_DAY_RANGE_RE)) {
+    hasExplicitDate = true;
+    const startMonth = Number(match[1]);
+    const startMd = startMonth * 100 + Number(match[2]);
+    const endMonth = match[3] ? Number(match[3]) : startMonth;
+    const endMd = endMonth * 100 + Number(match[4]);
+    if (startMd <= endMd) {
+      if (refMd >= startMd && refMd <= endMd) {
+        return true;
+      }
+    } else if (refMd >= startMd || refMd <= endMd) {
+      return true;
+    }
+  }
+  for (const match of clause.matchAll(MONTH_DAY_LIST_RE)) {
+    hasExplicitDate = true;
+    const m = Number(match[1]);
+    if (m * 100 + Number(match[2]) === refMd || m * 100 + Number(match[3]) === refMd) {
+      return true;
+    }
+  }
+  for (const match of clause.matchAll(MONTH_DAY_RE)) {
+    hasExplicitDate = true;
+    if (Number(match[1]) * 100 + Number(match[2]) === refMd) {
+      return true;
+    }
+  }
+  return !hasExplicitDate;
+}
+
+export function isClosedCalendarRow(dateIso, row) {
+  const [, monthStr, dayStr] = String(dateIso).split("-");
+  const month = Number(monthStr);
+  const day = Number(dayStr);
+  const name = String(row?.Name ?? "").trim();
+  const description = String(row?.Description ?? "").trim();
+  if (CLOSED_MARKERS.some((marker) => name.includes(marker))) {
+    return true;
+  }
+  if (!OPEN_NAME_MARKERS.some((marker) => name.includes(marker))) {
+    return CLOSED_MARKERS.some((marker) => description.includes(marker));
+  }
+  const clauses = [];
+  for (const rawChunk of description.split(CLAUSE_SPLIT_RE)) {
+    const chunk = rawChunk.trim();
+    if (!chunk) {
+      continue;
+    }
+    if (
+      OPEN_DESC_MARKERS.some((marker) => chunk.includes(marker)) &&
+      CLOSED_MARKERS.some((marker) => chunk.includes(marker))
+    ) {
+      for (const part of chunk.split(/[，,]+/)) {
+        const trimmed = part.trim();
+        if (trimmed) {
+          clauses.push(trimmed);
+        }
+      }
+    } else {
+      clauses.push(chunk);
+    }
+  }
+  return clauses.some(
+    (clause) =>
+      CLOSED_MARKERS.some((marker) => clause.includes(marker)) &&
+      clauseAppliesToDate(month, day, clause)
+  );
+}
+
 export async function isTaiwanTradingDay(dateIso, fetchImpl = fetch) {
   const dow = taipeiWeekday(dateIso);
   if (dow === 0 || dow === 6) {
@@ -155,8 +238,7 @@ export async function isTaiwanTradingDay(dateIso, fetchImpl = fetch) {
     if (matched.length === 0) {
       return { tradingDay: true, reason: "weekday_default", source };
     }
-    const text = matched.map((row) => `${row?.Name ?? ""} ${row?.Description ?? ""}`).join(" ");
-    const closed = CLOSED_MARKERS.some((marker) => text.includes(marker));
+    const closed = matched.some((row) => isClosedCalendarRow(dateIso, row));
     return {
       tradingDay: !closed,
       reason: closed ? "official_closed" : "official_open",

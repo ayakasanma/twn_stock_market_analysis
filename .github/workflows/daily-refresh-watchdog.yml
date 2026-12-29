@@ -34,20 +34,24 @@ jobs:
         run: |
           set -euo pipefail
 
-          # Skip scheduled watchdog checks on official TWSE holidays so
-          # closed-market days never trigger futile writer cascades.
-          if [ "${EVENT_NAME}" = "schedule" ]; then
-            session_check="$(python3 - <<'PY'
-          import json, urllib.request
-          from datetime import date, datetime
+          watchdog_json="$(python3 - <<'PY'
+          import json, re, urllib.request
+          from datetime import date, datetime, time, timedelta, timezone
           from zoneinfo import ZoneInfo
 
-          today = datetime.now(ZoneInfo("Asia/Taipei")).date()
-          if today.weekday() >= 5:
-              print(f"SKIP:weekend:{today.isoformat()}")
-              raise SystemExit(0)
-
-          CLOSED = ("休市", "無交易", "放假", "補假", "停止交易")
+          TAIPEI = ZoneInfo("Asia/Taipei")
+          SESSION_CUTOFF = time(13, 30)
+          STAGE_CLOCKS = ("13:30:00", "16:00:00", "17:00:00", "20:00:00", "22:00:00")
+          CLOSED = ("休市", "無交易", "放假", "補假", "停止交易", "不交易")
+          OPEN_NAMES = ("最後交易日", "開始交易日")
+          OPEN_DESC = ("最後交易", "開始交易")
+          SAME_DAY = ("當日", "本日")
+          CLAUSE_SPLIT_RE = re.compile(r"(?:<br\s*/?>|\r\n|\r|\n|[。；;])+", re.IGNORECASE)
+          RANGE_RE = re.compile(
+              r"(\d{1,2})\s*月\s*(\d{1,2})\s*日\s*[至到~～\-]\s*(?:(\d{1,2})\s*月\s*)?(\d{1,2})\s*日"
+          )
+          LIST_RE = re.compile(r"(\d{1,2})\s*月\s*(\d{1,2})\s*日?\s*[、及與和]\s*(\d{1,2})\s*日")
+          MD_RE = re.compile(r"(\d{1,2})\s*月\s*(\d{1,2})\s*日")
 
           def parse_date(raw):
               s = str(raw or "").strip()
@@ -58,6 +62,75 @@ jobs:
               if len(s) == 8 and s.isdigit():
                   return date(int(s[:4]), int(s[4:6]), int(s[6:8]))
               return None
+
+          def clause_applies(ref, clause):
+              if any(m in clause for m in SAME_DAY):
+                  return True
+              ref_md = (ref.month, ref.day)
+              has_date = False
+              for m in RANGE_RE.finditer(clause):
+                  has_date = True
+                  s_md = (int(m.group(1)), int(m.group(2)))
+                  e_md = (int(m.group(3)) if m.group(3) else s_md[0], int(m.group(4)))
+                  if (s_md <= ref_md <= e_md) if s_md <= e_md else (ref_md >= s_md or ref_md <= e_md):
+                      return True
+              for m in LIST_RE.finditer(clause):
+                  has_date = True
+                  mo = int(m.group(1))
+                  if (mo, int(m.group(2))) == ref_md or (mo, int(m.group(3))) == ref_md:
+                      return True
+              for m in MD_RE.finditer(clause):
+                  has_date = True
+                  if (int(m.group(1)), int(m.group(2))) == ref_md:
+                      return True
+              return not has_date
+
+          def is_closed_row(ref, row):
+              name = str(row.get("Name") or "").strip()
+              desc = str(row.get("Description") or "").strip()
+              if any(m in name for m in CLOSED):
+                  return True
+              if not any(m in name for m in OPEN_NAMES):
+                  return any(m in desc for m in CLOSED)
+              clauses = []
+              for chunk in CLAUSE_SPLIT_RE.split(desc):
+                  chunk = chunk.strip()
+                  if not chunk:
+                      continue
+                  if any(m in chunk for m in OPEN_DESC) and any(m in chunk for m in CLOSED):
+                      clauses.extend(p.strip() for p in re.split(r"[，,]+", chunk) if p.strip())
+                  else:
+                      clauses.append(chunk)
+              return any(
+                  any(m in c for m in CLOSED) and clause_applies(ref, c)
+                  for c in clauses
+              )
+
+          def compute_cutoff_utc(session_date, clock_hms):
+              hh, mm, ss = (int(part) for part in clock_hms.split(":"))
+              return (
+                  datetime.combine(session_date, time(hh, mm, ss), tzinfo=TAIPEI)
+                  .astimezone(timezone.utc)
+                  .strftime("%Y-%m-%dT%H:%M:%SZ")
+              )
+
+          def resolve_watchdog_context(now_taipei):
+              local_now = now_taipei.astimezone(TAIPEI)
+              is_overnight = local_now.time().replace(tzinfo=None) < SESSION_CUTOFF
+              session_date = (
+                  local_now.date() - timedelta(days=1) if is_overnight else local_now.date()
+              )
+              return {
+                  "taipei_date": local_now.date().isoformat(),
+                  "taipei_hm": local_now.strftime("%H%M"),
+                  "session_date": session_date.isoformat(),
+                  "session_dow": session_date.isoweekday(),
+                  "is_overnight": is_overnight,
+                  "cutoffs": {
+                      clock: compute_cutoff_utc(session_date, clock)
+                      for clock in STAGE_CLOCKS
+                  },
+              }
 
           def fetch_rows(year):
               try:
@@ -92,25 +165,40 @@ jobs:
                       })
               return out
 
-          try:
-              rows = fetch_rows(today.year)
-              matched = [
-                  row for row in rows
-                  if isinstance(row, dict) and parse_date(row.get("Date")) == today
-              ]
-              desc = " ".join(
-                  f"{row.get('Name') or ''} {row.get('Description') or ''}" for row in matched
-              )
-              if matched and any(marker in desc for marker in CLOSED):
-                  print(f"SKIP:official_holiday:{today.isoformat()}")
-                  raise SystemExit(0)
-          except Exception as exc:
-              print(f"RUN:calendar_fallback:{exc}")
-              raise SystemExit(0)
-          print(f"RUN:trading_day:{today.isoformat()}")
+          def evaluate_session(session_date, rows_fetcher=fetch_rows):
+              if session_date.weekday() >= 5:
+                  return f"SKIP:weekend:{session_date.isoformat()}"
+              try:
+                  rows = rows_fetcher(session_date.year)
+                  matched = [
+                      row for row in rows
+                      if isinstance(row, dict) and parse_date(row.get("Date")) == session_date
+                  ]
+                  if matched and any(is_closed_row(session_date, row) for row in matched):
+                      return f"SKIP:official_holiday:{session_date.isoformat()}"
+              except Exception as exc:
+                  return f"RUN:calendar_fallback:{exc}"
+              return f"RUN:trading_day:{session_date.isoformat()}"
+
+          if __name__ == "__main__":
+              ctx = resolve_watchdog_context(datetime.now(TAIPEI))
+              ctx["session_check"] = evaluate_session(date.fromisoformat(ctx["session_date"]))
+              print(json.dumps(ctx))
           PY
           )"
-            echo "Session check: ${session_check}"
+
+          taipei_date="$(jq -r '.taipei_date' <<<"${watchdog_json}")"
+          taipei_hm="$(jq -r '.taipei_hm' <<<"${watchdog_json}")"
+          session_date="$(jq -r '.session_date' <<<"${watchdog_json}")"
+          session_dow="$(jq -r '.session_dow' <<<"${watchdog_json}")"
+          is_overnight="$(jq -r '.is_overnight' <<<"${watchdog_json}")"
+          session_check="$(jq -r '.session_check' <<<"${watchdog_json}")"
+          echo "Session check: ${session_check} (session_date=${session_date}, overnight=${is_overnight})"
+
+          # Skip scheduled watchdog checks (and overnight checks after non-trading
+          # days) on weekends and official TWSE holidays so closed-market days
+          # never trigger futile writer cascades.
+          if [ "${EVENT_NAME}" = "schedule" ] || [ "${is_overnight}" = "true" ]; then
             if [[ "${session_check}" == SKIP:* ]]; then
               {
                 echo "## Daily refresh schedule watchdog"
@@ -121,11 +209,8 @@ jobs:
             fi
           fi
 
-          taipei_date="$(TZ=Asia/Taipei date +%F)"
-          taipei_hm="$(TZ=Asia/Taipei date +%H%M)"
-          taipei_dow="$(TZ=Asia/Taipei date +%u)"
           cutoff_utc() {
-            date -u -d "TZ=\"Asia/Taipei\" ${taipei_date} $1" +%Y-%m-%dT%H:%M:%SZ
+            jq -r --arg clock "$1" '.cutoffs[$clock]' <<<"${watchdog_json}"
           }
 
           workflow_state() {
@@ -160,7 +245,7 @@ jobs:
           summary_lines=(
             "## Daily refresh schedule watchdog"
             ""
-            "- Taipei time: \`${taipei_date} ${taipei_hm}\`"
+            "- Taipei time: \`${taipei_date} ${taipei_hm}\` (session \`${session_date}\`, overnight=\`${is_overnight}\`)"
             "- Branch: \`${DEFAULT_BRANCH}\`"
             "- Circuit breaker: max \`${MAX_DAILY_RECOVERY_DISPATCHES}\` recovery dispatches / \`${MAX_DAILY_STAGE_FAILURES}\` failures per stage"
           )
@@ -175,7 +260,7 @@ jobs:
             local title_prefix="$5"
             shift 5
 
-            if [ "${taipei_hm}" -lt "${required_hm}" ]; then
+            if [ "${is_overnight}" != "true" ] && [ "$((10#${taipei_hm}))" -lt "$((10#${required_hm}))" ]; then
               summary_lines+=("- ${label}: before ${required_hm} Taipei cutoff")
               return 0
             fi
@@ -213,7 +298,7 @@ jobs:
           if [ "${rc}" -eq 0 ]; then
             check_and_dispatch "ETF holdings refresh" 2200 refresh-etf-holdings.yml "20:00:00" "" || rc=$?
           fi
-          if [ "${rc}" -eq 0 ] && [ "${taipei_dow}" -eq 3 ]; then
+          if [ "${rc}" -eq 0 ] && [ "${session_dow}" -eq 3 ]; then
             check_and_dispatch "Mainforce history backfill" 2300 backfill-mainforce.yml "22:00:00" "" \
               -f stock_limit=60 || rc=$?
           fi

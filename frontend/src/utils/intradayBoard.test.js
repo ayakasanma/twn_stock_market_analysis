@@ -127,6 +127,116 @@ test("evaluateStrategyPriceStatus strictly enforces evidence_gate.actionable ===
   assert.equal(evaluateStrategyPriceStatus(90, exitTriggered).state, "exit_alert");
 });
 
+test("evaluateStrategyPriceStatus suppresses stale buy-zone overlays and marks historical signals when K-line is newer", () => {
+  const datedSignal = {
+    as_of: "2026-12-24",
+    entry_plan: { buy_range: [100, 105], risk_stop: 94 },
+    exit_plan: { targets: [115, 125] },
+    strategy_validation: {
+      as_of: "2026-12-24",
+      signal_date: "2026-12-24",
+      is_active_signal: true,
+      final_decision: "buy_on_confirmation",
+      evidence_gate: { actionable: true },
+    },
+  };
+
+  // Fresh T-1 post-close strategy matches latest closed K-line date -> executable during today's session
+  const fresh = evaluateStrategyPriceStatus(102, datedSignal, {
+    latestKlineDate: "2026-12-24",
+    payloadAsOf: "2026-12-24",
+  });
+  assert.equal(fresh.state, "in_buy_zone");
+  assert.equal(fresh.isHistorical, false);
+  assert.equal(fresh.strategyDate, "2026-12-24");
+  assert.deepEqual(fresh.buyRange, [100, 105]);
+
+  // After market-close K-line patch (12/28 > 12/24), buyRange/riskStop/targets MUST be suppressed
+  const stale = evaluateStrategyPriceStatus(102, datedSignal, {
+    latestKlineDate: "2026-12-28",
+    payloadAsOf: "2026-12-24",
+  });
+  assert.equal(stale.state, "historical");
+  assert.equal(stale.label, "歷史訊號");
+  assert.equal(stale.tone, "warn");
+  assert.equal(stale.isHistorical, true);
+  assert.equal(stale.strategyDate, "2026-12-24");
+  assert.equal(stale.latestKlineDate, "2026-12-28");
+  assert.match(stale.detail, /歷史訊號（策略日 2026-12-24，K 線已更新至 2026-12-28）/);
+  assert.equal(stale.buyRange, null);
+  assert.equal(stale.riskStop, null);
+  assert.deepEqual(stale.targets, []);
+
+  // Stale exit alert is labeled historical without exposing stale stop level
+  const staleExit = evaluateStrategyPriceStatus(90, {
+    ...datedSignal,
+    strategy_validation: {
+      ...datedSignal.strategy_validation,
+      exit_alert: { triggered: true, reason: "跌破關鍵支撐" },
+    },
+  }, { latestKlineDate: "2026-12-28", payloadAsOf: "2026-12-24" });
+  assert.equal(staleExit.state, "historical");
+  assert.match(staleExit.label, /歷史訊號/);
+  assert.equal(staleExit.buyRange, null);
+  assert.equal(staleExit.riskStop, null);
+
+  // Inactive strategy on an older date says pending update rather than claiming an active historical signal
+  const staleInactive = evaluateStrategyPriceStatus(102, {
+    ...datedSignal,
+    strategy_validation: {
+      ...datedSignal.strategy_validation,
+      is_active_signal: false,
+      final_decision: "wait_for_signal",
+    },
+  }, { latestKlineDate: "2026-12-28", payloadAsOf: "2026-12-24" });
+  assert.equal(staleInactive.state, "not_executable");
+  assert.equal(staleInactive.label, "策略待更新");
+  assert.equal(staleInactive.isHistorical, true);
+  assert.equal(staleInactive.buyRange, null);
+
+  // Live API mismatch where row.as_of is newer than strategy_validation.as_of
+  const liveStale = evaluateStrategyPriceStatus(102, { ...datedSignal, as_of: "2026-12-28" });
+  assert.equal(liveStale.state, "historical");
+  assert.equal(liveStale.buyRange, null);
+
+  // Missing strategy date when latestKlineDate is known fails closed
+  const undated = evaluateStrategyPriceStatus(102, {
+    entry_plan: { buy_range: [100, 105], risk_stop: 94 },
+    strategy_validation: {
+      is_active_signal: true,
+      final_decision: "buy_on_confirmation",
+      evidence_gate: { actionable: true },
+    },
+  }, { latestKlineDate: "2026-12-28" });
+  assert.equal(undated.state, "not_executable");
+  assert.equal(undated.buyRange, null);
+
+  // Signal with no strategy_validation stays plain not_executable
+  const noValidation = evaluateStrategyPriceStatus(102, { stock_id: "2330", as_of: "2026-12-24" }, { latestKlineDate: "2026-12-28" });
+  assert.equal(noValidation.state, "not_executable");
+  assert.equal(noValidation.isHistorical, false);
+  assert.equal(noValidation.buyRange, null);
+
+  // Fresh wait_chip_confirmation with signal_age_bars=2 and valid_bars=0 on matching as_of stays not_executable (not historical)
+  const freshBlockedMultiBar = evaluateStrategyPriceStatus(102, {
+    as_of: "2026-12-28",
+    entry_plan: { buy_range: [], risk_stop: null },
+    strategy_validation: {
+      as_of: "2026-12-28",
+      signal_date: "2026-12-24",
+      signal_age_bars: 2,
+      is_active_signal: true,
+      decision: "wait_chip_confirmation",
+      final_decision: "wait_chip_confirmation",
+      evidence_gate: { actionable: true },
+      entry: { range: [], valid_bars: 0 },
+    },
+  }, { latestKlineDate: "2026-12-28", payloadAsOf: "2026-12-28" });
+  assert.equal(freshBlockedMultiBar.state, "not_executable");
+  assert.equal(freshBlockedMultiBar.isHistorical, false);
+  assert.equal(freshBlockedMultiBar.buyRange, null);
+});
+
 test("formatters reject missing and invalid values", () => {
   assert.equal(formatRankNumber(null), "—");
   assert.equal(formatRankNumber("not-a-number"), "—");
