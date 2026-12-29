@@ -1625,6 +1625,28 @@ class ShadowAcceptanceTests(unittest.TestCase):
             self.assertEqual(report["status"], "ready")
             self.assertEqual(report["consecutive_valid_sessions"], 5)
 
+    def test_full_manifest_and_finite_number_reject_bool_as_numeric(self):
+        from scripts.ops.oci_shadow_acceptance import _finite_number
+
+        self.assertIsNone(_finite_number(True))
+        self.assertIsNone(_finite_number(False))
+        self.assertEqual(_finite_number(1.5), 1.5)
+
+        base_run = run_record("full", TARGET, f"{TARGET}T12:00:00Z", f"{TARGET}T13:00:00Z")
+        self.assertEqual(_full_manifest_errors(base_run["report"], TARGET), [])
+
+        for label, mutate in (
+            ("actionable_bool", lambda r: r["manifest_evidence"]["quality"].__setitem__("strategy_lab_actionable_long_family_count", True)),
+            ("workers_bool", lambda r: r["manifest_evidence"]["export"].__setitem__("static_export_stock_workers", True)),
+            ("phase_bool", lambda r: r["manifest_evidence"]["export"]["static_export_stock_phase_seconds"].__setitem__("prefetch", True)),
+            ("fallback_bool", lambda r: r["manifest_evidence"]["quality"].__setitem__("analysis_fallback_count", False)),
+        ):
+            with self.subTest(label=label):
+                bad = run_record("full", TARGET, f"{TARGET}T12:00:00Z", f"{TARGET}T13:00:00Z")
+                mutate(bad["report"])
+                errs = _full_manifest_errors(bad["report"], TARGET)
+                self.assertTrue(errs, f"Expected errors for {label}")
+
 
 if __name__ == "__main__":
     unittest.main()

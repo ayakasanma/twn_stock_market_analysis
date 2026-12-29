@@ -53,3 +53,13 @@ test("P/S rows are never given a PE ratio and keep fallback scenarios without fo
   assert.deepEqual(scenarios[0].price_bounds, [20, 30, 40, 50, 60]);
   assert.deepEqual(scenarios[0].metric_anchors, [1.0, 1.5, 2.0, 2.5, 3.0, 3.5]);
 });
+
+test("computeRowPe and computeTtmBounds reject Infinity overflow while preserving finite values", () => {
+  assert.equal(computeRowPe({ current_close: 1e308, annual_eps_est: 1e-10 }), null);
+  assert.deepEqual(computeTtmBounds(1e308, [10, 12, 14, 16, 18]), []);
+  assert.deepEqual(computeTtmBounds(10, [10, 12, 14, 16, 1e308]), []);
+  // Positive controls
+  assert.equal(computeRowPe({ current_close: 1000, annual_eps_est: 50 }), 20);
+  assert.deepEqual(computeTtmBounds(5, [10, 12, 14, 16, 18]), [50, 60, 70, 80, 90]);
+});
+

@@ -20,6 +20,7 @@ function extractSelectedId(items, rawQuery) {
 }
 
 function scoreStock(item, rawQuery, selectedId = "") {
+  if (!item || typeof item !== "object") return null;
   const effectiveId = selectedId || String(rawQuery || "").match(/^\s*(\d{4})(?:\s|$)/)?.[1];
   const q = normalizeStockQuery(effectiveId || rawQuery);
   if (!q) return null;
@@ -36,7 +37,7 @@ function scoreStock(item, rawQuery, selectedId = "") {
 }
 
 export function searchStocks(items, query, limit = 8) {
-  const list = items || [];
+  const list = Array.isArray(items) ? items.filter((item) => item && typeof item === "object") : [];
   const selectedId = extractSelectedId(list, query);
   return list
     .map((item) => ({ item, score: scoreStock(item, query, selectedId) }))
@@ -47,7 +48,7 @@ export function searchStocks(items, query, limit = 8) {
 }
 
 export function resolveStock(items, query) {
-  const list = items || [];
+  const list = Array.isArray(items) ? items.filter((item) => item && typeof item === "object") : [];
   const selectedId = extractSelectedId(list, query);
   const q = normalizeStockQuery(selectedId || query);
   if (!q) return { item: null, ambiguous: false };

@@ -336,7 +336,7 @@ ETF 獨立排程使用 `scripts/refresh_etf_stage.py`：每次先同步 TWSE 清
 
 ## 策略實驗室與回測快照
 
-`backend/services/strategy_lab.py` 建立量價突破、布林窄帶、月線拉回、地板反轉、高檔轉弱、報酬持續性動能、signed-volume 延續，以及上升趨勢短線超跌與年度高點附近趨勢九個家族，保留公開規則基線、預先定義的條件過濾與出場版本。Model v9 新增兩個假說的 base/strict 版本、獨立的樣本外成本壓力與年度穩定度診斷；這不是獲利保證。新家族收盤後訊號只給 `wait_entry_open`，不能拿未知的隔日開盤價造 entry/stop/target。20 日時間出場＋災難停損版本沒有固定停利或移動停利，既有多方版本仍用 bracket＋達 5% 浮盈後的 7% peak trailing。高檔轉弱避跌版本明確使用 `avoidance_horizon`：只衡量固定觀察期避跌效益，不模擬放空或輸出 trailing policy。完整方法、成本與欄位契約見 `docs/strategy-backtest.md`。
+`backend/services/strategy_lab.py` 建立量價突破、布林窄帶、月線拉回、地板反轉、高檔轉弱、報酬持續性動能、signed-volume 延續，以及上升趨勢短線超跌與年度高點附近趨勢九個家族，保留公開規則基線、預先定義的條件過濾與出場版本。Model v9 新增兩個假說的 base/strict 版本、獨立的樣本外成本壓力與年度穩定度診斷；這不是獲利保證。新家族收盤後訊號只給 `wait_entry_open`，不能拿未知的隔日開盤價造 entry/stop/target。20 日時間出場＋災難停損版本沒有固定停利或移動停利，既有多方版本使用 bracket＋達 +8% MFE 後自次根 K 棒生效的移動停利（停損上移至 max(原停損, 進場價 +1% 保本下限, 區間高點回撤 7%)）。高檔轉弱避跌版本明確使用 `avoidance_horizon`：只衡量固定觀察期避跌效益，不模擬放空或輸出 trailing policy。完整方法、成本與欄位契約見 `docs/strategy-backtest.md`。
 
 規則參考只取自 payload `sources` 所列公開文章，交易成本則以 TWSE 與財政部官方頁為準；這些網頁不是每日自動抓取的市場資料來源。匯出階段會在 valuation/review queue 之後先建立 `/api/market/strategy-lab`，再把 `stock_decisions` 傳給 entry signals 與逐股 analysis，順序不可顛倒。
 
@@ -345,7 +345,7 @@ ETF 獨立排程使用 `scripts/refresh_etf_stage.py`：每次先同步 TWSE 清
 - 指標同時呈現 Wilson 95% 勝率區間、扣成本平均／中位報酬、Profit Factor、MDD、MFE/MAE、逐年、景氣 regime 與 expanding-window 下一年樣本外結果；family payload 另列只由每折實際選中版本組成的 1／3／5／10／20 日 OOS 診斷，不能混入未選版本。每個測試年只能使用 1 月 1 日前已出場的交易選版本，跨年未完成交易不可洩漏到訓練集。
 - 多年結果只代表可由 K 線重建的技術基線。`daily_chip` 目標 60 個交易日、法人與 TDCC 的實際覆蓋另列，缺資料是 unknown，絕不能用零或法人代理冒充分點歷史。
 - 研究特徵會在「相鄰 K 棒日曆間隔超過 14 日」或「未調整單日絕對報酬超過 35%」處切段，切段前後的報酬、rolling 指標、訊號、回測標籤與市場 breadth 不得串接；界線後不足 20 根或最新有效 K 棒落後 `as_of` 超過 7 日時，該股 `research_quality.status=quarantined`。原始 D/W/M 圖仍顯示資料庫真實 OHLCV，不能為了回測而改寫、平滑或刪除圖表 K 棒。
-- 每檔 `stock_decisions` 都有 `market_view` 偏多／偏空方向。趨勢與 signed-volume 只按可用權重正規化；產業、籌碼、估值缺少時從分母移除。有來源的未實現題材不應只因尚未貢獻營收就被刪除；應按 confirmed／qualification-and-ramp／market-narrative 狀態保留，並只作最多 10% 的 current-context opportunity tilt。它不進歷史回測、不代表機率或已實現營收，也不能繞過 evidence/chip/integrated veto。沒有 active signal 時，偏空個股監看高檔轉弱，偏多個股按自身相對動能／趨勢監看持續性動能、突破或回檔，不得再由全市場 bear regime 把幾乎所有股票一律標成地板反轉。
+- 每檔 `stock_decisions` 都有 `market_view` 偏多／偏空方向。經 M2b 十年嚴格 walk-forward（`2,175` OOS 日、9 個曆年、`M = 289` 全域多重檢定）實證通過升級門檻，`market_view` 方向核心改採 **30% 年度高點接近度（`annual_high_proximity`）＋70% 低波動防禦（`volatility`）**（`mv_low_vol_only_v1`，對應 1.00 總權重預算中的 `0.27`／`0.63` 搭配 `0.10` `theme_opportunity`，保留 `MODEL_VERSION = "open-data-strategy-research-v9"` 並於 `_strategy_source_watermark()` 寫入 `market_view_calibration` 自動失效舊同日快取；5d OOS RankIC `-0.0407 → +0.0830`、IC-IR `-0.2969 → +0.3896`、`ic_t = +18.170`、`Q5−Q1 = +0.444%`、`9/9` 正年、`FDR q = 0.000000`、`DSR = 1.0000`）；缺少可用因子時從分母移除、絕不補零。有來源的未實現題材不應只因尚未貢獻營收就被刪除；應按 confirmed／qualification-and-ramp／market-narrative 狀態保留，並只作最多 10% 的 current-context opportunity tilt。它不進歷史回測、不代表機率或已實現營收，也不能繞過 evidence/chip/integrated veto。沒有 active signal 時，偏空個股監看高檔轉弱，偏多個股按自身相對動能／趨勢監看持續性動能、突破或回檔，不得再由全市場 bear regime 把幾乎所有股票一律標成地板反轉。
 - 被研究品質隔離的股票仍維持偏多／偏空畫面契約，但只能是低信心觀察：不使用異常技術分量、不套題材 opportunity tilt，不得輸出 entry／stop／target，且 UI 必須顯示 `research_quality` 原因。正式寬版匯出若發現隔離決策仍帶有效進出價或高信心，必須直接擋下，不能以全市場 1% fallback 容錯放行。
 - 多方技術訊號還要通過近 5 日分點淨買、TDCC 小額戶數下降、TDCC 總戶數下降三項近期閘門；必須三項全過，否則是 `wait_chip_confirmation`。布林窄帶基線保留公開條件：前一日帶寬 <5%、月線日斜率至少 0.4%、收盤突破上軌。
 - 近 5 日分點與近 2 日投信同時轉賣是出場 veto，entry signals 會改為避開／減碼。投信持股 >15% 因缺少可稽核長期持股比例 authority，必須維持 unavailable，不能從買賣超反推。
@@ -356,6 +356,8 @@ ETF 獨立排程使用 `scripts/refresh_etf_stage.py`：每次先同步 TWSE 清
 - `strategy_lab_family_ids` 在 full manifest 內保存排序後的九個精確 ID，後續 ETF／K 線增量 patch 必須保留它；Oracle v9 新候選部署同時比對 manifest、model version 與 `/api/market/strategy-lab` 實際資產，五日驗收則檢查 full run 複製的品質證據。`strategy_lab_family_count` 仍是樣本數達標的 ready 家族數，不是總家族數；Oracle 原有 ready≥7 閘門保持不變，不能因新增兩個研究假說而降低。v7 舊站只能在 exact-hash rollback、封存來源 bootstrap，或首個 v9 full 成功前的增量 K 線／ETF 過渡期沿用；過渡要求缺少 v9 ID 欄位、原始 v7 model version 及精確七家族資產，不能把任意舊／壞資料偽裝成相容。新 full 與五日驗收都不可沿用舊七家族。
 - Strategy Lab v9 現含 9 個既有家族、28 個預先宣告版本（保留所有 `_base` 與 `trend_filtered_reversion`/`annual_high_proximity` 各 2 版契約；修正 `boll_squeeze_confirmed` 帶寬與月線斜率矛盾並新增 6 個趨勢持有／短線警示版本）。`bracket_trailing` 移動停損改於 `+8%` MFE 後自**次根 K 棒**生效並設 `+1%` 損益兩平保護底線（避免同根高→低假性洗盤與保證虧損）；冷卻期改為僅在實際進場時消耗（不因漲停鎖死／隔離略過而消耗）；`build_strategy_lab_payload()` 修正讀取 `company_profile_cache.themes_json`（而非不存在的 `payload_json`）。`summarize_trades()` 與 OOS 家族新增 Petersen (2009) 出場日群聚穩健 `daily_t_stat`（符號永遠與交易平均報酬一致，杜絕同日停損 Simpson's Paradox）、等名目 `1/(H·k̄)` `sleeve_max_drawdown_pct`（`equal_notional_exit_cohort_sleeve`，消除單筆停損權重失真並保留舊 `max_drawdown_pct` 相容性）、`avg_win_pct`/`avg_loss_pct`/`payoff_ratio`/`exit_day_count`/`avg_holding_days`，以及僅由 OOS 選中折計算的 `families[].by_regime`、`families[].exit_breakdown`、`robustness.cost_stress_pass` 與 `current_signals[].technical.median_turnover_20d_million`；`_robust_selection_score()` 採用 `sleeve_max_drawdown_pct`、跨年一致性與 `n/(n+60)` 經驗貝氏縮減（移除壓抑正偏態動能的勝率懲罰）。
 - 策略變更合併前由 `.github/workflows/validate-strategy-research.yml` 對最新正式 cache 做唯讀全市場重算。workflow 先查 repository default branch 最新 `static-market-db-` exact key，再只用 `actions/cache/restore` 還原，避免誤讀 feature-branch cache；把 DB／WAL／SHM 複製到暫存目錄後執行 `scripts/export_strategy_research.py --min-stock-count 1800`。腳本以 SQLite `mode=ro`＋`query_only` 呼叫 `build_strategy_lab_payload()`，不讀／寫 `strategy_lab_snapshot`，並沿用正式 exporter 的 `validate_strategy_lab_payload()`。輸出 14 日 compact/full JSON artifact；不得加入 `static-market-db-`／SQLite cache save、Cloudflare／市場資料 secrets、Wrangler、外部刷新或 `market-database-writer` concurrency，Python dependency cache 不在此限。失敗時先下載 artifact 比 family evidence、decision／market-view coverage 與 database `unchanged`，不要把這個研究 workflow 改成部署流程。
+- **M1 點時（PIT）防前瞻硬化（預設行為不變）**：10 個服務均已提供選用 PIT 參數與法定揭露延遲保護——`screening_engine.py`（`screening_triple_confirmation(..., pit_strict=True, group_map=...)` 套用月營收次月 10 日與季報 EPS Q1 5/15／Q2 8/14／Q3 11/14／Q4 次年 3/31；`screening_rising_storm`／`screening_high_risk` 傳遞 `strict_recency`／`strict_pit`（`high_risk` 固定 `required=3`），`screening_seven_factors`／`generate_signal` 傳遞 `strict_recency`）、`screening_bulk.py`（`strict_recency` 強制同日、`strict_pit` 對 TDCC 採 `< as_of`）、`pattern_ranker.py`（`rebuild_pattern_rank_cache` 補傳 `end=as_of` 並新增零寫入 `compute_pattern_rankings_pit`）、`pattern_backtester.py`（`apply_costs`／`include_weighted`／`avoidance_for_bearish`／`persist=False`）、`branch_classifier.py`＆`key_branch_analyzer.py`（`use_nature_cache=False`）、`valuation_engine.py`（零寫入 `evaluate_valuation_pit`）、`etf_holdings_loader.py`（三函式支援 `as_of`）、`entry_signal.py`（注入 `valuation_map`／`group_map`／`use_nature_cache`）、`backtest.py`（`execution_mode="next_open", apply_costs=True`）。
+- **離線回歸與 Walk-Forward 校準工具鏈（嚴禁置入線上排程）**：`scripts/fetch_research_dataset.py`（建立暫存研究 DB 與可選 `kline_adjusted_research`，預先以 `resolve`/`realpath`/`inode` 防護拒絕覆寫 repo `chip_strategy.db` 並回傳 `rc=2`，除非顯式傳 `--allow-repo-db`）、`scripts/run_strategy_regression.py`（`backend/services/strategy_regression.py`，唯讀輸出 `regression_report.{json,md}`，10 年全量 22 策略實測 `1,364.25s`、`VmHWM = 7,439.80 MB` 超過 OCI 6 GB 90% 上限 `5,529.6 MB`）、`scripts/run_strategy_calibration.py`（`backend/services/strategy_optimizer.py`，唯讀巢狀 walk-forward，實測 `1,332.49s`、`VmHWM = 3,694.61 MB`，僅限離線執行、絕不加入 `build_strategy_lab_payload()`）。封存實證報告位於 `docs/reports/strategy_regression_analysis.md` 與 `docs/reports/strategy_regression_summary.json`（28 面僅 `strategy_lab:market_view` 獲評 `promote`，15 項 `retain_baseline`，12 個選股器因 `< 250` 交易日鎖定 `diagnostic_only`；禁止未經實證調整 12 個選股器門檻或改動 9 個不可變 `_base` 變體與 4 個鎖定延伸變體）。
 
 公開文章只是可重現條件的研究參考。本系統是獨立實作，不得宣稱「權證小哥授權」或沿用文章案例的勝率；正式數字只能來自本機／Actions 回測。
 
@@ -382,6 +384,16 @@ SCHEDULER_ENABLED=false ./venv/bin/python scripts/backfill_mainforce.py --limit 
 
 # 漸進補十年 K 線（平日與週六排程；匿名 FinMind 額度下每批不要超過 240）
 SCHEDULER_ENABLED=false ./venv/bin/python scripts/backfill_kline_history.py --limit 240 --target-bars 2520 --years 10
+
+# 嚴格唯讀驗證策略實驗室全市場契約（不寫入 SQLite）
+SCHEDULER_ENABLED=false ./venv/bin/python scripts/export_strategy_research.py --database chip_strategy.db --output-dir artifacts/strategy-research --min-stock-count 1800
+
+# 離線建立研究用暫存歷史資料庫（勿覆寫 repo chip_strategy.db）
+SCHEDULER_ENABLED=false ./venv/bin/python scripts/fetch_research_dataset.py --output-db /tmp/twn_stock_research/market_history.db --years 10 --inst-days 120 --resume
+
+# 離線嚴格唯讀全策略歷史回歸與 Walk-Forward 校準（僅限本機／研究機，勿跑在 OCI 6 GB）
+SCHEDULER_ENABLED=false ./venv/bin/python scripts/run_strategy_regression.py --database /tmp/twn_stock_research/market_history.db --output-dir /tmp/twn_stock_research/outputs/regression --include-adjusted
+SCHEDULER_ENABLED=false ./venv/bin/python scripts/run_strategy_calibration.py --database /tmp/twn_stock_research/market_history.db --output-dir /tmp/twn_stock_research/outputs/calibration --include-adjusted
 ```
 
 本機動態後端：
@@ -429,7 +441,10 @@ SCHEDULER_ENABLED=false ./venv/bin/uvicorn backend.main:app --host 0.0.0.0 --por
 | 型態頁 static GET 404 | 前端必須讀 canonical `top_n=200&min_volume=0`，門檻在瀏覽器套用 |
 | 策略實驗室 unavailable／發布被擋 | 查 `/api/market/strategy-lab`、`strategy_lab_snapshot` 與 manifest 的九個 family IDs、ready variants/families、decision gap 及 valid market-view gap；兩種 gap 都只能在 `max(5, ceil(股票數 × 1%))` 內，不要放寬發布閘門 |
 | 個股策略顯示研究資料隔離 | 查 `strategy_decision.research_quality`／`market_view.quality` 的 `reason_codes`、`last_discontinuity.date`、`latest_bar_lag_days` 與界線後根數。先修 K 線長空窗、代號沿用或停更資料；隔離期間不應有進場／停損／目標，也不可用題材加分掩蓋 |
-| 回測勝率異常偏高 | 先確認成交仍為訊號隔日開盤、成本與滑價仍有扣、同棒停損先發生、walk-forward 未讀取測試年；再查 OHLC 是否未還原或成交量單位錯誤 |
+| 回測勝率異常偏高 | 先確認成交仍為訊號隔日開盤、成本與滑價仍有扣、同棒停損先發生、walk-forward 未讀取測試年，並核對 M1 PIT 參數（`pit_strict`／`strict_pit`／`use_nature_cache=False`）；再查成交量單位錯誤或未還原 OHLC 除權息影響（M2b 審計顯示 `13,922/13,923` 次除息低於 35% 斷層門檻，造成 `1,607` 筆幽靈停損，如 `2603` 於 `2026-06-17` 原始跳空 `-10.204%` vs 還原 `-3.178%`） |
+| `fetch_research_dataset.py` 回傳 exit code 2 拒絕寫入 | 確認 `--output-db` 未指向 repo 根目錄 `chip_strategy.db`（包含 symlink／hardlink），改用外部暫存路徑如 `/tmp/twn_stock_research/market_history.db`，並確認 `--max-stocks >= 1`、`--years >= 1`、`--inst-days >= 0` |
+| `run_strategy_regression.py` / `run_strategy_calibration.py` 報 `database_unchanged=False` 或記憶體不足 | 若無非空 `-wal` 應先 `wal_checkpoint(TRUNCATE)` 讓連線採 `?mode=ro&immutable=1`；全量 10 年回歸 `VmHWM = 7,439.80 MB` 超過 OCI 6 GB，僅限離線研究機執行或以 `--strategies` 分批跑 |
+| `test_static_export_quality.py` 五方鎖步（5-way lockstep）失敗 | 同步核對 `strategy_lab.py`（`MODEL_VERSION`／`STRATEGIES`）、`export_static_api.py`（`EXPECTED_STRATEGY_FAMILIES`）、`oci_pipeline.py`（`EXPECTED_STRATEGY_MODEL_VERSION`／`EXPECTED_STRATEGY_FAMILY_IDS`／`LEGACY_STRATEGY_MODEL_VERSION`）、`oci_shadow_acceptance.py`（`EXPECTED_STRATEGY_FAMILY_IDS`）與 `frontend/src/models/strategyEvidenceModel.js`（`FAMILY_NAMES`／`MARKET_DRIVER_NAMES`） |
 | 海外指標空白 | 檢查 Yahoo chart 與 Google News RSS；失敗不應阻斷正式部署 |
 | 海外代號搜尋得到但 K 線 404 | 確認該 symbol 已寫入 `global_indicator_kline`，exporter 已產生 D/W/M 三個 URL，且 `/api/market/stock-index` 是在 refresh 後匯出 |
 | 海外 K 線只有一根 | 舊版 cache 只存每日 snapshot；下一次 `daily` 會因少於 240 根自動抓五年，或手動以 `full/bootstrap` 強制回補 |

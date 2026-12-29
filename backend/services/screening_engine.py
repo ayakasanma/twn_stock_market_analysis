@@ -1,6 +1,8 @@
 # backend/services/screening_engine.py - 飆風向上股、高危險出貨股、七因子
 from datetime import date, timedelta
+import math
 from typing import List, Optional, Tuple, Any
+import numpy as np
 import pandas as pd
 from sqlalchemy import text
 from sqlalchemy.orm import Session
@@ -8,6 +10,9 @@ from sqlalchemy.orm import Session
 from backend.models import StockBasic, InstitutionalDaily, CustodianShareholders, KLineTechnical, DailyChip
 from backend.services.stock_theme import infer_precise_group, compose_hot_tags
 from backend.services.screening_bulk import (
+    _kline_ohlc_cols,
+    _kline_ohlc_positive_clause,
+    _to_date,
     bulk_kline_on_date,
     bulk_institutional_nets,
     bulk_custodian_change,
@@ -28,12 +33,24 @@ DEALER_HEDGE = "Dealer_Hedging"
 DEALER_SELF = "Dealer_Self"
 
 
+def _safe_finite_float(v: Any) -> Optional[float]:
+    if v is None or isinstance(v, (bool, np.bool_)):
+        return None
+    try:
+        fv = float(v)
+    except (TypeError, ValueError):
+        return None
+    return fv if math.isfinite(fv) else None
+
+
 def _safe_pos(v: Optional[float]) -> float:
-    return float(v) if v is not None and v > 0 else 0.0
+    fv = _safe_finite_float(v)
+    return fv if fv is not None and fv > 0 else 0.0
 
 
 def _safe_neg_abs(v: Optional[float]) -> float:
-    return float(abs(v)) if v is not None and v < 0 else 0.0
+    fv = _safe_finite_float(v)
+    return abs(fv) if fv is not None and fv < 0 else 0.0
 
 
 def _load_stock_meta(db: Session) -> dict[str, dict[str, str]]:
@@ -93,30 +110,68 @@ def _safe_date_minus(d: date, days: int) -> date:
         return date.min
 
 
-def _get_institutional_net(db: Session, stock_id: str, as_of: date, lookback: int) -> Optional[float]:
+def _revenue_available_after(year: int, month: int) -> date:
+    """Taiwan statutory monthly revenue filing deadline: 10th of next month."""
+    if month == 12:
+        return date(year + 1, 1, 10)
+    return date(year, month + 1, 10)
+
+
+def _quarter_available_after(year: int, quarter: int) -> date:
+    """Taiwan statutory quarterly EPS filing deadline (Q1 5/15, Q2 8/14, Q3 11/14, Q4 next-year 3/31)."""
+    if quarter == 1:
+        return date(year, 5, 15)
+    if quarter == 2:
+        return date(year, 8, 14)
+    if quarter == 3:
+        return date(year, 11, 14)
+    return date(year + 1, 3, 31)
+
+
+def _get_institutional_net(
+    db: Session,
+    stock_id: str,
+    as_of: date,
+    lookback: int,
+    strict_recency: bool = False,
+) -> Optional[float]:
     """外資+投信 淨買超合計（張數），lookback 日累計。"""
-    start = _safe_date_minus(as_of, _holiday_window(lookback))
+    as_of_d = _to_date(as_of)
+    start = _safe_date_minus(as_of_d, _holiday_window(lookback))
     rows = db.execute(
         text("""
             SELECT date, name, buy, sell FROM institutional_daily
             WHERE stock_id = :sid AND date <= :ed AND date > :sd
             ORDER BY date
         """),
-        {"sid": stock_id, "ed": _to_iso(as_of), "sd": _to_iso(start)},
+        {"sid": stock_id, "ed": _to_iso(as_of_d), "sd": _to_iso(start)},
     ).fetchall()
     if not rows:
         return None
     df = pd.DataFrame(rows, columns=["date", "name", "buy", "sell"])
-    df["net"] = (df["buy"] - df["sell"]) / 1000.0
-    # 只算外資+投信
-    df = df[df["name"].isin([FOREIGN, TRUST])]
-    if df.empty:
-        return None
-    by_date = df.groupby("date")["net"].sum()
-    by_date = by_date.sort_index()
-    # 取最近 lookback 個交易日
-    recent = by_date.tail(lookback)
-    return float(recent.sum()) if len(recent) >= lookback else None
+    df["date"] = pd.to_datetime(df["date"], errors="coerce")
+    df = df.dropna(subset=["date"])
+    buy_s = pd.to_numeric(df["buy"], errors="coerce")
+    sell_s = pd.to_numeric(df["sell"], errors="coerce")
+    buy_c = buy_s.where(np.isfinite(buy_s), 0.0)
+    sell_c = sell_s.where(np.isfinite(sell_s), 0.0)
+    with np.errstate(over="ignore", divide="ignore", invalid="ignore"):
+        net_s = (buy_c - sell_c) / 1000.0
+        df["net"] = net_s.where(np.isfinite(net_s), 0.0)
+        # 只算外資+投信
+        df = df[df["name"].isin([FOREIGN, TRUST])]
+        if df.empty:
+            return None
+        by_date = df.groupby("date")["net"].sum()
+        by_date = by_date.sort_index()
+        if strict_recency and (by_date.empty or _to_date(by_date.index[-1]) != as_of_d):
+            return None
+        # 取最近 lookback 個交易日
+        recent = by_date.tail(lookback)
+        if len(recent) < lookback:
+            return None
+        total = float(recent.sum())
+    return total if math.isfinite(total) else None
 
 
 def _get_volume(db: Session, stock_id: str, d: date) -> Optional[int]:
@@ -129,7 +184,10 @@ def _get_volume(db: Session, stock_id: str, d: date) -> Optional[int]:
         """),
         {"sid": stock_id, "d": _to_iso(d)},
     ).fetchone()
-    return int(row[0]) if row and row[0] is not None else None
+    if not row or row[0] is None:
+        return None
+    fv = _safe_finite_float(row[0])
+    return int(fv) if fv is not None and fv > 0 else None
 
 
 def _get_custodian_change(db: Session, stock_id: str, as_of: date, lookback_weeks: int = 2) -> Optional[float]:
@@ -145,7 +203,12 @@ def _get_custodian_change(db: Session, stock_id: str, as_of: date, lookback_week
     ).fetchall()
     if len(rows) < 2:
         return None
-    return float(rows[0][1] - rows[-1][1])
+    p0 = _safe_finite_float(rows[0][1])
+    p1 = _safe_finite_float(rows[-1][1])
+    if p0 is None or p1 is None:
+        return None
+    diff = p0 - p1
+    return diff if math.isfinite(diff) else None
 
 
 def _get_custodian_people(db: Session, stock_id: str, as_of: date) -> Optional[int]:
@@ -158,7 +221,10 @@ def _get_custodian_people(db: Session, stock_id: str, as_of: date) -> Optional[i
         """),
         {"sid": stock_id, "ed": _to_iso(as_of)},
     ).fetchone()
-    return int(row[0]) if row and row[0] is not None else None
+    if not row or row[0] is None:
+        return None
+    fv = _safe_finite_float(row[0])
+    return int(fv) if fv is not None else None
 
 
 def _get_price_change_pct(db: Session, stock_id: str, as_of: date, lookback: int) -> Optional[float]:
@@ -177,13 +243,17 @@ def _get_price_change_pct(db: Session, stock_id: str, as_of: date, lookback: int
     if len(rows) < lookback:
         return None
     df = pd.DataFrame(rows, columns=["date", "close"])
+    close_s = pd.to_numeric(df["close"], errors="coerce")
+    df = df[np.isfinite(close_s) & (close_s > 0)].copy()
+    df["close"] = close_s.loc[df.index]
     df = df.sort_values("date").tail(lookback + 1)
     if len(df) < 2:
         return None
     old_c = float(df["close"].iloc[0])
     new_c = float(df["close"].iloc[-1])
-    if old_c and old_c > 0:
-        return (new_c - old_c) / old_c * 100.0
+    if math.isfinite(old_c) and math.isfinite(new_c) and old_c > 0:
+        pct = (new_c - old_c) / old_c * 100.0
+        return pct if math.isfinite(pct) else None
     return None
 
 
@@ -200,12 +270,17 @@ def _main_force_net_from_chips(db: Session, stock_id: str, as_of: date, lookback
     if not rows:
         return None
     df = pd.DataFrame(rows, columns=["date", "securities_trader_id", "buy", "sell"])
-    df["net"] = df["buy"] - df["sell"]
-    by_branch = df.groupby("securities_trader_id")["net"].sum()
-    by_branch = by_branch.sort_values(ascending=False)
-    buy_top = by_branch[by_branch > 0].head(10).sum()
-    sell_top = by_branch[by_branch < 0].tail(10).sum()
-    return float(buy_top + sell_top)  # sell_top 已是負數
+    buy_s = pd.to_numeric(df["buy"], errors="coerce")
+    sell_s = pd.to_numeric(df["sell"], errors="coerce")
+    with np.errstate(over="ignore", divide="ignore", invalid="ignore"):
+        net_s = buy_s.where(np.isfinite(buy_s), 0.0) - sell_s.where(np.isfinite(sell_s), 0.0)
+        df["net"] = net_s.where(np.isfinite(net_s), 0.0)
+        by_branch = df.groupby("securities_trader_id")["net"].sum()
+        by_branch = by_branch.sort_values(ascending=False)
+        buy_top = float(by_branch[by_branch > 0].head(10).sum())
+        sell_top = float(by_branch[by_branch < 0].tail(10).sum())
+        total = buy_top + sell_top  # sell_top 已是負數
+    return total if math.isfinite(total) else None
 
 
 def screening_rising_storm(
@@ -213,6 +288,8 @@ def screening_rising_storm(
     as_of: date,
     min_volume: int = 1000,
     use_branch_for_main: bool = True,
+    strict_recency: bool = False,
+    strict_pit: bool = False,
 ) -> List[dict]:
     """
     飆風向上股：主力短多 + 成交量 > min_volume + 籌碼集中（集保戶數減少為佳）。
@@ -223,12 +300,16 @@ def screening_rising_storm(
         return []
     stock_meta = _load_stock_meta(db)
     theme_cache = _load_theme_cache_map(db)
-    branch_nets = bulk_branch_nets(db, as_of, (1, 5, 10)) if use_branch_for_main else {}
-    inst_nets = bulk_institutional_nets(db, as_of, (1, 5, 10))
+    branch_nets = (
+        bulk_branch_nets(db, as_of, (1, 5, 10), strict_recency=strict_recency)
+        if use_branch_for_main
+        else {}
+    )
+    inst_nets = bulk_institutional_nets(db, as_of, (1, 5, 10), strict_recency=strict_recency)
     branch_factors = bulk_branch_factors(db, as_of) if use_branch_for_main else {}
-    trust_metrics = bulk_trust_metrics(db, as_of)
-    cust_map = bulk_custodian_change(db, as_of)
-    custodian_structure = bulk_custodian_structure(db, as_of)
+    trust_metrics = bulk_trust_metrics(db, as_of, strict_recency=strict_recency)
+    cust_map = bulk_custodian_change(db, as_of, strict_pit=strict_pit)
+    custodian_structure = bulk_custodian_structure(db, as_of, strict_pit=strict_pit)
     result = []
     for _, row in kdf.iterrows():
         stock_id = str(row["stock_id"])
@@ -366,6 +447,8 @@ def screening_high_risk(
     rise_threshold_pct: float = 10.0,
     min_volume: int = 1000,
     use_branch_for_main: bool = True,
+    strict_recency: bool = False,
+    strict_pit: bool = False,
 ) -> List[dict]:
     """
     高危險出貨股：四特徵中至少三項。
@@ -376,11 +459,15 @@ def screening_high_risk(
         return []
     stock_meta = _load_stock_meta(db)
     theme_cache = _load_theme_cache_map(db)
-    branch_nets = bulk_branch_nets(db, as_of, (1, 5, 10)) if use_branch_for_main else {}
-    inst_nets = bulk_institutional_nets(db, as_of, (1, 5, 10))
-    custodian_structure = bulk_custodian_structure(db, as_of)
-    cust_map = bulk_custodian_change(db, as_of)
-    rise_map = bulk_price_change_pct(db, as_of, lookback_short)
+    branch_nets = (
+        bulk_branch_nets(db, as_of, (1, 5, 10), strict_recency=strict_recency)
+        if use_branch_for_main
+        else {}
+    )
+    inst_nets = bulk_institutional_nets(db, as_of, (1, 5, 10), strict_recency=strict_recency)
+    custodian_structure = bulk_custodian_structure(db, as_of, strict_pit=strict_pit)
+    cust_map = bulk_custodian_change(db, as_of, strict_pit=strict_pit)
+    rise_map = bulk_price_change_pct(db, as_of, lookback_short, strict_recency=strict_recency)
     result = []
     for _, row in kdf.iterrows():
         stock_id = str(row["stock_id"])
@@ -428,14 +515,14 @@ def screening_high_risk(
             )
             rise_excess = max(0.0, float((rise or 0) - rise_threshold_pct))
             main_sell_strength = _safe_neg_abs(main_1) * 1.0 + _safe_neg_abs(main_5) * 0.7 + _safe_neg_abs(main_10) * 0.5
-            cust_up_strength = max(0.0, float(cust_delta or 0))
-            ranking_score = round(
+            cust_up_strength = max(0.0, float(cust_delta or 0)) if _safe_finite_float(cust_delta) is not None else 0.0
+            raw_rank_score = (
                 score * 1000.0
                 + rise_excess * 6.0
                 + main_sell_strength * 0.12
-                + cust_up_strength * 0.25,
-                2,
+                + cust_up_strength * 0.25
             )
+            ranking_score = round(raw_rank_score, 2) if math.isfinite(raw_rank_score) else float(score * 1000.0)
             ranking_reason = (
                 f"命中={score}/{need}、漲幅超標={rise_excess:.1f}% 、"
                 f"主力賣超強度={main_sell_strength:.1f}、戶數增加={cust_up_strength:.1f}"
@@ -509,32 +596,84 @@ def _foreign_trust_series(db: Session, stock_id: str, as_of: date, n_days: int) 
     if not rows:
         return None, None
     df = pd.DataFrame(rows, columns=["date", "name", "buy", "sell"])
-    df["net"] = (df["buy"] - df["sell"]) / 1000.0
-    f = df[df["name"] == FOREIGN].groupby("date")["net"].sum()
-    t = df[df["name"] == TRUST].groupby("date")["net"].sum()
+    buy_s = pd.to_numeric(df["buy"], errors="coerce")
+    sell_s = pd.to_numeric(df["sell"], errors="coerce")
+    net_s = (buy_s.where(np.isfinite(buy_s), 0.0) - sell_s.where(np.isfinite(sell_s), 0.0)) / 1000.0
+    with np.errstate(over="ignore", divide="ignore", invalid="ignore"):
+        df["net"] = net_s.where(np.isfinite(net_s), 0.0)
+        f = df[df["name"] == FOREIGN].groupby("date")["net"].sum()
+        t = df[df["name"] == TRUST].groupby("date")["net"].sum()
     return f.reindex(sorted(f.index)), t.reindex(sorted(t.index))
 
 
-def _kd_cross(db: Session, stock_id: str, as_of: date) -> Optional[str]:
+def _kd_cross(
+    db: Session,
+    stock_id: str,
+    as_of: date,
+    strict_recency: bool = False,
+) -> Optional[str]:
     """黃金交叉=golden, 死亡交叉=death, 無=neutral。"""
-    start = _safe_date_minus(as_of, max(30, _holiday_window(10)))
+    as_of_d = _to_date(as_of)
+    start = _safe_date_minus(as_of_d, max(30, _holiday_window(10)))
+    try:
+        kline_cols = {
+            str(r[1]).lower()
+            for r in db.execute(text("PRAGMA table_info(kline_technical)")).fetchall()
+            if r and len(r) > 1 and r[1]
+        }
+    except Exception:
+        kline_cols = set()
+    ohlc_cols = tuple(c for c in ("open", "high", "low") if c in kline_cols)
+    ohlc_select = (", " + ", ".join(ohlc_cols)) if ohlc_cols else ""
+    ohlc_clause = (
+        " "
+        + " ".join(
+            f"AND {col} IS NOT NULL AND typeof({col}) IN ('integer', 'real') AND {col} > 0 AND {col} < 9e999"
+            for col in ohlc_cols
+        )
+        if ohlc_cols
+        else ""
+    )
     rows = db.execute(
-        text("""
-            SELECT date, kd_k, kd_d FROM kline_technical
+        text(
+            f"""
+            SELECT date, kd_k, kd_d, close, volume{ohlc_select} FROM kline_technical
             WHERE stock_id = :sid AND date <= :ed AND date > :sd
-              AND close IS NOT NULL AND close > 0
-              AND volume IS NOT NULL AND volume > 0
+              AND close IS NOT NULL AND typeof(close) IN ('integer', 'real') AND close > 0 AND close < 9e999
+              AND volume IS NOT NULL AND typeof(volume) IN ('integer', 'real') AND volume > 0 AND volume < 9e999{ohlc_clause}
             ORDER BY date
-        """),
-        {"sid": stock_id, "ed": _to_iso(as_of), "sd": _to_iso(start)},
+            """
+        ),
+        {"sid": stock_id, "ed": _to_iso(as_of_d), "sd": _to_iso(start)},
     ).fetchall()
-    if len(rows) < 3:
+    if len(rows) < 2:
         return None
-    df = pd.DataFrame(rows, columns=["date", "k", "d"])
-    df = df.dropna(subset=["k", "d"])
+    df = pd.DataFrame(rows, columns=["date", "k", "d", "close", "volume", *ohlc_cols])
+    df["date"] = pd.to_datetime(df["date"], errors="coerce")
+    for c in ("k", "d", "close", "volume", *ohlc_cols):
+        df[c] = pd.to_numeric(df[c], errors="coerce")
+    k_arr = df["k"].to_numpy(dtype=np.float64, na_value=np.nan)
+    d_arr = df["d"].to_numpy(dtype=np.float64, na_value=np.nan)
+    c_arr = df["close"].to_numpy(dtype=np.float64, na_value=np.nan)
+    v_arr = df["volume"].to_numpy(dtype=np.float64, na_value=np.nan)
+    valid = (
+        df["date"].notna().to_numpy()
+        & np.isfinite(k_arr)
+        & np.isfinite(d_arr)
+        & np.isfinite(c_arr)
+        & (c_arr > 0)
+        & np.isfinite(v_arr)
+        & (v_arr > 0)
+    )
+    for c in ohlc_cols:
+        arr = df[c].to_numpy(dtype=np.float64, na_value=np.nan)
+        valid = valid & np.isfinite(arr) & (arr > 0)
+    df = df.loc[valid]
     if len(df) < 2:
         return None
     prev, cur = df.iloc[-2], df.iloc[-1]
+    if strict_recency and _to_date(cur["date"]) != as_of_d:
+        return None
     if prev["k"] <= prev["d"] and cur["k"] > cur["d"]:
         return "golden"
     if prev["k"] >= prev["d"] and cur["k"] < cur["d"]:
@@ -554,18 +693,24 @@ def _max_branch_ratio(db: Session, stock_id: str, d: date) -> Optional[Tuple[flo
     if not rows:
         return None
     df = pd.DataFrame(rows, columns=["tid", "buy", "sell"])
-    total_buy = df["buy"].sum()
-    total_sell = df["sell"].sum()
-    total = total_buy + total_sell
-    if total <= 0:
+    buy_s = pd.to_numeric(df["buy"], errors="coerce")
+    sell_s = pd.to_numeric(df["sell"], errors="coerce")
+    df["buy"] = buy_s.where(np.isfinite(buy_s), 0.0)
+    df["sell"] = sell_s.where(np.isfinite(sell_s), 0.0)
+    with np.errstate(over="ignore", divide="ignore", invalid="ignore"):
+        total_buy = float(df["buy"].sum())
+        total_sell = float(df["sell"].sum())
+        total = total_buy + total_sell
+    if not math.isfinite(total) or total <= 0:
         return None
-    df["buy_ratio"] = df["buy"] / total
-    df["sell_ratio"] = df["sell"] / total
-    max_buy_ratio = df["buy_ratio"].max()
-    max_sell_ratio = df["sell_ratio"].max()
-    if max_buy_ratio >= 0.2 and max_buy_ratio >= max_sell_ratio:
+    with np.errstate(over="ignore", divide="ignore", invalid="ignore"):
+        df["buy_ratio"] = df["buy"] / total
+        df["sell_ratio"] = df["sell"] / total
+        max_buy_ratio = float(df["buy_ratio"].max())
+        max_sell_ratio = float(df["sell_ratio"].max())
+    if math.isfinite(max_buy_ratio) and max_buy_ratio >= 0.2 and max_buy_ratio >= max_sell_ratio:
         return (float(max_buy_ratio), "buy")
-    if max_sell_ratio >= 0.2:
+    if math.isfinite(max_sell_ratio) and max_sell_ratio >= 0.2:
         return (float(max_sell_ratio), "sell")
     return None
 
@@ -581,10 +726,16 @@ def _top10_main_force(db: Session, stock_id: str, d: date) -> Optional[Tuple[flo
     if not rows:
         return None
     df = pd.DataFrame(rows, columns=["buy", "sell"])
-    df["net"] = df["buy"] - df["sell"]
-    buy_top = df.nlargest(10, "net")["net"].sum()
-    sell_bottom = df.nsmallest(10, "net")["net"].sum()
-    return (float(buy_top), float(sell_bottom))
+    buy_s = pd.to_numeric(df["buy"], errors="coerce")
+    sell_s = pd.to_numeric(df["sell"], errors="coerce")
+    with np.errstate(over="ignore", divide="ignore", invalid="ignore"):
+        net_s = buy_s.where(np.isfinite(buy_s), 0.0) - sell_s.where(np.isfinite(sell_s), 0.0)
+        df["net"] = net_s.where(np.isfinite(net_s), 0.0)
+        buy_top = float(df.nlargest(10, "net")["net"].sum())
+        sell_bottom = float(df.nsmallest(10, "net")["net"].sum())
+    if not (math.isfinite(buy_top) and math.isfinite(sell_bottom)):
+        return None
+    return (buy_top, sell_bottom)
 
 
 def screening_seven_factors(
@@ -593,6 +744,7 @@ def screening_seven_factors(
     min_volume: int = 1000,
     consecutive_days: int = 3,
     use_branch: bool = True,
+    strict_recency: bool = False,
 ) -> List[dict]:
     """
     七因子篩選：每檔股票回傳 7 個因子的多空符合與計數。
@@ -602,7 +754,7 @@ def screening_seven_factors(
     if kdf.empty:
         return []
     stock_meta = _load_stock_meta(db)
-    fdf, tdf = bulk_foreign_trust_series(db, as_of, 15)
+    fdf, tdf = bulk_foreign_trust_series(db, as_of, 15, strict_recency=strict_recency)
     f_by_sid = (
         {str(sid): grp.sort_values("date")["net"] for sid, grp in fdf.groupby("stock_id", sort=False)}
         if not fdf.empty
@@ -613,7 +765,7 @@ def screening_seven_factors(
         if not tdf.empty
         else {}
     )
-    kd_map = bulk_kd_cross(db, as_of)
+    kd_map = bulk_kd_cross(db, as_of, strict_recency=strict_recency)
     branch_factor_map = bulk_branch_factors(db, as_of) if use_branch else {}
     result = []
     for _, row in kdf.iterrows():
@@ -737,6 +889,7 @@ def generate_signal(
     seven_result: Optional[dict] = None,
     high_risk_result: Optional[dict] = None,
     stop_loss_pct: float = 6.0,
+    strict_recency: bool = False,
 ) -> dict:
     """
     依七因子與高危險結果產生買賣訊號與建議倉位、停損。
@@ -746,18 +899,25 @@ def generate_signal(
     stock_id = str(stock_id)
     name_row = db.execute(text("SELECT name FROM stock_basic WHERE stock_id = :sid"), {"sid": stock_id}).fetchone()
     name = name_row[0] if name_row else ""
+    ohlc_clause = _kline_ohlc_positive_clause(_kline_ohlc_cols(db))
     close_row = db.execute(
         text(
-            """
-            SELECT close FROM kline_technical
+            f"""
+            SELECT close, volume FROM kline_technical
             WHERE stock_id = :sid AND date = :d
-              AND close IS NOT NULL AND close > 0
-              AND volume IS NOT NULL AND volume > 0
+              AND close IS NOT NULL AND typeof(close) IN ('integer', 'real') AND close > 0 AND close < 9e999
+              AND volume IS NOT NULL AND typeof(volume) IN ('integer', 'real') AND volume > 0 AND volume < 9e999{ohlc_clause}
             """
         ),
         {"sid": stock_id, "d": _to_iso(as_of)},
     ).fetchone()
-    close = float(close_row[0]) if close_row and close_row[0] is not None else None
+    raw_close = _safe_finite_float(close_row[0]) if close_row else None
+    raw_vol = _safe_finite_float(close_row[1]) if close_row and len(close_row) > 1 else None
+    close = raw_close if (raw_close is not None and raw_close > 0 and raw_vol is not None and raw_vol > 0) else None
+
+    def _safe_price(val: float) -> Optional[float]:
+        return round(val, 2) if math.isfinite(val) else None
+
     # 預設
     out = {
         "stock_id": stock_id,
@@ -774,13 +934,14 @@ def generate_signal(
     }
     if close is None or close <= 0:
         return out
+    stop_factor = 1.0 - float(stop_loss_pct) / 100.0
     # 強勢賣出優先
     if high_risk_result and high_risk_result.get("stock_id") == stock_id:
         out["signal_type"] = "strong_sell"
         out["position_pct_min"] = 0
         out["position_pct_max"] = 0
         out["reason"].append("高危險出貨特徵")
-        out["stop_loss_price"] = round(close * (1 - stop_loss_pct / 100), 2)
+        out["stop_loss_price"] = _safe_price(close * stop_factor)
         return out
     # 七因子
     count_bull = 0
@@ -790,49 +951,51 @@ def generate_signal(
         if count_bear >= 5:
             out["signal_type"] = "strong_sell"
             out["reason"].append("七因子空頭>=5")
-            out["stop_loss_price"] = round(close * (1 - stop_loss_pct / 100), 2)
+            out["stop_loss_price"] = _safe_price(close * stop_factor)
             return out
     if count_bull >= 5:
         out["signal_type"] = "strong_buy"
         out["position_pct_min"] = 70
         out["position_pct_max"] = 100
         out["reason"].append("七因子多頭>=5")
-        out["target_price"] = round(close * 1.15, 2)
-        out["stop_loss_price"] = round(close * (1 - stop_loss_pct / 100), 2)
+        out["target_price"] = _safe_price(close * 1.15)
+        out["stop_loss_price"] = _safe_price(close * stop_factor)
         return out
-    main_1 = _get_institutional_net(db, stock_id, as_of, 1)
-    main_5 = _get_institutional_net(db, stock_id, as_of, 5)
-    main_10 = _get_institutional_net(db, stock_id, as_of, 10)
-    kd = _kd_cross(db, stock_id, as_of)
+    main_1 = _get_institutional_net(db, stock_id, as_of, 1, strict_recency=strict_recency)
+    main_5 = _get_institutional_net(db, stock_id, as_of, 5, strict_recency=strict_recency)
+    main_10 = _get_institutional_net(db, stock_id, as_of, 10, strict_recency=strict_recency)
+    kd = _kd_cross(db, stock_id, as_of, strict_recency=strict_recency)
     if main_1 and main_5 and main_10 and main_1 > 0 and main_5 > 0 and main_10 > 0 and kd == "golden":
         out["signal_type"] = "normal_buy"
         out["position_pct_min"] = 40
         out["position_pct_max"] = 70
         out["reason"].append("主力短多+KD黃金交叉")
-        out["target_price"] = round(close * 1.10, 2)
-        out["stop_loss_price"] = round(close * (1 - stop_loss_pct / 100), 2)
+        out["target_price"] = _safe_price(close * 1.10)
+        out["stop_loss_price"] = _safe_price(close * stop_factor)
         return out
     if count_bull >= 1 or (main_1 and main_1 > 0):
         out["signal_type"] = "observe_buy"
         out["position_pct_min"] = 0
         out["position_pct_max"] = 20
         out["reason"].append("部分條件符合")
-        out["stop_loss_price"] = round(close * (1 - stop_loss_pct / 100), 2)
+        out["stop_loss_price"] = _safe_price(close * stop_factor)
         return out
     if main_1 is not None and main_5 is not None and main_1 < 0 and main_5 < 0 and kd == "death":
         out["signal_type"] = "normal_sell"
         out["reason"].append("主力轉賣+KD死亡交叉")
-        out["stop_loss_price"] = round(close * (1 - stop_loss_pct / 100), 2)
+        out["stop_loss_price"] = _safe_price(close * stop_factor)
         return out
     return out
 
 
 def screening_triple_confirmation(
     db: Session,
-    as_of: date,
+    as_of: Optional[date] = None,
     min_volume: int = 1500,
     breakout_lookback: int = 100,
     min_industry_breadth: float = 0.35,
+    pit_strict: bool = False,
+    group_map: Optional[dict[str, Any]] = None,
 ) -> List[dict]:
     """
     三重客觀驗證（全台股）：
@@ -840,8 +1003,41 @@ def screening_triple_confirmation(
     2) 投信剛介入：最近 3 日有連續買超，且此前 7 日尚未大幅連買
     3) 族群共識：所屬產業同日「熱度」達門檻
     """
-    k_start = _safe_date_minus(as_of, 260)
-    inst_start = _safe_date_minus(as_of, 45)
+    ohlc_clause = _kline_ohlc_positive_clause(_kline_ohlc_cols(db))
+    if as_of is None:
+        date_rows = db.execute(
+            text(
+                f"""
+                SELECT DISTINCT date FROM kline_technical
+                WHERE date IS NOT NULL
+                  AND typeof(date) = 'text'
+                  AND date GLOB '[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]*'
+                  AND close IS NOT NULL AND typeof(close) IN ('integer', 'real') AND close > 0 AND close < 9e999
+                  AND volume IS NOT NULL AND typeof(volume) IN ('integer', 'real') AND volume > 0 AND volume < 9e999{ohlc_clause}
+                ORDER BY date DESC
+                """
+            )
+        ).fetchall()
+        as_of_d: Optional[date] = None
+        for row in date_rows:
+            if not row or row[0] is None or isinstance(row[0], (bytes, bytearray)):
+                continue
+            raw_s = str(row[0]).strip()[:10]
+            if len(raw_s) != 10 or raw_s[4] != "-" or raw_s[7] != "-":
+                continue
+            try:
+                as_of_d = date.fromisoformat(raw_s)
+                break
+            except (TypeError, ValueError, OverflowError):
+                continue
+        if as_of_d is None:
+            return []
+    else:
+        as_of_d = _to_date(as_of)
+
+    as_of_iso = _to_iso(as_of_d)
+    k_start = _safe_date_minus(as_of_d, 260)
+    inst_start = _safe_date_minus(as_of_d, 45)
 
     k_rows = db.execute(
         text(
@@ -849,13 +1045,17 @@ def screening_triple_confirmation(
             SELECT stock_id, date, open, high, low, close, volume, ma20, ma20_slope_pct
             FROM kline_technical
             WHERE date BETWEEN :sd AND :ed
-              AND open IS NOT NULL AND high IS NOT NULL AND low IS NOT NULL AND close IS NOT NULL
-              AND open > 0 AND high > 0 AND low > 0 AND close > 0
-              AND volume IS NOT NULL AND volume > 0
+              AND typeof(date) = 'text'
+              AND date GLOB '[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]*'
+              AND open IS NOT NULL AND typeof(open) IN ('integer', 'real') AND open > 0 AND open < 9e999
+              AND high IS NOT NULL AND typeof(high) IN ('integer', 'real') AND high > 0 AND high < 9e999
+              AND low IS NOT NULL AND typeof(low) IN ('integer', 'real') AND low > 0 AND low < 9e999
+              AND close IS NOT NULL AND typeof(close) IN ('integer', 'real') AND close > 0 AND close < 9e999
+              AND volume IS NOT NULL AND typeof(volume) IN ('integer', 'real') AND volume > 0 AND volume < 9e999
             ORDER BY stock_id, date
             """
         ),
-        {"sd": _to_iso(k_start), "ed": _to_iso(as_of)},
+        {"sd": _to_iso(k_start), "ed": as_of_iso},
     ).fetchall()
     if not k_rows:
         return []
@@ -868,62 +1068,246 @@ def screening_triple_confirmation(
         for r in stock_rows
         if r[0]
     }
-    theme_cache = _load_theme_cache_map(db)
+    theme_cache = {} if group_map is not None else _load_theme_cache_map(db)
+
+    def _resolve_group(sid: str) -> str:
+        if group_map is not None:
+            raw = group_map.get(sid)
+            if isinstance(raw, dict):
+                return str(raw.get("precise_group") or "").strip()
+            return str(raw or "").strip()
+        return str(theme_cache.get(sid, {}).get("precise_group") or "").strip()
+
+    def _resolve_cached_tags(sid: str) -> list[str]:
+        if group_map is not None:
+            raw = group_map.get(sid)
+            if isinstance(raw, dict):
+                tags = raw.get("hot_tags")
+                if isinstance(tags, list):
+                    return [str(x).strip() for x in tags if str(x).strip()]
+            return []
+        return list(theme_cache.get(sid, {}).get("hot_tags") or [])
 
     # 基本面：最新月營收 YOY + 最新 EPS
-    try:
-        rev_rows = db.execute(
-            text(
-                """
-                WITH x AS (
-                  SELECT stock_id, date, yoy_pct,
-                         ROW_NUMBER() OVER (PARTITION BY stock_id ORDER BY date DESC) AS rn
-                  FROM monthly_revenue
-                  WHERE date <= :as_of
-                )
-                SELECT stock_id, date, yoy_pct
-                FROM x WHERE rn = 1
-                """
-            ),
-            {"as_of": _to_iso(as_of)},
-        ).fetchall()
-    except Exception:
-        rev_rows = []
-    rev_map = {
-        str(r[0]): {
-            "date": str(r[1]),
-            "yoy_pct": (float(r[2]) if r[2] is not None else None),
-        }
-        for r in rev_rows
-        if r and r[0]
-    }
-    try:
-        eps_rows = db.execute(
-            text(
-                """
-                WITH x AS (
-                  SELECT stock_id, date, eps_basic, eps_diluted,
-                         ROW_NUMBER() OVER (PARTITION BY stock_id ORDER BY date DESC) AS rn
-                  FROM quarterly_eps
-                  WHERE date <= :as_of
-                )
-                SELECT stock_id, date, eps_basic, eps_diluted
-                FROM x WHERE rn = 1
-                """
-            ),
-            {"as_of": _to_iso(as_of)},
-        ).fetchall()
-    except Exception:
-        eps_rows = []
-    eps_map = {
-        str(r[0]): {
-            "date": str(r[1]),
-            "eps_basic": (float(r[2]) if r[2] is not None else None),
-            "eps_diluted": (float(r[3]) if r[3] is not None else None),
-        }
-        for r in eps_rows
-        if r and r[0]
-    }
+    rev_map: dict[str, dict[str, Any]] = {}
+    if pit_strict:
+        try:
+            rev_rows = db.execute(
+                text(
+                    """
+                    SELECT stock_id, date, revenue_year, revenue_month, yoy_pct
+                    FROM monthly_revenue
+                    WHERE date <= :as_of
+                    """
+                ),
+                {"as_of": as_of_iso},
+            ).fetchall()
+        except Exception:
+            try:
+                rev_rows = db.execute(
+                    text(
+                        """
+                        SELECT stock_id, date, NULL, NULL, yoy_pct
+                        FROM monthly_revenue
+                        WHERE date <= :as_of
+                        """
+                    ),
+                    {"as_of": as_of_iso},
+                ).fetchall()
+            except Exception:
+                rev_rows = []
+        best_rev_key: dict[str, tuple[int, int, str]] = {}
+        for r in rev_rows:
+            if not r or not r[0] or r[1] is None:
+                continue
+            sid = str(r[0])
+            try:
+                d_obj = _to_date(r[1])
+            except Exception:
+                continue
+            if d_obj > as_of_d:
+                continue
+            try:
+                ry = int(r[2]) if r[2] is not None else d_obj.year
+                rm = int(r[3]) if r[3] is not None else d_obj.month
+                if not (1 <= rm <= 12):
+                    rm = d_obj.month
+                avail_rev = _revenue_available_after(ry, rm)
+            except (TypeError, ValueError, OverflowError):
+                continue
+            if as_of_d < avail_rev:
+                continue
+            yoy_val: Optional[float] = None
+            if r[4] is not None:
+                try:
+                    cand = float(r[4])
+                    if math.isfinite(cand):
+                        yoy_val = cand
+                except (TypeError, ValueError, OverflowError):
+                    pass
+            if yoy_val is None:
+                continue
+            key = (ry, rm, d_obj.isoformat())
+            if sid not in best_rev_key or key > best_rev_key[sid]:
+                best_rev_key[sid] = key
+                rev_map[sid] = {"date": str(r[1]), "yoy_pct": yoy_val}
+    else:
+        try:
+            rev_rows = db.execute(
+                text(
+                    """
+                    WITH x AS (
+                      SELECT stock_id, date, yoy_pct,
+                             ROW_NUMBER() OVER (PARTITION BY stock_id ORDER BY date DESC) AS rn
+                      FROM monthly_revenue
+                      WHERE date <= :as_of
+                        AND yoy_pct IS NOT NULL
+                        AND typeof(yoy_pct) IN ('integer', 'real')
+                        AND ABS(yoy_pct) < 9e999
+                    )
+                    SELECT stock_id, date, yoy_pct
+                    FROM x WHERE rn = 1
+                    """
+                ),
+                {"as_of": as_of_iso},
+            ).fetchall()
+        except Exception:
+            rev_rows = []
+        for r in rev_rows:
+            if not r or not r[0]:
+                continue
+            yoy_val = None
+            if r[2] is not None:
+                try:
+                    cand = float(r[2])
+                    if math.isfinite(cand):
+                        yoy_val = cand
+                except (TypeError, ValueError, OverflowError):
+                    pass
+            if yoy_val is not None:
+                rev_map[str(r[0])] = {"date": str(r[1]), "yoy_pct": yoy_val}
+
+    eps_map: dict[str, dict[str, Any]] = {}
+    if pit_strict:
+        try:
+            eps_rows = db.execute(
+                text(
+                    """
+                    SELECT stock_id, date, year, quarter, eps_basic, eps_diluted
+                    FROM quarterly_eps
+                    WHERE date <= :as_of
+                    """
+                ),
+                {"as_of": as_of_iso},
+            ).fetchall()
+        except Exception:
+            try:
+                eps_rows = db.execute(
+                    text(
+                        """
+                        SELECT stock_id, date, NULL, NULL, eps_basic, eps_diluted
+                        FROM quarterly_eps
+                        WHERE date <= :as_of
+                        """
+                    ),
+                    {"as_of": as_of_iso},
+                ).fetchall()
+            except Exception:
+                eps_rows = []
+        best_eps_key: dict[str, tuple[int, int, str]] = {}
+        for r in eps_rows:
+            if not r or not r[0] or r[1] is None:
+                continue
+            sid = str(r[0])
+            try:
+                d_obj = _to_date(r[1])
+            except Exception:
+                continue
+            if d_obj > as_of_d:
+                continue
+            try:
+                y = int(r[2]) if r[2] is not None else d_obj.year
+                q = int(r[3]) if r[3] is not None else ((d_obj.month - 1) // 3 + 1)
+                if not (1 <= q <= 4):
+                    q = (d_obj.month - 1) // 3 + 1
+                avail_eps = _quarter_available_after(y, q)
+            except (TypeError, ValueError, OverflowError):
+                continue
+            if as_of_d < avail_eps:
+                continue
+            eb_val: Optional[float] = None
+            ed_val: Optional[float] = None
+            if r[4] is not None:
+                try:
+                    cand_b = float(r[4])
+                    if math.isfinite(cand_b):
+                        eb_val = cand_b
+                except (TypeError, ValueError, OverflowError):
+                    pass
+            if r[5] is not None:
+                try:
+                    cand_d = float(r[5])
+                    if math.isfinite(cand_d):
+                        ed_val = cand_d
+                except (TypeError, ValueError, OverflowError):
+                    pass
+            if eb_val is None:
+                continue
+            key = (y, q, d_obj.isoformat())
+            if sid not in best_eps_key or key > best_eps_key[sid]:
+                best_eps_key[sid] = key
+                eps_map[sid] = {
+                    "date": str(r[1]),
+                    "eps_basic": eb_val,
+                    "eps_diluted": ed_val,
+                }
+    else:
+        try:
+            eps_rows = db.execute(
+                text(
+                    """
+                    WITH x AS (
+                      SELECT stock_id, date, eps_basic, eps_diluted,
+                             ROW_NUMBER() OVER (PARTITION BY stock_id ORDER BY date DESC) AS rn
+                      FROM quarterly_eps
+                      WHERE date <= :as_of
+                        AND eps_basic IS NOT NULL
+                        AND typeof(eps_basic) IN ('integer', 'real')
+                        AND ABS(eps_basic) < 9e999
+                    )
+                    SELECT stock_id, date, eps_basic, eps_diluted
+                    FROM x WHERE rn = 1
+                    """
+                ),
+                {"as_of": as_of_iso},
+            ).fetchall()
+        except Exception:
+            eps_rows = []
+        for r in eps_rows:
+            if not r or not r[0]:
+                continue
+            eb_val = None
+            ed_val = None
+            if r[2] is not None:
+                try:
+                    cand_b = float(r[2])
+                    if math.isfinite(cand_b):
+                        eb_val = cand_b
+                except (TypeError, ValueError, OverflowError):
+                    pass
+            if r[3] is not None:
+                try:
+                    cand_d = float(r[3])
+                    if math.isfinite(cand_d):
+                        ed_val = cand_d
+                except (TypeError, ValueError, OverflowError):
+                    pass
+            if eb_val is not None:
+                eps_map[str(r[0])] = {
+                    "date": str(r[1]),
+                    "eps_basic": eb_val,
+                    "eps_diluted": ed_val,
+                }
 
     inst_rows = db.execute(
         text(
@@ -934,7 +1318,7 @@ def screening_triple_confirmation(
             ORDER BY stock_id, date
             """
         ),
-        {"n": TRUST, "sd": _to_iso(inst_start), "ed": _to_iso(as_of)},
+        {"n": TRUST, "sd": _to_iso(inst_start), "ed": as_of_iso},
     ).fetchall()
 
     kdf = pd.DataFrame(
@@ -942,20 +1326,36 @@ def screening_triple_confirmation(
         columns=["stock_id", "date", "open", "high", "low", "close", "volume", "ma20", "ma20_slope_pct"],
     )
     kdf["stock_id"] = kdf["stock_id"].astype(str)
-    kdf["date"] = pd.to_datetime(kdf["date"])
+    kdf["date"] = pd.to_datetime(kdf["date"], errors="coerce")
     for c in ["open", "high", "low", "close", "volume", "ma20", "ma20_slope_pct"]:
         kdf[c] = pd.to_numeric(kdf[c], errors="coerce")
+    valid_k = kdf["date"].notna().to_numpy()
+    for c in ("open", "high", "low", "close", "volume"):
+        arr = kdf[c].to_numpy(dtype=np.float64, na_value=np.nan)
+        valid_k = valid_k & np.isfinite(arr) & (arr > 0.0)
+    kdf = kdf.loc[valid_k].copy()
+    for c in ("ma20", "ma20_slope_pct"):
+        arr = kdf[c].to_numpy(dtype=np.float64, na_value=np.nan)
+        kdf[c] = np.where(np.isfinite(arr), arr, np.nan)
+    if kdf.empty:
+        return []
 
     trust_by_sid: dict[str, pd.Series] = {}
     if inst_rows:
         idf = pd.DataFrame(inst_rows, columns=["stock_id", "date", "buy", "sell"])
         idf["stock_id"] = idf["stock_id"].astype(str)
-        idf["date"] = pd.to_datetime(idf["date"])
-        idf["buy"] = pd.to_numeric(idf["buy"], errors="coerce").fillna(0.0)
-        idf["sell"] = pd.to_numeric(idf["sell"], errors="coerce").fillna(0.0)
+        idf["date"] = pd.to_datetime(idf["date"], errors="coerce")
+        idf = idf.dropna(subset=["date"])
+        buy_s = pd.to_numeric(idf["buy"], errors="coerce")
+        sell_s = pd.to_numeric(idf["sell"], errors="coerce")
+        idf["buy"] = buy_s.where(np.isfinite(buy_s), 0.0)
+        idf["sell"] = sell_s.where(np.isfinite(sell_s), 0.0)
         # institutional_daily uses shares; the strategy and UI use board lots.
-        idf["net"] = (idf["buy"] - idf["sell"]) / 1000.0
-        daily_trust = idf.groupby(["stock_id", "date"], as_index=False)["net"].sum()
+        with np.errstate(over="ignore", divide="ignore", invalid="ignore"):
+            net_s = (idf["buy"] - idf["sell"]) / 1000.0
+            idf["net"] = net_s.where(np.isfinite(net_s), 0.0)
+            daily_trust = idf.groupby(["stock_id", "date"], as_index=False)["net"].sum()
+        daily_trust["net"] = daily_trust["net"].where(np.isfinite(daily_trust["net"]), 0.0)
         for sid, grp in daily_trust.groupby("stock_id", sort=False):
             s = grp.sort_values("date").set_index("date")["net"]
             trust_by_sid[str(sid)] = s
@@ -968,21 +1368,35 @@ def screening_triple_confirmation(
         if len(g) < 80:
             continue
         cur = g.iloc[-1]
-        if pd.Timestamp(cur["date"]).date() != as_of:
+        if pd.Timestamp(cur["date"]).date() != as_of_d:
             continue
 
-        close = float(cur["close"])
-        vol = float(cur["volume"] or 0)
-        ma20 = float(cur["ma20"]) if pd.notna(cur["ma20"]) else None
-        slope = float(cur["ma20_slope_pct"]) if pd.notna(cur["ma20_slope_pct"]) else 0.0
+        close = _safe_finite_float(cur["close"])
+        vol = _safe_finite_float(cur["volume"])
+        if close is None or close <= 0.0 or vol is None or vol <= 0.0:
+            continue
+        ma20 = _safe_finite_float(cur["ma20"])
+        slope_raw = _safe_finite_float(cur["ma20_slope_pct"])
+        slope = slope_raw if slope_raw is not None else 0.0
 
         base = g.iloc[:-5].tail(breakout_lookback)
         if base.empty:
             continue
-        pressure = float(base["high"].max())
-        avg20_vol = float(g["volume"].tail(20).mean() or 0.0)
-        vol_ratio = (vol / avg20_vol) if avg20_vol > 0 else 0.0
-        breakout_recent = float(g["close"].tail(3).max()) >= pressure * 0.98
+        pressure = _safe_finite_float(base["high"].max())
+        vol_tail20 = g["volume"].tail(20).to_numpy(dtype=np.float64)
+        with np.errstate(over="ignore", divide="ignore", invalid="ignore"):
+            raw_avg20 = float(vol_tail20.mean()) if len(vol_tail20) else float("nan")
+            if not math.isfinite(raw_avg20) and len(vol_tail20):
+                raw_avg20 = float((vol_tail20 / float(len(vol_tail20))).sum())
+        avg20_vol = _safe_finite_float(raw_avg20)
+        if pressure is None or pressure <= 0.0:
+            continue
+        with np.errstate(over="ignore", divide="ignore", invalid="ignore"):
+            vol_ratio = (vol / avg20_vol) if (avg20_vol is not None and avg20_vol > 0.0) else 0.0
+        if not math.isfinite(vol_ratio):
+            vol_ratio = 0.0
+        recent_max_close = _safe_finite_float(g["close"].tail(3).max())
+        breakout_recent = (recent_max_close is not None) and (recent_max_close >= pressure * 0.98)
         breakout_ok = close >= pressure * 0.98 or breakout_recent
         trend_ok = (ma20 is not None) and (close >= ma20 * 0.98) and (slope >= -0.05)
         hot = trend_ok and vol_ratio >= 1.0
@@ -1005,7 +1419,7 @@ def screening_triple_confirmation(
     industry_hot: dict[str, int] = {}
     sid_group_map: dict[str, str] = {}
     for sid, hot in stock_hot.items():
-        precise = str(theme_cache.get(sid, {}).get("precise_group") or "").strip()
+        precise = _resolve_group(sid)
         if not precise:
             continue
         sid_group_map[sid] = precise
@@ -1014,7 +1428,7 @@ def screening_triple_confirmation(
             industry_hot[precise] = industry_hot.get(precise, 0) + 1
 
     # 投信剛介入 + 三重交集
-    trust_recency_floor = pd.Timestamp(_safe_date_minus(as_of, 12))
+    trust_recency_floor = pd.Timestamp(_safe_date_minus(as_of_d, 12))
     out: list[dict[str, Any]] = []
     for sid, sig in stock_signal.items():
         if sig["volume"] < min_volume:
@@ -1030,19 +1444,24 @@ def screening_triple_confirmation(
             recent3 = by_d.tail(3)
             recent5 = by_d.tail(5)
             prior7 = by_d.iloc[max(0, len(by_d) - 10): max(0, len(by_d) - 3)]
-            trust_recent3 = float(recent3.sum()) if len(recent3) else 0.0
-            trust_prior7 = float(prior7.sum()) if len(prior7) else 0.0
-            trust_ok = (
-                latest_trust_ts >= trust_recency_floor
-                and len(recent3) >= 2
-                and (recent3 > 0).sum() >= 1
-                and float(recent5.sum()) > 0
-                and (trust_prior7 <= 0 or float(recent5.sum()) >= trust_prior7 * 0.2)
-            )
+            with np.errstate(over="ignore", divide="ignore", invalid="ignore"):
+                r3_sum = float(recent3.sum()) if len(recent3) else 0.0
+                r5_sum = float(recent5.sum()) if len(recent5) else 0.0
+                p7_sum = float(prior7.sum()) if len(prior7) else 0.0
+            if math.isfinite(r3_sum) and math.isfinite(r5_sum) and math.isfinite(p7_sum):
+                trust_recent3 = r3_sum
+                trust_prior7 = p7_sum
+                trust_ok = (
+                    latest_trust_ts >= trust_recency_floor
+                    and len(recent3) >= 2
+                    and (recent3 > 0).sum() >= 1
+                    and r5_sum > 0
+                    and (trust_prior7 <= 0 or r5_sum >= trust_prior7 * 0.2)
+                )
 
         coarse_industry = stock_meta.get(sid, {}).get("industry", "未知")
         stock_name = stock_meta.get(sid, {}).get("name", "")
-        precise_group = sid_group_map.get(sid) or str(theme_cache.get(sid, {}).get("precise_group") or "").strip()
+        precise_group = sid_group_map.get(sid) or _resolve_group(sid)
         if not precise_group:
             continue
         total_n = industry_total.get(precise_group, 0)
@@ -1051,8 +1470,8 @@ def screening_triple_confirmation(
         industry_ok = total_n >= 3 and breadth >= min_industry_breadth
         rev = rev_map.get(sid, {})
         eps = eps_map.get(sid, {})
-        yoy = rev.get("yoy_pct")
-        eps_basic = eps.get("eps_basic")
+        yoy = _safe_finite_float(rev.get("yoy_pct"))
+        eps_basic = _safe_finite_float(eps.get("eps_basic"))
         fundamental_ok = (yoy is not None and yoy > 0) and (eps_basic is not None and eps_basic > 0)
 
         # 三重策略硬條件：三層都要成立（技術 + 投信 + 基本面&族群）
@@ -1066,7 +1485,8 @@ def screening_triple_confirmation(
         trust_score = (25.0 if trust_ok else 8.0) + min(max(trust_recent3 / 1000.0, 0.0), 18.0) - min(max(trust_prior7 / 1500.0, 0.0), 8.0)
         group_score = (20.0 if industry_ok else 6.0) + min(max((breadth - min_industry_breadth) * 35.0, 0.0), 12.0)
         fundamental_score = 10.0 + min(max((yoy or 0.0) / 10.0, 0.0), 12.0) + min(max((eps_basic or 0.0), 0.0), 8.0)
-        ranking_score = round(min(100.0, tech_score + trust_score + group_score + fundamental_score), 2)
+        raw_ranking = tech_score + trust_score + group_score + fundamental_score
+        ranking_score = round(min(100.0, raw_ranking), 2) if math.isfinite(raw_ranking) else 0.0
 
         tech_reason = (
             f"壓力突破：收盤 {sig['close']:.2f} 逼近／突破壓力 {sig['pressure_break_price']:.2f}"
@@ -1099,7 +1519,7 @@ def screening_triple_confirmation(
             eps=eps_basic,
             tech_breakout_ok=bool(sig.get("tech_breakout_ok")),
         )
-        cached_tags = theme_cache.get(sid, {}).get("hot_tags") or []
+        cached_tags = _resolve_cached_tags(sid)
         for t in cached_tags:
             if t not in hot_tags:
                 hot_tags.insert(0, t)

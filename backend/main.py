@@ -3,6 +3,7 @@ from __future__ import annotations
 
 from datetime import date, datetime, timedelta, timezone
 from hmac import compare_digest
+import math
 from typing import Any
 from fastapi import FastAPI, Depends, Query, UploadFile, File, HTTPException, BackgroundTasks, Header
 from fastapi.middleware.cors import CORSMiddleware
@@ -156,8 +157,16 @@ from backend.services.scheduled_refresh import taipei_today
 logger = logging.getLogger(__name__)
 
 _VALID_KLINE_WHERE = (
-    "open IS NOT NULL AND high IS NOT NULL AND low IS NOT NULL AND close IS NOT NULL "
-    "AND volume IS NOT NULL AND open > 0 AND high > 0 AND low > 0 AND close > 0 AND volume > 0"
+    "date IS NOT NULL AND typeof(date) = 'text' "
+    "AND date GLOB '[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]*' "
+    "AND open IS NOT NULL AND high IS NOT NULL AND low IS NOT NULL AND close IS NOT NULL "
+    "AND volume IS NOT NULL "
+    "AND typeof(open) IN ('integer', 'real') AND typeof(high) IN ('integer', 'real') "
+    "AND typeof(low) IN ('integer', 'real') AND typeof(close) IN ('integer', 'real') "
+    "AND typeof(volume) IN ('integer', 'real') "
+    "AND open > 0 AND open < 9e999 AND high > 0 AND high < 9e999 "
+    "AND low > 0 AND low < 9e999 AND close > 0 AND close < 9e999 "
+    "AND volume > 0 AND volume < 9e999"
 )
 _DEFAULT_CORS_ORIGINS = [
     "http://localhost:5173",
@@ -201,6 +210,34 @@ def _to_date_or_today(value: date | datetime | str | None) -> date:
     return taipei_today()
 
 
+def _latest_valid_kline_date(db: Session, stock_id: str | None = None) -> date | None:
+    if stock_id is not None:
+        rows = db.execute(
+            text(
+                f"SELECT DISTINCT date FROM kline_technical "
+                f"WHERE stock_id = :sid AND {_VALID_KLINE_WHERE} ORDER BY date DESC"
+            ),
+            {"sid": stock_id},
+        ).fetchall()
+    else:
+        rows = db.execute(
+            text(f"SELECT DISTINCT date FROM kline_technical WHERE {_VALID_KLINE_WHERE} ORDER BY date DESC")
+        ).fetchall()
+    for r in rows:
+        if not r or r[0] is None or isinstance(r[0], (bytes, bytearray)):
+            continue
+        raw_d = str(r[0]).strip()[:10]
+        if len(raw_d) != 10 or raw_d[4] != "-" or raw_d[7] != "-":
+            continue
+        if not (raw_d[:4].isdigit() and raw_d[5:7].isdigit() and raw_d[8:10].isdigit()):
+            continue
+        try:
+            return date.fromisoformat(raw_d)
+        except (TypeError, ValueError, OverflowError):
+            continue
+    return None
+
+
 def _latest_common_kline_institutional_date(db: Session) -> date:
     """
     以 K 線最新有效交易日為主（排除 NULL / 0 量佔位列）。
@@ -208,10 +245,8 @@ def _latest_common_kline_institutional_date(db: Session) -> date:
     各篩選函式本身已可容忍法人缺口（會使用 <= as_of 的近幾日資料），
     因此直接用 K 線最新日可讓飆風向上/高危險出貨與 K 線同步更新。
     """
-    kline_max = db.execute(
-        text(f"SELECT MAX(date) FROM kline_technical WHERE {_VALID_KLINE_WHERE}")
-    ).fetchone()
-    return _to_date_or_today(kline_max[0] if kline_max else None)
+    latest = _latest_valid_kline_date(db)
+    return latest if latest is not None else taipei_today()
 
 
 def _collect_page_stock_ids(
@@ -989,12 +1024,9 @@ def _catch_up_latest_impl(db: Session, end: date, max_workers: int) -> dict:
     若 K 線已最新但法人資料缺失，會自動回補近 35 日法人。
     適合每日盤後呼叫；若已經是最新則回 skipped。
     """
-    latest = db.execute(
-        text(f"SELECT MAX(date) FROM kline_technical WHERE {_VALID_KLINE_WHERE}")
-    ).fetchone()
-    if not latest or not latest[0]:
+    last_d = _latest_valid_kline_date(db)
+    if last_d is None:
         return {"status": "empty_db", "message": "資料庫尚未有任何 K 線，請先執行初始載入"}
-    last_d = _to_date_or_today(latest[0])
     inst_max_row = db.execute(text("SELECT MAX(date) FROM institutional_daily")).fetchone()
     inst_max = _to_date_or_today(inst_max_row[0]) if inst_max_row and inst_max_row[0] else None
     if inst_max is None:
@@ -2210,11 +2242,7 @@ def api_chip_strength(
     db: Session = Depends(get_db),
 ):
     if as_of is None:
-        r = db.execute(
-            text(f"SELECT MAX(date) FROM kline_technical WHERE stock_id = :sid AND {_VALID_KLINE_WHERE}"),
-            {"sid": stock_id},
-        ).fetchone()
-        as_of = _to_date_or_today(r[0] if r else None)
+        as_of = _latest_valid_kline_date(db, stock_id=stock_id) or taipei_today()
     return chip_strength_summary(db, stock_id, as_of)
 
 
@@ -2226,11 +2254,7 @@ def api_chip_strength_series(
     db: Session = Depends(get_db),
 ):
     if as_of is None:
-        r = db.execute(
-            text(f"SELECT MAX(date) FROM kline_technical WHERE stock_id = :sid AND {_VALID_KLINE_WHERE}"),
-            {"sid": stock_id},
-        ).fetchone()
-        as_of = _to_date_or_today(r[0] if r else None)
+        as_of = _latest_valid_kline_date(db, stock_id=stock_id) or taipei_today()
     return chip_strength_series(db, stock_id, as_of, days=days)
 
 
@@ -2246,8 +2270,22 @@ def api_backtest(
         raise HTTPException(status_code=400, detail="end 不可早於 start")
     items = backtest_strong_buy(db, start, end, hold_days=hold_days, min_volume=min_volume)
     total = len(items)
-    win = sum(1 for x in items if x.get("return_pct", 0) > 0)
-    avg_ret = sum(x.get("return_pct", 0) for x in items) / total if total else 0
+    finite_rets = [
+        float(val)
+        for x in items
+        for val in (x.get("return_pct", 0),)
+        if isinstance(val, (int, float)) and not isinstance(val, bool) and math.isfinite(float(val))
+    ]
+    win = sum(1 for r in finite_rets if r > 0)
+    if finite_rets:
+        raw_sum = sum(finite_rets)
+        if math.isfinite(raw_sum):
+            avg_ret = raw_sum / len(finite_rets)
+        else:
+            avg_ret = sum(r / float(len(finite_rets)) for r in finite_rets)
+        avg_ret_out: float | None = round(avg_ret, 2) if math.isfinite(avg_ret) else None
+    else:
+        avg_ret_out = 0.0
     return {
         "start": str(start),
         "end": str(end),
@@ -2255,7 +2293,7 @@ def api_backtest(
         "count": total,
         "win_count": win,
         "win_rate_pct": round(win / total * 100, 1) if total else 0,
-        "avg_return_pct": round(avg_ret, 2),
+        "avg_return_pct": avg_ret_out,
         "trades": items,
     }
 

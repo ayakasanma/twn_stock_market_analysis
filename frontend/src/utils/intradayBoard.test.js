@@ -13,6 +13,7 @@ import {
   formatTaipeiClock,
   formatTaipeiTime,
   normalizeIntradayStockId,
+  shiftIsoDate,
   snapshotState,
   stockMarket,
   stockSymbolKey,
@@ -144,3 +145,19 @@ test("formatters reject missing and invalid values", () => {
   assert.equal(twToneClass(-1), "tw-down");
   assert.equal(twToneClass(0), "tw-flat");
 });
+
+test("shiftIsoDate rejects non-finite deltaDays and impossible calendar dates without throwing", () => {
+  assert.equal(shiftIsoDate("2026-04-15", NaN), "");
+  assert.equal(shiftIsoDate("2026-04-15", Infinity), "");
+  assert.equal(shiftIsoDate("2026-04-15", -Infinity), "");
+  assert.equal(shiftIsoDate("2026-04-15", 1e20), "");
+  assert.equal(shiftIsoDate("2026-04-15", true), "");
+  assert.equal(shiftIsoDate("2026-02-30", 1), "");
+  assert.equal(shiftIsoDate("2025-02-29", 1), "");
+  assert.equal(shiftIsoDate("2026-04-31", 0), "");
+  // Positive controls
+  assert.equal(shiftIsoDate("2026-04-15", 1), "2026-04-16");
+  assert.equal(shiftIsoDate("2026-04-15", -5), "2026-04-10");
+  assert.equal(shiftIsoDate("2024-02-29", 1), "2024-03-01");
+});
+

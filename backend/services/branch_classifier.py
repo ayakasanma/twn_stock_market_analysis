@@ -2,14 +2,26 @@
 from __future__ import annotations
 
 from datetime import date, datetime, timedelta
+import math
 from typing import Any, List, Optional
 from zoneinfo import ZoneInfo
 
+import numpy as np
 import pandas as pd
 from sqlalchemy import bindparam, text
 from sqlalchemy.orm import Session
 
 from backend.models import DailyChip, BranchPointNature
+
+
+def _finite_float(value: Any) -> Optional[float]:
+    if value is None or isinstance(value, (bool, np.bool_)):
+        return None
+    try:
+        fv = float(value)
+    except (TypeError, ValueError):
+        return None
+    return fv if math.isfinite(fv) else None
 
 NATURE_NEXT_DAY = "next_day"      # 隔日沖
 NATURE_RETAIL = "retail"          # 散戶
@@ -105,71 +117,90 @@ def classify_branch_from_history(
     nature_cache: dict[str, str | None] | None = None,
     trader_name: str | None = None,
     as_of: date | None = None,
+    use_nature_cache: bool = True,
 ) -> Optional[str]:
     """
     依歷史進出紀錄推測分點性質。
     簡化規則：高周轉、當買次日賣相關性高 -> 隔日沖；持續淨買、持有久 -> 囤貨/波段；小額分散 -> 散戶。
+    When use_nature_cache=False, skips all branch_point_nature reads and writes and classifies strictly
+    from daily_chip rows <= as_of (read-only PIT safe).
     """
     tid = str(securities_trader_id)
-    if nature_cache is not None and tid in nature_cache:
+    ref_date = _to_date(as_of) if as_of is not None else _taipei_today()
+
+    if use_nature_cache and nature_cache is not None and tid in nature_cache:
         return nature_cache[tid]
 
     if trader_name is not None and any(marker in trader_name for marker in _FOREIGN_CHANNEL_MARKERS):
-        if nature_cache is not None:
+        if use_nature_cache and nature_cache is not None:
             nature_cache[tid] = NATURE_FOREIGN
         return NATURE_FOREIGN
 
     cached_val: str | None = None
-    try:
-        cached = db.execute(
-            text(
-                """
-                SELECT nature FROM branch_point_nature
-                WHERE securities_trader_id = :tid AND nature IS NOT NULL
-                """
-            ),
-            {"tid": tid},
-        ).fetchone()
-        if cached and cached[0]:
-            cached_val = str(cached[0])
-    except Exception:
-        cached_val = None
+    if use_nature_cache:
+        try:
+            cached = db.execute(
+                text(
+                    """
+                    SELECT nature FROM branch_point_nature
+                    WHERE securities_trader_id = :tid AND nature IS NOT NULL
+                    """
+                ),
+                {"tid": tid},
+            ).fetchone()
+            if cached and cached[0]:
+                cached_val = str(cached[0])
+        except Exception:
+            cached_val = None
 
-    if cached_val == NATURE_FOREIGN:
-        if nature_cache is not None:
-            nature_cache[tid] = NATURE_FOREIGN
-        return NATURE_FOREIGN
+        if cached_val == NATURE_FOREIGN:
+            if nature_cache is not None:
+                nature_cache[tid] = NATURE_FOREIGN
+            return NATURE_FOREIGN
 
     latest_name = trader_name
     if latest_name is None:
-        name_row = db.execute(
-            text(
-                """
-                SELECT securities_trader FROM daily_chip
-                WHERE securities_trader_id=:tid AND securities_trader IS NOT NULL
-                ORDER BY date DESC LIMIT 1
-                """
-            ),
-            {"tid": tid},
-        ).fetchone()
+        if as_of is not None:
+            name_row = db.execute(
+                text(
+                    """
+                    SELECT securities_trader FROM daily_chip
+                    WHERE securities_trader_id=:tid
+                      AND securities_trader IS NOT NULL
+                      AND date <= :ed
+                    ORDER BY date DESC LIMIT 1
+                    """
+                ),
+                {"tid": tid, "ed": ref_date.isoformat()},
+            ).fetchone()
+        else:
+            name_row = db.execute(
+                text(
+                    """
+                    SELECT securities_trader FROM daily_chip
+                    WHERE securities_trader_id=:tid AND securities_trader IS NOT NULL
+                    ORDER BY date DESC LIMIT 1
+                    """
+                ),
+                {"tid": tid},
+            ).fetchone()
         latest_name = str(name_row[0] or "") if name_row else ""
 
     if any(marker in latest_name for marker in _FOREIGN_CHANNEL_MARKERS):
-        if persist and cached_val != NATURE_FOREIGN:
+        if persist and use_nature_cache and cached_val != NATURE_FOREIGN:
             try:
                 _persist_branch_nature(db, tid, NATURE_FOREIGN)
             except Exception:
                 db.rollback()
-        if nature_cache is not None:
+        if use_nature_cache and nature_cache is not None:
             nature_cache[tid] = NATURE_FOREIGN
         return NATURE_FOREIGN
 
-    if cached_val:
+    if use_nature_cache and cached_val:
         if nature_cache is not None:
             nature_cache[tid] = cached_val
         return cached_val
 
-    ref_date = _to_date(as_of) if as_of is not None else _taipei_today()
     start = _safe_date_minus(ref_date, lookback_days)
     rows = db.execute(
         text("""
@@ -180,16 +211,37 @@ def classify_branch_from_history(
         {"tid": tid, "sd": start.isoformat(), "ed": ref_date.isoformat()},
     ).fetchall()
     if len(rows) < 10:
-        if nature_cache is not None:
+        if use_nature_cache and nature_cache is not None:
             nature_cache[tid] = None
         return None
     df = pd.DataFrame(rows, columns=["date", "stock_id", "buy", "sell"])
-    df["date"] = pd.to_datetime(df["date"])
-    df["net"] = df["buy"] - df["sell"]
-    df["volume"] = df["buy"] + df["sell"]
-    avg_vol = df["volume"].mean()
+    df["date"] = pd.to_datetime(df["date"], errors="coerce")
+    buy_s = pd.to_numeric(df["buy"], errors="coerce")
+    sell_s = pd.to_numeric(df["sell"], errors="coerce")
+    valid = df["date"].notna().to_numpy() & np.isfinite(buy_s.to_numpy(dtype=np.float64, na_value=np.nan)) & np.isfinite(sell_s.to_numpy(dtype=np.float64, na_value=np.nan))
+    df = df.loc[valid].copy()
+    if len(df) < 10:
+        if use_nature_cache and nature_cache is not None:
+            nature_cache[tid] = None
+        return None
+    df["buy"] = buy_s.loc[df.index].astype(float)
+    df["sell"] = sell_s.loc[df.index].astype(float)
+    with np.errstate(over="ignore", invalid="ignore"):
+        df["net"] = df["buy"] - df["sell"]
+        df["volume"] = df["buy"] + df["sell"]
+    fin_nv = np.isfinite(df["net"].to_numpy(dtype=np.float64)) & np.isfinite(df["volume"].to_numpy(dtype=np.float64))
+    df = df.loc[fin_nv]
+    if len(df) < 10:
+        if use_nature_cache and nature_cache is not None:
+            nature_cache[tid] = None
+        return None
+    vol_arr_cls = df["volume"].to_numpy(dtype=np.float64)
+    with np.errstate(over="ignore", divide="ignore", invalid="ignore"):
+        avg_vol = float(vol_arr_cls.mean()) if len(vol_arr_cls) else float("nan")
+        if not math.isfinite(avg_vol) and len(vol_arr_cls):
+            avg_vol = float((vol_arr_cls / float(len(vol_arr_cls))).sum())
     result: str
-    if avg_vol < 50:
+    if not math.isfinite(avg_vol) or avg_vol < 50:
         result = NATURE_RETAIL
     else:
         by_stock = df.groupby("stock_id")
@@ -214,21 +266,39 @@ def classify_branch_from_history(
         if buy_then_sell_count > 0 and next_day_sell_count / buy_then_sell_count > 0.5:
             result = NATURE_NEXT_DAY
         else:
-            total_net = df["net"].sum()
-            total_vol = df["volume"].sum()
-            if total_vol > 0 and total_net / total_vol > 0.3 and df["date"].nunique() > 20:
+            net_arr_cls = df["net"].to_numpy(dtype=np.float64)
+            with np.errstate(over="ignore", divide="ignore", invalid="ignore"):
+                total_net = float(net_arr_cls.sum())
+                total_vol = float(vol_arr_cls.sum())
+                if math.isfinite(total_net) and math.isfinite(total_vol) and total_vol > 0:
+                    ratio = total_net / total_vol
+                    net_positive = total_net > 0
+                else:
+                    scale_c = max(
+                        float(np.max(np.abs(net_arr_cls))) if len(net_arr_cls) else 0.0,
+                        float(np.max(np.abs(vol_arr_cls))) if len(vol_arr_cls) else 0.0,
+                    )
+                    if scale_c > 0.0 and math.isfinite(scale_c):
+                        net_s = float((net_arr_cls / scale_c).sum())
+                        vol_s = float((vol_arr_cls / scale_c).sum())
+                        ratio = (net_s / vol_s) if (math.isfinite(net_s) and math.isfinite(vol_s) and vol_s > 0.0) else None
+                        net_positive = math.isfinite(net_s) and net_s > 0.0
+                    else:
+                        ratio = None
+                        net_positive = False
+            if ratio is not None and math.isfinite(ratio) and ratio > 0.3 and df["date"].nunique() > 20:
                 result = NATURE_ACCUMULATE
-            elif total_net > 0 and df["date"].nunique() >= 5:
+            elif net_positive and df["date"].nunique() >= 5:
                 result = NATURE_SWING
             else:
                 result = NATURE_RETAIL
 
-    if persist:
+    if persist and use_nature_cache:
         try:
             _persist_branch_nature(db, tid, result)
         except Exception:
             db.rollback()
-    if nature_cache is not None:
+    if use_nature_cache and nature_cache is not None:
         nature_cache[tid] = result
     return result
 
@@ -254,6 +324,14 @@ def get_branch_recent_trades(
     if not rows:
         return []
     df = pd.DataFrame(rows, columns=["date", "stock_id", "buy", "sell", "price", "securities_trader"])
+    buy_s = pd.to_numeric(df["buy"], errors="coerce")
+    sell_s = pd.to_numeric(df["sell"], errors="coerce")
+    valid = np.isfinite(buy_s.to_numpy(dtype=np.float64, na_value=np.nan)) & np.isfinite(sell_s.to_numpy(dtype=np.float64, na_value=np.nan))
+    df = df.loc[valid].copy()
+    if df.empty:
+        return []
+    df["buy"] = buy_s.loc[df.index].astype(float)
+    df["sell"] = sell_s.loc[df.index].astype(float)
     recent_dates = sorted(df["date"].dropna().unique())[-max(1, int(days)):]
     df = df[df["date"].isin(recent_dates)]
     if df.empty:
@@ -269,13 +347,18 @@ def get_branch_recent_trades(
     name_map = _load_stock_name_map(db)
     result = []
     for stock_id, row in by_stock.iterrows():
+        net_v = _finite_float(row["net"])
+        buy_v = _finite_float(row["buy"])
+        sell_v = _finite_float(row["sell"])
+        if net_v is None or buy_v is None or sell_v is None:
+            continue
         sid = str(stock_id)
         result.append({
             "stock_id": sid,
             "name": name_map.get(sid, ""),
-            "net": int(row["net"]),
-            "buy": int(row["buy"]),
-            "sell": int(row["sell"]),
+            "net": int(round(net_v)),
+            "buy": int(round(buy_v)),
+            "sell": int(round(sell_v)),
             "days": int(row["days"]),
         })
     return result
@@ -292,7 +375,10 @@ def list_branches_with_volume(
     rows = db.execute(
         text("""
             SELECT securities_trader_id, MAX(securities_trader) AS securities_trader,
-                   SUM(buy + sell) AS vol
+                   SUM(
+                       (CASE WHEN typeof(buy) IN ('integer', 'real') AND ABS(buy) < 9e999 THEN buy ELSE 0 END)
+                       + (CASE WHEN typeof(sell) IN ('integer', 'real') AND ABS(sell) < 9e999 THEN sell ELSE 0 END)
+                   ) AS vol
             FROM daily_chip
             WHERE date = :d
             GROUP BY securities_trader_id
@@ -302,10 +388,13 @@ def list_branches_with_volume(
         """),
         {"d": as_of_d.isoformat(), "minv": min_volume, "lim": limit},
     ).fetchall()
-    return [
-        {"securities_trader_id": r[0], "securities_trader": r[1], "volume": int(r[2])}
-        for r in rows
-    ]
+    out: List[dict] = []
+    for r in rows:
+        vol_v = _finite_float(r[2])
+        if vol_v is None:
+            continue
+        out.append({"securities_trader_id": r[0], "securities_trader": r[1], "volume": int(round(vol_v))})
+    return out
 
 
 def next_day_pressure_stocks(
@@ -352,15 +441,26 @@ def next_day_pressure_stocks(
         kline_rows, columns=["date", "stock_id", "open", "high", "low", "close", "volume"]
     )
     kdf["stock_id"] = kdf["stock_id"].astype(str)
-    kdf["date"] = pd.to_datetime(kdf["date"])
+    kdf["date"] = pd.to_datetime(kdf["date"], errors="coerce")
     for c in ("open", "high", "low", "close", "volume"):
         kdf[c] = pd.to_numeric(kdf[c], errors="coerce")
+    valid_k = kdf["date"].notna().to_numpy()
+    for c in ("open", "high", "low", "close", "volume"):
+        arr = kdf[c].to_numpy(dtype=np.float64, na_value=np.nan)
+        valid_k = valid_k & np.isfinite(arr) & (arr > 0.0)
+    kdf = kdf.loc[valid_k]
+    if kdf.empty:
+        return []
 
     # institutional_daily is stored in shares; convert to board lots (/ 1000.0).
     inst_rows = db.execute(
         text(
             """
-            SELECT date, stock_id, (SUM(COALESCE(buy, 0)) - SUM(COALESCE(sell, 0))) / 1000.0 AS net_lots
+            SELECT date, stock_id,
+                   (
+                       SUM(CASE WHEN typeof(buy) IN ('integer', 'real') AND ABS(buy) < 9e999 THEN buy ELSE 0 END)
+                       - SUM(CASE WHEN typeof(sell) IN ('integer', 'real') AND ABS(sell) < 9e999 THEN sell ELSE 0 END)
+                   ) / 1000.0 AS net_lots
             FROM institutional_daily
             WHERE date <= :ed AND date > :sd
             GROUP BY date, stock_id
@@ -373,8 +473,10 @@ def next_day_pressure_stocks(
     if inst_rows:
         inst_df = pd.DataFrame(inst_rows, columns=["date", "stock_id", "net"])
         inst_df["stock_id"] = inst_df["stock_id"].astype(str)
-        inst_df["date"] = pd.to_datetime(inst_df["date"])
-        inst_df["net"] = pd.to_numeric(inst_df["net"], errors="coerce").fillna(0.0)
+        inst_df["date"] = pd.to_datetime(inst_df["date"], errors="coerce")
+        inst_df = inst_df.dropna(subset=["date"])
+        net_s = pd.to_numeric(inst_df["net"], errors="coerce")
+        inst_df["net"] = net_s.where(np.isfinite(net_s), 0.0)
         inst_by_stock = {str(sid): grp for sid, grp in inst_df.groupby("stock_id", sort=False)}
 
     name_map = _load_stock_name_map(db)
@@ -391,18 +493,32 @@ def next_day_pressure_stocks(
         prev = g[g["date"] < as_of_ts].tail(lookback)
         if len(prev) < max(3, lookback - 1):
             continue
-        prev_close = float(prev.iloc[-1]["close"])
-        if not prev_close or prev_close <= 0:
+        prev_close = _finite_float(prev.iloc[-1]["close"])
+        close = _finite_float(today["close"])
+        today_vol = _finite_float(today["volume"])
+        prev_vol_arr = prev["volume"].to_numpy(dtype=np.float64)
+        with np.errstate(over="ignore", divide="ignore", invalid="ignore"):
+            raw_avg_vol = float(prev_vol_arr.mean()) if len(prev_vol_arr) else float("nan")
+            if not math.isfinite(raw_avg_vol) and len(prev_vol_arr):
+                raw_avg_vol = float((prev_vol_arr / float(len(prev_vol_arr))).sum())
+        avg_vol = _finite_float(raw_avg_vol)
+        high = _finite_float(today["high"])
+        low = _finite_float(today["low"])
+        if (
+            prev_close is None or prev_close <= 0
+            or close is None or close <= 0
+            or today_vol is None or today_vol <= 0
+            or avg_vol is None or avg_vol <= 0
+            or high is None or low is None
+        ):
             continue
-        close = float(today["close"])
-        rise_pct = (close - prev_close) / prev_close * 100.0
-        avg_vol = float(prev["volume"].mean())
-        if not avg_vol or avg_vol <= 0:
+        with np.errstate(over="ignore", divide="ignore", invalid="ignore"):
+            rise_pct = (close - prev_close) / prev_close * 100.0
+            vol_ratio = today_vol / avg_vol
+            rng = max(high - low, 1e-9)
+            close_ratio = (close - low) / rng
+        if not (math.isfinite(rise_pct) and math.isfinite(vol_ratio) and math.isfinite(close_ratio)):
             continue
-        vol_ratio = float(today["volume"]) / avg_vol
-        high, low = float(today["high"]), float(today["low"])
-        rng = max(high - low, 1e-9)
-        close_ratio = (close - low) / rng
 
         # 條件 D: 法人異常（已統一為張數）
         inst_cond = False
@@ -412,9 +528,22 @@ def next_day_pressure_stocks(
             today_inst = g_inst[g_inst["date"] == as_of_ts]
             prev_inst = g_inst[g_inst["date"] < as_of_ts].tail(lookback)
             if not today_inst.empty:
-                inst_1d = float(today_inst.iloc[0]["net"])
-                avg_inst = float(prev_inst["net"].mean()) if len(prev_inst) else 0.0
-                inst_cond = (inst_1d >= min_net_buy) and (inst_1d >= max(avg_inst * 2.0, float(min_net_buy)))
+                cand_1d = _finite_float(today_inst.iloc[0]["net"])
+                if cand_1d is not None:
+                    inst_1d = cand_1d
+                    if len(prev_inst):
+                        pi_arr = prev_inst["net"].to_numpy(dtype=np.float64)
+                        with np.errstate(over="ignore", divide="ignore", invalid="ignore"):
+                            raw_avg_inst = float(pi_arr.mean())
+                            if not math.isfinite(raw_avg_inst):
+                                raw_avg_inst = float((pi_arr / float(len(pi_arr))).sum())
+                        avg_inst_raw = _finite_float(raw_avg_inst)
+                    else:
+                        avg_inst_raw = 0.0
+                    avg_inst = avg_inst_raw if avg_inst_raw is not None else 0.0
+                    with np.errstate(over="ignore", divide="ignore", invalid="ignore"):
+                        inst_thr = max(avg_inst * 2.0, float(min_net_buy))
+                    inst_cond = (inst_1d >= min_net_buy) and (inst_1d >= inst_thr)
 
         cond_a = rise_pct >= min_rise_pct
         cond_b = vol_ratio >= min_volume_ratio
@@ -433,7 +562,7 @@ def next_day_pressure_stocks(
                 "rise_pct": round(rise_pct, 2),
                 "volume_ratio": round(vol_ratio, 2),
                 "close_ratio": round(close_ratio, 2),
-                "net_buy": int(round(inst_1d)) if inst_1d is not None else None,
+                "net_buy": int(round(inst_1d)) if inst_1d is not None and math.isfinite(inst_1d) else None,
                 "top_trader_id": "",
                 "top_trader_name": source,
                 "score": int(score),
@@ -450,6 +579,9 @@ def swing_main_stocks(
     lookback: int = 20,
     min_net: int = 2000,
     limit: int = 50,
+    *,
+    strict_recency: bool = False,
+    strict_pit: bool = False,
 ) -> List[dict]:
     """
     波段主力佈局（法人+趨勢版）。
@@ -467,7 +599,11 @@ def swing_main_stocks(
     inst_rows = db.execute(
         text(
             """
-            SELECT stock_id, date, (SUM(COALESCE(buy, 0)) - SUM(COALESCE(sell, 0))) / 1000.0 AS net_lots
+            SELECT stock_id, date,
+                   (
+                       SUM(CASE WHEN typeof(buy) IN ('integer', 'real') AND ABS(buy) < 9e999 THEN buy ELSE 0 END)
+                       - SUM(CASE WHEN typeof(sell) IN ('integer', 'real') AND ABS(sell) < 9e999 THEN sell ELSE 0 END)
+                   ) / 1000.0 AS net_lots
             FROM institutional_daily
             WHERE date <= :ed AND date > :sd
             GROUP BY stock_id, date
@@ -480,12 +616,20 @@ def swing_main_stocks(
         return []
     inst_df = pd.DataFrame(inst_rows, columns=["stock_id", "date", "net_lots"])
     inst_df["stock_id"] = inst_df["stock_id"].astype(str)
-    inst_df["net_lots"] = pd.to_numeric(inst_df["net_lots"], errors="coerce").fillna(0.0)
+    inst_df["date"] = pd.to_datetime(inst_df["date"], errors="coerce")
+    inst_df = inst_df.dropna(subset=["date"])
+    nl_s = pd.to_numeric(inst_df["net_lots"], errors="coerce")
+    inst_df["net_lots"] = nl_s.where(np.isfinite(nl_s), 0.0)
+    as_of_ts = pd.Timestamp(as_of_d)
 
     inst_map: dict[str, float] = {}
     for sid, grp in inst_df.groupby("stock_id", sort=False):
-        total_lots = float(grp["net_lots"].tail(lookback).sum())
-        if total_lots >= float(min_net):
+        grp = grp.sort_values("date")
+        if strict_recency and (grp.empty or _to_date(grp["date"].iloc[-1]) != as_of_d):
+            continue
+        with np.errstate(over="ignore", divide="ignore", invalid="ignore"):
+            total_lots = float(grp["net_lots"].tail(lookback).sum())
+        if math.isfinite(total_lots) and total_lots >= float(min_net):
             inst_map[str(sid)] = total_lots
     if not inst_map:
         return []
@@ -494,7 +638,7 @@ def swing_main_stocks(
     kline_rows: list[Any] = []
     kline_stmt = text(
         """
-        SELECT date, stock_id, close, volume
+        SELECT date, stock_id, open, high, low, close, volume
         FROM kline_technical
         WHERE date <= :ed AND date > :sd
           AND stock_id IN :sids
@@ -514,20 +658,33 @@ def swing_main_stocks(
         )
     if not kline_rows:
         return []
-    kdf = pd.DataFrame(kline_rows, columns=["date", "stock_id", "close", "volume"])
+    kdf = pd.DataFrame(kline_rows, columns=["date", "stock_id", "open", "high", "low", "close", "volume"])
     kdf["stock_id"] = kdf["stock_id"].astype(str)
-    kdf["date"] = pd.to_datetime(kdf["date"])
-    kdf["close"] = pd.to_numeric(kdf["close"], errors="coerce")
-    kdf["volume"] = pd.to_numeric(kdf["volume"], errors="coerce")
+    kdf["date"] = pd.to_datetime(kdf["date"], errors="coerce")
+    for c in ("open", "high", "low", "close", "volume"):
+        kdf[c] = pd.to_numeric(kdf[c], errors="coerce")
+    valid_k = kdf["date"].notna().to_numpy()
+    for c in ("open", "high", "low", "close", "volume"):
+        arr = kdf[c].to_numpy(dtype=np.float64, na_value=np.nan)
+        valid_k = valid_k & np.isfinite(arr) & (arr > 0.0)
+    kdf = kdf.loc[valid_k]
+    if kdf.empty:
+        return []
 
     cust_map: dict[str, int] = {}
+    cust_date_op = "<" if strict_pit else "<="
     cust_stmt = text(
-        """
+        f"""
         WITH ranked AS (
           SELECT stock_id, people,
                  ROW_NUMBER() OVER (PARTITION BY stock_id ORDER BY date DESC) AS rn
           FROM custodian_shareholders
-          WHERE stock_id IN :sids AND holding_shares_level = '17' AND date <= :ed
+          WHERE stock_id IN :sids
+            AND holding_shares_level = '17'
+            AND date {cust_date_op} :ed
+            AND people IS NOT NULL
+            AND typeof(people) IN ('integer', 'real')
+            AND ABS(people) < 9e999
         )
         SELECT stock_id, rn, people FROM ranked WHERE rn <= 2
         """
@@ -537,7 +694,9 @@ def swing_main_stocks(
         chunk = candidate_ids[i : i + 500]
         for r in db.execute(cust_stmt, {"sids": chunk, "ed": as_of_d.isoformat()}).fetchall():
             if r and r[0] is not None and r[2] is not None:
-                cust_tmp.setdefault(str(r[0]), {})[int(r[1])] = int(r[2])
+                p_val = _finite_float(r[2])
+                if p_val is not None:
+                    cust_tmp.setdefault(str(r[0]), {})[int(r[1])] = int(round(p_val))
     for sid, snap in cust_tmp.items():
         if 1 in snap and 2 in snap:
             cust_map[sid] = snap[1] - snap[2]
@@ -547,27 +706,47 @@ def swing_main_stocks(
     for stock_id, g in kdf.groupby("stock_id", sort=False):
         sid = str(stock_id)
         g = g.sort_values("date").tail(lookback + 5)
+        if strict_recency and (g.empty or g["date"].iloc[-1] != as_of_ts):
+            continue
         if len(g) < max(10, lookback // 2):
             continue
-        last_close = float(g["close"].iloc[-1])
-        ma20 = float(g["close"].tail(lookback).mean())
-        if not ma20 or last_close <= ma20:
+        last_close = _finite_float(g["close"].iloc[-1])
+        close_tail = g["close"].tail(lookback).to_numpy(dtype=np.float64)
+        with np.errstate(over="ignore", divide="ignore", invalid="ignore"):
+            raw_ma20 = float(close_tail.mean()) if len(close_tail) else float("nan")
+            if not math.isfinite(raw_ma20) and len(close_tail):
+                raw_ma20 = float((close_tail / float(len(close_tail))).sum())
+        ma20 = _finite_float(raw_ma20)
+        if last_close is None or ma20 is None or ma20 <= 0 or last_close <= ma20:
             continue
-        vol_mean = float(g["volume"].tail(lookback).mean())
-        vol_std = float(g["volume"].tail(lookback).std(ddof=0))
-        if not vol_mean or vol_mean <= 0:
+        vol_tail = g["volume"].tail(lookback).to_numpy(dtype=np.float64)
+        with np.errstate(over="ignore", divide="ignore", invalid="ignore"):
+            max_v = float(np.max(np.abs(vol_tail))) if len(vol_tail) else 0.0
+            if max_v > 0.0 and math.isfinite(max_v):
+                v_norm = vol_tail / max_v
+                v_mean_n = float(v_norm.mean())
+                v_std_n = float(v_norm.std(ddof=0))
+                vol_cv = (
+                    v_std_n / v_mean_n
+                    if (math.isfinite(v_mean_n) and v_mean_n > 0.0 and math.isfinite(v_std_n))
+                    else float("nan")
+                )
+            else:
+                vol_cv = float("nan")
+            above_ma20_pct = (last_close / ma20 - 1.0) * 100.0
+        if not math.isfinite(vol_cv) or vol_cv >= 0.6 or not math.isfinite(above_ma20_pct):
             continue
-        vol_cv = vol_std / vol_mean
-        if vol_cv >= 0.6:
+        raw_net = inst_map.get(sid, 0.0)
+        if not math.isfinite(raw_net):
             continue
-        net_val = int(round(inst_map.get(sid, 0.0)))
+        net_val = int(round(raw_net))
         result.append(
             {
                 "stock_id": sid,
                 "name": name_map.get(sid, ""),
                 "net_10d": net_val,  # 維持前端欄位名；實質為近 lookback 個交易日累計（張）
                 "lookback": int(lookback),
-                "price_above_ma20_pct": round((last_close / ma20 - 1.0) * 100.0, 2),
+                "price_above_ma20_pct": round(above_ma20_pct, 2),
                 "volume_stability": round(1.0 - vol_cv, 2),
                 "custodian_change": cust_map.get(sid),
             }
@@ -586,6 +765,8 @@ def key_branch_stocks(
     limit: int = 80,
     *,
     stock_ids: list[str] | None = None,
+    use_nature_cache: bool = True,
+    strict_recency: bool = False,
 ) -> List[dict]:
     """
     關鍵分點（參考常見分點心法的可程式化版本）：
@@ -598,8 +779,10 @@ def key_branch_stocks(
     """
     as_of_d = _to_date(as_of)
     start = _safe_date_minus(as_of_d, max(25, lookback * 3 + 12))
-    scoped_ids = [str(s).strip() for s in (stock_ids or []) if str(s).strip()]
-    if scoped_ids:
+    if stock_ids is not None:
+        scoped_ids = list(dict.fromkeys(str(s).strip() for s in stock_ids if str(s).strip()))
+        if not scoped_ids:
+            return []
         stmt = text(
             """
             SELECT date, stock_id, securities_trader_id, securities_trader, buy, sell
@@ -632,12 +815,32 @@ def key_branch_stocks(
         rows, columns=["date", "stock_id", "tid", "trader", "buy", "sell"]
     )
     df["stock_id"] = df["stock_id"].astype(str)
-    df["date"] = pd.to_datetime(df["date"])
-    df["net"] = pd.to_numeric(df["buy"], errors="coerce").fillna(0.0) - pd.to_numeric(df["sell"], errors="coerce").fillna(0.0)
+    df["tid"] = df["tid"].fillna("").astype(str)
+    df["trader"] = df["trader"].fillna("").astype(str)
+    df["date"] = pd.to_datetime(df["date"], errors="coerce")
+    buy_s = pd.to_numeric(df["buy"], errors="coerce")
+    sell_s = pd.to_numeric(df["sell"], errors="coerce")
+    valid_c = (
+        df["date"].notna().to_numpy()
+        & np.isfinite(buy_s.to_numpy(dtype=np.float64, na_value=np.nan))
+        & np.isfinite(sell_s.to_numpy(dtype=np.float64, na_value=np.nan))
+    )
+    df = df.loc[valid_c].copy()
+    if df.empty:
+        return []
+    with np.errstate(over="ignore", invalid="ignore"):
+        net_s = buy_s.loc[df.index].astype(float) - sell_s.loc[df.index].astype(float)
+    df["net"] = net_s
+    df = df[np.isfinite(df["net"].to_numpy(dtype=np.float64))]
+    if df.empty:
+        return []
     as_of_ts = pd.Timestamp(as_of_d)
 
     name_map = _load_stock_name_map(db)
-    nature_cache: dict[str, str | None] = dict(load_branch_nature_cache(db))
+    nature_cache: dict[str, str | None] | None = (
+        dict(load_branch_nature_cache(db)) if use_nature_cache else None
+    )
+    pit_memo: dict[tuple[str, bool], str | None] = {}
 
     result: List[dict] = []
     for stock_id, g in df.groupby("stock_id", sort=False):
@@ -646,41 +849,73 @@ def key_branch_stocks(
         if g_valid.empty:
             continue
         recent_dates = sorted(g_valid["date"].dropna().unique())[-max(1, int(lookback)):]
+        if strict_recency and (not recent_dates or recent_dates[-1] != as_of_ts):
+            continue
         recent = g_valid[g_valid["date"].isin(recent_dates)]
         if recent.empty:
             continue
 
-        by_date = recent.groupby("date")["net"].sum().sort_index()
-        if by_date.empty:
-            continue
-        total_net = float(by_date.sum())
-        if total_net <= 0:
+        with np.errstate(over="ignore", divide="ignore", invalid="ignore"):
+            by_date = recent.groupby("date")["net"].sum().sort_index()
+            if by_date.empty:
+                continue
+            total_net = float(by_date.sum())
+        if not math.isfinite(total_net) or total_net <= 0:
             continue
         buy_days = int((by_date > 0).sum())
         active_days = int(len(by_date))
         if active_days < 1:
             continue
 
-        by_branch = recent.groupby(["tid", "trader"])["net"].sum().sort_values(ascending=False)
-        if by_branch.empty:
+        with np.errstate(over="ignore", divide="ignore", invalid="ignore"):
+            by_branch = recent.groupby(["tid", "trader"])["net"].sum().sort_values(ascending=False)
+            if by_branch.empty:
+                continue
+            top_buy = by_branch[by_branch > 0].head(3)
+            top_buy_net = float(top_buy.sum()) if len(top_buy) else 0.0
+        if not math.isfinite(top_buy_net) or top_buy_net <= 0:
             continue
-        top_buy = by_branch[by_branch > 0].head(3)
-        top_buy_net = float(top_buy.sum()) if len(top_buy) else 0.0
-        if top_buy_net <= 0:
+        with np.errstate(over="ignore", divide="ignore", invalid="ignore"):
+            concentration = min(1.0, top_buy_net / max(total_net, 1e-9))
+        if not math.isfinite(concentration):
             continue
-        concentration = min(1.0, top_buy_net / max(total_net, 1e-9))
         below_concentration = concentration < min_concentration
 
         (top_tid, top_name), top_net = by_branch.index[0], float(by_branch.iloc[0])
-        top_nature = classify_branch_from_history(
-            db,
-            str(top_tid),
-            lookback_days=60,
-            persist=False,
-            nature_cache=nature_cache,
-            trader_name=str(top_name or ""),
-            as_of=as_of_d,
-        )
+        if not math.isfinite(top_net):
+            continue
+        top_tid_str = str(top_tid)
+        top_name_str = str(top_name or "")
+        if use_nature_cache:
+            top_nature = classify_branch_from_history(
+                db,
+                top_tid_str,
+                lookback_days=60,
+                persist=False,
+                nature_cache=nature_cache,
+                trader_name=top_name_str,
+                as_of=as_of_d,
+                use_nature_cache=True,
+            )
+        else:
+            memo_key = (
+                top_tid_str,
+                any(marker in top_name_str for marker in _FOREIGN_CHANNEL_MARKERS),
+            )
+            if memo_key in pit_memo:
+                top_nature = pit_memo[memo_key]
+            else:
+                top_nature = classify_branch_from_history(
+                    db,
+                    top_tid_str,
+                    lookback_days=60,
+                    persist=False,
+                    nature_cache=None,
+                    trader_name=top_name_str,
+                    as_of=as_of_d,
+                    use_nature_cache=False,
+                )
+                pit_memo[memo_key] = top_nature
         is_next_day = top_nature == NATURE_NEXT_DAY
 
         continuity_score = (buy_days / max(active_days, 1)) * 100.0
@@ -700,13 +935,13 @@ def key_branch_stocks(
             2,
         )
         key_score = round(key_score - threshold_penalty, 2)
-        if key_score <= 0:
+        if not math.isfinite(key_score) or key_score <= 0:
             continue
 
         reason = (
             f"連續買超日 {buy_days}/{active_days}、"
             f"Top3 集中度 {concentration*100:.1f}% 、"
-            f"累積淨買 {int(total_net)} 張"
+            f"累積淨買 {int(round(total_net))} 張"
             + ("，Top1 為隔日沖分點（已扣分）" if is_next_day else "")
         )
         result.append(
@@ -717,11 +952,11 @@ def key_branch_stocks(
                 "reason": reason,
                 "buy_days": buy_days,
                 "active_days": active_days,
-                "total_net": int(total_net),
+                "total_net": int(round(total_net)),
                 "top3_concentration": round(concentration, 4),
                 "top_branch_id": str(top_tid),
                 "top_branch_name": top_name or "",
-                "top_branch_net": int(top_net),
+                "top_branch_net": int(round(top_net)),
                 "top_branch_nature": top_nature,
                 "next_day_risk": bool(is_next_day),
                 "below_min_total_net": bool(total_net < min_total_net),

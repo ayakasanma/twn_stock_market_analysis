@@ -1214,6 +1214,24 @@ class OciPipelineTests(unittest.TestCase):
             )
             self.assertNotEqual(dup_res.returncode, 0)
 
+    def test_site_contract_rejects_bool_as_numeric_strategy_counts(self):
+        for field_name, msg_re in (
+            ("strategy_lab_actionable_long_family_count", "actionable-long"),
+            ("strategy_lab_family_count", "family gate"),
+            ("strategy_lab_ready_variants", "ready-variant"),
+        ):
+            with self.subTest(field_name=field_name):
+                manifest, payloads = site_fixture()
+                manifest[field_name] = True
+                with self.assertRaisesRegex(RuntimeError, msg_re):
+                    _validate_site_contract(
+                        manifest,
+                        payloads.__getitem__,
+                        expected_session="2026-07-21",
+                        deployment_kind="full",
+                        required_stock_id="8358",
+                    )
+
 
 if __name__ == "__main__":
     unittest.main()

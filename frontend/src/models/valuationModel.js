@@ -30,7 +30,9 @@ export function computeRowPe(row) {
   if (direct !== null && direct > 0) return direct;
   const eps = valuationFinite(row.annual_eps_est ?? row.forecast_eps);
   const close = valuationFinite(row.current_close);
-  return eps !== null && eps > 0 && close !== null && close > 0 ? close / eps : null;
+  if (eps === null || eps <= 0 || close === null || close <= 0) return null;
+  const pe = close / eps;
+  return Number.isFinite(pe) && pe > 0 ? pe : null;
 }
 
 export function computeTtmBounds(ttmEps, peQuantiles) {
@@ -38,7 +40,9 @@ export function computeTtmBounds(ttmEps, peQuantiles) {
   if (eps === null || eps <= 0 || !Array.isArray(peQuantiles) || peQuantiles.length !== 5) return [];
   const parsed = peQuantiles.map(valuationFinite);
   if (parsed.some((q) => q === null || q <= 0)) return [];
-  return parsed.map((q) => q * eps);
+  const bounds = parsed.map((q) => q * eps);
+  if (bounds.some((b) => !Number.isFinite(b) || b <= 0)) return [];
+  return bounds;
 }
 
 export function parseMetricAnchors(direct, primary) {

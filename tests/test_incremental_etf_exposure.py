@@ -106,6 +106,15 @@ class IncrementalEtfExposureTests(unittest.TestCase):
                         required_stock_id="8358",
                     )
 
+    def test_etf_loader_clamp_handles_nan_and_infinities(self):
+        from backend.services.etf_holdings_loader import _clamp
+
+        self.assertEqual(_clamp(float("nan")), 0.0)
+        self.assertEqual(_clamp(float("-inf")), 0.0)
+        self.assertEqual(_clamp(float("inf")), 100.0)
+        self.assertEqual(_clamp(float("nan"), 35.0, 100.0), 35.0)
+        self.assertEqual(_clamp(55.5), 55.5)
+
 
 if __name__ == "__main__":
     unittest.main()

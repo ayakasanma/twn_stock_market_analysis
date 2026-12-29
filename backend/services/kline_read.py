@@ -1,6 +1,7 @@
 """從 DB 讀取 K 線序列（供圖表與 AI），支援 D/W/M 時間框架聚合。"""
 from __future__ import annotations
 
+import math
 from datetime import date, datetime, timedelta
 from typing import Any, Literal, Optional
 
@@ -10,6 +11,63 @@ from sqlalchemy.orm import Session
 from backend.models import KLineTechnical, StockBasic
 
 Timeframe = Literal["D", "W", "M"]
+
+_INDICATOR_COLS = (
+    "kd_k",
+    "kd_d",
+    "boll_upper",
+    "boll_mid",
+    "boll_lower",
+    "ma20",
+    "ma20_slope_pct",
+)
+
+
+def _is_bool_like(val: Any) -> bool:
+    return isinstance(val, bool) or (
+        type(val).__name__ == "bool" and getattr(type(val), "__module__", "") == "numpy"
+    )
+
+
+def _finite_float(val: Any) -> Optional[float]:
+    if val is None or _is_bool_like(val):
+        return None
+    try:
+        out = float(val)
+    except (TypeError, ValueError, OverflowError):
+        return None
+    return out if math.isfinite(out) else None
+
+
+def _pos_finite_float(val: Any) -> Optional[float]:
+    out = _finite_float(val)
+    if out is None or out <= 0.0:
+        return None
+    return out
+
+
+def _valid_iso_date(raw: Any) -> Optional[date]:
+    if isinstance(raw, datetime):
+        return raw.date()
+    if isinstance(raw, date):
+        return raw
+    if raw is None or isinstance(raw, (bytes, bytearray)):
+        return None
+    s = str(raw).strip()[:10]
+    if len(s) != 10 or s[4] != "-" or s[7] != "-":
+        return None
+    try:
+        return date.fromisoformat(s)
+    except (TypeError, ValueError, OverflowError):
+        return None
+
+
+def _table_column_names(db: Session, table_name: str) -> set[str]:
+    try:
+        rows = db.execute(text(f"PRAGMA table_info({table_name})")).fetchall()
+        return {str(r[1]) for r in rows if r and len(r) > 1 and r[1]}
+    except Exception:
+        return set()
 
 
 def get_stock_name(
@@ -80,62 +138,77 @@ def _to_daily_bars(
     limit: int,
 ) -> list[dict[str, Any]]:
     # Public market feeds occasionally emit a zero-volume placeholder row whose
-    # OHLC fields are all NULL (for example, a suspended/no-quote session). Such
-    # rows are not candles and must not consume the requested limit or reach
-    # chart-pattern arithmetic. Use a column-tuple projection instead of full
-    # ORM entity hydration to avoid identity-map bloat on full-market exports.
-    stmt = select(
-        KLineTechnical.date,
-        KLineTechnical.open,
-        KLineTechnical.high,
-        KLineTechnical.low,
-        KLineTechnical.close,
-        KLineTechnical.volume,
-        KLineTechnical.kd_k,
-        KLineTechnical.kd_d,
-        KLineTechnical.boll_upper,
-        KLineTechnical.boll_mid,
-        KLineTechnical.boll_lower,
-        KLineTechnical.ma20,
-        KLineTechnical.ma20_slope_pct,
-    ).where(
-        KLineTechnical.stock_id == stock_id,
-        KLineTechnical.open.is_not(None),
-        KLineTechnical.high.is_not(None),
-        KLineTechnical.low.is_not(None),
-        KLineTechnical.close.is_not(None),
-        KLineTechnical.volume.is_not(None),
-        KLineTechnical.open > 0,
-        KLineTechnical.high > 0,
-        KLineTechnical.low > 0,
-        KLineTechnical.close > 0,
-        KLineTechnical.volume > 0,
-    )
-    if start is not None:
-        stmt = stmt.where(KLineTechnical.date >= start)
-    if end is not None:
-        stmt = stmt.where(KLineTechnical.date <= end)
-    stmt = stmt.order_by(KLineTechnical.date.desc()).limit(max(1, min(limit, 5000)))
-    rows = db.execute(stmt).fetchall()
-    rows.reverse()
-    return [
-        {
-            "date": str(r[0]),
-            "open": r[1],
-            "high": r[2],
-            "low": r[3],
-            "close": r[4],
-            "volume": int(r[5] or 0),
-            "kd_k": r[6],
-            "kd_d": r[7],
-            "boll_upper": r[8],
-            "boll_mid": r[9],
-            "boll_lower": r[10],
-            "ma20": r[11],
-            "ma20_slope_pct": r[12],
-        }
-        for r in rows
+    # OHLC fields are all NULL (for example, a suspended/no-quote session), or
+    # corrupt text/infinity values. Filter them in SQL before applying LIMIT so
+    # they neither consume the requested limit nor reach chart-pattern math.
+    if limit <= 0:
+        return []
+    cols = _table_column_names(db, "kline_technical")
+    if cols and not {"date", "stock_id", "open", "high", "low", "close", "volume"}.issubset(cols):
+        return []
+    ind_exprs = [col if (not cols or col in cols) else f"NULL AS {col}" for col in _INDICATOR_COLS]
+    clauses = [
+        "stock_id = :stock_id",
+        "date IS NOT NULL",
+        "typeof(date) = 'text'",
+        "date GLOB '[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]*'",
+        "open IS NOT NULL AND typeof(open) IN ('integer', 'real') AND open > 0 AND open < 9e999",
+        "high IS NOT NULL AND typeof(high) IN ('integer', 'real') AND high > 0 AND high < 9e999",
+        "low IS NOT NULL AND typeof(low) IN ('integer', 'real') AND low > 0 AND low < 9e999",
+        "close IS NOT NULL AND typeof(close) IN ('integer', 'real') AND close > 0 AND close < 9e999",
+        "volume IS NOT NULL AND typeof(volume) IN ('integer', 'real') AND volume > 0 AND volume < 9e999",
     ]
+    params: dict[str, Any] = {
+        "stock_id": stock_id,
+        "limit": max(1, min(int(limit), 5000)),
+    }
+    if start is not None:
+        clauses.append("date >= :start")
+        params["start"] = start.isoformat()
+    if end is not None:
+        clauses.append("date <= :end")
+        params["end"] = end.isoformat()
+    rows = db.execute(
+        text(
+            f"""
+            SELECT date, open, high, low, close, volume, {', '.join(ind_exprs)}
+            FROM kline_technical
+            WHERE {' AND '.join(clauses)}
+            ORDER BY date DESC
+            LIMIT :limit
+            """
+        ),
+        params,
+    ).fetchall()
+    rows.reverse()
+    out: list[dict[str, Any]] = []
+    for r in rows:
+        d = _valid_iso_date(r[0])
+        o = _pos_finite_float(r[1])
+        h = _pos_finite_float(r[2])
+        lo = _pos_finite_float(r[3])
+        c = _pos_finite_float(r[4])
+        v = _pos_finite_float(r[5])
+        if d is None or o is None or h is None or lo is None or c is None or v is None:
+            continue
+        out.append(
+            {
+                "date": d.isoformat(),
+                "open": o,
+                "high": h,
+                "low": lo,
+                "close": c,
+                "volume": int(v),
+                "kd_k": _finite_float(r[6]),
+                "kd_d": _finite_float(r[7]),
+                "boll_upper": _finite_float(r[8]),
+                "boll_mid": _finite_float(r[9]),
+                "boll_lower": _finite_float(r[10]),
+                "ma20": _finite_float(r[11]),
+                "ma20_slope_pct": _finite_float(r[12]),
+            }
+        )
+    return out
 
 
 def _to_global_daily_bars(
@@ -147,22 +220,25 @@ def _to_global_daily_bars(
     *,
     assume_schema_ready: bool = False,
 ) -> list[dict[str, Any]]:
+    if limit <= 0:
+        return []
     if not assume_schema_ready and not inspect(db.get_bind()).has_table("global_indicator_kline"):
         return []
     clauses = [
         "symbol=:symbol",
-        "open IS NOT NULL",
-        "high IS NOT NULL",
-        "low IS NOT NULL",
-        "close IS NOT NULL",
-        "volume IS NOT NULL",
-        "open>0",
-        "high>0",
-        "low>0",
-        "close>0",
-        "volume>0",
+        "date IS NOT NULL",
+        "typeof(date) = 'text'",
+        "date GLOB '[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]*'",
+        "open IS NOT NULL AND typeof(open) IN ('integer', 'real') AND open > 0 AND open < 9e999",
+        "high IS NOT NULL AND typeof(high) IN ('integer', 'real') AND high > 0 AND high < 9e999",
+        "low IS NOT NULL AND typeof(low) IN ('integer', 'real') AND low > 0 AND low < 9e999",
+        "close IS NOT NULL AND typeof(close) IN ('integer', 'real') AND close > 0 AND close < 9e999",
+        "volume IS NOT NULL AND typeof(volume) IN ('integer', 'real') AND volume > 0 AND volume < 9e999",
     ]
-    params: dict[str, Any] = {"symbol": str(stock_id or "").strip().lower(), "limit": max(1, min(limit, 5000))}
+    params: dict[str, Any] = {
+        "symbol": str(stock_id or "").strip().lower(),
+        "limit": max(1, min(int(limit), 5000)),
+    }
     if start is not None:
         clauses.append("date>=:start")
         params["start"] = start.isoformat()
@@ -181,24 +257,34 @@ def _to_global_daily_bars(
         params,
     ).fetchall()
     rows.reverse()
-    return [
-        {
-            "date": str(row[0]),
-            "open": row[1],
-            "high": row[2],
-            "low": row[3],
-            "close": row[4],
-            "volume": int(row[5] or 0),
-            "kd_k": None,
-            "kd_d": None,
-            "boll_upper": None,
-            "boll_mid": None,
-            "boll_lower": None,
-            "ma20": row[6],
-            "ma20_slope_pct": None,
-        }
-        for row in rows
-    ]
+    out: list[dict[str, Any]] = []
+    for row in rows:
+        d = _valid_iso_date(row[0])
+        o = _pos_finite_float(row[1])
+        h = _pos_finite_float(row[2])
+        lo = _pos_finite_float(row[3])
+        c = _pos_finite_float(row[4])
+        v = _pos_finite_float(row[5])
+        if d is None or o is None or h is None or lo is None or c is None or v is None:
+            continue
+        out.append(
+            {
+                "date": d.isoformat(),
+                "open": o,
+                "high": h,
+                "low": lo,
+                "close": c,
+                "volume": int(v),
+                "kd_k": None,
+                "kd_d": None,
+                "boll_upper": None,
+                "boll_mid": None,
+                "boll_lower": None,
+                "ma20": _finite_float(row[6]),
+                "ma20_slope_pct": None,
+            }
+        )
+    return out
 
 
 def _bucket_key(d: date, tf: Timeframe) -> str:
@@ -230,12 +316,40 @@ def _aggregate(bars: list[dict[str, Any]], tf: Timeframe) -> list[dict[str, Any]
     buckets: dict[str, list[dict[str, Any]]] = {}
     order: list[str] = []
     for b in bars:
-        d = datetime.strptime(b["date"], "%Y-%m-%d").date()
+        if not isinstance(b, dict):
+            continue
+        d = _valid_iso_date(b.get("date"))
+        o = _pos_finite_float(b.get("open"))
+        h = _pos_finite_float(b.get("high"))
+        lo = _pos_finite_float(b.get("low"))
+        c = _pos_finite_float(b.get("close"))
+        if d is None or o is None or h is None or lo is None or c is None:
+            continue
+        raw_vol = _finite_float(b.get("volume"))
+        if raw_vol is None or raw_vol < 0.0:
+            vol_int = 0
+        else:
+            vol_int = int(raw_vol)
+        clean_bar = {
+            "date": d.isoformat(),
+            "open": o,
+            "high": h,
+            "low": lo,
+            "close": c,
+            "volume": vol_int,
+            "ma20": _finite_float(b.get("ma20")),
+            "ma20_slope_pct": _finite_float(b.get("ma20_slope_pct")),
+            "kd_k": _finite_float(b.get("kd_k")),
+            "kd_d": _finite_float(b.get("kd_d")),
+            "boll_upper": _finite_float(b.get("boll_upper")),
+            "boll_mid": _finite_float(b.get("boll_mid")),
+            "boll_lower": _finite_float(b.get("boll_lower")),
+        }
         k = _bucket_key(d, tf)
         if k not in buckets:
             buckets[k] = []
             order.append(k)
-        buckets[k].append(b)
+        buckets[k].append(clean_bar)
     out: list[dict[str, Any]] = []
     for k in order:
         grp = buckets[k]
@@ -243,15 +357,14 @@ def _aggregate(bars: list[dict[str, Any]], tf: Timeframe) -> list[dict[str, Any]
             continue
         first, last = grp[0], grp[-1]
         # 使用最後一個交易日作為此週/月的代表日期（符合圖表顯示習慣）
-        last_d = datetime.strptime(last["date"], "%Y-%m-%d").date()
         out.append(
             {
-                "date": str(last_d),
+                "date": last["date"],
                 "open": first["open"],
-                "high": max(b["high"] for b in grp if b["high"] is not None),
-                "low": min(b["low"] for b in grp if b["low"] is not None),
+                "high": max(b["high"] for b in grp),
+                "low": min(b["low"] for b in grp),
                 "close": last["close"],
-                "volume": sum(int(b.get("volume") or 0) for b in grp),
+                "volume": sum(int(b["volume"]) for b in grp),
                 # 技術指標聚合：取該段最後一根（因為原本是日線 20 日均線等）
                 "ma20": last.get("ma20"),
                 "ma20_slope_pct": last.get("ma20_slope_pct"),
@@ -306,6 +419,9 @@ def get_kline_series(
     tf = tf.upper()  # type: ignore[assignment]
     if tf not in ("D", "W", "M"):
         tf = "D"
+    if limit is None or int(limit) <= 0:
+        return []
+    limit = int(limit)
     if is_global is None:
         metadata = get_kline_metadata(db, stock_id, assume_schema_ready=assume_schema_ready)
         use_global = bool(metadata["is_global"])
@@ -325,4 +441,4 @@ def get_kline_series(
     bars = daily_reader(db, stock_id, start, end, raw_limit)
     agg = aggregate_kline_bars(bars, tf)
     # 取最後 limit 根
-    return agg[-limit:]
+    return agg[-limit:] if limit > 0 else []

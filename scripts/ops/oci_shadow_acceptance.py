@@ -132,7 +132,7 @@ def _fetch_rwd_calendar_year(year: int, *, timeout: int) -> list[dict[str, Any]]
         headers={"User-Agent": "twn-stock-oci-shadow-acceptance/1"},
     )
     with urllib.request.urlopen(request, timeout=timeout) as response:
-        rows = normalize_twse_rwd_holiday_rows(json.loads(response.read().decode("utf-8")))
+        rows = normalize_twse_rwd_holiday_rows(_loads_strict_json(response.read().decode("utf-8")))
     return _calendar_payload(rows, required_year=int(year))
 
 
@@ -154,7 +154,7 @@ def load_official_calendar(
             )
             with urllib.request.urlopen(request, timeout=timeout) as response:
                 rows = _calendar_payload(
-                    json.loads(response.read().decode("utf-8")),
+                    _loads_strict_json(response.read().decode("utf-8")),
                     required_year=required_year,
                 )
         except (OSError, ValueError, RuntimeError, json.JSONDecodeError, urllib.error.URLError):
@@ -170,7 +170,9 @@ def load_official_calendar(
         # holidays as weekdays.
         previous_rows: list[dict[str, Any]] = []
         with contextlib.suppress(OSError, ValueError, RuntimeError, json.JSONDecodeError):
-            previous_cache = json.loads(cache_path.read_text(encoding="utf-8"))
+            previous_cache = _loads_strict_json(cache_path.read_text(encoding="utf-8"))
+            if not isinstance(previous_cache, dict):
+                raise RuntimeError("cached TWSE calendar is not a JSON object")
             previous_rows = _calendar_payload(
                 previous_cache.get("rows"),
                 required_year=required_year - 1,
@@ -212,7 +214,9 @@ def load_official_calendar(
         fetch_error = str(exc)[:500]
 
     try:
-        cached = json.loads(cache_path.read_text(encoding="utf-8"))
+        cached = _loads_strict_json(cache_path.read_text(encoding="utf-8"))
+        if not isinstance(cached, dict):
+            raise RuntimeError("cached TWSE calendar is not a JSON object")
         rows = _calendar_payload(cached.get("rows"), required_year=required_year)
         fetched_at = parse_datetime(cached.get("fetched_at"))
         if fetched_at is None or now.astimezone(timezone.utc) - fetched_at > timedelta(days=370):
@@ -254,6 +258,10 @@ def expected_market_sessions(
     raise RuntimeError(f"could not resolve {count} TWSE sessions within 90 calendar days")
 
 
+def _as_dict(value: Any) -> dict[str, Any]:
+    return value if isinstance(value, dict) else {}
+
+
 def load_authority_session_counts(database: Path, sessions: list[str]) -> dict[str, int]:
     if not sessions:
         return {}
@@ -265,7 +273,11 @@ def load_authority_session_counts(database: Path, sessions: list[str]) -> dict[s
         WHERE substr(k.date,1,10) IN ({placeholders})
           AND LENGTH(s.stock_id)=4
           AND s.stock_id GLOB '[0-9][0-9][0-9][0-9]'
-          AND k.open>0 AND k.high>0 AND k.low>0 AND k.close>0 AND k.volume>0
+          AND k.open IS NOT NULL AND typeof(k.open) IN ('integer', 'real') AND k.open>0 AND k.open<9e999
+          AND k.high IS NOT NULL AND typeof(k.high) IN ('integer', 'real') AND k.high>0 AND k.high<9e999
+          AND k.low IS NOT NULL AND typeof(k.low) IN ('integer', 'real') AND k.low>0 AND k.low<9e999
+          AND k.close IS NOT NULL AND typeof(k.close) IN ('integer', 'real') AND k.close>0 AND k.close<9e999
+          AND k.volume IS NOT NULL AND typeof(k.volume) IN ('integer', 'real') AND k.volume>0 AND k.volume<9e999
         GROUP BY substr(k.date,1,10)
     """
     with contextlib.closing(sqlite_readonly(database)) as db:
@@ -273,15 +285,21 @@ def load_authority_session_counts(database: Path, sessions: list[str]) -> dict[s
     return {str(session): int(count) for session, count in rows}
 
 
+_STRICT_ISO_DATE_RE = re.compile(r"^[0-9]{4}-[0-9]{2}-[0-9]{2}$")
+
+
+def _strict_sqlite_flag(value: Any) -> tuple[bool, bool]:
+    if not isinstance(value, bool) and isinstance(value, int) and value in (0, 1):
+        return (value == 1, True)
+    return (False, False)
+
+
 def _record_target(record: dict[str, Any]) -> str | None:
-    report = record.get("report") or {}
-    stage_report = report.get("stage_report") or {}
+    report = _as_dict(record.get("report"))
+    stage_report = _as_dict(report.get("stage_report"))
     target = report.get("expected_session") or stage_report.get("target_date")
-    if target:
-        try:
-            return date.fromisoformat(str(target)).isoformat()
-        except ValueError:
-            return None
+    if target is not None and target != "":
+        return _strict_iso_date(target)
     # A SIGKILL/OOM/timeout can leave only the initial ``running`` row, before
     # the child stage writes its target. Associate that stale row with its
     # Taipei start date so an entirely missing trading-day run cannot vanish
@@ -305,21 +323,23 @@ def load_pipeline_runs(path: Path, *, since: datetime | None = None) -> list[dic
     records: list[dict[str, Any]] = []
     for row in rows:
         try:
-            report = json.loads(str(row[8] or "{}"))
+            report = _loads_strict_json(str(row[8] or "{}"))
             if not isinstance(report, dict):
                 raise ValueError("report_json is not an object")
             malformed = None
         except (ValueError, json.JSONDecodeError) as exc:
             report = {}
             malformed = str(exc)[:300]
+        db_promoted, db_promoted_valid = _strict_sqlite_flag(row[5])
+        site_promoted, site_promoted_valid = _strict_sqlite_flag(row[6])
         record = {
             "run_id": str(row[0]),
             "stage": str(row[1]),
             "started_at": str(row[2]),
             "finished_at": str(row[3] or ""),
             "status": str(row[4]),
-            "database_promoted": bool(row[5]),
-            "site_promoted": bool(row[6]),
+            "database_promoted": db_promoted,
+            "site_promoted": site_promoted,
             "publish_target": str(row[7]),
             "report": report,
             "malformed": malformed,
@@ -328,12 +348,19 @@ def load_pipeline_runs(path: Path, *, since: datetime | None = None) -> list[dic
         for key in ("run_id", "stage", "started_at", "finished_at", "status", "publish_target"):
             if key in report and str(report.get(key) or "") != str(record.get(key) or ""):
                 mismatches.append(key)
+        if not db_promoted_valid:
+            mismatches.append("database_promoted")
+        if not site_promoted_valid:
+            mismatches.append("site_promoted")
         for key in ("database_promoted", "site_promoted"):
-            if key in report and bool(report.get(key)) != bool(record[key]):
-                mismatches.append(key)
+            if key in report:
+                rep_val = report.get(key)
+                if not isinstance(rep_val, bool) or rep_val is not record[key]:
+                    if key not in mismatches:
+                        mismatches.append(key)
         record["column_mismatches"] = mismatches
         record["target"] = _record_target(record)
-        stage_report = report.get("stage_report") or {}
+        stage_report = _as_dict(report.get("stage_report"))
         record["target_malformed"] = bool(
             (report.get("expected_session") or stage_report.get("target_date"))
             and record["target"] is None
@@ -433,8 +460,8 @@ def _normalize_committed_evidence(
         label="backup evidence durable commit marker",
     )
     try:
-        marker = json.loads(marker_raw.decode("utf-8"))
-    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+        marker = _loads_strict_json(marker_raw.decode("utf-8"))
+    except (UnicodeDecodeError, ValueError, json.JSONDecodeError) as exc:
         raise RuntimeError(f"backup evidence commit marker is invalid: {marker_path}") from exc
     expected_marker_keys = {
         "schema_version",
@@ -453,9 +480,12 @@ def _normalize_committed_evidence(
     guarded_at = parse_datetime(marker.get("guarded_at"))
     evidence_committed_at = parse_datetime(payload.get("evidence_committed_at"))
     elapsed = _finite_number(marker.get("elapsed_seconds"))
+    schema_ver = marker.get("schema_version")
     if (
         payload.get("evidence_commit_state") != "awaiting_guard"
-        or marker.get("schema_version") != 1
+        or _is_bool_like(schema_ver)
+        or not isinstance(schema_ver, int)
+        or schema_ver != 1
         or marker.get("guard_state") != "passed"
         or marker.get("backup_release_name") != release_name
         or marker.get("evidence_sha256") != digest
@@ -495,8 +525,8 @@ def load_backup_evidence(root: Path) -> tuple[list[dict[str, Any]], dict[str, An
                 raise RuntimeError(f"backup evidence filename is invalid: {path}")
             raw = _read_small_regular(path, parent=resolved, label="backup evidence")
             try:
-                payload = json.loads(raw.decode("utf-8"))
-            except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+                payload = _loads_strict_json(raw.decode("utf-8"))
+            except (UnicodeDecodeError, ValueError, json.JSONDecodeError) as exc:
                 raise RuntimeError(f"backup evidence is invalid JSON: {path}") from exc
             if not isinstance(payload, dict):
                 raise RuntimeError(f"backup evidence is not an object: {path}")
@@ -526,8 +556,8 @@ def load_backup_evidence(root: Path) -> tuple[list[dict[str, Any]], dict[str, An
             label="last backup evidence",
         )
         try:
-            last = json.loads(last_raw.decode("utf-8"))
-        except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+            last = _loads_strict_json(last_raw.decode("utf-8"))
+        except (UnicodeDecodeError, ValueError, json.JSONDecodeError) as exc:
             raise RuntimeError("last backup evidence is invalid JSON") from exc
         if not isinstance(last, dict):
             raise RuntimeError("last backup evidence is not an object")
@@ -551,8 +581,10 @@ def load_backup_evidence(root: Path) -> tuple[list[dict[str, Any]], dict[str, An
 
 
 def _strict_iso_date(value: Any) -> str | None:
+    if not isinstance(value, str) or not _STRICT_ISO_DATE_RE.fullmatch(value):
+        return None
     try:
-        return date.fromisoformat(str(value)).isoformat()
+        return date.fromisoformat(value).isoformat()
     except (TypeError, ValueError):
         return None
 
@@ -632,15 +664,20 @@ def inspect_current_authority(
         if (
             record.get("status") != "success"
             or record.get("publish_target") != "shadow"
-            or not record.get("database_promoted")
+            or record.get("database_promoted") is not True
             or record.get("malformed")
             or record.get("column_mismatches")
         ):
             raise RuntimeError(f"current {label} authority lineage is not a successful shadow run")
-    if not site_run.get("site_promoted") or site_run.get("stage") not in {"market-close", "full", "etf"}:
+    site_stage = site_run.get("stage")
+    if (
+        site_run.get("site_promoted") is not True
+        or not isinstance(site_stage, str)
+        or site_stage not in {"market-close", "full", "etf"}
+    ):
         raise RuntimeError("current site authority lineage is not a promoted site run")
 
-    site_report = site_run.get("report") or {}
+    site_report = _as_dict(site_run.get("report"))
     target = _strict_iso_date(site_run.get("target"))
     if not target:
         raise RuntimeError("current site authority lineage has no strict target date")
@@ -657,7 +694,10 @@ def inspect_current_authority(
     manifest_sha256 = _sha256_file(manifest)
     if manifest_sha256 != str(site_report.get("candidate_manifest_sha256") or ""):
         raise RuntimeError("current site manifest does not match its pipeline candidate hash")
-    manifest_payload = json.loads(manifest.read_text(encoding="utf-8"))
+    try:
+        manifest_payload = _loads_strict_json(manifest.read_text(encoding="utf-8"))
+    except (UnicodeDecodeError, ValueError, json.JSONDecodeError) as exc:
+        raise RuntimeError("current site manifest is not valid JSON") from exc
     if not isinstance(manifest_payload, dict):
         raise RuntimeError("current site manifest is not an object")
     database_contract = validate_database_manifest_contract(database, manifest_payload)
@@ -677,7 +717,12 @@ def inspect_current_authority(
         if finished is None:
             continue
         clean_runs.append((finished, record))
-        if record.get("stage") in {"market-close", "full", "etf"} and record.get("site_promoted"):
+        record_stage = record.get("stage")
+        if (
+            isinstance(record_stage, str)
+            and record_stage in {"market-close", "full", "etf"}
+            and record.get("site_promoted") is True
+        ):
             clean_site_runs.append((finished, record))
     if not clean_runs or max(clean_runs, key=lambda item: item[0])[1].get("run_id") != database_release:
         raise RuntimeError("db/current is not the latest clean promoted shadow database release")
@@ -716,12 +761,43 @@ def _deadline(target: str, stage: str) -> datetime:
     return datetime.combine(date.fromisoformat(target), STAGE_POLICY[stage]["deadline"], TAIPEI)
 
 
+def _reject_nonstandard_json_constant(token: str) -> Any:
+    raise ValueError(f"non-standard JSON constant is not allowed: {token}")
+
+
+def _loads_strict_json(raw: str | bytes) -> Any:
+    return json.loads(raw, parse_constant=_reject_nonstandard_json_constant)
+
+
+def _is_bool_like(value: Any) -> bool:
+    if isinstance(value, bool):
+        return True
+    t = type(value)
+    return t.__module__ == "numpy" and t.__name__ in ("bool", "bool_")
+
+
 def _finite_number(value: Any) -> float | None:
+    if _is_bool_like(value):
+        return None
     try:
         number = float(value)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return None
     return number if math.isfinite(number) else None
+
+
+def _strict_nonneg_int(value: Any) -> int | None:
+    if value is None or _is_bool_like(value):
+        return None
+    if isinstance(value, int):
+        return value if value >= 0 else None
+    if isinstance(value, float):
+        return int(value) if math.isfinite(value) and value >= 0 and value.is_integer() else None
+    try:
+        iv = int(str(value).strip())
+    except (TypeError, ValueError):
+        return None
+    return iv if iv >= 0 else None
 
 
 def _resource_errors(
@@ -731,8 +807,11 @@ def _resource_errors(
     expected_unit: str | None = None,
 ) -> list[str]:
     errors: list[str] = []
-    resource = report.get("resource_usage") or {}
-    if not resource.get("available") or resource.get("scope") != "cgroup-v2":
+    raw_resource = report.get("resource_usage") if isinstance(report, dict) else None
+    if not isinstance(raw_resource, dict):
+        return ["unit-wide cgroup-v2 resource evidence is unavailable"]
+    resource = raw_resource
+    if resource.get("available") is not True or resource.get("scope") != "cgroup-v2":
         return ["unit-wide cgroup-v2 resource evidence is unavailable"]
     if expected_unit is not None:
         cgroup_path = str(resource.get("cgroup_path") or "").rstrip("/")
@@ -791,7 +870,7 @@ def _resource_errors(
         counter = _finite_number(resource.get(key))
         if counter is None or counter != 0:
             errors.append(f"cgroup {key} is nonzero")
-    events = resource.get("memory_events") or {}
+    events = _as_dict(resource.get("memory_events"))
     for key in ("oom", "oom_kill", "oom_group_kill"):
         value = _finite_number(events.get(key))
         if value is None or value != 0:
@@ -805,8 +884,9 @@ def _resource_errors(
 
 def _storage_errors(report: dict[str, Any], policy: dict[str, Any]) -> list[str]:
     errors = []
+    report_d = _as_dict(report)
     for label in ("storage_before", "storage_after"):
-        storage = report.get(label) or {}
+        storage = _as_dict(report_d.get(label))
         free_gb = _finite_number(storage.get("free_gb"))
         total_gb = _finite_number(storage.get("total_gb"))
         if free_gb is None or total_gb is None or total_gb <= 0:
@@ -824,19 +904,22 @@ def _site_errors(
     policy: dict[str, Any],
 ) -> list[str]:
     errors: list[str] = []
+    report_d = _as_dict(report)
     expected_kind = STAGE_POLICY[stage]["kind"]
-    contract = report.get("site_contract") or {}
+    contract = _as_dict(report_d.get("site_contract"))
     if contract.get("expected_session") != target or contract.get("deployment_kind") != expected_kind:
         errors.append("local site contract target or deployment kind does not match")
-    if int(contract.get("exported_stock_count") or 0) < int(policy["minimum_stock_count"]):
+    exported_stock_count = _strict_nonneg_int(contract.get("exported_stock_count"))
+    if exported_stock_count is None or exported_stock_count < int(policy["minimum_stock_count"]):
         errors.append("local site contract has fewer than the required Taiwan stocks")
-    if int(contract.get("taiwan_asset_count") or 0) < int(policy["minimum_stock_count"]) * 4:
+    taiwan_asset_count = _strict_nonneg_int(contract.get("taiwan_asset_count"))
+    if taiwan_asset_count is None or taiwan_asset_count < int(policy["minimum_stock_count"]) * 4:
         errors.append("local site contract Taiwan asset count is incomplete")
-    candidate_hash = str(report.get("candidate_manifest_sha256") or "")
+    candidate_hash = str(report_d.get("candidate_manifest_sha256") or "")
     if not SHA256_RE.fullmatch(candidate_hash):
         errors.append("candidate manifest SHA-256 is missing or invalid")
-    smoke = report.get("smoke") or {}
-    if not smoke.get("ok"):
+    smoke = _as_dict(report_d.get("smoke"))
+    if smoke.get("ok") is not True:
         errors.append("remote HTTP/data-contract smoke did not pass")
     if str(smoke.get("base_url") or "").rstrip("/") != str(policy["shadow_url"]).rstrip("/"):
         errors.append("remote smoke did not target the configured Oracle shadow URL")
@@ -844,27 +927,33 @@ def _site_errors(
         errors.append("remote smoke target or deployment kind does not match")
     if smoke.get("manifest_sha256") != candidate_hash:
         errors.append("remote manifest SHA-256 does not match the candidate")
-    browser = report.get("browser_smoke") or {}
-    routes = set(browser.get("checked_routes") or [])
+    browser = _as_dict(report_d.get("browser_smoke"))
+    raw_routes = browser.get("checked_routes")
+    routes = (
+        {route for route in raw_routes if isinstance(route, str)}
+        if isinstance(raw_routes, list)
+        else set()
+    )
     required_routes = {"/", "/chart?stock_id=8358&auto=1", "/etf-flow"}
-    if not browser.get("ok") or not required_routes.issubset(routes):
+    if browser.get("ok") is not True or not required_routes.issubset(routes):
         errors.append("Chromium smoke did not cover all critical routes")
-    if int(browser.get("chart_canvas_count") or 0) < 1:
+    chart_canvas_count = _strict_nonneg_int(browser.get("chart_canvas_count"))
+    if chart_canvas_count is None or chart_canvas_count < 1:
         errors.append("Chromium chart smoke rendered no canvas")
     return errors
 
 
 def _full_manifest_errors(report: dict[str, Any], target: str) -> list[str]:
     errors: list[str] = []
-    evidence = report.get("manifest_evidence") or {}
-    freshness = evidence.get("production_freshness") or {}
-    quality = evidence.get("quality") or {}
-    export = evidence.get("export") or {}
-    if not freshness.get("ok") or _strict_iso_date(freshness.get("target_date")) != target:
+    evidence = _as_dict(_as_dict(report).get("manifest_evidence"))
+    freshness = _as_dict(evidence.get("production_freshness"))
+    quality = _as_dict(evidence.get("quality"))
+    export = _as_dict(evidence.get("export"))
+    if freshness.get("ok") is not True or _strict_iso_date(freshness.get("target_date")) != target:
         errors.append("full manifest production freshness is missing or stale")
-    if not (freshness.get("market") or {}).get("ok"):
+    if _as_dict(freshness.get("market")).get("ok") is not True:
         errors.append("full manifest market freshness evidence did not pass")
-    if not (freshness.get("mainforce") or {}).get("ok"):
+    if _as_dict(freshness.get("mainforce")).get("ok") is not True:
         errors.append("full manifest mainforce freshness evidence did not pass")
     for count_key, allowed_key in (
         ("analysis_fallback_count", "analysis_fallback_allowed"),
@@ -872,26 +961,32 @@ def _full_manifest_errors(report: dict[str, Any], target: str) -> list[str]:
         ("global_cache_missing_stock_count", "global_cache_missing_stock_allowed"),
         ("global_kline_affected_stock_count", "global_kline_affected_stock_allowed"),
     ):
-        if quality.get(count_key) is None or quality.get(allowed_key) is None:
+        count_val = _strict_nonneg_int(quality.get(count_key))
+        allowed_val = _strict_nonneg_int(quality.get(allowed_key))
+        if count_val is None or allowed_val is None:
             errors.append(f"full manifest evidence is missing {count_key}")
-        elif int(quality[count_key]) > int(quality[allowed_key]):
+        elif count_val > allowed_val:
             errors.append(f"full manifest quality gate failed: {count_key}")
-    if int(quality.get("strategy_lab_family_count") or 0) < 7:
+    family_count = _strict_nonneg_int(quality.get("strategy_lab_family_count"))
+    if family_count is None or family_count < 7:
         errors.append("full manifest strategy family evidence is incomplete")
     if quality.get("strategy_lab_family_ids") != list(EXPECTED_STRATEGY_FAMILY_IDS):
         errors.append("full manifest strategy family IDs are incomplete")
-    if int(quality.get("strategy_lab_ready_variants") or 0) < 4:
+    ready_variants = _strict_nonneg_int(quality.get("strategy_lab_ready_variants"))
+    if ready_variants is None or ready_variants < 4:
         errors.append("full manifest strategy ready-variant evidence is incomplete")
-    if int(quality.get("strategy_lab_actionable_long_family_count") or 0) < 1:
+    actionable_long = _strict_nonneg_int(quality.get("strategy_lab_actionable_long_family_count"))
+    if actionable_long is None or actionable_long < 1:
         errors.append("full manifest has no actionable long family")
-    if int(export.get("static_export_stock_workers") or 0) != 1:
+    stock_workers = _strict_nonneg_int(export.get("static_export_stock_workers"))
+    if stock_workers != 1:
         errors.append("full exporter did not use the production serial worker contract")
     phases = export.get("static_export_stock_phase_seconds")
     required_phases = {"prefetch", "klines", "analysis", "total"}
     if not isinstance(phases, dict) or not required_phases.issubset(phases):
         errors.append("full exporter phase timing evidence is missing")
     elif any(
-        _finite_number(phases.get(key)) is None or float(phases[key]) < 0
+        (phase_val := _finite_number(phases.get(key))) is None or phase_val < 0
         for key in required_phases
     ):
         errors.append("full exporter phase timing evidence is invalid")
@@ -906,7 +1001,7 @@ def _stage_errors(
     now: datetime,
 ) -> list[str]:
     stage = str(record["stage"])
-    report = record.get("report") or {}
+    report = _as_dict(record.get("report"))
     errors: list[str] = []
     if record.get("malformed"):
         errors.append("pipeline report JSON is malformed")
@@ -916,9 +1011,9 @@ def _stage_errors(
         errors.append("run did not publish to shadow")
     if record.get("status") != "success" or report.get("status") != "success":
         errors.append("run status is not success")
-    if not record.get("database_promoted"):
+    if record.get("database_promoted") is not True:
         errors.append("database candidate was not promoted")
-    if STAGE_POLICY[stage]["site"] and not record.get("site_promoted"):
+    if STAGE_POLICY[stage]["site"] and record.get("site_promoted") is not True:
         errors.append("site candidate was not promoted")
     if record.get("target") != target:
         errors.append("run target does not match the official session")
@@ -946,12 +1041,12 @@ def _stage_errors(
     errors.extend(_storage_errors(report, policy))
     if STAGE_POLICY[stage]["site"]:
         errors.extend(_site_errors(report, target=target, stage=stage, policy=policy))
-    stage_report = report.get("stage_report") or {}
+    stage_report = _as_dict(report.get("stage_report"))
     if stage in {"market-close", "mainforce", "etf"} and _strict_iso_date(
         stage_report.get("target_date")
     ) != target:
         errors.append("stage report target does not match the official session")
-    if stage in {"market-close", "mainforce"} and not (stage_report.get("validation") or {}).get("ok"):
+    if stage in {"market-close", "mainforce"} and _as_dict(stage_report.get("validation")).get("ok") is not True:
         errors.append("stage data validation did not pass")
     if stage == "etf":
         if report.get("etf_persistence") != "publishable" or stage_report.get("persistence_class") != "publishable":
@@ -964,8 +1059,9 @@ def _stage_errors(
 
 
 def _compact_run(record: dict[str, Any]) -> dict[str, Any]:
-    report = record.get("report") or {}
-    resource = report.get("resource_usage") or {}
+    report = _as_dict(record.get("report"))
+    resource = _as_dict(report.get("resource_usage"))
+    storage_after = _as_dict(report.get("storage_after"))
     return {
         "run_id": record.get("run_id"),
         "started_at": record.get("started_at"),
@@ -977,7 +1073,7 @@ def _compact_run(record: dict[str, Any]) -> dict[str, Any]:
         "memory_peak_ratio": resource.get("memory_peak_ratio"),
         "swap_peak_bytes": resource.get("swap_peak_bytes"),
         "cpu_usage_seconds": resource.get("cpu_usage_seconds"),
-        "storage_free_gb": (report.get("storage_after") or {}).get("free_gb"),
+        "storage_free_gb": storage_after.get("free_gb"),
     }
 
 
@@ -990,7 +1086,7 @@ def _writer_run_errors(
     """Apply fail-closed health checks to every persistent-host writer attempt."""
 
     stage = str(record.get("stage") or "")
-    report = record.get("report") or {}
+    report = _as_dict(record.get("report"))
     errors: list[str] = []
     if stage not in WRITER_STAGES:
         return ["unknown persistent writer stage"]
@@ -1024,10 +1120,10 @@ def _writer_run_errors(
     if record.get("status") != "success" or report.get("status") != "success":
         errors.append("writer did not finish successfully")
         return errors
-    if not record.get("database_promoted") or not report.get("database_promoted"):
+    if record.get("database_promoted") is not True or report.get("database_promoted") is not True:
         errors.append("writer did not promote its database candidate")
     site_stage = stage in {"market-close", "full", "etf"}
-    if site_stage and (not record.get("site_promoted") or not report.get("site_promoted")):
+    if site_stage and (record.get("site_promoted") is not True or report.get("site_promoted") is not True):
         errors.append("writer did not promote its site candidate")
     if report.get("cloudflare_rollback"):
         errors.append("writer attempted a Cloudflare rollback")
@@ -1050,13 +1146,14 @@ def _writer_run_errors(
             if stage == "full":
                 errors.extend(_full_manifest_errors(report, target))
     if stage in {"market-close", "mainforce", "etf"}:
-        stage_report = report.get("stage_report") or {}
+        stage_report = _as_dict(report.get("stage_report"))
         stage_target = _strict_iso_date(stage_report.get("target_date"))
         if not target or stage_target != target:
             errors.append("writer stage-report target does not match its pipeline target")
-        if stage in {"market-close", "mainforce"} and not (
-            stage_report.get("validation") or {}
-        ).get("ok"):
+        if (
+            stage in {"market-close", "mainforce"}
+            and _as_dict(stage_report.get("validation")).get("ok") is not True
+        ):
             errors.append("writer stage data validation did not pass")
         if stage == "etf":
             if (
@@ -1224,7 +1321,7 @@ def _site_lineage_at(
         finished = parse_datetime(record.get("finished_at"))
         if not finished or finished > verified_at:
             continue
-        report = record.get("report") or {}
+        report = _as_dict(record.get("report"))
         if (
             record.get("status") != "success"
             or record.get("publish_target") != "shadow"
@@ -1318,13 +1415,21 @@ def _valid_backup(
             errors.extend(lineage_errors)
         elif evidence.get("site_manifest_sha256") != expected_hash:
             errors.append("backup site manifest does not match its final validated deployment lineage")
-    if int((evidence.get("site_contract") or {}).get("exported_stock_count") or 0) < minimum_stock_count:
+    site_contract = evidence.get("site_contract")
+    exported_stock_count = _strict_nonneg_int(
+        site_contract.get("exported_stock_count") if isinstance(site_contract, dict) else None
+    )
+    if exported_stock_count is None or exported_stock_count < minimum_stock_count:
         errors.append("backup restored site contract is incomplete")
-    if int(evidence.get("target_kline_stocks") or 0) < int(policy["minimum_session_stocks"]):
+    target_kline_stocks = _strict_nonneg_int(evidence.get("target_kline_stocks"))
+    if target_kline_stocks is None or target_kline_stocks < int(policy["minimum_session_stocks"]):
         errors.append("backup restored database target K-line coverage is incomplete")
-    if evidence.get("required_stock_id") != "8358" or int(
-        evidence.get("required_stock_kline_count") or 0
-    ) < 1:
+    required_stock_kline_count = _strict_nonneg_int(evidence.get("required_stock_kline_count"))
+    if (
+        evidence.get("required_stock_id") != "8358"
+        or required_stock_kline_count is None
+        or required_stock_kline_count < 1
+    ):
         errors.append("backup restored database has no positive 8358 target K-line")
     elapsed = _finite_number(evidence.get("elapsed_seconds"))
     if elapsed is None or elapsed <= 0 or elapsed > float(policy["max_backup_seconds"]):
@@ -1347,7 +1452,7 @@ def _valid_backup(
         evidence_file = str(evidence.get("_evidence_file") or "")
         if evidence_file and evidence_file != f"{release_path.name}.json":
             raise RuntimeError("backup evidence filename does not match its release")
-        if release_path.exists() and release_path.is_symlink():
+        if release_path.is_symlink():
             raise RuntimeError("backup release may not be a symlink")
         release = release_path.resolve(strict=False)
         if release.parent != backup_root:
@@ -1438,15 +1543,27 @@ def _latest_backup_errors(
     for key in ("authority_database_release", "authority_site_release"):
         if not re.fullmatch(r"[A-Za-z0-9._-]+", str(evidence.get(key) or "")):
             errors.append(f"latest restore drill {key} is missing or invalid")
-    if int((evidence.get("site_contract") or {}).get("exported_stock_count") or 0) < int(
+    latest_site_contract = evidence.get("site_contract")
+    latest_exported_stock_count = _strict_nonneg_int(
+        latest_site_contract.get("exported_stock_count")
+        if isinstance(latest_site_contract, dict)
+        else None
+    )
+    if latest_exported_stock_count is None or latest_exported_stock_count < int(
         policy["minimum_stock_count"]
     ):
         errors.append("latest restored site contract is incomplete")
-    if int(evidence.get("target_kline_stocks") or 0) < int(policy["minimum_session_stocks"]):
+    latest_target_kline_stocks = _strict_nonneg_int(evidence.get("target_kline_stocks"))
+    if latest_target_kline_stocks is None or latest_target_kline_stocks < int(
+        policy["minimum_session_stocks"]
+    ):
         errors.append("latest restored database target K-line coverage is incomplete")
-    if evidence.get("required_stock_id") != "8358" or int(
-        evidence.get("required_stock_kline_count") or 0
-    ) < 1:
+    latest_req_kline_count = _strict_nonneg_int(evidence.get("required_stock_kline_count"))
+    if (
+        evidence.get("required_stock_id") != "8358"
+        or latest_req_kline_count is None
+        or latest_req_kline_count < 1
+    ):
         errors.append("latest restored database has no positive 8358 target K-line")
     elapsed = _finite_number(evidence.get("elapsed_seconds"))
     if elapsed is None or elapsed <= 0 or elapsed > float(policy["max_backup_seconds"]):
@@ -1485,6 +1602,14 @@ def _latest_backup_errors(
             and candidate.get("authority_database_release") == current.get("database_release")
             and candidate.get("authority_site_release") == current.get("site_release")
         )
+        cand_site_contract = candidate.get("site_contract")
+        cand_exported_stocks = _strict_nonneg_int(
+            cand_site_contract.get("exported_stock_count")
+            if isinstance(cand_site_contract, dict)
+            else None
+        )
+        cand_target_kline_stocks = _strict_nonneg_int(candidate.get("target_kline_stocks"))
+        cand_req_kline_count = _strict_nonneg_int(candidate.get("required_stock_kline_count"))
         return bool(
             candidate.get("status") == "success"
             and candidate.get("evidence_commit_state") == "committed"
@@ -1496,12 +1621,13 @@ def _latest_backup_errors(
             and window_start <= candidate_verified.astimezone(TAIPEI) <= deadline
             and candidate_hashes_match
             and candidate.get("authority_target_date") == current.get("site_target_date")
-            and int((candidate.get("site_contract") or {}).get("exported_stock_count") or 0)
-            >= int(policy["minimum_stock_count"])
-            and int(candidate.get("target_kline_stocks") or 0)
-            >= int(policy["minimum_session_stocks"])
+            and cand_exported_stocks is not None
+            and cand_exported_stocks >= int(policy["minimum_stock_count"])
+            and cand_target_kline_stocks is not None
+            and cand_target_kline_stocks >= int(policy["minimum_session_stocks"])
             and candidate.get("required_stock_id") == "8358"
-            and int(candidate.get("required_stock_kline_count") or 0) >= 1
+            and cand_req_kline_count is not None
+            and cand_req_kline_count >= 1
             and candidate_elapsed is not None
             and 0 < candidate_elapsed <= float(policy["max_backup_seconds"])
             and not _resource_errors(
@@ -1588,12 +1714,13 @@ def evaluate_session(
             ):
                 hard_failures.append(f"{stage} attempted to publish a drifted or malformed target")
         for row in candidates:
-            report = row.get("report") or {}
-            if row.get("status") not in {"success", "running"}:
+            report = _as_dict(row.get("report"))
+            row_status = row.get("status")
+            if not isinstance(row_status, str) or row_status not in {"success", "running"}:
                 hard_failures.append(f"{stage} recorded a non-successful writer attempt")
             if report.get("cloudflare_rollback"):
                 hard_failures.append(f"{stage} attempted a Cloudflare rollback")
-            resource = report.get("resource_usage") or {}
+            resource = _as_dict(report.get("resource_usage"))
             if (_finite_number(resource.get("oom_count")) or 0) != 0 or (
                 _finite_number(resource.get("oom_kill_count")) or 0
             ) != 0:
@@ -1864,11 +1991,11 @@ def build_report(
             elif latest_errors:
                 status = "invalid"
                 errors.extend(latest_errors)
-            elif not current_authority.get("remote_verified"):
+            elif current_authority.get("remote_verified") is not True:
                 # The caller performs the exact remote check only once all
                 # other gates are ready, then rebuilds this report.
                 pass
-            elif not (current_authority.get("remote_smoke") or {}).get("ok"):
+            elif _as_dict(current_authority.get("remote_smoke")).get("ok") is not True:
                 status = "invalid"
                 errors.append("current Oracle shadow remote contract did not pass")
         elif not policy.get("require_current_authority"):
@@ -1883,8 +2010,8 @@ def build_report(
 
     if status == "ready" and current_authority is not None:
         if current_authority.get("site_manifest_sha256") != (
-            (current_authority.get("remote_smoke") or {}).get("manifest_sha256")
-            if current_authority.get("remote_verified")
+            _as_dict(current_authority.get("remote_smoke")).get("manifest_sha256")
+            if current_authority.get("remote_verified") is True
             else current_authority.get("site_manifest_sha256")
         ):
             status = "invalid"
@@ -1946,7 +2073,7 @@ def build_report(
         "needs_remote_verification": bool(
             status == "ready"
             and current_authority is not None
-            and not current_authority.get("remote_verified")
+            and current_authority.get("remote_verified") is not True
         ),
         "needs_current_authority_inspection": bool(
             status == "ready"

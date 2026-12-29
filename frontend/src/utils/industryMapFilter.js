@@ -13,8 +13,14 @@ export function hasSourceUrl(sources) {
 }
 
 export function isVerifiedMapStock(stock) {
+  const rawConf = stock?.confidence;
+  if (typeof rawConf === "boolean" || rawConf === null || rawConf === undefined) return false;
+  if (typeof rawConf === "string" && !rawConf.trim()) return false;
+  if (typeof rawConf !== "number" && typeof rawConf !== "string") return false;
+  const conf = Number(rawConf);
   return stock?.source === "curated"
-    && Number(stock?.confidence || 0) >= 0.7
+    && Number.isFinite(conf)
+    && conf >= 0.7
     && String(stock?.review_status || "").startsWith("verified")
     && hasSourceUrl(stock?.sources);
 }

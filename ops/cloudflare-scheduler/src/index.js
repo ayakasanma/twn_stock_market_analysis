@@ -63,19 +63,39 @@ export function taipeiWeekday(dateIso) {
   return new Date(Date.UTC(y, m - 1, d)).getUTCDay();
 }
 
+function formatValidIsoDate(year, month, day) {
+  if (!Number.isInteger(year) || !Number.isInteger(month) || !Number.isInteger(day)) return null;
+  if (year < 1900 || year > 2999 || month < 1 || month > 12 || day < 1 || day > 31) return null;
+  const dt = new Date(Date.UTC(year, month - 1, day));
+  if (
+    dt.getUTCFullYear() !== year
+    || dt.getUTCMonth() !== month - 1
+    || dt.getUTCDate() !== day
+  ) {
+    return null;
+  }
+  return `${String(year).padStart(4, "0")}-${String(month).padStart(2, "0")}-${String(day).padStart(2, "0")}`;
+}
+
 export function parseTwseDateIso(raw) {
   const value = String(raw ?? "").trim();
   if (/^\d{7}$/.test(value)) {
     const year = Number(value.slice(0, 3)) + 1911;
-    const month = value.slice(3, 5);
-    const day = value.slice(5, 7);
-    return `${String(year).padStart(4, "0")}-${month}-${day}`;
+    const month = Number(value.slice(3, 5));
+    const day = Number(value.slice(5, 7));
+    return formatValidIsoDate(year, month, day);
   }
   if (/^\d{4}-\d{2}-\d{2}$/.test(value)) {
-    return value;
+    const year = Number(value.slice(0, 4));
+    const month = Number(value.slice(5, 7));
+    const day = Number(value.slice(8, 10));
+    return formatValidIsoDate(year, month, day);
   }
   if (/^\d{8}$/.test(value)) {
-    return `${value.slice(0, 4)}-${value.slice(4, 6)}-${value.slice(6, 8)}`;
+    const year = Number(value.slice(0, 4));
+    const month = Number(value.slice(4, 6));
+    const day = Number(value.slice(6, 8));
+    return formatValidIsoDate(year, month, day);
   }
   return null;
 }
@@ -174,7 +194,7 @@ export async function isTaiwanTradingDay(dateIso, fetchImpl = fetch) {
 
 export async function handleScheduled(event, env, { fetchImpl = fetch, now = new Date() } = {}) {
   const cron = String(event?.cron || "").trim();
-  const route = CRON_ROUTES[cron];
+  const route = Object.hasOwn(CRON_ROUTES, cron) ? CRON_ROUTES[cron] : null;
   if (!route) {
     return { dispatched: false, reason: `unmapped_cron:${cron}` };
   }
@@ -195,7 +215,7 @@ export async function handleScheduled(event, env, { fetchImpl = fetch, now = new
 
   const owner = String(env?.GITHUB_OWNER || "").trim();
   const repo = String(env?.GITHUB_REPO || "").trim();
-  const ref = String(env?.GITHUB_REF || "main").trim();
+  const ref = String(env?.GITHUB_REF || "").trim() || "main";
   const token = String(env?.GITHUB_TOKEN || "").trim();
   if (!owner || !repo || !token) {
     throw new Error("Missing GITHUB_OWNER, GITHUB_REPO, or GITHUB_TOKEN binding");

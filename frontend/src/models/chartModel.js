@@ -16,7 +16,11 @@ export function normalizeChartBars(bars) {
     const low = finite(b.low);
     const close = finite(b.close);
     if (open === null || high === null || low === null || close === null) continue;
-    const volume = finite(b.volume) ?? 0;
+    if (open <= 0 || high <= 0 || low <= 0 || close <= 0) continue;
+    if (high < Math.max(open, close) || low > Math.min(open, close)) continue;
+    const rawVolume = finite(b.volume);
+    if (rawVolume !== null && rawVolume < 0) continue;
+    const volume = rawVolume ?? 0;
     valid.push({
       time: String(b.date),
       open,
@@ -55,13 +59,19 @@ export function mergeChartMarkers(patternMarkers = [], branchMarkers = []) {
   return combined.sort((a, b) => (a.time < b.time ? -1 : a.time > b.time ? 1 : 0));
 }
 
+function hasValidPriceRange(range) {
+  if (!Array.isArray(range) || range.length !== 2) return false;
+  const low = finite(range[0]);
+  const high = finite(range[1]);
+  return low !== null && high !== null && low > 0 && high > 0 && low <= high;
+}
+
 export function isStrategyDecisionExecutable(decision) {
   if (!decision || decision.is_active_signal === false) return false;
   if (decision.evidence_gate?.actionable !== true) return false;
   const finalDecision = decision.final_decision || decision.decision;
   if (!["buy_on_confirmation", "wait_pullback"].includes(finalDecision)) return false;
-  const range = decision.entry?.range;
-  return Array.isArray(range) && range.length === 2 && range.every((value) => finite(value) !== null);
+  return hasValidPriceRange(decision.entry?.range);
 }
 
 export function isWatchlistPlanExecutable(row) {
@@ -70,8 +80,7 @@ export function isWatchlistPlanExecutable(row) {
   if (validation.evidence_gate?.actionable !== true) return false;
   const decision = validation.final_decision || validation.decision;
   if (!["buy_on_confirmation", "wait_pullback"].includes(decision)) return false;
-  const range = row?.suggest_buy_range;
-  return Array.isArray(range) && range.length === 2 && range.every((value) => finite(value) !== null);
+  return hasValidPriceRange(row?.suggest_buy_range);
 }
 
 export function selectAnalysisPatternsForTimeframe(payloadPatterns, tf) {

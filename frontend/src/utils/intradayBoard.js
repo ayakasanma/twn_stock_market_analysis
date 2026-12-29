@@ -112,10 +112,31 @@ export function taipeiMarketPhase(now = new Date()) {
 }
 
 export function shiftIsoDate(isoDate, deltaDays) {
-  if (!/^\d{4}-\d{2}-\d{2}$/.test(String(isoDate || ""))) return "";
-  const ms = Date.parse(`${isoDate}T00:00:00.000Z`);
-  if (!Number.isFinite(ms)) return "";
-  return new Date(ms + deltaDays * 86_400_000).toISOString().slice(0, 10);
+  const raw = String(isoDate || "");
+  const match = /^(\d{4})-(\d{2})-(\d{2})$/.exec(raw);
+  if (!match) return "";
+  if (typeof deltaDays === "boolean" || deltaDays === null || deltaDays === undefined) return "";
+  if (typeof deltaDays === "string" && !deltaDays.trim()) return "";
+  const delta = Number(deltaDays);
+  if (!Number.isFinite(delta)) return "";
+  const year = Number(match[1]);
+  const month = Number(match[2]);
+  const day = Number(match[3]);
+  const baseMs = Date.UTC(year, month - 1, day);
+  if (!Number.isFinite(baseMs)) return "";
+  const baseDate = new Date(baseMs);
+  if (
+    baseDate.getUTCFullYear() !== year
+    || baseDate.getUTCMonth() + 1 !== month
+    || baseDate.getUTCDate() !== day
+  ) {
+    return "";
+  }
+  const shiftedMs = baseMs + delta * 86_400_000;
+  if (!Number.isFinite(shiftedMs)) return "";
+  const shifted = new Date(shiftedMs);
+  if (!Number.isFinite(shifted.getTime())) return "";
+  return shifted.toISOString().slice(0, 10);
 }
 
 export function taipeiCalendarAgeDays(isoDate, now = new Date()) {

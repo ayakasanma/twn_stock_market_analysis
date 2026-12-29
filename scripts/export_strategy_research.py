@@ -12,6 +12,8 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import math
+import re
 import sqlite3
 import sys
 from collections import Counter
@@ -72,12 +74,67 @@ def create_read_only_engine(database_path: str | Path):
     )
 
 
+_STRICT_ISO_DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
+
+
+def _parse_strict_iso_date(raw: str | None) -> date | None:
+    if raw is None:
+        return None
+    s = str(raw).strip()
+    if not _STRICT_ISO_DATE_RE.match(s):
+        raise ValueError(f"--as-of must be in strict YYYY-MM-DD format, got {raw!r}")
+    try:
+        return date.fromisoformat(s)
+    except (ValueError, OverflowError) as exc:
+        raise ValueError(f"--as-of is not a valid calendar date: {raw!r}") from exc
+
+
+def _safe_nonneg_int(value: Any, default: int = 0) -> int:
+    if value is None or isinstance(value, bool):
+        return default
+    if type(value).__name__ == "bool_" and getattr(type(value), "__module__", "") == "numpy":
+        return default
+    if isinstance(value, int):
+        return value if value >= 0 else default
+    if isinstance(value, str):
+        s = value.strip()
+        if s.isdigit():
+            return int(s)
+        return default
+    return default
+
+
+def _sanitize_json_value(value: Any) -> Any:
+    if value is None or isinstance(value, (bool, str)):
+        return value
+    if isinstance(value, int):
+        return value
+    if isinstance(value, float):
+        return value if math.isfinite(value) else None
+    if isinstance(value, datetime):
+        return value.isoformat()
+    if isinstance(value, date):
+        return value.isoformat()
+    if isinstance(value, dict):
+        return {str(k): _sanitize_json_value(v) for k, v in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_sanitize_json_value(v) for v in value]
+    # Handle numpy scalars if present without requiring numpy import.
+    mod = getattr(type(value), "__module__", "")
+    if mod == "numpy" and hasattr(value, "item"):
+        try:
+            return _sanitize_json_value(value.item())
+        except Exception:
+            return None
+    return str(value)
+
+
 def _count(values: list[str]) -> dict[str, int]:
     return dict(sorted(Counter(values).items()))
 
 
 def summarize_strategy_payload(
-    payload: dict[str, Any],
+    payload: Any,
     *,
     stock_ids: list[str],
     validation: dict[str, Any] | None,
@@ -86,22 +143,52 @@ def summarize_strategy_payload(
     database_sha256: str,
     database_unchanged: bool,
     validation_error: str | None = None,
+    open_mode: str = "mode=ro + PRAGMA query_only=ON",
+    has_nonempty_wal: bool = False,
+    wal_unchanged: bool = True,
+    shm_unchanged: bool = True,
 ) -> dict[str, Any]:
-    decisions_by_stock = {
-        str(item.get("stock_id") or "").strip().upper(): item
-        for item in list(payload.get("stock_decisions") or [])
-        if str(item.get("stock_id") or "").strip()
-    }
+    payload_dict = payload if isinstance(payload, dict) else {}
+    raw_decisions = payload_dict.get("stock_decisions")
+    decisions_list = raw_decisions if isinstance(raw_decisions, list) else []
+    decisions_by_stock: dict[str, dict[str, Any]] = {}
+    for item in decisions_list:
+        if not isinstance(item, dict):
+            continue
+        raw_sid = item.get("stock_id")
+        if isinstance(raw_sid, str):
+            sid = raw_sid.strip().upper()
+        elif isinstance(raw_sid, int) and not isinstance(raw_sid, bool):
+            sid = str(raw_sid)
+        else:
+            sid = ""
+        if sid:
+            decisions_by_stock[sid] = item
     decisions = list(decisions_by_stock.values())
-    family_gates = dict(((payload.get("evidence_policy") or {}).get("family_gates") or {}))
+
+    raw_policy = payload_dict.get("evidence_policy")
+    evidence_policy = raw_policy if isinstance(raw_policy, dict) else {}
+    raw_gates = evidence_policy.get("family_gates")
+    family_gates = dict(raw_gates) if isinstance(raw_gates, dict) else {}
+
+    raw_families = payload_dict.get("families")
+    families_list = raw_families if isinstance(raw_families, list) else []
     families: list[dict[str, Any]] = []
-    for family in list(payload.get("families") or []):
+    for family in families_list:
+        if not isinstance(family, dict):
+            continue
+        raw_selections = family.get("selections")
+        selections_list = raw_selections if isinstance(raw_selections, list) else []
         selections = [
             item
-            for item in list(family.get("selections") or [])
-            if item.get("selected_strategy_id")
+            for item in selections_list
+            if isinstance(item, dict) and item.get("selected_strategy_id")
         ]
         family_id = str(family.get("family") or "")
+        metrics = family.get("metrics")
+        robustness = family.get("robustness")
+        horizons = family.get("horizons")
+        gate = family_gates.get(family_id)
         families.append(
             {
                 "family": family_id,
@@ -110,42 +197,50 @@ def summarize_strategy_payload(
                 "latest_selected_strategy_id": (
                     selections[-1].get("selected_strategy_id") if selections else None
                 ),
-                "metrics": family.get("metrics") or {},
-                "robustness": family.get("robustness") or {},
-                "horizons": family.get("horizons") or {},
-                "evidence_gate": family_gates.get(family_id) or {},
+                "metrics": metrics if isinstance(metrics, dict) else {},
+                "robustness": robustness if isinstance(robustness, dict) else {},
+                "horizons": horizons if isinstance(horizons, dict) else {},
+                "evidence_gate": gate if isinstance(gate, dict) else {},
             }
         )
 
-    expected = {str(stock_id).strip().upper() for stock_id in stock_ids if str(stock_id).strip()}
+    stock_ids_list = list(stock_ids) if isinstance(stock_ids, (list, tuple, set)) else []
+    expected = {str(stock_id).strip().upper() for stock_id in stock_ids_list if str(stock_id).strip()}
     observed = set(decisions_by_stock)
-    market_views = [item.get("market_view") or {} for item in decisions]
-    return {
+    market_views = [
+        item.get("market_view") if isinstance(item.get("market_view"), dict) else {}
+        for item in decisions
+    ]
+    raw_coverage = payload_dict.get("coverage")
+    summary = {
         "status": "failed" if validation_error else "passed",
         "generated_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
         "payload": {
-            "status": payload.get("status"),
-            "model_version": payload.get("model_version"),
-            "as_of": payload.get("as_of"),
+            "status": payload_dict.get("status"),
+            "model_version": payload_dict.get("model_version"),
+            "as_of": payload_dict.get("as_of"),
         },
         "database": {
             "filename": database_name,
-            "size_bytes": int(database_size_bytes),
+            "size_bytes": _safe_nonneg_int(database_size_bytes, default=0),
             "sha256": database_sha256,
-            "open_mode": "mode=ro + PRAGMA query_only=ON",
+            "open_mode": open_mode,
+            "has_nonempty_wal": bool(has_nonempty_wal),
+            "wal_unchanged": bool(wal_unchanged),
+            "shm_unchanged": bool(shm_unchanged),
             "unchanged": bool(database_unchanged),
         },
         "universe": {
-            "stock_count": len(stock_ids),
+            "stock_count": len(stock_ids_list),
             "decision_count": len(decisions_by_stock),
             "missing_decision_count": len(expected - observed),
             "unexpected_decision_count": len(observed - expected),
         },
-        "validation": validation or {},
+        "validation": validation if isinstance(validation, dict) else {},
         "validation_error": validation_error,
-        "evidence_policy": payload.get("evidence_policy") or {},
+        "evidence_policy": evidence_policy,
         "decisions": {
-            "current_signal_count": int(payload.get("current_count") or 0),
+            "current_signal_count": _safe_nonneg_int(payload_dict.get("current_count"), default=0),
             "by_decision": _count([str(item.get("decision") or "unknown") for item in decisions]),
             "by_stance": _count([str(view.get("stance") or "unknown") for view in market_views]),
             "by_confidence": _count(
@@ -155,9 +250,10 @@ def summarize_strategy_payload(
                 [str(view.get("quality_status") or "normal") for view in market_views]
             ),
         },
-        "coverage": payload.get("coverage") or {},
+        "coverage": raw_coverage if isinstance(raw_coverage, dict) else {},
         "families": families,
     }
+    return _sanitize_json_value(summary)
 
 
 def _write_json(path: Path, payload: Any, *, pretty: bool) -> None:
@@ -175,24 +271,26 @@ def _write_json(path: Path, payload: Any, *, pretty: bool) -> None:
 
 
 def _markdown_summary(summary: dict[str, Any]) -> str:
-    validation = summary.get("validation") or {}
-    universe = summary.get("universe") or {}
-    evidence = summary.get("evidence_policy") or {}
-    database = summary.get("database") or {}
+    summary_dict = summary if isinstance(summary, dict) else {}
+    validation = summary_dict.get("validation") if isinstance(summary_dict.get("validation"), dict) else {}
+    universe = summary_dict.get("universe") if isinstance(summary_dict.get("universe"), dict) else {}
+    evidence = summary_dict.get("evidence_policy") if isinstance(summary_dict.get("evidence_policy"), dict) else {}
+    database = summary_dict.get("database") if isinstance(summary_dict.get("database"), dict) else {}
+    payload_meta = summary_dict.get("payload") if isinstance(summary_dict.get("payload"), dict) else {}
     return "\n".join(
         [
             "## Strategy research validation",
             "",
-            f"- Result: **{summary.get('status', 'unknown')}**",
-            f"- As of: `{(summary.get('payload') or {}).get('as_of') or 'unknown'}`",
+            f"- Result: **{summary_dict.get('status', 'unknown')}**",
+            f"- As of: `{payload_meta.get('as_of') or 'unknown'}`",
             f"- Market stocks / decisions: `{universe.get('stock_count', 0)}` / `{universe.get('decision_count', 0)}`",
             f"- Ready variants / families: `{validation.get('strategy_lab_ready_variants', 0)}` / `{validation.get('strategy_lab_family_count', 0)}`",
             f"- Actionable families: `{evidence.get('actionable_family_count', 0)}`",
             f"- Actionable long / avoid families: `{evidence.get('actionable_long_family_count', 0)}` / `{evidence.get('actionable_avoid_family_count', 0)}`",
             f"- SQLite read-only and unchanged: `{database.get('unchanged') is True}`",
             *(
-                [f"- Error: `{summary.get('validation_error')}`"]
-                if summary.get("validation_error")
+                [f"- Error: `{summary_dict.get('validation_error')}`"]
+                if summary_dict.get("validation_error")
                 else []
             ),
             "",
@@ -217,8 +315,16 @@ def export_strategy_research(
 
     database_size = database.stat().st_size
     wal_path = database.with_name(f"{database.name}-wal")
+    shm_path = database.with_name(f"{database.name}-shm")
+    has_nonempty_wal = wal_path.is_file() and wal_path.stat().st_size > 0
+    open_mode = (
+        "mode=ro + PRAGMA query_only=ON"
+        if has_nonempty_wal
+        else "mode=ro&immutable=1 + PRAGMA query_only=ON"
+    )
     database_hash_before = _sha256(database)
     wal_hash_before = _sha256(wal_path) if wal_path.is_file() else None
+    shm_hash_before = _sha256(shm_path) if shm_path.is_file() else None
     builder = payload_builder or build_strategy_lab_payload
     validator = payload_validator or validate_strategy_lab_payload
     payload: dict[str, Any] = {}
@@ -247,12 +353,19 @@ def export_strategy_research(
 
     database_hash_after = _sha256(database)
     wal_hash_after = _sha256(wal_path) if wal_path.is_file() else None
-    database_unchanged = (
-        database_hash_before == database_hash_after
-        and wal_hash_before == wal_hash_after
-    )
+    shm_hash_after = _sha256(shm_path) if shm_path.is_file() else None
+    db_unchanged = database_hash_before == database_hash_after
+    wal_unchanged = wal_hash_before == wal_hash_after
+    shm_unchanged = shm_hash_before == shm_hash_after
+    if has_nonempty_wal:
+        database_unchanged = db_unchanged and wal_unchanged
+    else:
+        database_unchanged = db_unchanged and wal_unchanged and shm_unchanged
     if not database_unchanged and failure is None:
-        failure = RuntimeError("read-only strategy research changed the SQLite database")
+        failure = RuntimeError(
+            "read-only strategy research changed the SQLite database or sidecar "
+            f"(db_unchanged={db_unchanged}, wal_unchanged={wal_unchanged}, shm_unchanged={shm_unchanged})"
+        )
     summary = summarize_strategy_payload(
         payload,
         stock_ids=stock_ids,
@@ -262,6 +375,10 @@ def export_strategy_research(
         database_sha256=database_hash_before,
         database_unchanged=database_unchanged,
         validation_error=str(failure)[:1000] if failure else None,
+        open_mode=open_mode,
+        has_nonempty_wal=has_nonempty_wal,
+        wal_unchanged=wal_unchanged,
+        shm_unchanged=shm_unchanged,
     )
     _write_json(output / "strategy-research-summary.json", summary, pretty=True)
     if github_step_summary:
@@ -292,7 +409,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
 
 def main(argv: list[str] | None = None) -> int:
     args = parse_args(argv)
-    research_date = date.fromisoformat(args.as_of) if args.as_of else None
+    research_date = _parse_strict_iso_date(args.as_of) if args.as_of is not None else None
     summary = export_strategy_research(
         args.database,
         args.output_dir,

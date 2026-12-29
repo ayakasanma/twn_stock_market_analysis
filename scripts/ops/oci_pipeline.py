@@ -230,8 +230,64 @@ def capture_resource_usage(
     return report
 
 
+def _reject_nonstandard_json_constant(token: str) -> Any:
+    raise ValueError(f"non-standard JSON constant is not allowed: {token}")
+
+
+def _loads_strict_json(raw: str | bytes) -> Any:
+    return json.loads(raw, parse_constant=_reject_nonstandard_json_constant)
+
+
+def _load_strict_json_file(handle: Any) -> Any:
+    return json.load(handle, parse_constant=_reject_nonstandard_json_constant)
+
+
+def _is_bool_like(value: Any) -> bool:
+    if isinstance(value, bool):
+        return True
+    t = type(value)
+    return t.__module__ == "numpy" and t.__name__ in ("bool", "bool_")
+
+
+def _strict_nonneg_int(value: Any) -> int | None:
+    if value is None or _is_bool_like(value):
+        return None
+    if isinstance(value, int):
+        return value if value >= 0 else None
+    if isinstance(value, float):
+        return int(value) if math.isfinite(value) and value >= 0 and value.is_integer() else None
+    try:
+        iv = int(str(value).strip())
+    except (TypeError, ValueError):
+        return None
+    return iv if iv >= 0 else None
+
+
+def _strict_finite_float(value: Any) -> float | None:
+    if value is None or _is_bool_like(value):
+        return None
+    try:
+        fv = float(value)
+    except (TypeError, ValueError, OverflowError):
+        return None
+    return fv if math.isfinite(fv) else None
+
+
+def _strict_optional_nonneg_int(manifest: dict[str, Any], key: str, *, default: int = 0) -> int:
+    raw = manifest.get(key)
+    if raw is None:
+        return default
+    parsed = _strict_nonneg_int(raw)
+    if parsed is None:
+        raise RuntimeError(f"manifest numeric field is invalid: {key}")
+    return parsed
+
+
 def read_json(path: Path) -> dict[str, Any]:
-    payload = json.loads(path.read_text(encoding="utf-8"))
+    try:
+        payload = _loads_strict_json(path.read_text(encoding="utf-8"))
+    except (OSError, UnicodeError, ValueError, json.JSONDecodeError) as exc:
+        raise RuntimeError(f"invalid JSON at {path}") from exc
     if not isinstance(payload, dict):
         raise RuntimeError(f"expected JSON object at {path}")
     return payload
@@ -475,7 +531,7 @@ def _fetch_bytes(url: str) -> tuple[bytes, str]:
 
 def _fetch_json(url: str) -> dict[str, Any]:
     body, _ = _fetch_bytes(url)
-    payload = json.loads(body.decode("utf-8"))
+    payload = _loads_strict_json(body.decode("utf-8"))
     if not isinstance(payload, dict):
         raise RuntimeError(f"expected object from {url}")
     return payload
@@ -525,9 +581,11 @@ def build_runtime_environments(
 
 def _validated_minimum_free_gb(value: object | None) -> float:
     raw_value = os.getenv("TWN_STOCK_MIN_FREE_GB", "8") if value is None else value
+    if isinstance(raw_value, bool):
+        raise RuntimeError("TWN_STOCK_MIN_FREE_GB must be a finite number of at least 8")
     try:
         required_gb = float(raw_value)
-    except (TypeError, ValueError) as exc:
+    except (TypeError, ValueError, OverflowError) as exc:
         raise RuntimeError("TWN_STOCK_MIN_FREE_GB must be a finite number of at least 8") from exc
     if not math.isfinite(required_gb) or required_gb < 8.0:
         raise RuntimeError("TWN_STOCK_MIN_FREE_GB must be finite and may not be below 8")
@@ -685,18 +743,24 @@ def _validate_symbol_asset_completeness(
     manifest: dict[str, Any],
     by_url: dict[str, dict[str, Any]],
 ) -> dict[str, int]:
-    exported_stock_count = int(manifest.get("exported_stock_count") or 0)
-    market_stock_count = int(manifest.get("market_stock_count") or 0)
-    exported_global_count = int(manifest.get("exported_global_stock_count") or 0)
-    expected_taiwan_assets = int(manifest.get("expected_taiwan_stock_asset_count") or 0)
-    expected_global_assets = int(manifest.get("expected_global_stock_asset_count") or 0)
-    if market_stock_count < 1800 or exported_stock_count < market_stock_count:
+    exported_stock_count = _strict_nonneg_int(manifest.get("exported_stock_count"))
+    market_stock_count = _strict_nonneg_int(manifest.get("market_stock_count"))
+    exported_global_count = _strict_optional_nonneg_int(manifest, "exported_global_stock_count", default=0)
+    expected_taiwan_assets = _strict_nonneg_int(manifest.get("expected_taiwan_stock_asset_count"))
+    expected_global_assets = _strict_optional_nonneg_int(manifest, "expected_global_stock_asset_count", default=0)
+    required_stock_assets = _strict_nonneg_int(manifest.get("required_stock_asset_count"))
+    if (
+        market_stock_count is None
+        or exported_stock_count is None
+        or market_stock_count < 1800
+        or exported_stock_count < market_stock_count
+    ):
         raise RuntimeError("manifest Taiwan stock counts are incomplete")
-    if expected_taiwan_assets != market_stock_count * 4:
+    if expected_taiwan_assets is None or expected_taiwan_assets != market_stock_count * 4:
         raise RuntimeError("manifest expected Taiwan asset count is inconsistent")
     if expected_global_assets != exported_global_count * 3:
         raise RuntimeError("manifest expected global asset count is inconsistent")
-    if int(manifest.get("required_stock_asset_count") or 0) < 4:
+    if required_stock_assets is None or required_stock_assets < 4:
         raise RuntimeError("manifest required-stock asset count is incomplete")
 
     analysis_symbols: set[str] = set()
@@ -757,8 +821,11 @@ def _validate_local_manifest_files(static_dir: Path, urls: list[Any]) -> int:
     seen_files: set[Path] = set()
     for index, entry in enumerate(urls):
         _, filename = _manifest_entry_file(entry, index=index)
+        raw_asset_path = static_root / filename
+        if raw_asset_path.is_symlink():
+            raise RuntimeError(f"manifest asset file may not be a symlink: {filename}")
         try:
-            asset_path = (static_root / filename).resolve(strict=True)
+            asset_path = raw_asset_path.resolve(strict=True)
         except OSError as exc:
             raise RuntimeError(f"manifest asset file is missing: {filename}") from exc
         if asset_path.parent != static_root or not asset_path.is_file():
@@ -770,8 +837,8 @@ def _validate_local_manifest_files(static_dir: Path, urls: list[Any]) -> int:
             raise RuntimeError(f"manifest asset file is empty: {filename}")
         try:
             with asset_path.open("r", encoding="utf-8") as handle:
-                json.load(handle)
-        except (OSError, UnicodeError, json.JSONDecodeError) as exc:
+                _load_strict_json_file(handle)
+        except (OSError, UnicodeError, ValueError, json.JSONDecodeError) as exc:
             raise RuntimeError(f"manifest asset file is not valid JSON: {filename}") from exc
     return len(seen_files)
 
@@ -785,10 +852,17 @@ def _validate_site_contract(
     required_stock_id: str,
     allow_legacy_strategy_families: bool = False,
 ) -> dict[str, Any]:
-    urls = list(manifest.get("urls") or [])
-    if int(manifest.get("count") or 0) != len(urls):
+    if not isinstance(manifest, dict):
+        raise RuntimeError("deployed manifest is not a JSON object")
+    raw_urls = manifest.get("urls")
+    if not isinstance(raw_urls, list):
+        raise RuntimeError("deployed manifest urls must be a list")
+    urls = list(raw_urls)
+    manifest_count = _strict_nonneg_int(manifest.get("count"))
+    if manifest_count is None or manifest_count != len(urls):
         raise RuntimeError("manifest count does not match urls")
-    if int(manifest.get("exported_stock_count") or 0) < 1800:
+    exported_stock_count = _strict_nonneg_int(manifest.get("exported_stock_count"))
+    if exported_stock_count is None or exported_stock_count < 1800:
         raise RuntimeError("deployed manifest has fewer than 1,800 Taiwan stocks")
     normalized_entries = [_manifest_entry_file(row, index=index) for index, row in enumerate(urls)]
     by_url = {url: row for (url, _), row in zip(normalized_entries, urls)}
@@ -805,7 +879,9 @@ def _validate_site_contract(
         ("global_cache_missing_stock_count", "global_cache_missing_stock_allowed"),
         ("global_kline_affected_stock_count", "global_kline_affected_stock_allowed"),
     ):
-        if int(manifest.get(count_key) or 0) > int(manifest.get(allowed_key) or 0):
+        count_val = _strict_optional_nonneg_int(manifest, count_key, default=0)
+        allowed_val = _strict_optional_nonneg_int(manifest, allowed_key, default=0)
+        if count_val > allowed_val:
             raise RuntimeError(f"manifest quality gate failed: {count_key}")
 
     required_kline_sources = (
@@ -822,7 +898,13 @@ def _validate_site_contract(
     required_payloads: dict[str, dict[str, Any]] = {}
     for url, allowed_sources in expected_urls:
         entry = by_url.get(url)
-        if not entry or entry.get("source") not in allowed_sources or entry.get("empty") or entry.get("error"):
+        if (
+            not entry
+            or not isinstance(entry.get("source"), str)
+            or entry.get("source") not in allowed_sources
+            or entry.get("empty")
+            or entry.get("error")
+        ):
             raise RuntimeError(f"required deployed asset failed manifest gate: {url}")
         payload = load_asset(str(entry.get("file") or ""))
         if not isinstance(payload, dict):
@@ -831,16 +913,31 @@ def _validate_site_contract(
             raise RuntimeError(f"required deployed asset is a fallback payload: {url}")
         required_payloads[url] = payload
         if "/kline?" in url:
-            bars = list(payload.get("bars") or [])
-            if int(payload.get("count") or 0) <= 0 or not bars:
+            raw_bars = payload.get("bars")
+            if not isinstance(raw_bars, list):
+                raise RuntimeError(f"required deployed K-line bars must be a list: {url}")
+            bars = raw_bars
+            bar_count = _strict_nonneg_int(payload.get("count"))
+            if bar_count is None or bar_count <= 0 or not bars:
                 raise RuntimeError(f"required deployed K-line is empty: {url}")
             latest = bars[-1]
-            values = [latest.get(key) for key in ("open", "high", "low", "close")]
-            if any(value is None or float(value) <= 0 for value in values):
+            if not isinstance(latest, dict):
+                raise RuntimeError(f"required deployed K-line latest bar is invalid: {url}")
+            parsed_ohlc = [_strict_finite_float(latest.get(key)) for key in ("open", "high", "low", "close")]
+            if any(value is None or value <= 0.0 for value in parsed_ohlc):
                 raise RuntimeError(f"required deployed K-line has invalid OHLC: {url}")
-            if float(latest["high"]) < max(float(latest["open"]), float(latest["close"])):
+            vol_v = _strict_finite_float(latest.get("volume"))
+            if vol_v is None or vol_v <= 0.0:
+                raise RuntimeError(f"required deployed K-line has invalid volume: {url}")
+            open_v, high_v, low_v, close_v = (
+                float(parsed_ohlc[0]),
+                float(parsed_ohlc[1]),
+                float(parsed_ohlc[2]),
+                float(parsed_ohlc[3]),
+            )
+            if high_v < max(open_v, close_v):
                 raise RuntimeError(f"required deployed K-line has invalid high: {url}")
-            if float(latest["low"]) > min(float(latest["open"]), float(latest["close"])):
+            if low_v > min(open_v, close_v):
                 raise RuntimeError(f"required deployed K-line has invalid low: {url}")
             if expected_session and str(latest.get("date") or "")[:10] != expected_session:
                 raise RuntimeError(f"required deployed K-line is not current for {expected_session}: {url}")
@@ -871,7 +968,8 @@ def _validate_site_contract(
         if url == "/api/market/strategy-lab":
             strategy_payload = payload
 
-    if int(manifest.get("strategy_lab_family_count") or 0) < 7:
+    family_count = _strict_nonneg_int(manifest.get("strategy_lab_family_count"))
+    if family_count is None or family_count < 7:
         raise RuntimeError("strategy lab family gate failed")
     # A pre-v9 site can still receive an incremental patch before the first
     # v9 full export, or be validated as the sealed bootstrap source. This is
@@ -898,9 +996,11 @@ def _validate_site_contract(
             raise RuntimeError("strategy lab model version gate failed")
         if not isinstance(families, list) or len(families) != len(expected_ids) or asset_ids != expected_ids:
             raise RuntimeError("strategy lab asset family IDs gate failed")
-    if int(manifest.get("strategy_lab_ready_variants") or 0) < 4:
+    ready_variants_count = _strict_nonneg_int(manifest.get("strategy_lab_ready_variants"))
+    if ready_variants_count is None or ready_variants_count < 4:
         raise RuntimeError("strategy lab ready-variant gate failed")
-    if int(manifest.get("strategy_lab_actionable_long_family_count") or 0) < 1:
+    actionable_long_count = _strict_nonneg_int(manifest.get("strategy_lab_actionable_long_family_count"))
+    if actionable_long_count is None or actionable_long_count < 1:
         raise RuntimeError("strategy lab actionable-long gate failed")
 
     recommendations_entry = by_url.get("/api/etf/recommendations")
@@ -912,26 +1012,38 @@ def _validate_site_contract(
     toolkit = load_asset(str(toolkit_entry.get("file") or ""))
     if not isinstance(recommendations, dict) or not isinstance(toolkit, dict):
         raise RuntimeError("ETF recommendations/toolkit assets must be JSON objects")
-    if int(recommendations.get("count") or 0) < 20 or len(recommendations.get("items") or []) < 20:
+    rec_count = _strict_nonneg_int(recommendations.get("count"))
+    rec_items = recommendations.get("items")
+    if rec_count is None or rec_count < 20 or not isinstance(rec_items, list) or len(rec_items) < 20:
         raise RuntimeError("ETF recommendations contain fewer than 20 items")
-    availability = toolkit.get("availability") or {}
+    availability = toolkit.get("availability")
+    if not isinstance(availability, dict):
+        raise RuntimeError("ETF toolkit availability must be a JSON object")
     for key in ("performance", "similarity", "dividend_calendar", "retirement_calculator"):
         if availability.get(key) != "ready":
             raise RuntimeError(f"ETF toolkit {key} is not ready")
-    if float(availability.get("performance_current_ratio") or 0) < 0.90:
+    perf_ratio = _strict_finite_float(availability.get("performance_current_ratio"))
+    if perf_ratio is None or perf_ratio < 0.90:
         raise RuntimeError("ETF toolkit current-price ratio is below 90%")
-    if int(availability.get("dividend_covered_etf_count") or 0) < int(
-        availability.get("dividend_tracked_etf_count") or 0
-    ):
+    div_covered = _strict_nonneg_int(availability.get("dividend_covered_etf_count"))
+    div_tracked = _strict_nonneg_int(availability.get("dividend_tracked_etf_count"))
+    if div_covered is None or div_tracked is None or div_tracked <= 0 or div_covered < div_tracked:
         raise RuntimeError("ETF toolkit dividend coverage is incomplete")
 
     if expected_session:
         if deployment_kind == "full":
-            freshness = manifest.get("production_freshness") or {}
-            if not freshness.get("ok") or str(freshness.get("target_date") or "")[:10] != expected_session:
+            freshness = manifest.get("production_freshness")
+            if not isinstance(freshness, dict):
+                raise RuntimeError("full deployment freshness metadata must be a JSON object")
+            if freshness.get("ok") is not True or str(freshness.get("target_date") or "")[:10] != expected_session:
                 raise RuntimeError("full deployment freshness target does not match the expected session")
         elif deployment_kind in {"kline", "etf"}:
-            update = ((manifest.get("incremental_updates") or {}).get(deployment_kind) or {})
+            inc_updates = manifest.get("incremental_updates")
+            if not isinstance(inc_updates, dict):
+                raise RuntimeError("incremental update metadata must be a JSON object")
+            update = inc_updates.get(deployment_kind)
+            if not isinstance(update, dict):
+                raise RuntimeError(f"incremental {deployment_kind} metadata must be a JSON object")
             if str(update.get("as_of") or update.get("target_date") or "")[:10] != expected_session:
                 raise RuntimeError(f"incremental {deployment_kind} target does not match {expected_session}")
         if deployment_kind in {"full", "etf"}:
@@ -941,11 +1053,11 @@ def _validate_site_contract(
                 raise RuntimeError("ETF toolkit expected price date is not current")
 
     return {
-        "exported_stock_count": int(manifest.get("exported_stock_count") or 0),
+        "exported_stock_count": exported_stock_count,
         "url_count": len(urls),
         "expected_session": expected_session,
         "deployment_kind": deployment_kind,
-        "recommendation_count": int(recommendations.get("count") or 0),
+        "recommendation_count": rec_count,
         **symbol_quality,
     }
 
@@ -983,7 +1095,10 @@ def validate_site_directory(
     if resolved_manifest != manifest_path or resolved_manifest.parent != static_dir:
         raise RuntimeError("static API manifest escapes the static API directory")
     manifest = read_json(resolved_manifest)
-    urls = list(manifest.get("urls") or [])
+    raw_urls = manifest.get("urls")
+    if not isinstance(raw_urls, list):
+        raise RuntimeError("deployed manifest urls must be a list")
+    urls = list(raw_urls)
     local_asset_file_count = _validate_local_manifest_files(static_dir, urls)
     result = _validate_site_contract(
         manifest,
@@ -1031,7 +1146,9 @@ def smoke_pages(
             manifest_sha256 = hashlib.sha256(manifest_body).hexdigest()
             if expected_manifest_sha256 and manifest_sha256 != expected_manifest_sha256:
                 raise RuntimeError("deployed manifest bytes do not match the candidate snapshot")
-            manifest = json.loads(manifest_body.decode("utf-8"))
+            manifest = _loads_strict_json(manifest_body.decode("utf-8"))
+            if not isinstance(manifest, dict):
+                raise RuntimeError("deployed manifest is not a JSON object")
             contract = _validate_site_contract(
                 manifest,
                 lambda filename: _fetch_json(f"{base}/static-api/{filename}?oci_smoke={cache_buster}"),
@@ -1372,7 +1489,17 @@ def run_pipeline(args: argparse.Namespace) -> int:
             )
             site_candidate = frontend / "dist"
             full_manifest = read_json(site_candidate / "static-api" / "_manifest.json")
-            full_freshness = full_manifest.get("production_freshness") or {}
+            raw_freshness = full_manifest.get("production_freshness")
+            if raw_freshness is not None and not isinstance(raw_freshness, dict):
+                raise RuntimeError("full deployment freshness metadata must be a JSON object")
+            full_freshness = raw_freshness or {}
+            market_freshness = full_freshness.get("market") if isinstance(full_freshness.get("market"), dict) else {}
+            mainforce_freshness = (
+                full_freshness.get("mainforce") if isinstance(full_freshness.get("mainforce"), dict) else {}
+            )
+            snapshot_freshness = (
+                full_freshness.get("snapshot") if isinstance(full_freshness.get("snapshot"), dict) else {}
+            )
             record["manifest_evidence"] = {
                 "generated_at": full_manifest.get("generated_at"),
                 "as_of": full_manifest.get("as_of"),
@@ -1381,15 +1508,15 @@ def run_pipeline(args: argparse.Namespace) -> int:
                     "target_date": full_freshness.get("target_date"),
                     "market_session": full_freshness.get("market_session"),
                     "market": {
-                        key: (full_freshness.get("market") or {}).get(key)
+                        key: market_freshness.get(key)
                         for key in ("ok", "errors")
                     },
                     "mainforce": {
-                        key: (full_freshness.get("mainforce") or {}).get(key)
+                        key: mainforce_freshness.get(key)
                         for key in ("ok", "errors")
                     },
                     "snapshot": {
-                        key: (full_freshness.get("snapshot") or {}).get(key)
+                        key: snapshot_freshness.get(key)
                         for key in (
                             "latest_valid_kline_date",
                             "target_kline_stocks",
@@ -1431,7 +1558,7 @@ def run_pipeline(args: argparse.Namespace) -> int:
                 },
             }
             expected_session = str(
-                ((full_manifest.get("production_freshness") or {}).get("target_date"))
+                full_freshness.get("target_date")
                 or full_manifest.get("as_of")
                 or ""
             )[:10] or None
@@ -1603,7 +1730,7 @@ def verify_authority(args: argparse.Namespace) -> int:
         "checked_at": utc_now(),
         "database": str(db_path.resolve()),
         "site": str(site.resolve()),
-        "exported_stock_count": int(manifest.get("exported_stock_count") or 0),
+        "exported_stock_count": _strict_nonneg_int(manifest.get("exported_stock_count")) or 0,
         "storage": storage,
         "site_contract": site_contract,
         "manifest_sha256": manifest_sha256,
@@ -1638,7 +1765,10 @@ def verify_authority(args: argparse.Namespace) -> int:
         for run_id, finished_at, status, database_promoted, site_promoted, report_json in rows:
             if not finished_at:
                 continue
-            finished = datetime.fromisoformat(str(finished_at).replace("Z", "+00:00"))
+            try:
+                finished = datetime.fromisoformat(str(finished_at).replace("Z", "+00:00"))
+            except ValueError:
+                continue
             if (
                 finished.astimezone(ZoneInfo("Asia/Taipei")).date() != today
                 or status != "success"
@@ -1646,8 +1776,10 @@ def verify_authority(args: argparse.Namespace) -> int:
             ):
                 continue
             try:
-                run_report = json.loads(str(report_json or "{}"))
-            except json.JSONDecodeError:
+                run_report = _loads_strict_json(str(report_json or "{}"))
+            except (ValueError, json.JSONDecodeError):
+                continue
+            if not isinstance(run_report, dict):
                 continue
             if site_stage:
                 if (
@@ -1785,17 +1917,19 @@ def _cutover_report_fingerprint(root: Path, *, not_older_than_ns: int) -> dict[s
     if metadata.st_mtime_ns + 2_000_000_000 < not_older_than_ns:
         raise RuntimeError("shadow acceptance report was not freshly rebuilt for cutover")
     try:
-        report = json.loads(report_bytes)
-    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+        report = _loads_strict_json(report_bytes.decode("utf-8"))
+    except (UnicodeDecodeError, ValueError, json.JSONDecodeError) as exc:
         raise RuntimeError("fresh shadow acceptance report is malformed") from exc
     if not isinstance(report, dict):
         raise RuntimeError("fresh shadow acceptance report is not an object")
-    current = report.get("current_authority") or {}
+    current = report.get("current_authority")
+    if not isinstance(current, dict):
+        raise RuntimeError("fresh shadow acceptance report has no exact ready current authority")
     if (
         report.get("status") != "ready"
         or report.get("errors")
         or current.get("status") != "success"
-        or not current.get("remote_verified")
+        or current.get("remote_verified") is not True
     ):
         raise RuntimeError("fresh shadow acceptance report has no exact ready current authority")
     fingerprint = {

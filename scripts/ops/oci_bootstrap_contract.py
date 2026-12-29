@@ -19,15 +19,20 @@ PROJECT_ROOT = Path(__file__).resolve().parents[2]
 if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 
-from scripts.ops.oci_pipeline import validate_database, validate_site_directory
+from scripts.ops.oci_pipeline import read_json, validate_database, validate_site_directory
 
 
 FOUR_DIGIT_STOCK = re.compile(r"^[0-9]{4}$")
 
 
+STRICT_ISO_DATE = re.compile(r"^[0-9]{4}-[0-9]{2}-[0-9]{2}$")
+
+
 def _strict_date(value: Any) -> str:
+    if not isinstance(value, str) or not STRICT_ISO_DATE.fullmatch(value):
+        raise RuntimeError(f"site authority target is not a strict ISO date: {value}")
     try:
-        return date.fromisoformat(str(value)).isoformat()
+        return date.fromisoformat(value).isoformat()
     except (TypeError, ValueError) as exc:
         raise RuntimeError(f"site authority target is not a strict ISO date: {value}") from exc
 
@@ -35,6 +40,8 @@ def _strict_date(value: Any) -> str:
 def site_authority_target(manifest: dict[str, Any]) -> str:
     """Return the newest full/incremental market target declared by the site."""
 
+    if not isinstance(manifest, dict):
+        raise RuntimeError("site manifest is not an object")
     freshness = manifest.get("production_freshness")
     if freshness is None:
         freshness = {}
@@ -64,6 +71,8 @@ def site_authority_target(manifest: dict[str, Any]) -> str:
 def site_authority_deployment_kinds(manifest: dict[str, Any], target: str) -> tuple[str, ...]:
     """Return each static contract that contributed the newest site target."""
 
+    if not isinstance(manifest, dict):
+        raise RuntimeError("site manifest is not an object")
     updates = manifest.get("incremental_updates")
     if updates is None:
         updates = {}
@@ -110,7 +119,11 @@ def validate_database_manifest_contract(
                     FROM kline_technical
                     WHERE stock_id=?
                       AND substr(date,1,10)=?
-                      AND open>0 AND high>0 AND low>0 AND close>0 AND volume>0
+                      AND open IS NOT NULL AND typeof(open) IN ('integer', 'real') AND open>0 AND open<9e999
+                      AND high IS NOT NULL AND typeof(high) IN ('integer', 'real') AND high>0 AND high<9e999
+                      AND low IS NOT NULL AND typeof(low) IN ('integer', 'real') AND low>0 AND low<9e999
+                      AND close IS NOT NULL AND typeof(close) IN ('integer', 'real') AND close>0 AND close<9e999
+                      AND volume IS NOT NULL AND typeof(volume) IN ('integer', 'real') AND volume>0 AND volume<9e999
                     """,
                     (required_stock_id, target),
                 ).fetchone()[0]
@@ -125,7 +138,11 @@ def validate_database_manifest_contract(
                     WHERE substr(k.date,1,10)=?
                       AND LENGTH(s.stock_id)=4
                       AND s.stock_id GLOB '[0-9][0-9][0-9][0-9]'
-                      AND k.open>0 AND k.high>0 AND k.low>0 AND k.close>0 AND k.volume>0
+                      AND k.open IS NOT NULL AND typeof(k.open) IN ('integer', 'real') AND k.open>0 AND k.open<9e999
+                      AND k.high IS NOT NULL AND typeof(k.high) IN ('integer', 'real') AND k.high>0 AND k.high<9e999
+                      AND k.low IS NOT NULL AND typeof(k.low) IN ('integer', 'real') AND k.low>0 AND k.low<9e999
+                      AND k.close IS NOT NULL AND typeof(k.close) IN ('integer', 'real') AND k.close>0 AND k.close<9e999
+                      AND k.volume IS NOT NULL AND typeof(k.volume) IN ('integer', 'real') AND k.volume>0 AND k.volume<9e999
                     """,
                     (target,),
                 ).fetchone()[0]
@@ -165,9 +182,7 @@ def validate_bootstrap_authority(database: Path, site: Path) -> dict[str, Any]:
         deployment_kind="rollback",
     )
     manifest_path = site / "static-api" / "_manifest.json"
-    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
-    if not isinstance(manifest, dict):
-        raise RuntimeError("site manifest is not an object")
+    manifest = read_json(manifest_path)
     freshness = manifest.get("production_freshness")
     if not isinstance(freshness, dict) or freshness.get("ok") is not True:
         raise RuntimeError("bootstrap site base has no successful production freshness gate")
