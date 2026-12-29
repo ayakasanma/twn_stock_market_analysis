@@ -1,3 +1,5 @@
+import { assessStrategyDecisionDate, latestIsoDate, normalizeIsoDate } from "../models/chartModel.js";
+
 const TAIPEI_DATE = new Intl.DateTimeFormat("en-CA", {
   timeZone: "Asia/Taipei", year: "numeric", month: "2-digit", day: "2-digit",
 });
@@ -199,12 +201,107 @@ export function computeIntradayRangePosition(price, low, high) {
   return Math.max(0, Math.min(100, Math.round(pct * 10) / 10));
 }
 
-export function evaluateStrategyPriceStatus(price, signal) {
+export function evaluateStrategyPriceStatus(price, signal, dateContext = null) {
   const p = finiteNum(price);
   if (!signal || typeof signal !== "object") {
-    return { state: "none", label: "無盤後策略資料", tone: "flat", buyRange: null, riskStop: null, targets: [] };
+    return {
+      state: "none",
+      label: "無盤後策略資料",
+      tone: "flat",
+      buyRange: null,
+      riskStop: null,
+      targets: [],
+      isHistorical: false,
+      strategyDate: null,
+      latestKlineDate: null,
+    };
   }
+  const opts = dateContext && typeof dateContext === "object"
+    ? dateContext
+    : (typeof dateContext === "string" ? { latestKlineDate: dateContext } : {});
+  const mergedContext = {
+    ...opts,
+    rowAsOf: opts.rowAsOf ?? signal.as_of,
+  };
+  const fallbackRefKlineDate = latestIsoDate(
+    opts.latestKlineDate,
+    opts.marketKlineDate,
+    opts.manifestKlineDate,
+    opts.payloadAsOf,
+    signal.as_of,
+  );
   const validation = signal.strategy_validation;
+  if (!validation || typeof validation !== "object") {
+    return {
+      state: "not_executable",
+      label: "無可執行進場計畫",
+      tone: "flat",
+      detail: "目前僅列觀察，無觸發之可執行進場區間",
+      buyRange: null,
+      riskStop: null,
+      targets: [],
+      isHistorical: false,
+      strategyDate: normalizeIsoDate(signal.as_of) || normalizeIsoDate(opts.payloadAsOf),
+      latestKlineDate: fallbackRefKlineDate,
+    };
+  }
+  const dateStatus = assessStrategyDecisionDate(validation, mergedContext);
+  const dateMeta = {
+    isHistorical: dateStatus.isHistorical,
+    strategyDate: dateStatus.strategyDate,
+    latestKlineDate: dateStatus.latestKlineDate,
+  };
+
+  if (dateStatus.isHistorical) {
+    if (validation.exit_alert?.triggered === true) {
+      return {
+        state: "historical",
+        label: "歷史訊號（曾觸發出場警戒）",
+        tone: "warn",
+        detail: `${dateStatus.detail}；先前盤後曾觸發出場警戒，請待完整盤後分析更新`,
+        buyRange: null,
+        riskStop: null,
+        targets: [],
+        ...dateMeta,
+      };
+    }
+    if (validation.is_active_signal === false) {
+      return {
+        state: "not_executable",
+        label: "策略待更新",
+        tone: "flat",
+        detail: `盤後策略基準日 ${dateStatus.strategyDate}（K 線已更新至 ${dateStatus.latestKlineDate}），當日未觸發可執行訊號，等待完整盤後分析更新`,
+        buyRange: null,
+        riskStop: null,
+        targets: [],
+        ...dateMeta,
+      };
+    }
+    return {
+      state: "historical",
+      label: "歷史訊號",
+      tone: "warn",
+      detail: `${dateStatus.detail}；盤後策略尚未更新，不疊加可執行買點價位`,
+      buyRange: null,
+      riskStop: null,
+      targets: [],
+      ...dateMeta,
+    };
+  }
+
+  if (!dateStatus.isConsistent) {
+    return {
+      state: "not_executable",
+      label: dateStatus.label || "日期未對齊",
+      tone: "flat",
+      detail: dateStatus.detail || "盤後策略日期與最新 K 線日期未對齊，不提供可執行價位",
+      buyRange: null,
+      riskStop: null,
+      targets: [],
+      ...dateMeta,
+    };
+  }
+
   if (validation?.exit_alert?.triggered === true) {
     return {
       state: "exit_alert",
@@ -214,6 +311,7 @@ export function evaluateStrategyPriceStatus(price, signal) {
       buyRange: null,
       riskStop: finiteNum(signal.exit_plan?.stop ?? signal.entry_plan?.risk_stop ?? signal.suggest_stop_loss),
       targets: [],
+      ...dateMeta,
     };
   }
   const decision = validation?.final_decision || validation?.decision;
@@ -241,6 +339,7 @@ export function evaluateStrategyPriceStatus(price, signal) {
       buyRange: null,
       riskStop: null,
       targets: [],
+      ...dateMeta,
     };
   }
   const riskStop = finiteNum(signal.suggest_stop_loss ?? signal.entry_plan?.risk_stop ?? signal.exit_plan?.stop);
@@ -250,7 +349,7 @@ export function evaluateStrategyPriceStatus(price, signal) {
   const buyRange = [buyLow, buyHigh];
 
   if (p === null || p <= 0) {
-    return { state: "pending_price", label: "待盤中成交價", tone: "flat", buyRange, riskStop, targets };
+    return { state: "pending_price", label: "待盤中成交價", tone: "flat", buyRange, riskStop, targets, ...dateMeta };
   }
   if (riskStop !== null && riskStop > 0 && p <= riskStop) {
     const gapPct = Math.round(((p - riskStop) / riskStop) * 10000) / 100;
@@ -263,6 +362,7 @@ export function evaluateStrategyPriceStatus(price, signal) {
       buyRange,
       riskStop,
       targets,
+      ...dateMeta,
     };
   }
   if (p >= buyLow && p <= buyHigh) {
@@ -275,6 +375,7 @@ export function evaluateStrategyPriceStatus(price, signal) {
       buyRange,
       riskStop,
       targets,
+      ...dateMeta,
     };
   }
   if (p < buyLow) {
@@ -288,6 +389,7 @@ export function evaluateStrategyPriceStatus(price, signal) {
       buyRange,
       riskStop,
       targets,
+      ...dateMeta,
     };
   }
   const gapPct = Math.round(((p - buyHigh) / buyHigh) * 10000) / 100;
@@ -301,6 +403,7 @@ export function evaluateStrategyPriceStatus(price, signal) {
       buyRange,
       riskStop,
       targets,
+      ...dateMeta,
     };
   }
   return {
@@ -312,6 +415,7 @@ export function evaluateStrategyPriceStatus(price, signal) {
     buyRange,
     riskStop,
     targets,
+    ...dateMeta,
   };
 }
 

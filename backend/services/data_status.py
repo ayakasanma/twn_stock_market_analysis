@@ -9,7 +9,10 @@ from sqlalchemy.orm import Session
 
 from backend.database import database_url
 from backend.services.sql_compat import FOUR_DIGIT_STOCK_SQL
-from backend.services.data_quality import latest_kline_quality_audit
+from backend.services.data_quality import (
+    audit_mainforce_history_coverage,
+    latest_kline_quality_audit,
+)
 
 
 KLINE_READY_BARS = 240
@@ -129,6 +132,23 @@ def database_status(db: Session) -> dict[str, Any]:
     industry_signals = _coverage_counts(db, "segment_signal_snapshot", "segment_id", "date")
     etf_basic = _table_summary(db, "etf_basic")
     quality = latest_kline_quality_audit(db)
+    try:
+        mainforce_history_audit = audit_mainforce_history_coverage(db, include_as_of=True)
+    except Exception:
+        mainforce_history_audit = {
+            "status": "unavailable",
+            "ok": False,
+            "sessions_checked": 0,
+            "complete_session_count": 0,
+            "incomplete_session_count": 0,
+            "severe_gap_session_count": 0,
+            "incomplete_dates": [],
+            "severe_gap_dates": [],
+            "density_warning_dates": [],
+            "worst_session": None,
+            "incomplete_sessions": [],
+            "sessions": [],
+        }
 
     kline_ready_240 = int(
         _scalar(
@@ -193,6 +213,11 @@ def database_status(db: Session) -> dict[str, Any]:
             **mainforce,
             "history_ready_stocks": mainforce_history_ready,
             "history_ready_days": 60,
+            "recent_sessions_checked": int(mainforce_history_audit.get("sessions_checked") or 0),
+            "recent_incomplete_sessions": int(mainforce_history_audit.get("incomplete_session_count") or 0),
+            "recent_incomplete_dates": list(mainforce_history_audit.get("incomplete_dates") or []),
+            "recent_severe_gap_dates": list(mainforce_history_audit.get("severe_gap_dates") or []),
+            "history_coverage_ok": bool(mainforce_history_audit.get("ok", False)),
         },
         {"key": "etf_basic", "label": "ETF 清單", "group": "etf", **etf_basic},
         {
@@ -245,7 +270,15 @@ def database_status(db: Session) -> dict[str, Any]:
             },
             "institutional": institutional,
             "custodian": {**custodian, "snapshot_days": tdcc_dates, "can_compare": tdcc_dates >= 2},
-            "mainforce": mainforce,
+            "mainforce": {
+                **mainforce,
+                "history_ready_stocks": mainforce_history_ready,
+                "history_ready_days": 60,
+                "recent_session_audit": mainforce_history_audit,
+                "recent_incomplete_dates": list(mainforce_history_audit.get("incomplete_dates") or []),
+                "recent_incomplete_sessions": int(mainforce_history_audit.get("incomplete_session_count") or 0),
+                "recent_severe_gap_dates": list(mainforce_history_audit.get("severe_gap_dates") or []),
+            },
             "etf_holdings": {
                 **etf_holdings,
                 "snapshot_days": etf_snapshot_days,
@@ -257,6 +290,7 @@ def database_status(db: Session) -> dict[str, Any]:
             "global_indicators": global_indicators,
             "industry_signals": industry_signals,
             "data_quality": quality,
+            "mainforce_history_audit": mainforce_history_audit,
         },
         "categories": categories,
     }

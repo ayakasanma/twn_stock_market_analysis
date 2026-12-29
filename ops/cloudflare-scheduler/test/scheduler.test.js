@@ -6,6 +6,7 @@ import worker, {
   TWSE_OPENAPI_HOLIDAY_URL,
   TWSE_RWD_HOLIDAY_URL,
   handleScheduled,
+  isClosedCalendarRow,
   isTaiwanTradingDay,
   parseTwseDateIso,
 } from "../src/index.js";
@@ -186,3 +187,96 @@ test("handleScheduled falls back to main when GITHUB_REF is whitespace-only", as
   assert.equal(dispatchedBody.ref, "release/v2");
 });
 
+test("2027-02-01 last trading day dispatches while Feb 2-10 stay closed and Feb 11 opens", async () => {
+  const openapi2027 = [
+    { Date: "1160101", Name: "中華民國開國紀念日", Description: "依規定放假1日。" },
+    { Date: "1160104", Name: "國曆新年開始交易日", Description: "國曆新年開始交易。" },
+    {
+      Date: "1160201",
+      Name: "農曆春節前最後交易日",
+      Description: "農曆春節前最後交易。<br>2月2日及2月3日市場無交易，僅辦理結算交割作業。<br>",
+    },
+    { Date: "1160202", Name: "市場無交易，僅辦理結算交割作業。", Description: "" },
+    { Date: "1160203", Name: "市場無交易，僅辦理結算交割作業。", Description: "" },
+    ...Array.from({ length: 7 }, (_, i) => ({
+      Date: `11602${String(i + 4).padStart(2, "0")}`,
+      Name: "農曆除夕及春節",
+      Description:
+        "依規定於2月4日至2月10日放假7日。2月6日及2月7日(初一及初二)適逢例假日，於2月9日（星期二）及2月10日（星期三）補假。",
+    })),
+    { Date: "1160211", Name: "農曆春節後開始交易日", Description: "農曆春節後開始交易。" },
+    {
+      Date: "1161231",
+      Name: "117年中華民國開國紀念日",
+      Description: "中華民國開國紀念日為117年1月1日適逢星期六，於116年12月31日（星期五）補假1日。",
+    },
+  ];
+  const fetchOpenApi = async (url) => {
+    if (url === TWSE_OPENAPI_HOLIDAY_URL) {
+      return new Response(JSON.stringify(openapi2027), {
+        status: 200,
+        headers: { "Content-Type": "application/json" },
+      });
+    }
+    if (url.includes("/dispatches")) {
+      return new Response(null, { status: 204 });
+    }
+    throw new Error(`unexpected URL: ${url}`);
+  };
+
+  const feb01 = await isTaiwanTradingDay("2027-02-01", fetchOpenApi);
+  assert.equal(feb01.tradingDay, true);
+  assert.equal(feb01.reason, "official_open");
+
+  const dispatchFeb01 = await handleScheduled(
+    { cron: "55 5 * * 1-5" },
+    { GITHUB_OWNER: "ayakasanma", GITHUB_REPO: "twn_stock_market_analysis", GITHUB_TOKEN: "tok" },
+    { fetchImpl: fetchOpenApi, now: new Date("2027-02-01T05:55:00.000Z") }
+  );
+  assert.equal(dispatchFeb01.dispatched, true);
+  assert.equal(dispatchFeb01.date, "2027-02-01");
+
+  for (const closedDay of [
+    "2027-01-01",
+    "2027-02-02",
+    "2027-02-03",
+    "2027-02-04",
+    "2027-02-05",
+    "2027-02-08",
+    "2027-02-09",
+    "2027-02-10",
+    "2027-12-31",
+  ]) {
+    const status = await isTaiwanTradingDay(closedDay, fetchOpenApi);
+    assert.equal(status.tradingDay, false, closedDay);
+    assert.equal(status.reason, "official_closed", closedDay);
+  }
+
+  const feb11 = await isTaiwanTradingDay("2027-02-11", fetchOpenApi);
+  assert.equal(feb11.tradingDay, true);
+  assert.equal(feb11.reason, "official_open");
+
+  // Legacy 2022 format (same-day no-trading note under 最後交易日) must still close,
+  // while 2023 multiline wording and RWD \r\n wording must stay open.
+  assert.equal(
+    isClosedCalendarRow("2022-01-27", {
+      Name: "農曆春節前最後交易日",
+      Description: "1月27日市場無交易，僅辦理結算交割作業。",
+    }),
+    true
+  );
+  assert.equal(
+    isClosedCalendarRow("2027-02-01", {
+      Name: "農曆春節前最後交易日",
+      Description: "農曆春節前最後交易。\r\n2月2日及2月3日市場無交易，僅辦理結算交割作業。\r\n",
+    }),
+    false
+  );
+  assert.equal(
+    isClosedCalendarRow("2023-01-17", {
+      Name: "農曆春節前最後交易日",
+      Description: "農曆春節前最後交易。\r\n1月18日及1月19日市場無交易，僅辦理結算交割作業。",
+    }),
+    false
+  );
+});

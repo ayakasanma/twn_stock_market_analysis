@@ -1,10 +1,16 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import {
+  assessStrategyDecisionDate,
+  assessWatchlistRowDate,
   isStrategyDecisionExecutable,
   isWatchlistPlanExecutable,
+  latestIsoDate,
   mergeChartMarkers,
   normalizeChartBars,
+  normalizeIsoDate,
+  resolveLatestKlineBarDate,
+  resolveManifestKlineDate,
   selectAnalysisPatternsForTimeframe,
 } from "./chartModel.js";
 
@@ -69,6 +75,228 @@ test("strategy and watchlist execution gates fail closed unless evidence_gate.ac
       `expected isWatchlistPlanExecutable to reject ${JSON.stringify(badRange)}`,
     );
   }
+});
+
+test("ISO date normalization and manifest/bar resolution validate real calendar dates", () => {
+  assert.equal(normalizeIsoDate("2026-12-28"), "2026-12-28");
+  assert.equal(normalizeIsoDate(" 2026-12-28T13:45:00+08:00 "), "2026-12-28");
+  assert.equal(normalizeIsoDate("2024-02-29"), "2024-02-29");
+  for (const bad of ["2026-02-29", "2026-02-30", "2026-13-01", "2026/12/28", "not-a-date", "", "  ", null, undefined, 20261228, true]) {
+    assert.equal(normalizeIsoDate(bad), null);
+  }
+  assert.equal(latestIsoDate("2026-12-24", "bad", "2026-12-28", "2026-12-26"), "2026-12-28");
+  assert.equal(latestIsoDate(null, "", "bad"), null);
+
+  assert.equal(
+    resolveManifestKlineDate({
+      as_of: "2026-12-24",
+      production_freshness: { target_date: "2026-12-24" },
+      incremental_updates: { kline: { as_of: "2026-12-28" } },
+    }),
+    "2026-12-28",
+  );
+  assert.equal(
+    resolveManifestKlineDate({
+      as_of: "2026-12-28",
+      production_freshness: { target_date: "2026-12-28" },
+    }),
+    "2026-12-28",
+  );
+  assert.equal(
+    resolveLatestKlineBarDate([
+      { date: "2026-12-24" },
+      { date: "2026-12-28" },
+      { date: "2026-12-26" },
+    ]),
+    "2026-12-28",
+  );
+});
+
+test("strategy decisions become non-executable historical signals once K-lines advance past strategy date", () => {
+  const decision = {
+    as_of: "2026-12-24",
+    signal_date: "2026-12-24",
+    signal_age_bars: 0,
+    is_active_signal: true,
+    final_decision: "buy_on_confirmation",
+    evidence_gate: { actionable: true },
+    entry: { range: [100, 105], valid_bars: 3 },
+  };
+
+  // Fresh equal dates remain executable
+  const freshStatus = assessStrategyDecisionDate(decision, {
+    latestKlineDate: "2026-12-24",
+    analysisAsOf: "2026-12-24",
+  });
+  assert.equal(freshStatus.status, "current");
+  assert.equal(freshStatus.isConsistent, true);
+  assert.equal(freshStatus.isHistorical, false);
+  assert.equal(isStrategyDecisionExecutable(decision, { latestKlineDate: "2026-12-24", analysisAsOf: "2026-12-24" }), true);
+
+  // Static mode after market-close K-line patch (K-line 12/28 > strategy/analysis 12/24)
+  const staleStatic = assessStrategyDecisionDate(decision, {
+    latestKlineDate: "2026-12-28",
+    marketKlineDate: "2026-12-28",
+    analysisAsOf: "2026-12-24",
+  });
+  assert.equal(staleStatic.status, "historical");
+  assert.equal(staleStatic.isConsistent, false);
+  assert.equal(staleStatic.isHistorical, true);
+  assert.equal(staleStatic.strategyDate, "2026-12-24");
+  assert.equal(staleStatic.latestKlineDate, "2026-12-28");
+  assert.equal(staleStatic.label, "歷史訊號");
+  assert.equal(staleStatic.detail, "歷史訊號（策略日 2026-12-24，K 線已更新至 2026-12-28）");
+  assert.equal(isStrategyDecisionExecutable(decision, { latestKlineDate: "2026-12-28", analysisAsOf: "2026-12-24" }), false);
+  assert.equal(isStrategyDecisionExecutable(decision, "2026-12-28"), false);
+
+  // Live API mode where analysis.as_of updated to 12/28 while cached strategy_decision.as_of is still 12/24
+  const staleLive = assessStrategyDecisionDate(decision, { analysisAsOf: "2026-12-28" });
+  assert.equal(staleLive.status, "historical");
+  assert.equal(staleLive.isHistorical, true);
+  assert.equal(staleLive.isConsistent, false);
+  assert.equal(isStrategyDecisionExecutable(decision, { analysisAsOf: "2026-12-28" }), false);
+
+  // Suspended stock whose own K-line stayed at 12/24 while market K-line moved to 12/28
+  assert.equal(
+    isStrategyDecisionExecutable(decision, { latestKlineDate: "2026-12-24", marketKlineDate: "2026-12-28" }),
+    false,
+  );
+});
+
+test("multi-bar confirmation windows stay executable only when evaluated on latest K-line date and within valid_bars", () => {
+  const inWindow = {
+    as_of: "2026-12-28",
+    signal_date: "2026-12-24",
+    signal_age_bars: 2,
+    is_active_signal: true,
+    decision: "buy_on_confirmation",
+    evidence_gate: { actionable: true },
+    entry: { range: [100, 105], valid_bars: 3 },
+  };
+  assert.equal(isStrategyDecisionExecutable(inWindow, "2026-12-28"), true);
+  // Once next trading day K-line arrives, decision.as_of lags behind
+  assert.equal(isStrategyDecisionExecutable(inWindow, "2026-12-29"), false);
+  // Exceeding valid_bars fails closed as historical
+  assert.equal(isStrategyDecisionExecutable({ ...inWindow, signal_age_bars: 4 }, "2026-12-28"), false);
+  // Older signal_date without explicit valid_bars window fails closed as historical
+  const noWindow = {
+    as_of: "2026-12-28",
+    signal_date: "2026-12-24",
+    is_active_signal: true,
+    decision: "buy_on_confirmation",
+    evidence_gate: { actionable: true },
+    entry: { range: [100, 105] },
+  };
+  const noWindowStatus = assessStrategyDecisionDate(noWindow, "2026-12-28");
+  assert.equal(noWindowStatus.status, "historical");
+  assert.equal(noWindowStatus.isHistorical, true);
+  assert.equal(isStrategyDecisionExecutable(noWindow, "2026-12-28"), false);
+});
+
+test("fresh non-executable wait/avoid decisions with signal_age_bars 1..3 and valid_bars=0 are not falsely flagged historical", () => {
+  for (const [decisionKind, actionable] of [
+    ["wait_chip_confirmation", true],
+    ["wait_backtest_evidence", false],
+    ["wait_integrated_confirmation", true],
+    ["avoid_or_reduce", true],
+    ["wait_entry_open", true],
+  ]) {
+    const freshBlocked = {
+      as_of: "2026-12-28",
+      signal_date: "2026-12-24",
+      signal_age_bars: 2,
+      is_active_signal: true,
+      decision: decisionKind,
+      final_decision: decisionKind,
+      evidence_gate: { actionable },
+      entry: { range: [], valid_bars: 0 },
+    };
+    const status = assessStrategyDecisionDate(freshBlocked, {
+      latestKlineDate: "2026-12-28",
+      analysisAsOf: "2026-12-28",
+    });
+    assert.equal(status.status, "current", `${decisionKind} should be current on matching as_of`);
+    assert.equal(status.isHistorical, false, `${decisionKind} must not be falsely labeled historical`);
+    assert.equal(status.isConsistent, true);
+    assert.equal(isStrategyDecisionExecutable(freshBlocked, "2026-12-28"), false);
+
+    // 1-arg call without external date also must not falsely flag historical
+    assert.equal(assessStrategyDecisionDate(freshBlocked).isHistorical, false);
+
+    // Once K-line advances past as_of, it DOES become historical
+    const staleBlocked = assessStrategyDecisionDate(freshBlocked, "2026-12-29");
+    assert.equal(staleBlocked.status, "historical");
+    assert.equal(staleBlocked.isHistorical, true);
+    assert.equal(staleBlocked.detail, "歷史訊號（策略日 2026-12-28，K 線已更新至 2026-12-29）");
+
+    // Beyond the 3-bar confirmation lookback (age > 3) still marks historical
+    const expiredBlocked = assessStrategyDecisionDate({ ...freshBlocked, signal_age_bars: 4 }, "2026-12-28");
+    assert.equal(expiredBlocked.status, "historical");
+    assert.equal(expiredBlocked.isHistorical, true);
+  }
+});
+
+test("strategy date checks fail closed on missing dates (with reference), invalid dates, and reversed dates", () => {
+  const undated = {
+    is_active_signal: true,
+    decision: "buy_on_confirmation",
+    evidence_gate: { actionable: true },
+    entry: { range: [100, 105] },
+  };
+  // Explicit K-line date requires a verifiable strategy/analysis date
+  const missingStatus = assessStrategyDecisionDate(undated, { latestKlineDate: "2026-12-28" });
+  assert.equal(missingStatus.status, "missing_strategy_date");
+  assert.equal(missingStatus.isConsistent, false);
+  assert.equal(isStrategyDecisionExecutable(undated, { latestKlineDate: "2026-12-28" }), false);
+
+  // Fallback to analysisAsOf when decision lacks as_of/signal_date
+  assert.equal(isStrategyDecisionExecutable(undated, { latestKlineDate: "2026-12-28", analysisAsOf: "2026-12-28" }), true);
+  assert.equal(isStrategyDecisionExecutable(undated, { latestKlineDate: "2026-12-28", analysisAsOf: "2026-12-24" }), false);
+
+  // Decision with only signal_date
+  assert.equal(isStrategyDecisionExecutable({ ...undated, signal_date: "2026-12-28" }, "2026-12-28"), true);
+  assert.equal(isStrategyDecisionExecutable({ ...undated, signal_date: "2026-12-24" }, "2026-12-28"), false);
+
+  // Malformed dates always fail closed
+  assert.equal(isStrategyDecisionExecutable({ ...undated, as_of: "2026-02-30" }, "2026-12-28"), false);
+  assert.equal(isStrategyDecisionExecutable({ ...undated, as_of: "2026-12-28" }, "bad-date"), false);
+  assert.equal(isStrategyDecisionExecutable({ ...undated, as_of: "2026-12-24", signal_date: "2026-12-28" }), false);
+
+  // Strategy date newer than loaded K-line fails closed
+  const newerStrategy = assessStrategyDecisionDate({ ...undated, as_of: "2026-12-29" }, "2026-12-28");
+  assert.equal(newerStrategy.status, "kline_older_than_strategy");
+  assert.equal(newerStrategy.isConsistent, false);
+  assert.equal(isStrategyDecisionExecutable({ ...undated, as_of: "2026-12-29" }, "2026-12-28"), false);
+});
+
+test("watchlist plan executability enforces both manifest K-line date and live row.as_of consistency", () => {
+  const row = {
+    stock_id: "2330",
+    as_of: "2026-12-24",
+    suggest_buy_range: [1000, 1020],
+    strategy_validation: {
+      as_of: "2026-12-24",
+      signal_date: "2026-12-24",
+      is_active_signal: true,
+      decision: "wait_pullback",
+      evidence_gate: { actionable: true },
+    },
+  };
+  assert.equal(isWatchlistPlanExecutable(row, { latestKlineDate: "2026-12-24", payloadAsOf: "2026-12-24" }), true);
+
+  // Static mode: manifest K-line updated to 12/28 while entry-signals row is still 12/24
+  const staleStatus = assessWatchlistRowDate(row, { latestKlineDate: "2026-12-28", payloadAsOf: "2026-12-24" });
+  assert.equal(staleStatus.isHistorical, true);
+  assert.equal(staleStatus.detail, "歷史訊號（策略日 2026-12-24，K 線已更新至 2026-12-28）");
+  assert.equal(isWatchlistPlanExecutable(row, { latestKlineDate: "2026-12-28", payloadAsOf: "2026-12-24" }), false);
+
+  // Live API mode: row.as_of is 12/28 while cached strategy_validation.as_of is 12/24 (even 1-arg call)
+  const liveMismatchRow = { ...row, as_of: "2026-12-28" };
+  assert.equal(assessWatchlistRowDate(liveMismatchRow).isHistorical, true);
+  assert.equal(isWatchlistPlanExecutable(liveMismatchRow), false);
+
+  // Suspended stock row lagging market payloadAsOf
+  assert.equal(isWatchlistPlanExecutable(row, { payloadAsOf: "2026-12-28" }), false);
 });
 
 test("daily analysis patterns are never exposed under weekly or monthly timeframes", () => {

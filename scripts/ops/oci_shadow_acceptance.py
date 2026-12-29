@@ -33,6 +33,8 @@ if str(ROOT) not in sys.path:
 from backend.services.scheduled_refresh import (  # noqa: E402
     TWSE_HOLIDAY_SCHEDULE_URL,
     TWSE_RWD_HOLIDAY_SCHEDULE_URL,
+    _parse_roc_calendar_date,
+    calendar_rows_years,
     market_session_from_calendar_rows,
     normalize_twse_rwd_holiday_rows,
 )
@@ -106,23 +108,14 @@ def _calendar_payload(rows: Any, *, required_year: int) -> list[dict[str, Any]]:
         raise RuntimeError("TWSE holiday calendar is not a JSON object list")
     if not rows:
         raise RuntimeError("TWSE holiday calendar is empty")
-    years = set()
-    for row in rows:
-        raw = str(row.get("Date") or "").strip()
-        if len(raw) == 7 and raw.isdigit():
-            years.add(int(raw[:3]) + 1911)
+    years = calendar_rows_years(rows)
     if required_year not in years:
         raise RuntimeError(f"TWSE holiday calendar does not cover {required_year}")
     return rows
 
 
 def _calendar_years(rows: list[dict[str, Any]]) -> set[int]:
-    years: set[int] = set()
-    for row in rows:
-        raw = str(row.get("Date") or "").strip()
-        if len(raw) == 7 and raw.isdigit():
-            years.add(int(raw[:3]) + 1911)
-    return years
+    return calendar_rows_years(rows)
 
 
 def _fetch_rwd_calendar_year(year: int, *, timeout: int) -> list[dict[str, Any]]:
@@ -193,14 +186,13 @@ def load_official_calendar(
                 previous_rows = _fetch_rwd_calendar_year(required_year - 1, timeout=timeout)
         merged_by_date: dict[str, dict[str, Any]] = {}
         for row in previous_rows:
-            raw_date = str(row.get("Date") or "").strip()
-            if (
-                len(raw_date) == 7
-                and raw_date.isdigit()
-                and int(raw_date[:3]) + 1911 == required_year - 1
-            ):
-                merged_by_date[raw_date] = row
-        merged_by_date.update({str(row.get("Date")): row for row in rows})
+            parsed = _parse_roc_calendar_date(row.get("Date"))
+            if parsed is not None and parsed.year == required_year - 1:
+                merged_by_date[parsed.isoformat()] = row
+        for row in rows:
+            parsed = _parse_roc_calendar_date(row.get("Date"))
+            key = parsed.isoformat() if parsed is not None else str(row.get("Date"))
+            merged_by_date[key] = row
         rows = list(merged_by_date.values())
         cached = {"fetched_at": utc_now(), "rows": rows}
         atomic_write_json(cache_path, cached)

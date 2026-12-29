@@ -517,6 +517,49 @@ class ShadowAcceptanceTests(unittest.TestCase):
             ["2026-07-09", "2026-07-10", "2026-07-14"],
         )
 
+    def test_official_calendar_2027_last_trading_day_feb01_stays_open(self):
+        rows_2027 = [
+            {"Date": "1160101", "Name": "中華民國開國紀念日", "Description": "依規定放假1日。"},
+            {"Date": "1160104", "Name": "國曆新年開始交易日", "Description": "國曆新年開始交易。"},
+            {
+                "Date": "1160201",
+                "Name": "農曆春節前最後交易日",
+                "Description": "農曆春節前最後交易。<br>2月2日及2月3日市場無交易，僅辦理結算交割作業。<br>",
+            },
+            {"Date": "1160202", "Name": "市場無交易，僅辦理結算交割作業。", "Description": ""},
+            {"Date": "1160203", "Name": "市場無交易，僅辦理結算交割作業。", "Description": ""},
+            *[
+                {
+                    "Date": f"11602{day:02d}",
+                    "Name": "農曆除夕及春節",
+                    "Description": (
+                        "依規定於2月4日至2月10日放假7日。"
+                        "2月6日及2月7日(初一及初二)適逢例假日，於2月9日（星期二）及2月10日（星期三）補假。"
+                    ),
+                }
+                for day in range(4, 11)
+            ],
+            {"Date": "1160211", "Name": "農曆春節後開始交易日", "Description": "農曆春節後開始交易。"},
+        ]
+        # On 2027-02-01 14:00 Taipei (06:00 UTC), Feb 1 is an open session.
+        self.assertEqual(
+            expected_market_sessions(
+                rows_2027,
+                now=datetime(2027, 2, 1, 6, 0, tzinfo=timezone.utc),
+                count=3,
+            ),
+            ["2027-01-28", "2027-01-29", "2027-02-01"],
+        )
+        # On 2027-02-11 14:00 Taipei (06:00 UTC), Feb 2..10 are closed while Feb 1 and Feb 11 are open.
+        self.assertEqual(
+            expected_market_sessions(
+                rows_2027,
+                now=datetime(2027, 2, 11, 6, 0, tzinfo=timezone.utc),
+                count=5,
+            ),
+            ["2027-01-27", "2027-01-28", "2027-01-29", "2027-02-01", "2027-02-11"],
+        )
+
     def test_cross_year_window_requires_prior_official_calendar_rows(self):
         now = datetime(2026, 1, 5, 7, 0, tzinfo=timezone.utc)
         current_only = [{"Date": "1150101", "Name": "休市", "Description": "休市"}]

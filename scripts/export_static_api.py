@@ -201,6 +201,119 @@ def require_current_etf_toolkit_run(
     raise RuntimeError("production ETF freshness/coverage gate failed: " + detail)
 
 
+def _parse_iso_date(raw: Any) -> date | None:
+    if isinstance(raw, datetime):
+        return raw.date()
+    if isinstance(raw, date):
+        return raw
+    if not raw:
+        return None
+    try:
+        return date.fromisoformat(str(raw)[:10])
+    except ValueError:
+        return None
+
+
+def write_export_checkpoint_report(
+    db,
+    output_path: Path,
+    *,
+    refresh_mode: str,
+    status: str,
+    preflight: dict[str, Any] | None,
+    freshness: dict[str, Any] | None,
+    refresh_result: dict[str, Any] | None,
+    error: str | None = None,
+) -> dict[str, Any]:
+    """Write validated SQLite checkpoint evidence for deploy workflow cache preservation."""
+    try:
+        quick_check = str(db.execute(text("PRAGMA quick_check")).scalar() or "").strip().lower()
+        quick_check_ok = quick_check == "ok"
+    except Exception:
+        db.rollback()
+        quick_check_ok = False
+
+    after_snap = (freshness or {}).get("snapshot") if isinstance(freshness, dict) else {}
+    before_snap = (preflight or {}).get("snapshot") if isinstance(preflight, dict) else {}
+    after_snap = after_snap if isinstance(after_snap, dict) else {}
+    before_snap = before_snap if isinstance(before_snap, dict) else {}
+
+    market_ok = bool(((freshness or {}).get("market") or {}).get("ok"))
+    mainforce_ok = bool(((freshness or {}).get("mainforce") or {}).get("ok"))
+    before_market_ok = bool(((preflight or {}).get("market") or {}).get("ok"))
+    before_mainforce_ok = bool(((preflight or {}).get("mainforce") or {}).get("ok"))
+    no_low_density = int(after_snap.get("target_mainforce_below_required_stocks") or 0) == 0
+
+    progressed = bool(
+        market_ok
+        and (
+            not before_market_ok
+            or (mainforce_ok and not before_mainforce_ok)
+            or int(after_snap.get("target_kline_stocks") or 0)
+            > int(before_snap.get("target_kline_stocks") or 0)
+            or int(after_snap.get("target_institutional_stocks") or 0)
+            > int(before_snap.get("target_institutional_stocks") or 0)
+            or int(after_snap.get("target_mainforce_stocks") or 0)
+            > int(before_snap.get("target_mainforce_stocks") or 0)
+        )
+    )
+
+    ready = False
+    reason = "not_validated"
+    if not quick_check_ok:
+        ready = False
+        reason = "sqlite_quick_check_failed"
+    elif not no_low_density:
+        ready = False
+        reason = "low_density_mainforce_rows_present"
+    elif status == "success":
+        ready = True
+        reason = "export_succeeded"
+    elif market_ok and progressed:
+        ready = True
+        reason = (
+            "validated_market_and_mainforce_checkpoint"
+            if mainforce_ok
+            else "validated_market_checkpoint"
+        )
+    elif market_ok:
+        ready = False
+        reason = "validated_market_unchanged"
+    else:
+        ready = False
+        reason = "market_freshness_not_validated"
+
+    wal_checkpointed = False
+    if ready:
+        try:
+            db.execute(text("PRAGMA wal_checkpoint(TRUNCATE)"))
+            wal_checkpointed = True
+        except Exception:
+            db.rollback()
+
+    payload: dict[str, Any] = {
+        "status": status,
+        "refresh_mode": refresh_mode,
+        "target_date": (freshness or {}).get("target_date") if isinstance(freshness, dict) else None,
+        "aborted_stage": (refresh_result or {}).get("aborted_stage") if isinstance(refresh_result, dict) else None,
+        "database_checkpoint_ready": ready,
+        "database_checkpoint_reason": reason,
+        "wal_checkpointed": wal_checkpointed,
+        "validated_checkpoints": {
+            "sqlite_quick_check_ok": quick_check_ok,
+            "market_with_institutional_valid": market_ok,
+            "mainforce_valid": mainforce_ok,
+            "no_low_density_mainforce": no_low_density,
+            "progressed_from_preflight": progressed,
+        },
+        "error": error[:1000] if error else None,
+        "freshness": freshness,
+    }
+    output_path.parent.mkdir(parents=True, exist_ok=True)
+    output_path.write_text(json.dumps(payload, ensure_ascii=False, indent=2, default=str), encoding="utf-8")
+    return payload
+
+
 def _run_refresh_with_production_preflight(
     db,
     *,
@@ -231,11 +344,15 @@ def _run_refresh_with_production_preflight(
             flush=True,
         )
 
+    expected_target = _parse_iso_date(preflight.get("target_date")) if isinstance(preflight, dict) else None
+    fail_fast = bool(require_production_freshness and refresh_mode in {"daily", "bootstrap", "full"})
     refresh_result = run_refresh_pipeline(
         db,
         mode=refresh_mode,
         progress_cb=progress_cb,
         mainforce_reuse_preflight=preflight,
+        fail_fast_on_production_freshness=fail_fast,
+        expected_target=expected_target,
     )
     if preflight is not None:
         refresh_result["production_preflight"] = preflight
@@ -1452,6 +1569,7 @@ def export_static_api(
     required_stock_ids: list[str] | None = None,
     require_production_freshness: bool = False,
     stock_workers: int = 1,
+    checkpoint_report: Path | None = None,
 ) -> dict[str, Any]:
     export_started = time.perf_counter()
     if out_dir.exists():
@@ -1463,6 +1581,27 @@ def export_static_api(
     exporter = StaticApiExporter(out_dir)
     refresh_result: dict[str, Any] | None = None
     production_preflight: dict[str, Any] | None = None
+    freshness: dict[str, Any] | None = None
+    checkpoint_emitted = False
+
+    def _emit_checkpoint(status: str, error: str | None = None) -> None:
+        nonlocal checkpoint_emitted
+        if checkpoint_report is None:
+            return
+        try:
+            write_export_checkpoint_report(
+                db,
+                checkpoint_report,
+                refresh_mode=refresh_mode,
+                status=status,
+                preflight=production_preflight,
+                freshness=freshness,
+                refresh_result=refresh_result,
+                error=error,
+            )
+            checkpoint_emitted = True
+        except Exception as cp_exc:
+            print(f"[static-export] checkpoint report write failed: {cp_exc}", flush=True)
 
     try:
         refresh_result, production_preflight = _run_refresh_with_production_preflight(
@@ -1473,20 +1612,66 @@ def export_static_api(
             progress_cb=lambda msg, pct: print(f"{pct:3d}% {msg}"),
         )
 
-        freshness: dict[str, Any] | None = None
         if require_production_freshness:
-            require_current_etf_toolkit_run(
-                refresh_result,
-                refresh_mode=refresh_mode,
-                skip_refresh=skip_refresh,
+            aborted_stage = (
+                refresh_result.get("aborted_stage")
+                if isinstance(refresh_result, dict)
+                else None
             )
             freshness = production_freshness_report(db)
-            current_mainforce_run = require_current_mainforce_run(
-                refresh_result,
-                refresh_mode=refresh_mode,
-                skip_refresh=skip_refresh,
-                final_freshness=freshness,
-            )
+            if aborted_stage:
+                mf_latest = (
+                    (refresh_result.get("mainforce") or {}).get("latest")
+                    if isinstance(refresh_result, dict)
+                    else None
+                )
+                freshness["aborted_stage"] = aborted_stage
+                freshness["current_mainforce_run_observed"] = (
+                    {
+                        key: mf_latest.get(key)
+                        for key in (
+                            "status",
+                            "aborted_before_batch",
+                            "source_probe",
+                            "reused_verified_snapshot",
+                            "verified_target_date",
+                            "stocks_requested",
+                            "stocks_loaded",
+                            "failed_count",
+                            "stocks_empty_or_untrusted",
+                            "source_date_counts",
+                        )
+                    }
+                    if isinstance(mf_latest, dict)
+                    else None
+                )
+                freshness["persisted_preflight"] = production_preflight
+                print(
+                    "[static-export] production freshness "
+                    + json.dumps(freshness, ensure_ascii=False, default=str),
+                    flush=True,
+                )
+                err_msg = "production freshness gate failed: " + "; ".join(
+                    freshness.get("errors") or [f"aborted at {aborted_stage}"]
+                )
+                _emit_checkpoint("failed", err_msg)
+                raise RuntimeError(err_msg)
+
+            try:
+                require_current_etf_toolkit_run(
+                    refresh_result,
+                    refresh_mode=refresh_mode,
+                    skip_refresh=skip_refresh,
+                )
+                current_mainforce_run = require_current_mainforce_run(
+                    refresh_result,
+                    refresh_mode=refresh_mode,
+                    skip_refresh=skip_refresh,
+                    final_freshness=freshness,
+                )
+            except Exception as gate_exc:
+                _emit_checkpoint("failed", str(gate_exc))
+                raise
             # The 16:20 writer already gates its own current HTTP run. The final
             # deploy treats the persisted same-day snapshot as authority so a
             # transient 17:10 third-party retry failure cannot reject an already
@@ -1496,6 +1681,8 @@ def export_static_api(
                     key: current_mainforce_run.get(key)
                     for key in (
                         "status",
+                        "aborted_before_batch",
+                        "source_probe",
                         "reused_verified_snapshot",
                         "verified_target_date",
                         "stocks_considered",
@@ -1527,9 +1714,9 @@ def export_static_api(
                 flush=True,
             )
             if not freshness["ok"]:
-                raise RuntimeError(
-                    "production freshness gate failed: " + "; ".join(freshness["errors"])
-                )
+                err_msg = "production freshness gate failed: " + "; ".join(freshness["errors"])
+                _emit_checkpoint("failed", err_msg)
+                raise RuntimeError(err_msg)
 
         as_of = latest_as_of(db)
         health = exporter.record("/api/health", {"status": "ok", "mode": "static", "as_of": str(as_of)})
@@ -1966,6 +2153,7 @@ def export_static_api(
                 **strategy_quality,
             }
         )
+        _emit_checkpoint("success")
         return {
             "out_dir": str(out_dir),
             "urls": len(exporter.urls),
@@ -1973,6 +2161,10 @@ def export_static_api(
             "global_stocks": len(global_symbols),
             "as_of": str(as_of),
         }
+    except Exception as exc:
+        if checkpoint_report is not None and not checkpoint_emitted:
+            _emit_checkpoint("failed", str(exc))
+        raise
     finally:
         db.close()
 
@@ -1991,6 +2183,12 @@ def main() -> None:
         default=1,
         help="per-stock export workers (1-8, production default: 1)",
     )
+    parser.add_argument(
+        "--checkpoint-report",
+        type=Path,
+        default=None,
+        help="Optional JSON path to record validated SQLite checkpoint readiness.",
+    )
     args = parser.parse_args()
 
     result = export_static_api(
@@ -2001,6 +2199,7 @@ def main() -> None:
         required_stock_ids=list(args.required_stock_id or []),
         require_production_freshness=bool(args.require_production_freshness),
         stock_workers=max(1, min(int(args.stock_workers), 8)),
+        checkpoint_report=args.checkpoint_report,
     )
     print(json.dumps(result, ensure_ascii=False, indent=2))
 

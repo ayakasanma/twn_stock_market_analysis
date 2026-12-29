@@ -518,5 +518,33 @@ test("hasExecutableTradePlan honors final_decision veto in lockstep with chartMo
   );
 });
 
-
-
+test("hasExecutableTradePlan and trade_plan bucket suppress stale historical signals after K-line updates", () => {
+  const signal = {
+    stock_id: "2330",
+    name: "台積電",
+    family: "ma20_pullback",
+    as_of: "2026-12-24",
+    signal_date: "2026-12-24",
+    signal_age_bars: 0,
+    is_active_signal: true,
+    decision: "wait_pullback",
+    evidence_gate: { actionable: true, direction: "long" },
+    entry: { range: [1000, 1020], valid_bars: 3 },
+  };
+  assert.equal(hasExecutableTradePlan(signal, { latestKlineDate: "2026-12-24", payloadAsOf: "2026-12-24" }), true);
+  assert.equal(hasExecutableTradePlan(signal, { latestKlineDate: "2026-12-28", payloadAsOf: "2026-12-24" }), false);
+  assert.equal(
+    filterAndSortSignals([signal], {
+      bucket: "trade_plan",
+      dateContext: { latestKlineDate: "2026-12-24", payloadAsOf: "2026-12-24" },
+    }).length,
+    1,
+  );
+  assert.equal(
+    filterAndSortSignals([signal], {
+      bucket: "trade_plan",
+      dateContext: { latestKlineDate: "2026-12-28", payloadAsOf: "2026-12-24" },
+    }).length,
+    0,
+  );
+});

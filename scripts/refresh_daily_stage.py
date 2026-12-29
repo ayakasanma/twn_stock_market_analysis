@@ -19,7 +19,11 @@ from backend.database import SessionLocal, init_database_schema
 from backend.config import get_settings
 from backend.services.data_quality import audit_and_repair_kline_data
 from backend.services.public_data_loader import load_twse_public_data
-from backend.services.refresh_pipeline import catch_up_market_data, refresh_mainforce_latest
+from backend.services.refresh_pipeline import (
+    catch_up_market_data,
+    refresh_mainforce_latest,
+    selective_market_target_fetch,
+)
 from backend.services.sinotrade_market_loader import load_stock_list_free
 from backend.services.sinotrade_chip_loader import (
     LATEST_SNAPSHOT_MIN_ROWS,
@@ -66,6 +70,10 @@ def should_retry_mainforce_attempt(
     """
     if not isinstance(latest_summary, dict):
         return True, "missing_attempt_summary"
+    if latest_summary.get("aborted_before_batch"):
+        probe = latest_summary.get("source_probe") or {}
+        probe_reason = str(probe.get("reason") or "not_ready")
+        return True, f"upstream_source_probe:{probe_reason}"
     requested = int(latest_summary.get("stocks_requested") or 0)
     loaded = int(latest_summary.get("stocks_loaded") or 0)
     failed = int(latest_summary.get("failed_count") or 0)
@@ -156,6 +164,162 @@ def _merge_delta_mainforce_summary(
     }
 
 
+def evaluate_stage_db_checkpoint(
+    db,
+    *,
+    stage: str,
+    before_snapshot: dict[str, Any],
+    after_snapshot: dict[str, Any],
+    stage_succeeded: bool,
+    min_stock_count: int = 1800,
+    min_kline_ratio: float = 0.95,
+    min_institutional_ratio: float = 0.90,
+    min_mainforce_ratio: float = 0.95,
+    min_kline_stocks: int = 1800,
+    min_institutional_stocks: int = 1600,
+    min_mainforce_stocks: int = 1700,
+) -> dict[str, Any]:
+    """Determine whether the SQLite DB contains strictly validated progress worth caching.
+
+    Prevents a downstream failure (for example Sinotrade still serving a stale
+    date at 16:45) from discarding already-validated target-session K-line and
+    institutional data, while strictly refusing to mark unvalidated, degraded,
+    or integrity-failed DBs as checkpoint-ready.
+    """
+    try:
+        quick_check = str(db.execute(text("PRAGMA quick_check")).scalar() or "").strip().lower()
+        quick_check_ok = quick_check == "ok"
+    except Exception:
+        db.rollback()
+        quick_check_ok = False
+
+    kline_after = validate_market_close_snapshot(
+        after_snapshot,
+        min_stock_count=min_stock_count,
+        min_kline_ratio=min_kline_ratio,
+        min_institutional_ratio=min_institutional_ratio,
+        min_kline_stocks=min_kline_stocks,
+        min_institutional_stocks=min_institutional_stocks,
+        require_institutional=False,
+    )
+    market_full_after = validate_market_close_snapshot(
+        after_snapshot,
+        min_stock_count=min_stock_count,
+        min_kline_ratio=min_kline_ratio,
+        min_institutional_ratio=min_institutional_ratio,
+        min_kline_stocks=min_kline_stocks,
+        min_institutional_stocks=min_institutional_stocks,
+        require_institutional=True,
+    )
+    market_full_before = validate_market_close_snapshot(
+        before_snapshot,
+        min_stock_count=min_stock_count,
+        min_kline_ratio=min_kline_ratio,
+        min_institutional_ratio=min_institutional_ratio,
+        min_kline_stocks=min_kline_stocks,
+        min_institutional_stocks=min_institutional_stocks,
+        require_institutional=True,
+    )
+    mainforce_after = validate_mainforce_snapshot(
+        after_snapshot,
+        min_stock_count=min_stock_count,
+        min_mainforce_ratio=min_mainforce_ratio,
+        min_mainforce_stocks=min_mainforce_stocks,
+    )
+    no_low_density = int(after_snapshot.get("target_mainforce_below_required_stocks") or 0) == 0
+
+    progressed_market = bool(
+        market_full_after["ok"]
+        and (
+            not market_full_before["ok"]
+            or int(after_snapshot.get("target_kline_stocks") or 0)
+            > int(before_snapshot.get("target_kline_stocks") or 0)
+            or int(after_snapshot.get("target_institutional_stocks") or 0)
+            > int(before_snapshot.get("target_institutional_stocks") or 0)
+            or int(after_snapshot.get("target_mainforce_stocks") or 0)
+            > int(before_snapshot.get("target_mainforce_stocks") or 0)
+        )
+    )
+
+    ready = False
+    reason = "stage_not_validated"
+    if stage == "final-validate":
+        ready = False
+        reason = "read_only_stage"
+    elif not quick_check_ok:
+        ready = False
+        reason = "sqlite_quick_check_failed"
+    elif not no_low_density:
+        ready = False
+        reason = "low_density_mainforce_rows_present"
+    elif stage_succeeded:
+        ready = True
+        reason = "stage_succeeded"
+    elif stage == "mainforce":
+        if progressed_market:
+            ready = True
+            reason = "validated_market_prerequisite_checkpoint"
+        elif market_full_after["ok"]:
+            ready = False
+            reason = "market_prerequisite_unchanged"
+        else:
+            ready = False
+            reason = "market_prerequisite_not_validated"
+    elif stage == "market-close":
+        if kline_after["ok"]:
+            ready = True
+            reason = "validated_kline_checkpoint"
+        else:
+            ready = False
+            reason = "kline_coverage_not_validated"
+
+    wal_checkpointed = False
+    if ready:
+        try:
+            db.execute(text("PRAGMA wal_checkpoint(TRUNCATE)"))
+            wal_checkpointed = True
+        except Exception:
+            db.rollback()
+
+    return {
+        "database_checkpoint_ready": ready,
+        "reason": reason,
+        "wal_checkpointed": wal_checkpointed,
+        "validated_checkpoints": {
+            "sqlite_quick_check_ok": quick_check_ok,
+            "kline_valid": bool(kline_after["ok"]),
+            "market_with_institutional_valid": bool(market_full_after["ok"]),
+            "mainforce_valid": bool(mainforce_after["ok"]),
+            "no_low_density_mainforce": no_low_density,
+            "progressed_from_before": progressed_market,
+        },
+    }
+
+
+def _collect_mainforce_history_diagnostic(db, target) -> dict[str, Any] | None:
+    try:
+        from backend.services.data_quality import audit_mainforce_history_coverage
+
+        audit = audit_mainforce_history_coverage(
+            db,
+            lookback_sessions=10,
+            as_of=target,
+            include_as_of=False,
+            record_audit=False,
+        )
+        return {
+            "ok": bool(audit.get("ok")),
+            "sessions_checked": int(audit.get("sessions_checked") or 0),
+            "incomplete_session_count": int(audit.get("incomplete_session_count") or 0),
+            "incomplete_dates": list(audit.get("incomplete_dates") or []),
+            "severe_gap_dates": list(audit.get("severe_gap_dates") or []),
+            "worst_session": audit.get("worst_session"),
+        }
+    except Exception as exc:
+        db.rollback()
+        return {"ok": None, "error": str(exc)[:300]}
+
+
 def _write_report(report: dict[str, Any], output: Path) -> None:
     output.parent.mkdir(parents=True, exist_ok=True)
     output.write_text(json.dumps(report, ensure_ascii=False, indent=2, default=str), encoding="utf-8")
@@ -179,7 +343,26 @@ def _write_report(report: dict[str, Any], output: Path) -> None:
         f"full `{snapshot.get('target_mainforce_full_density_stocks', 0)}`, "
         f"sparse-valid `{snapshot.get('target_mainforce_sparse_valid_stocks', 0)}`, "
         f"below-required `{snapshot.get('target_mainforce_below_required_stocks', 0)}`",
+        f"- Validated DB checkpoint ready: `{bool(report.get('database_checkpoint_ready'))}` (`{report.get('database_checkpoint_reason', 'n/a')}`)",
     ]
+    attempts = report.get("attempts") or []
+    if attempts:
+        last_attempt = attempts[-1]
+        probe = (
+            last_attempt.get("source_probe")
+            or ((last_attempt.get("mainforce") or {}).get("latest") or {}).get("source_probe")
+        )
+        if isinstance(probe, dict):
+            lines.append(
+                f"- Source pre-probe: `ready={bool(probe.get('ready'))}`, `reason={probe.get('reason')}`"
+            )
+    hist_audit = report.get("mainforce_history_audit")
+    if isinstance(hist_audit, dict) and hist_audit.get("incomplete_dates"):
+        lines.append(
+            "- Historical mainforce gap warning (non-blocking): "
+            f"`{', '.join(hist_audit['incomplete_dates'])}` "
+            f"(severe: `{', '.join(hist_audit.get('severe_gap_dates') or []) or 'none'}`)"
+        )
     errors = validation.get("errors") or report.get("errors") or []
     if errors:
         lines.extend(["", "### Validation failures", *[f"- {error}" for error in errors]])
@@ -242,6 +425,21 @@ def run_stage(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
                 report["validation"] = pre_validation
                 report["skipped_refresh"] = True
                 report["status"] = "success"
+                report["validated_checkpoints"] = {
+                    "sqlite_quick_check_ok": True,
+                    "kline_valid": True,
+                    "market_with_institutional_valid": args.stage == "mainforce",
+                    "mainforce_valid": args.stage == "mainforce",
+                    "no_low_density_mainforce": int(
+                        before_snapshot.get("target_mainforce_below_required_stocks") or 0
+                    )
+                    == 0,
+                    "progressed_from_before": False,
+                }
+                report["database_checkpoint_ready"] = False
+                report["database_checkpoint_reason"] = "skipped_already_valid"
+                if args.stage in {"mainforce", "final-validate"}:
+                    report["mainforce_history_audit"] = _collect_mainforce_history_diagnostic(db, target)
                 return 0, report
 
         first_mainforce_summary: dict[str, Any] | None = None
@@ -261,22 +459,48 @@ def run_stage(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
                             )
                         )
                 if args.stage == "market-close":
-                    attempt_result["market"] = catch_up_market_data(db, progress_cb=_progress)
-                    attempt_result["data_quality"] = audit_and_repair_kline_data(
+                    market_res = catch_up_market_data(
                         db,
-                        fix=True,
-                        lookback_days=60,
+                        progress_cb=_progress,
+                        expected_target=target,
+                        probe_target_sources=True,
                     )
+                    attempt_result["market"] = market_res
+                    if isinstance(market_res, dict) and market_res.get("source_probe"):
+                        attempt_result["source_probe"] = market_res["source_probe"]
+                    if isinstance(market_res, dict) and market_res.get("aborted_before_batch"):
+                        attempt_result["aborted_before_batch"] = True
+                    else:
+                        attempt_result["data_quality"] = audit_and_repair_kline_data(
+                            db,
+                            fix=True,
+                            lookback_days=60,
+                        )
                 elif args.stage == "mainforce":
-                    # Re-check the official same-day market bundle first. The
-                    # 16:20 stage must not assume that the earlier close job
-                    # already received the final TWSE/TPEx institutional file.
-                    attempt_result["market_prerequisite"] = load_twse_public_data(
+                    # Re-check the official same-day market bundle without
+                    # re-fetching already-validated exchanges or wiping prior
+                    # attempt progress when only one feed timed out.
+                    prereq_res = selective_market_target_fetch(
                         db,
                         target,
-                        target,
+                        require_institutional=True,
                         max_workers=get_settings().data_refresh_max_workers,
+                        min_stock_count=args.min_stock_count,
+                        min_kline_ratio=args.min_kline_ratio,
+                        min_institutional_ratio=args.min_institutional_ratio,
+                        min_kline_stocks=args.min_kline_stocks,
+                        min_institutional_stocks=args.min_institutional_stocks,
                     )
+                    attempt_result["market_prerequisite"] = prereq_res
+                    if (
+                        int(prereq_res.get("kline_upserted") or 0) > 0
+                        or int(prereq_res.get("kline_tpex_upserted") or 0) > 0
+                    ):
+                        attempt_result["market_prerequisite_audit"] = audit_and_repair_kline_data(
+                            db,
+                            fix=True,
+                            lookback_days=60,
+                        )
                     prerequisite_snapshot = scheduled_data_snapshot(db, target)
                     prerequisite_validation = validate_market_close_snapshot(
                         prerequisite_snapshot,
@@ -304,6 +528,7 @@ def run_stage(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
                     can_delta_retry = bool(
                         attempt > 1
                         and first_mainforce_summary is not None
+                        and not bool(first_mainforce_summary.get("aborted_before_batch"))
                         and 0 < len(missing_target) < active_count
                         and int(first_mainforce_summary.get("stocks_requested") or 0) >= active_count
                         and str(first_mainforce_summary.get("row_floor_policy") or "")
@@ -319,6 +544,7 @@ def run_stage(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
                             max_workers=workers,
                             minimum_rows_by_stock=row_floors,
                             expected_trade_date=target,
+                            probe_before_batch=False,
                         )
                         combined_latest = _merge_delta_mainforce_summary(
                             first_mainforce_summary,
@@ -331,20 +557,35 @@ def run_stage(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
                         }
                         first_mainforce_summary = combined_latest
                     else:
-                        mainforce = refresh_mainforce_latest(db, progress_cb=_progress, as_of=target)
+                        mainforce = refresh_mainforce_latest(
+                            db,
+                            progress_cb=_progress,
+                            as_of=target,
+                            probe_before_batch=True,
+                        )
                         # The selected IDs are reused by the full pipeline but are noisy
                         # diagnostic output for a scheduled all-market refresh.
                         mainforce.pop("stock_ids", None)
                         attempt_result["mainforce"] = mainforce
                         if isinstance(mainforce.get("latest"), dict):
                             first_mainforce_summary = dict(mainforce["latest"])
+                            if mainforce["latest"].get("source_probe"):
+                                attempt_result["source_probe"] = mainforce["latest"]["source_probe"]
+                            if mainforce["latest"].get("aborted_before_batch"):
+                                attempt_result["aborted_before_batch"] = True
 
                     # A delayed/missed cron should not leave yesterday empty
                     # until its stock reaches the weekly rotation. Repair only
                     # the immediately preceding effective market session and
-                    # only stocks with no snapshot at all.
+                    # only stocks with no snapshot at all, once Sinotrade is
+                    # confirmed live for today.
+                    latest_aborted = bool(
+                        ((attempt_result.get("mainforce") or {}).get("latest") or {}).get(
+                            "aborted_before_batch"
+                        )
+                    )
                     previous_dates = prerequisite_snapshot.get("baseline_dates") or []
-                    if previous_dates:
+                    if previous_dates and not latest_aborted:
                         previous_date = datetime.fromisoformat(str(previous_dates[0])).date()
                         missing_previous = missing_mainforce_stock_ids(db, previous_date)
                         if missing_previous:
@@ -418,6 +659,25 @@ def run_stage(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
                 report["validation"] = validation
                 if validation["ok"]:
                     report["status"] = "success"
+                    checkpoint = evaluate_stage_db_checkpoint(
+                        db,
+                        stage=args.stage,
+                        before_snapshot=before_snapshot,
+                        after_snapshot=snapshot,
+                        stage_succeeded=True,
+                        min_stock_count=args.min_stock_count,
+                        min_kline_ratio=args.min_kline_ratio,
+                        min_institutional_ratio=args.min_institutional_ratio,
+                        min_mainforce_ratio=args.min_mainforce_ratio,
+                        min_kline_stocks=args.min_kline_stocks,
+                        min_institutional_stocks=args.min_institutional_stocks,
+                        min_mainforce_stocks=args.min_mainforce_stocks,
+                    )
+                    report["validated_checkpoints"] = checkpoint["validated_checkpoints"]
+                    report["database_checkpoint_ready"] = checkpoint["database_checkpoint_ready"]
+                    report["database_checkpoint_reason"] = checkpoint["reason"]
+                    if args.stage in {"mainforce", "final-validate"}:
+                        report["mainforce_history_audit"] = _collect_mainforce_history_diagnostic(db, target)
                     return 0, report
             except Exception as exc:
                 db.rollback()
@@ -447,6 +707,27 @@ def run_stage(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
                     )
                     time.sleep(args.retry_seconds)
 
+        final_snapshot = report.get("after") or scheduled_data_snapshot(db, target)
+        report["after"] = final_snapshot
+        checkpoint = evaluate_stage_db_checkpoint(
+            db,
+            stage=args.stage,
+            before_snapshot=before_snapshot,
+            after_snapshot=final_snapshot,
+            stage_succeeded=False,
+            min_stock_count=args.min_stock_count,
+            min_kline_ratio=args.min_kline_ratio,
+            min_institutional_ratio=args.min_institutional_ratio,
+            min_mainforce_ratio=args.min_mainforce_ratio,
+            min_kline_stocks=args.min_kline_stocks,
+            min_institutional_stocks=args.min_institutional_stocks,
+            min_mainforce_stocks=args.min_mainforce_stocks,
+        )
+        report["validated_checkpoints"] = checkpoint["validated_checkpoints"]
+        report["database_checkpoint_ready"] = checkpoint["database_checkpoint_ready"]
+        report["database_checkpoint_reason"] = checkpoint["reason"]
+        if args.stage in {"mainforce", "final-validate"}:
+            report["mainforce_history_audit"] = _collect_mainforce_history_diagnostic(db, target)
         report["status"] = "failed"
         return 1, report
     finally:
