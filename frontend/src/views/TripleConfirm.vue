@@ -1,88 +1,122 @@
 <template>
   <div class="triple-confirm">
-    <StrategyEvidence
-      family="breakout"
-      title="三重驗證：突破技術基線"
-      note="最長十年的 K 線回測只驗證突破時機；投信剛介入與族群熱度是當期疊加確認，缺任一核心資料的股票不會假設為通過。"
-    />
     <div class="card">
-      <h2>三重驗證策略（全台股）</h2>
-      <p class="muted">
-        條件：技術面突破 + 投信剛介入 + 族群共識（同產業熱度）。
-      </p>
-      <div class="tools-row">
-        <label>最低成交量(張)
-          <input type="number" min="0" step="100" v-model.number="minVolume" :disabled="isStaticApiMode" />
+      <div class="page-head">
+        <div class="page-head-main">
+          <div class="page-meta">
+            <span v-if="asOf" class="ui-pill accent num">基準日 {{ asOf }}</span>
+            <span class="ui-pill muted num">
+              {{ query ? `符合 ${filteredItems.length} / ${items.length} 檔` : `共 ${items.length} 檔` }}
+            </span>
+            <span v-if="isStaticApiMode" class="ui-pill muted num">
+              量 ≥ 1,500 張 · 100 日突破 · 族群熱度 ≥ 35%
+            </span>
+          </div>
+        </div>
+        <div class="page-actions">
+          <input v-model.trim="query" type="search" class="quick-filter" placeholder="篩選代號、名稱或族群" />
+          <button type="button" class="btn-ghost btn-sm" :disabled="loading" @click="fetchData(true)">
+            {{ loading ? "載入中…" : "重新整理" }}
+          </button>
+        </div>
+      </div>
+
+      <div v-if="!isStaticApiMode" class="param-row">
+        <label>最低成交量 (張)
+          <input type="number" min="0" step="100" v-model.number="minVolume" />
         </label>
         <label>突破回看天數
-          <input type="number" min="60" max="180" step="5" v-model.number="breakoutLookback" :disabled="isStaticApiMode" />
+          <input type="number" min="60" max="180" step="5" v-model.number="breakoutLookback" />
         </label>
         <label>族群熱度下限
-          <input type="number" min="0.3" max="1" step="0.05" v-model.number="minIndustryBreadth" :disabled="isStaticApiMode" />
+          <input type="number" min="0.3" max="1" step="0.05" v-model.number="minIndustryBreadth" />
         </label>
-        <button :disabled="loading" @click="fetchData(true)">{{ loading ? "載入中…" : "重新載入" }}</button>
+        <button type="button" class="secondary btn-sm" :disabled="loading" @click="fetchData(true)">套用條件</button>
       </div>
-      <p v-if="isStaticApiMode" class="static-note">正式站使用每日預先計算的標準參數（成交量 1,500 張、回看 100 日、族群熱度 35%）；避免修改後請求不存在的靜態檔。</p>
-      <p v-if="error" class="error">{{ error }}</p>
-      <p v-else-if="asOf" class="muted">基準日：{{ asOf }}（共 {{ items.length }} 檔）</p>
 
-      <div v-if="items.length" class="table-wrap">
-      <table>
-        <thead>
-          <tr>
-            <th>代碼</th>
-            <th>名稱</th>
-            <th>機會分數</th>
-            <th>三重狀態</th>
-            <th>排序依據說明</th>
-            <th class="col-group">精細族群</th>
-            <th class="col-tags">熱門標籤</th>
-            <th>壓力突破價</th>
-            <th>收盤</th>
-            <th>量比</th>
-            <th>投信近3日</th>
-            <th>投信前7日</th>
-            <th>月營收YOY%</th>
-            <th>EPS</th>
-            <th>族群熱度</th>
-          </tr>
-        </thead>
-        <tbody>
-          <tr v-for="r in items" :key="r.stock_id">
-            <td>{{ r.stock_id }}</td>
-            <td>
-              <router-link :to="`/chart?stock_id=${r.stock_id}&auto=1`" class="stock-link">{{ r.name }}</router-link>
-            </td>
-            <td class="score">{{ r.ranking_score != null ? Number(r.ranking_score).toFixed(2) : "-" }}</td>
-            <td><FactorStateBadges :items="tripleStates(r)" /></td>
-            <td class="reason">{{ r.ranking_reason || "-" }}</td>
-            <td class="col-group">{{ r.precise_group || "-" }}</td>
-            <td class="reason col-tags">{{ (r.hot_tags && r.hot_tags.length) ? r.hot_tags.join(" / ") : "-" }}</td>
-            <td>{{ r.pressure_break_price != null ? Number(r.pressure_break_price).toFixed(2) : "-" }}</td>
-            <td>{{ r.close != null ? Number(r.close).toFixed(2) : "-" }}</td>
-            <td>{{ r.volume_ratio != null ? Number(r.volume_ratio).toFixed(2) : "-" }}</td>
-            <td class="positive">{{ r.trust_recent3_net != null ? Number(r.trust_recent3_net).toLocaleString() : "-" }}</td>
-            <td :class="r.trust_prior7_net > 0 ? 'negative' : 'muted'">
-              {{ r.trust_prior7_net != null ? Number(r.trust_prior7_net).toLocaleString() : "-" }}
-            </td>
-            <td :class="signedTone(r.fundamental_revenue_yoy)">
-              {{ r.fundamental_revenue_yoy == null ? "-" : Number(r.fundamental_revenue_yoy).toFixed(1) }}
-            </td>
-            <td :class="signedTone(r.fundamental_eps_basic)">
-              {{ r.fundamental_eps_basic == null ? "-" : Number(r.fundamental_eps_basic).toFixed(2) }}
-            </td>
-            <td>{{ r.industry_hot_count }}/{{ r.industry_total_count }}（{{ pct(r.industry_breadth) }}）</td>
-          </tr>
-        </tbody>
-      </table>
+      <details class="ui-disclosure">
+        <summary>三重驗證條件與技術回測基線</summary>
+        <div class="ui-disclosure__body">
+          <p class="criteria-line">
+            同時檢視三項條件：技術面突破壓力價、投信近期初介入、同族群熱度達共識門檻。
+          </p>
+          <StrategyEvidence
+            family="breakout"
+            title="三重驗證：突破技術基線"
+            note="技術回測驗證突破時機；投信初介入與族群熱度為當期疊加確認條件。"
+          />
+        </div>
+      </details>
+
+      <p v-if="error" class="ui-note error">{{ error }}</p>
+
+      <div v-if="filteredItems.length" class="table-wrap">
+        <table>
+          <thead>
+            <tr>
+              <th>股票 / 族群</th>
+              <th class="align-right">機會分數</th>
+              <th>三重狀態</th>
+              <th class="align-right">收盤 / 壓力價</th>
+              <th class="align-right">量比</th>
+              <th class="align-right">投信 3日 / 前7日</th>
+              <th class="align-right">營收 YoY / EPS</th>
+              <th>族群熱度與重點</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr v-for="r in filteredItems" :key="r.stock_id">
+              <td>
+                <div class="stock-cell">
+                  <div class="stock-cell-head">
+                    <span class="stock-cell-code">{{ r.stock_id }}</span>
+                    <router-link :to="`/chart?stock_id=${r.stock_id}&auto=1`" class="stock-link">{{ r.name }}</router-link>
+                  </div>
+                  <div class="stock-cell-sub">
+                    <span v-if="r.precise_group">{{ r.precise_group }}</span>
+                    <span v-for="tag in topTags(r.hot_tags)" :key="tag" class="inline-tag">{{ tag }}</span>
+                    <span v-if="(r.hot_tags?.length || 0) > 2" class="muted" :title="r.hot_tags.join(' / ')">+{{ r.hot_tags.length - 2 }}</span>
+                  </div>
+                </div>
+              </td>
+              <td class="num align-right score">{{ r.ranking_score != null ? Number(r.ranking_score).toFixed(2) : "—" }}</td>
+              <td><FactorStateBadges :items="tripleStates(r)" /></td>
+              <td class="num align-right">
+                <div><strong>{{ r.close != null ? Number(r.close).toFixed(2) : "—" }}</strong></div>
+                <small v-if="r.pressure_break_price != null" class="cell-sub">壓 {{ Number(r.pressure_break_price).toFixed(2) }}</small>
+              </td>
+              <td class="num align-right">{{ r.volume_ratio != null ? `${Number(r.volume_ratio).toFixed(2)}×` : "—" }}</td>
+              <td class="num align-right">
+                <div class="positive">{{ r.trust_recent3_net != null ? Number(r.trust_recent3_net).toLocaleString() : "—" }}</div>
+                <small :class="['cell-sub', r.trust_prior7_net > 0 ? 'negative' : '']">
+                  前7日 {{ r.trust_prior7_net != null ? Number(r.trust_prior7_net).toLocaleString() : "—" }}
+                </small>
+              </td>
+              <td class="num align-right">
+                <div :class="signedTone(r.fundamental_revenue_yoy)">
+                  {{ r.fundamental_revenue_yoy == null ? "—" : `${Number(r.fundamental_revenue_yoy) > 0 ? "+" : ""}${Number(r.fundamental_revenue_yoy).toFixed(1)}%` }}
+                </div>
+                <small :class="['cell-sub', signedTone(r.fundamental_eps_basic)]">
+                  EPS {{ r.fundamental_eps_basic == null ? "—" : Number(r.fundamental_eps_basic).toFixed(2) }}
+                </small>
+              </td>
+              <td class="focus-col">
+                <div class="num breadth-line">{{ r.industry_hot_count }}/{{ r.industry_total_count }}（{{ pct(r.industry_breadth) }}）</div>
+                <div v-if="r.ranking_reason" class="reason" :title="r.ranking_reason">{{ r.ranking_reason }}</div>
+              </td>
+            </tr>
+          </tbody>
+        </table>
       </div>
-      <p v-else-if="!loading && !error" class="muted">尚無符合條件的標的。</p>
+      <p v-else-if="!loading && !error" class="muted empty-copy">
+        {{ items.length ? "查無符合篩選條件的股票。" : "尚無符合條件的標的。" }}
+      </p>
     </div>
   </div>
 </template>
 
 <script setup>
-import { ref, shallowRef } from "vue";
+import { computed, ref, shallowRef } from "vue";
 import { cachedFetch, fetchJson, isStaticApiMode } from "../stores/apiCache";
 import FactorStateBadges from "../components/FactorStateBadges.vue";
 import StrategyEvidence from "../components/StrategyEvidence.vue";
@@ -91,24 +125,35 @@ const loading = ref(false);
 const error = ref("");
 const asOf = ref("");
 const items = shallowRef([]);
+const query = ref("");
 
 const minVolume = ref(1500);
 const breakoutLookback = ref(100);
 const minIndustryBreadth = ref(0.35);
 
+const filteredItems = computed(() => {
+  const q = query.value.toLowerCase();
+  if (!q) return items.value;
+  return items.value.filter((r) => {
+    const hay = [r.stock_id, r.name, r.precise_group, ...(r.hot_tags || [])].join(" ").toLowerCase();
+    return hay.includes(q);
+  });
+});
+
+function topTags(tags) {
+  return Array.isArray(tags) ? tags.slice(0, 2) : [];
+}
 function signedTone(value) {
   if (value == null || value === "" || typeof value === "boolean") return "muted";
   const n = Number(value);
   if (!Number.isFinite(n) || n === 0) return "muted";
   return n > 0 ? "positive" : "negative";
 }
-
 function pct(v) {
-  if (v == null || v === "") return "-";
+  if (v == null || v === "") return "—";
   const n = Number(v);
-  return Number.isFinite(n) ? `${(n * 100).toFixed(1)}%` : "-";
+  return Number.isFinite(n) ? `${(n * 100).toFixed(1)}%` : "—";
 }
-
 function tripleStates(row) {
   const breakoutAvailable = row.pressure_break_price != null && row.close != null;
   const trustAvailable = row.trust_recent3_net != null && row.trust_prior7_net != null;
@@ -119,7 +164,6 @@ function tripleStates(row) {
     { id: "industry_consensus", state: !breadthAvailable ? "unknown" : Number(row.industry_breadth) >= Number(minIndustryBreadth.value) ? "pass" : "fail" },
   ];
 }
-
 function apiUrl() {
   if (isStaticApiMode) {
     return "/api/screen/triple-confirm?min_volume=1500&breakout_lookback=100&min_industry_breadth=0.35";
@@ -152,13 +196,30 @@ fetchData(false);
 </script>
 
 <style scoped>
-.tools-row { display: flex; gap: .6rem; align-items: center; flex-wrap: wrap; margin-bottom: .75rem; }
-.tools-row label { font-size: .85rem; color: var(--muted); display: inline-flex; align-items: center; gap: .3rem; }
-.tools-row input { width: 110px; }
-.reason { max-width: 420px; }
-.table-wrap { overflow-x: auto; }
-table { min-width: 1500px; }
-.col-group { min-width: 180px; white-space: normal; line-height: 1.45; }
-.col-tags { min-width: 260px; white-space: normal; line-height: 1.45; }
-.static-note { margin: .2rem 0 .75rem; padding: .5rem .65rem; border-radius: 8px; background: var(--accent-weak); color: var(--text-2); font-size: .78rem; line-height: 1.45; }
+.quick-filter { min-width: 210px; font-size: 0.84rem; padding: 0.36rem 0.65rem; }
+.param-row {
+  display: flex;
+  gap: 0.65rem;
+  align-items: center;
+  flex-wrap: wrap;
+  margin-bottom: 0.85rem;
+  padding: 0.65rem 0.8rem;
+  border-radius: var(--radius-sm);
+  background: var(--panel);
+}
+.param-row label {
+  font-size: 0.82rem;
+  color: var(--text-2);
+  display: inline-flex;
+  align-items: center;
+  gap: 0.35rem;
+}
+.param-row input { width: 96px; padding: 0.32rem 0.5rem; font-size: 0.84rem; }
+.criteria-line { margin: 0 0 0.7rem; font-size: 0.84rem; color: var(--text-2); }
+.align-right { text-align: right; white-space: nowrap; }
+.cell-sub { display: block; margin-top: 0.16rem; color: var(--muted); font-size: 0.74rem; }
+.focus-col { max-width: 280px; }
+.breadth-line { font-size: 0.84rem; font-weight: 600; margin-bottom: 0.15rem; }
+.empty-copy { margin: 0.6rem 0 0; }
+table { min-width: 900px; }
 </style>

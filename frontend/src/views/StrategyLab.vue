@@ -2,23 +2,23 @@
   <div class="strategy-lab">
     <section class="card hero-card">
       <div class="hero-head">
-        <div>
-          <p class="eyebrow">STRATEGY RESEARCH LAB</p>
+        <div class="hero-title-wrap">
           <h2>策略實驗室</h2>
-          <p class="muted">
-            訊號於收盤後成立、隔一交易日開盤進場；以完整交易成本後報酬、逐年盤勢與 walk-forward 樣本外結果判斷，不以全期最佳績效回推選股。
+          <p class="hero-sub">
+            收盤後成立、隔日開盤進場，依扣成本後樣本外表現篩選
+            <span v-if="ready && payload.as_of" class="asof-inline num"> · 基準日 {{ payload.as_of }}</span>
           </p>
         </div>
         <button type="button" :disabled="loading" @click="load(true)">
           {{ loading ? "計算中…" : (isStaticApiMode ? "重新載入" : "重新計算") }}
         </button>
       </div>
-      <p v-if="error" class="error">{{ error }}</p>
+      <p v-if="error" class="error hero-error">{{ error }}</p>
       <p v-if="payload?.status && payload.status !== 'ready'" class="status-warning">
-        策略快照尚未就緒：{{ payload.reason || payload.status }}。請勿把目前篩選名單視為已驗證勝率。
+        策略快照尚未就緒（{{ payload.reason || payload.status }}），目前名單不可視為已驗證勝率。
       </p>
       <p v-if="ready && isSnapshotHistorical" class="status-warning" role="status">
-        歷史訊號（策略日 {{ strategySnapshotDate }}，K 線已更新至 {{ manifestKlineDate }}）：最新收盤 K 線已更新，完整策略快照尚未完成重算；以下清單僅供歷史檢視，暫不顯示可執行交易價位。
+        歷史訊號（策略日 {{ strategySnapshotDate }}，K 線已至 {{ manifestKlineDate }}）：最新收盤 K 線已更新，完整策略重算前僅供歷史檢視，暫不顯示可執行交易價位。
       </p>
       <div v-if="ready" class="hero-kpis">
         <div>
@@ -27,7 +27,7 @@
           <small class="num">
             月線上方 {{ ratioPct(payload.regime?.breadth_above_ma20) }}
             <template v-if="finite(payload.regime?.median_volatility_20d) != null">
-              · 20日波動 {{ number(payload.regime.median_volatility_20d, 1) }}%
+              · 波動 {{ number(payload.regime.median_volatility_20d, 1) }}%
             </template>
           </small>
         </div>
@@ -35,21 +35,21 @@
           <span>{{ isSnapshotHistorical ? "歷史有效訊號" : "今日有效訊號" }}</span>
           <strong class="num">{{ integer(payload.current_count) }} <em class="kpi-sub">（{{ integer(uniqueSignalStocksCount) }} 檔）</em></strong>
           <small class="num">
-            門檻通過 {{ integer(signalCounts.actionable) }}（計畫 {{ integer(signalCounts.tradePlan) }} · 避開 {{ integer(signalCounts.avoid) }}）· 觀察 {{ integer(signalCounts.researchOnly) }}
+            可執行計畫 {{ integer(signalCounts.tradePlan) }} · 避開 {{ integer(signalCounts.avoid) }} · 觀察 {{ integer(signalCounts.researchOnly) }}
           </small>
         </div>
         <div>
-          <span>最長十年技術覆蓋</span>
+          <span>樣本外通過家族</span>
+          <strong class="num">{{ actionableFamilyCount }} / {{ (payload.families || []).length }}</strong>
+          <small class="num">
+            多方 {{ actionableLongCount }}（壓力穩健 {{ stressSolidLongCount }}）· 避跌 {{ actionableAvoidCount }}
+          </small>
+        </div>
+        <div>
+          <span>回測覆蓋</span>
           <strong class="num">{{ integer(payload.coverage?.stocks) }} 檔</strong>
           <small class="num">
             {{ payload.coverage?.evaluation_first_date || payload.coverage?.first_date }} ～ {{ payload.coverage?.last_date }}
-          </small>
-        </div>
-        <div>
-          <span>樣本外可執行家族</span>
-          <strong class="num">{{ actionableFamilyCount }} / {{ (payload.families || []).length }}</strong>
-          <small class="num">
-            多方 {{ actionableLongCount }}（壓力穩健 {{ stressSolidLongCount }}）· 避跌 {{ actionableAvoidCount }} · {{ payload.as_of || "-" }}
           </small>
         </div>
       </div>
@@ -89,33 +89,16 @@
             </button>
           </div>
 
-          <div class="filters">
+          <div class="filters primary-filters">
+            <label>搜尋股票
+              <input v-model.trim="signalQuery" placeholder="代號或名稱（如 2330）" />
+            </label>
             <label>策略家族
               <select v-model="signalFamily">
                 <option value="">全部家族</option>
                 <option v-for="family in availableFamilies" :key="family" :value="family">
                   {{ familyLabel(family) }}（{{ signalCountsByFamily[family] || 0 }}）
                 </option>
-              </select>
-            </label>
-            <label>決策狀態
-              <select v-model="signalDecision">
-                <option value="">全部決策</option>
-                <option value="buy_on_confirmation">確認後買進</option>
-                <option value="wait_pullback">等待回檔條件</option>
-                <option value="wait_entry_open">等待隔日開盤</option>
-                <option value="wait_chip_confirmation">等待籌碼確認</option>
-                <option value="avoid_or_reduce">避開／減碼</option>
-                <option value="wait_backtest_evidence">樣本外證據不支持</option>
-              </select>
-            </label>
-            <label>方向／觀點
-              <select v-model="signalDirectionFilter">
-                <option value="">全部方向</option>
-                <option value="long">多方研究訊號</option>
-                <option value="avoid">出貨避開警示</option>
-                <option value="stance:bullish">偏多研究觀點</option>
-                <option value="stance:bearish">偏空研究觀點</option>
               </select>
             </label>
             <label>排序方式
@@ -131,26 +114,54 @@
                 <option value="stock_id">股票代號</option>
               </select>
             </label>
-            <label>搜尋股票
-              <input v-model.trim="signalQuery" placeholder="代號或名稱（如 2330）" />
-            </label>
           </div>
 
-          <div class="filter-footer">
-            <div class="filter-toggles">
-              <label class="inline-check">
-                <input v-model="signalChipOnly" type="checkbox" />
-                <span>只看籌碼全過（3/3）</span>
-              </label>
-              <label v-if="hasTurnoverData" class="inline-check">
-                <input v-model="signalLiquidOnly" type="checkbox" />
-                <span>20日均額 ≥ 2,000萬</span>
-              </label>
-              <button v-if="hasActiveSignalFilter" type="button" class="link-btn" @click="resetSignalFilters">重設篩選</button>
+          <details class="ui-disclosure filter-advanced">
+            <summary>
+              <span>進階篩選</span>
+              <span v-if="advancedFilterCount > 0" class="adv-badge num">已套用 {{ advancedFilterCount }} 項</span>
+            </summary>
+            <div class="ui-disclosure__body advanced-body">
+              <div class="filters">
+                <label>決策狀態
+                  <select v-model="signalDecision">
+                    <option value="">全部決策</option>
+                    <option value="buy_on_confirmation">確認後買進</option>
+                    <option value="wait_pullback">等待回檔條件</option>
+                    <option value="wait_entry_open">等待隔日開盤</option>
+                    <option value="wait_chip_confirmation">等待籌碼確認</option>
+                    <option value="avoid_or_reduce">避開／減碼</option>
+                    <option value="wait_backtest_evidence">樣本外證據不支持</option>
+                  </select>
+                </label>
+                <label>方向／觀點
+                  <select v-model="signalDirectionFilter">
+                    <option value="">全部方向</option>
+                    <option value="long">多方訊號</option>
+                    <option value="avoid">出貨避開</option>
+                    <option value="stance:bullish">偏多觀點</option>
+                    <option value="stance:bearish">偏空觀點</option>
+                  </select>
+                </label>
+              </div>
+              <div class="filter-toggles">
+                <label class="inline-check">
+                  <input v-model="signalChipOnly" type="checkbox" />
+                  <span>只看籌碼全過（3/3）</span>
+                </label>
+                <label v-if="hasTurnoverData" class="inline-check">
+                  <input v-model="signalLiquidOnly" type="checkbox" />
+                  <span>20日均額 ≥ 2,000萬</span>
+                </label>
+              </div>
             </div>
+          </details>
+
+          <div class="filter-footer">
             <p class="muted result-count num">
-              顯示 {{ visibleSignals.length }} / {{ filteredSignals.length }} 筆（{{ filteredUniqueStockCount }} 檔標的）；僅於樣本外證據門檻通過時呈現價格計畫。
+              顯示 {{ visibleSignals.length }} / {{ filteredSignals.length }} 筆（{{ filteredUniqueStockCount }} 檔標的）
             </p>
+            <button v-if="hasActiveSignalFilter" type="button" class="link-btn" @click="resetSignalFilters">重設篩選</button>
           </div>
         </div>
 
@@ -169,7 +180,7 @@
             <div class="signal-head">
               <div class="signal-identity">
                 <div class="signal-title-row">
-                  <router-link :to="`/chart?stock_id=${encodeURIComponent(item.stock_id)}&auto=1`" class="stock-title">
+                  <router-link :to="`/chart?stock_id=${encodeURIComponent(item.stock_id)}&auto=1`" class="stock-title num">
                     {{ item.stock_id }} {{ item.name || "" }}
                   </router-link>
                   <div class="quick-links">
@@ -177,11 +188,11 @@
                     <router-link :to="`/key-branch?stock_id=${encodeURIComponent(item.stock_id)}`" class="mini-link">分點</router-link>
                   </div>
                 </div>
-                <p class="signal-meta">
+                <p class="signal-meta num" :title="item.strategy_id ? `策略版本：${item.strategy_id}` : undefined">
                   {{ familyLabel(item.family) }}
-                  <span v-if="item.strategy_id" class="code-tag">{{ item.strategy_id }}</span>
-                  · 訊號日 {{ item.signal_date }}（{{ item.signal_age_bars }} 根前）
-                  <template v-if="item.as_of"> · 策略日 {{ item.as_of }}</template>
+                  · 訊號日 {{ item.signal_date }}
+                  <template v-if="finite(item.signal_age_bars) != null && item.signal_age_bars > 0">（{{ item.signal_age_bars }} 根前）</template>
+                  <template v-if="item.as_of && item.as_of !== item.signal_date"> · 策略日 {{ item.as_of }}</template>
                 </p>
               </div>
               <div class="signal-badges">
@@ -195,7 +206,7 @@
                   title="點擊只看這檔股票的所有訊號"
                   @click="filterByStock(item.stock_id)"
                 >
-                  {{ signalDirection(item) === "avoid" ? "同股另有多方訊號" : "同股另有出貨警示" }}
+                  {{ signalDirection(item) === "avoid" ? "同股另有多方" : "同股另有出貨警示" }}
                 </button>
                 <button
                   v-else-if="(stockSignalMeta(item.stock_id)?.count || 0) > 1"
@@ -212,7 +223,7 @@
             <div class="tech-strip num" aria-label="技術與量能快照">
               <span>收盤 <b>{{ money(item.close) }}</b></span>
               <span v-if="finite(item.technical?.day_return_pct) != null">
-                當日 <b :class="twPriceTone(item.technical.day_return_pct)">{{ signedPct(item.technical.day_return_pct) }}</b>
+                漲跌 <b :class="twPriceTone(item.technical.day_return_pct)">{{ signedPct(item.technical.day_return_pct) }}</b>
               </span>
               <span v-if="finite(item.technical?.ma20_gap_pct) != null">
                 月線乖離 <b :class="item.technical.ma20_gap_pct > 15 ? 'warn-text' : ''">{{ signedPct(item.technical.ma20_gap_pct, 1) }}</b>
@@ -221,132 +232,103 @@
                 量比 <b>{{ number(item.technical.volume_ratio, 2) }}x</b>
               </span>
               <span v-if="finite(item.technical?.median_turnover_20d_million) != null">
-                20日均額 <b>{{ formatTurnover(item.technical.median_turnover_20d_million) }}</b>
+                均額 <b>{{ formatTurnover(item.technical.median_turnover_20d_million) }}</b>
               </span>
             </div>
 
             <div v-if="item.market_view" class="market-view-summary" :class="item.market_view.stance">
               <div class="market-view-title">
                 <strong>{{ marketViewLabel(item.market_view.stance) }}</strong>
-                <span class="num">方向分數 {{ number(item.market_view.score, 0) }} · {{ marketConfidenceLabel(item.market_view.confidence) }}</span>
+                <span class="num">分數 {{ number(item.market_view.score, 0) }} · {{ marketConfidenceLabel(item.market_view.confidence) }}</span>
               </div>
               <div v-if="marketViewDrivers(item.market_view).length" class="market-view-drivers" aria-label="方向主要驅動">
                 <span
                   v-for="driver in marketViewDrivers(item.market_view)"
                   :key="driver.id"
                   :class="marketDriverClass(driver)"
+                  :title="marketDriverTooltip(driver)"
                 >
                   {{ marketDriverSummary(driver) }}
                 </span>
               </div>
               <p v-if="marketThemeOpportunity(item.market_view)" class="market-theme-opportunity">
-                題材機會：<strong>{{ marketThemeOpportunity(item.market_view).name }}</strong>
+                題材：<strong>{{ marketThemeOpportunity(item.market_view).name }}</strong>
                 · {{ marketThemeStatusLabel(marketThemeOpportunity(item.market_view).status) }}
               </p>
             </div>
 
-            <div class="decision-line">
-              <strong>{{ strategyExecutionLabel(item) }}</strong>
-              <span>{{ regimeLabel(item.regime) }}</span>
+            <!-- HARD INVARIANT: trade plan prices ONLY render when hasStrategyTradePlan(item) (evidence_gate.actionable === true && date consistent) -->
+            <div v-if="hasStrategyTradePlan(item)" class="plan-block">
+              <div class="plan-chase">{{ chaseLabel(item.chase) }}</div>
+              <div class="trade-plan num">
+                <div>
+                  <span>{{ item.decision === "buy_on_confirmation" ? "建議區" : "條件觀察區" }}</span>
+                  <strong>{{ range(item.entry?.range) }}</strong>
+                  <small>有效 {{ item.entry?.valid_bars || "-" }} 根</small>
+                </div>
+                <div>
+                  <span>{{ usesTimeExit(item) ? "災難停損" : "防守" }}</span>
+                  <strong>{{ money(item.exit?.stop) }}</strong>
+                  <small>{{ usesTimeExit(item) ? "不設移動停利" : `移動停利 ${pct(item.exit?.trailing_stop_pct)}` }}</small>
+                </div>
+                <div>
+                  <span>{{ usesTimeExit(item) ? "出場規則" : "目標" }}</span>
+                  <strong>{{ usesTimeExit(item) ? `${item.exit?.time_stop_days || "-"} 日時間出場` : targets(item.exit?.targets) }}</strong>
+                  <small>{{ usesTimeExit(item) ? "不設固定停利" : `時間出場 ${item.exit?.time_stop_days || "-"} 日` }}</small>
+                </div>
+              </div>
             </div>
-
-            <div v-if="item.evidence_gate?.actionable === false" class="evidence-veto">
-              <strong>樣本外執行門檻未通過：僅列研究觀察（不顯示價位）</strong>
-              <small class="num">
-                {{ gateReasonSummary(item.evidence_gate) }} · 淨期望 {{ signedPct(item.evidence_gate.avg_return_pct) }} · PF {{ profitFactor(item.evidence_gate) }} · n={{ integer(item.evidence_gate.sample_count) }}
+            <div v-else-if="itemDateStatus(item).isHistorical || !itemDateStatus(item).isConsistent" class="card-status status-historical">
+              <strong>{{ itemDateStatus(item).detail || "策略與 K 線日期未對齊" }}</strong>
+              <small>暫不顯示可執行交易價位，請待完整盤後分析更新。</small>
+            </div>
+            <div v-else-if="item.evidence_gate?.actionable === false" class="card-status status-blocked">
+              <strong>樣本外門檻未過・僅研究觀察</strong>
+              <small>{{ gateReasonSummary(item.evidence_gate) }}（不顯示交易價位）</small>
+            </div>
+            <div v-else-if="typeof item.evidence_gate?.actionable !== 'boolean'" class="card-status status-historical">
+              <strong>樣本外門檻狀態未知・鎖定觀察</strong>
+              <small>門檻確認前不顯示交易價位。</small>
+            </div>
+            <div v-else-if="item.decision === 'avoid_or_reduce'" class="card-status status-avoid">
+              <strong>{{ strategyWatchCondition(item) }}</strong>
+              <small>出貨風險警示（衡量避開跌幅，非做空建議，不顯示價位）。</small>
+            </div>
+            <div v-else class="card-status status-watch">
+              <strong>{{ strategyWatchCondition(item) }}</strong>
+              <small v-if="item.evidence_gate?.actionable === true && item.research_execution">
+                研究規則（非執行價）：隔日開盤進場 · 持有 {{ item.research_execution.holding_sessions || "-" }} 日 · 災難停損 {{ pct(item.research_execution.stop_pct) }}
               </small>
             </div>
-            <div v-else-if="typeof item.evidence_gate?.actionable !== 'boolean'" class="evidence-veto">
-              <strong>樣本外執行門檻狀態未知：安全鎖定為研究觀察</strong>
-            </div>
 
-            <div v-if="item.chip_confirmation" class="chip-confirmation">
-              <FactorStateBadges :items="item.chip_confirmation.factors" />
-              <small class="num">近期籌碼 {{ item.chip_confirmation.pass_count }}/{{ item.chip_confirmation.required_count }}；缺資料不算通過</small>
-            </div>
             <div v-if="item.exit_alert?.triggered" class="exit-alert">
-              <strong>{{ itemDateStatus(item).isHistorical ? `歷史出場警戒（策略日 ${itemDateStatus(item).strategyDate}）：當時主力與投信同步轉賣` : "主力與投信同步轉賣：持股應檢查減碼／出場" }}</strong>
+              <strong>{{ itemDateStatus(item).isHistorical ? `歷史出場警戒（${itemDateStatus(item).strategyDate}）：主力與投信同步轉賣` : "主力與投信同步轉賣：持股應檢查減碼／出場" }}</strong>
               <FactorStateBadges :items="item.exit_alert.factors" />
             </div>
 
-            <!-- HARD INVARIANT: trade plan prices ONLY render when hasStrategyTradePlan(item) (evidence_gate.actionable === true && date consistent) -->
-            <div v-if="hasStrategyTradePlan(item)" class="trade-plan num">
-              <div>
-                <span>{{ item.decision === "buy_on_confirmation" ? "建議區" : "條件觀察區" }}</span>
-                <strong>{{ range(item.entry?.range) }}</strong>
-                <small>有效 {{ item.entry?.valid_bars || "-" }} 根</small>
-              </div>
-              <div>
-                <span>{{ usesTimeExit(item) ? "災難停損" : "防守" }}</span>
-                <strong>{{ money(item.exit?.stop) }}</strong>
-                <small>{{ usesTimeExit(item) ? "期間不設移動停利" : `移動停利 ${pct(item.exit?.trailing_stop_pct)}` }}</small>
-              </div>
-              <div>
-                <span>{{ usesTimeExit(item) ? "出場規則" : "目標" }}</span>
-                <strong>{{ usesTimeExit(item) ? `${item.exit?.time_stop_days || "-"} 日時間出場` : targets(item.exit?.targets) }}</strong>
-                <small>{{ usesTimeExit(item) ? "不設固定停利" : `時間出場 ${item.exit?.time_stop_days || "-"} 日` }}</small>
-              </div>
-            </div>
-            <div v-else class="watch-condition">
-              <template v-if="itemDateStatus(item).isHistorical">
-                <span>歷史訊號狀態</span>
-                <strong>{{ itemDateStatus(item).detail }}</strong>
-                <small>最新 K 線已更新至 {{ itemDateStatus(item).latestKlineDate }}，舊日期策略僅供歷史參考，不顯示可執行交易價位。</small>
-              </template>
-              <template v-else-if="!itemDateStatus(item).isConsistent">
-                <span>日期一致檢核</span>
-                <strong>{{ itemDateStatus(item).detail || "策略與 K 線日期未對齊" }}</strong>
-                <small>日期確認一致前不顯示可執行交易價位。</small>
-              </template>
-              <template v-else>
-                <span>下一步觀察條件</span>
-                <strong>{{ strategyWatchCondition(item) }}</strong>
-                <small v-if="item.evidence_gate?.actionable === true && item.research_execution">
-                  研究規則（非執行價）：隔日開盤進場 · 持有 {{ item.research_execution.holding_sessions || "-" }} 交易日 · 災難停損 {{ pct(item.research_execution.stop_pct) }}（尚未成交，不顯示價位）
-                </small>
-                <small v-else>方向觀點仍會更新；執行門檻或進場條件未滿足時不顯示交易價位。</small>
-              </template>
-            </div>
-
-            <div v-if="!hasStrategyTradePlan(item) && itemDateStatus(item).isHistorical" class="avoid-note">
-              {{ itemDateStatus(item).detail }}；請待完整盤後分析更新後再檢視可執行計畫。
-            </div>
-            <div v-else-if="!hasStrategyTradePlan(item) && !itemDateStatus(item).isConsistent" class="avoid-note">
-              {{ itemDateStatus(item).detail || "策略與最新 K 線日期未對齊，已鎖定為非可執行狀態。" }}
-            </div>
-            <div v-else-if="!hasStrategyTradePlan(item) && item.decision === 'avoid_or_reduce'" class="avoid-note">
-              短線出貨風險成立，不提供反向做空績效，也不應把空手報酬誤列為獲利。
-            </div>
-            <div v-else-if="!hasStrategyTradePlan(item) && item.decision === 'wait_backtest_evidence'" class="avoid-note">
-              此訊號先保留研究紀錄；樣本外證據轉正前不顯示執行價格。
-            </div>
-            <div v-else-if="!hasStrategyTradePlan(item) && item.decision === 'wait_entry_open'" class="avoid-note">
-              研究訊號在收盤後才成立；隔日開盤尚未知，不能用今日收盤價冒充實際進場、停損或目標。
-            </div>
-            <div v-else-if="!hasStrategyTradePlan(item)" class="avoid-note">
-              目前保留方向與等待條件，待執行門檻與確認條件通過後才顯示進場、停損或目標價。
+            <div v-if="item.chip_confirmation" class="chip-confirmation">
+              <span class="chip-label num">近期籌碼 {{ item.chip_confirmation.pass_count }}/{{ item.chip_confirmation.required_count }}</span>
+              <FactorStateBadges :items="item.chip_confirmation.factors" />
             </div>
 
             <div class="validation-strip num">
-              <span>樣本外 n={{ integer(item.backtest?.walk_forward_market?.sample_count) }}</span>
               <span>
-                {{ item.family === "distribution_warning" ? "避跌效益" : "淨平均" }}
+                樣本外 {{ item.family === "distribution_warning" ? "避跌" : "淨均" }}
                 <b :class="metricTone(item.backtest?.walk_forward_market?.avg_return_pct)">
                   {{ signedPct(item.backtest?.walk_forward_market?.avg_return_pct) }}
                 </b>
-                <template v-if="finite(item.backtest?.walk_forward_market?.median_return_pct) != null">
-                  （中位 {{ signedPct(item.backtest.walk_forward_market.median_return_pct) }}）
-                </template>
               </span>
-              <span>勝率 {{ pct(item.backtest?.walk_forward_market?.win_rate_pct) }}</span>
-              <span>PF {{ profitFactor(item.backtest?.walk_forward_market) }}</span>
-              <span>個股 n={{ integer(item.backtest?.stock?.sample_count) }}</span>
-              <button type="button" class="inline-jump" @click="inspectFamilyValidation(item.family)">家族 OOS →</button>
+              <span>勝率 <b>{{ pct(item.backtest?.walk_forward_market?.win_rate_pct) }}</b></span>
+              <span>PF <b>{{ profitFactor(item.backtest?.walk_forward_market) }}</b></span>
+              <span>n={{ integer(item.backtest?.walk_forward_market?.sample_count) }}</span>
+              <span v-if="finite(item.backtest?.stock?.sample_count) > 0">個股 n={{ integer(item.backtest.stock.sample_count) }}</span>
+              <button type="button" class="inline-jump" @click="inspectFamilyValidation(item.family)">家族驗證 →</button>
             </div>
           </article>
         </div>
-        <div v-else class="card">
-          <p class="muted">目前沒有符合篩選條件的有效訊號；沒有訊號不等於建議買進。</p>
+        <div v-else class="card empty-card">
+          <p class="muted">目前沒有符合篩選條件的訊號。</p>
+          <button v-if="hasActiveSignalFilter" type="button" class="secondary mini-btn" @click="resetSignalFilters">重設篩選</button>
         </div>
 
         <div v-if="remainingSignalCount > 0" class="load-more-bar">
@@ -365,20 +347,20 @@
         <div class="card matrix-card">
           <div class="table-head">
             <div>
-              <h3>九大家族樣本外（Walk-Forward OOS）總覽對照</h3>
+              <h3>九大家族樣本外（Walk-Forward OOS）總覽</h3>
               <p class="muted">
-                僅依逐年擴張訓練選出之下一曆年測試結果彙總，不用全期最佳績效挑策略；點選任一家族可檢視逐年選模與樣本內／外對照。
+                僅統計逐年擴張訓練選出之次年樣本外交易；壓力測試另加 +0.20% 摩擦成本。點選任一列查看明細。
               </p>
             </div>
             <div class="evidence-controls">
               <label class="inline-check">
                 <input v-model="evidenceOnly" type="checkbox" />
-                <span>只看通過證據門檻</span>
+                <span>只看通過門檻</span>
               </label>
               <label>排序
                 <select v-model="evidenceSort">
-                  <option value="stress">額外成本後淨平均</option>
-                  <option value="expectancy">原成本後淨平均</option>
+                  <option value="stress">壓力後淨平均</option>
+                  <option value="expectancy">原成本淨平均</option>
                   <option value="pf">Profit Factor</option>
                   <option value="years">正收益年比例</option>
                   <option value="drawdown">風險回落</option>
@@ -388,24 +370,19 @@
             </div>
           </div>
 
-          <p class="muted evidence-context">
-            額外成本壓力測試在既有 0.785% 來回成本＋滑價外，每筆再扣 0.20 個百分點（不重選版本）；通過基準門檻但壓力後轉負代表邊際較薄。
-          </p>
-
           <div v-if="researchEvidence.long.length" class="table-wrap">
             <table class="matrix-table num">
               <thead>
                 <tr>
                   <th>多方研究家族</th>
-                  <th>證據門檻</th>
+                  <th>門檻狀態</th>
                   <th>樣本</th>
                   <th>淨平均／中位</th>
-                  <th>壓力後</th>
+                  <th>壓力後 (+0.2%)</th>
                   <th>PF／賺賠</th>
                   <th>勝率 (95%)</th>
                   <th>正年／最差</th>
-                  <th>風險回落</th>
-                  <th>明細</th>
+                  <th title="每日 1/H 資金分槽最大回落與 P10 尾端報酬">分槽回落／P10</th>
                 </tr>
               </thead>
               <tbody>
@@ -418,15 +395,14 @@
                 >
                   <td class="family-cell">
                     <strong>{{ row.label }}</strong>
-                    <small v-if="row.latestTest?.selectedStrategyId" class="code-tag">{{ row.latestTest.selectedStrategyId }}</small>
+                    <span v-if="focusedFamily === row.family" class="selected-cue">檢視中</span>
                   </td>
-                  <td>
+                  <td :title="row.gate.reasonLabels.length ? row.gate.reasonLabels.join('、') : undefined">
                     <div class="gate-cell-pills">
                       <span :class="['gate-pill', gateBadgeClass(row)]">{{ gateBadgeLabel(row) }}</span>
-                      <span v-if="isStressFragile(row)" class="gate-pill warn-pill">壓力後轉負</span>
+                      <span v-if="isStressFragile(row)" class="gate-pill warn-pill">壓力轉負</span>
                       <span v-else-if="isStressThin(row)" class="gate-pill warn-pill">邊際薄弱</span>
                     </div>
-                    <small v-if="row.gate.reasonLabels.length" class="gate-reasons">{{ row.gate.reasonLabels.join(" · ") }}</small>
                   </td>
                   <td>
                     <b>{{ integer(row.metrics.sampleCount) }}</b>
@@ -464,35 +440,25 @@
                   <td>
                     <template v-if="row.metrics.sleeveMaxDrawdownPct != null">
                       <b class="negative">{{ pct(row.metrics.sleeveMaxDrawdownPct) }}</b>
-                      <small>1/H Sleeve · P10 {{ pct(row.metrics.p10ReturnPct) }}</small>
+                      <small>P10 {{ pct(row.metrics.p10ReturnPct) }}</small>
                     </template>
                     <template v-else>
                       <b class="negative">P10 {{ pct(row.metrics.p10ReturnPct) }}</b>
-                      <small>群組回落 {{ pct(row.metrics.maxDrawdownPct) }}</small>
+                      <small>群組 {{ pct(row.metrics.maxDrawdownPct) }}</small>
                     </template>
-                  </td>
-                  <td>
-                    <button
-                      type="button"
-                      class="mini-action"
-                      :class="{ active: focusedFamily === row.family }"
-                      @click.stop="selectFocusedFamily(row.family)"
-                    >
-                      {{ focusedFamily === row.family ? "檢視中" : "展開" }}
-                    </button>
                   </td>
                 </tr>
               </tbody>
             </table>
           </div>
           <p v-else class="muted">
-            {{ evidenceOnly ? "目前沒有通過既定樣本外門檻的多方家族；可取消勾選檢視研究假說，但不應因此買進。" : "目前沒有可呈現的多方樣本外資料。" }}
+            {{ evidenceOnly ? "目前沒有通過樣本外門檻的多方家族；可取消勾選檢視研究假說。" : "目前沒有可呈現的多方樣本外資料。" }}
           </p>
 
           <!-- Separate Avoid Family Strip -->
           <div v-if="researchEvidence.avoid.length" class="avoid-matrix-block">
             <div class="avoid-matrix-head">
-              <strong>避跌警示家族（獨立檢視，非做空獲利，不混入上方多方排序）</strong>
+              <strong>避跌警示家族（衡量空手避跌效益，非做空獲利）</strong>
             </div>
             <div
               v-for="row in researchEvidence.avoid"
@@ -504,7 +470,6 @@
               <div class="avoid-row-id">
                 <strong>{{ row.label }}</strong>
                 <span :class="['gate-pill', gateBadgeClass(row)]">{{ gateBadgeLabel(row) }}</span>
-                <small v-if="row.latestTest?.selectedStrategyId" class="code-tag">{{ row.latestTest.selectedStrategyId }}</small>
               </div>
               <div class="avoid-row-metrics">
                 <span>避跌效益 <b :class="metricTone(row.metrics.avgReturnPct)">{{ signedPct(row.metrics.avgReturnPct) }}</b>（中位 {{ signedPct(row.metrics.medianReturnPct) }}）</span>
@@ -512,16 +477,8 @@
                 <span>PF <b>{{ cleanPf(row.metrics.profitFactorLabel) }}</b></span>
                 <span>樣本 <b>{{ integer(row.metrics.sampleCount) }}</b>（{{ integer(row.distinctStocks) }} 檔）</span>
                 <span>正年 <b>{{ formatYearRatio(row.positiveYears, row.testYears) }}</b></span>
-                <span v-if="row.metrics.sleeveMaxDrawdownPct != null">Sleeve <b class="negative">{{ pct(row.metrics.sleeveMaxDrawdownPct) }}</b></span>
+                <span v-if="row.metrics.sleeveMaxDrawdownPct != null">分槽回落 <b class="negative">{{ pct(row.metrics.sleeveMaxDrawdownPct) }}</b></span>
               </div>
-              <button
-                type="button"
-                class="mini-action"
-                :class="{ active: focusedFamily === row.family }"
-                @click.stop="selectFocusedFamily(row.family)"
-              >
-                {{ focusedFamily === row.family ? "檢視中" : "展開" }}
-              </button>
             </div>
           </div>
         </div>
@@ -544,7 +501,6 @@
 
           <div class="detail-head">
             <div>
-              <p class="eyebrow">OUT-OF-SAMPLE FAMILY AUDIT</p>
               <div class="detail-title-row">
                 <h3>{{ focusedFamilyRow.label }}</h3>
                 <span :class="['gate-pill', gateBadgeClass(focusedFamilyRow)]">{{ gateBadgeLabel(focusedFamilyRow) }}</span>
@@ -558,282 +514,302 @@
                 今日訊號（{{ signalCountsByFamily[focusedFamilyRow.family] || 0 }}）
               </button>
               <button type="button" class="secondary mini-btn" @click="jumpToFamilyBreakdown(focusedFamilyRow.family)">
-                逐年／盤勢詳表
+                逐年／盤勢詳表 →
               </button>
             </div>
           </div>
 
           <div v-if="focusedFamilyRow.actionable !== true" class="evidence-veto compact">
-            <strong>樣本外門檻未通過，本家族目前列為研究觀察，不產生買進／技術減碼價位。</strong>
+            <strong>樣本外門檻未通過，列為研究觀察（不顯示交易價位）</strong>
             <small v-if="focusedFamilyRow.gate.reasonLabels.length">
               未達標項目：{{ focusedFamilyRow.gate.reasonLabels.join("、") }}
             </small>
           </div>
 
+          <!-- 4 Primary Decision KPIs -->
           <div class="detail-metrics-grid num">
             <div>
               <span>{{ focusedFamilyRow.direction === "avoid" ? "樣本外避跌效益" : "樣本外淨平均" }}</span>
               <strong :class="metricTone(focusedFamilyRow.metrics.avgReturnPct)">{{ signedPct(focusedFamilyRow.metrics.avgReturnPct) }}</strong>
-              <small>中位數 {{ signedPct(focusedFamilyRow.metrics.medianReturnPct) }}（檢視偏態）</small>
-            </div>
-            <div>
-              <span>{{ focusedFamilyRow.direction === "avoid" ? "成本壓力測試" : "壓力後 (+0.20%)" }}</span>
-              <strong v-if="focusedFamilyRow.stressed" :class="metricTone(focusedFamilyRow.stressed.avgReturnPct)">
-                {{ signedPct(focusedFamilyRow.stressed.avgReturnPct) }}
-              </strong>
-              <strong v-else class="muted">不適用</strong>
               <small v-if="focusedFamilyRow.stressed">
-                壓力後 PF {{ focusedFamilyRow.stressed.profitFactorLabel }} · 勝率 {{ pct(focusedFamilyRow.stressed.winRatePct) }}
+                壓力後 <b :class="metricTone(focusedFamilyRow.stressed.avgReturnPct)">{{ signedPct(focusedFamilyRow.stressed.avgReturnPct) }}</b>
+                · 中位 {{ signedPct(focusedFamilyRow.metrics.medianReturnPct) }}
               </small>
-              <small v-else>避跌效益非實際多空交易</small>
+              <small v-else>中位 {{ signedPct(focusedFamilyRow.metrics.medianReturnPct) }} · 非放空交易</small>
             </div>
             <div>
-              <span>獲利因子 PF / 賺賠比</span>
-              <strong>
-                {{ cleanPf(focusedFamilyRow.metrics.profitFactorLabel) }}
-                <template v-if="focusedFamilyRow.metrics.payoffRatio != null"> / {{ number(focusedFamilyRow.metrics.payoffRatio, 2) }}x</template>
-              </strong>
-              <small v-if="focusedFamilyRow.metrics.avgWinPct != null && focusedFamilyRow.metrics.avgLossPct != null">
-                勝均 {{ signedPct(focusedFamilyRow.metrics.avgWinPct) }} · 敗均 {{ signedPct(focusedFamilyRow.metrics.avgLossPct) }}
+              <span>勝率 / 獲利因子 PF</span>
+              <strong>{{ pct(focusedFamilyRow.metrics.winRatePct) }} · {{ cleanPf(focusedFamilyRow.metrics.profitFactorLabel) }}</strong>
+              <small v-if="focusedFamilyRow.metrics.payoffRatio != null">
+                賺賠比 {{ number(focusedFamilyRow.metrics.payoffRatio, 2) }}x
+                <template v-if="focusedFamilyRow.metrics.stabilityGrade"> · 等級 {{ focusedFamilyRow.metrics.stabilityGrade }}</template>
               </small>
               <small v-else>穩定度等級 {{ focusedFamilyRow.metrics.stabilityGrade || "-" }}</small>
             </div>
             <div>
-              <span>勝率 (Wilson 95% CI)</span>
-              <strong>{{ pct(focusedFamilyRow.metrics.winRatePct) }}</strong>
-              <small>95% 區間 {{ interval(focusedFamilyRow.metrics.winRateCi95) }}</small>
-            </div>
-            <div>
-              <span>尾端與盤中波動</span>
-              <strong class="negative">P10 {{ pct(focusedFamilyRow.metrics.p10ReturnPct) }}</strong>
-              <small>
-                最差單筆 {{ pct(focusedFamilyRow.metrics.worstReturnPct) }}
-                <template v-if="focusedFamilyRow.metrics.avgMaePct != null && focusedFamilyRow.metrics.avgMfePct != null">
-                  · MAE {{ pct(focusedFamilyRow.metrics.avgMaePct) }} / MFE {{ signedPct(focusedFamilyRow.metrics.avgMfePct) }}
-                </template>
-              </small>
-            </div>
-            <div>
-              <span>{{ focusedFamilyRow.metrics.sleeveMaxDrawdownPct != null ? "1/H Sleeve 最大回落" : "群組最大回落（重疊）" }}</span>
-              <strong class="negative">
-                {{ focusedFamilyRow.metrics.sleeveMaxDrawdownPct != null ? pct(focusedFamilyRow.metrics.sleeveMaxDrawdownPct) : pct(focusedFamilyRow.metrics.maxDrawdownPct) }}
-              </strong>
-              <small v-if="focusedFamilyRow.metrics.sleeveMaxDrawdownPct != null">
-                資金分槽曲線 · 等權重疊群組 {{ pct(focusedFamilyRow.metrics.maxDrawdownPct) }}
-              </small>
-              <small v-else>等權出場日重疊群組複利曲線，非單一帳戶實際回撤</small>
-            </div>
-            <div>
               <span>年度穩定與覆蓋</span>
               <strong>{{ formatYearRatio(focusedFamilyRow.positiveYears, focusedFamilyRow.testYears) }} 正年</strong>
-              <small>最差年 {{ signedPct(focusedFamilyRow.worstTestYearReturnPct) }} · {{ integer(focusedFamilyRow.distinctStocks) }} 檔</small>
+              <small>最差年 {{ signedPct(focusedFamilyRow.worstTestYearReturnPct) }} · {{ integer(focusedFamilyRow.distinctStocks) }} 檔（n={{ integer(focusedFamilyRow.metrics.sampleCount) }}）</small>
             </div>
-            <div :title="focusedFamilyRow.metrics.dailyTStat != null ? '以出場日群聚校正（exit-date cluster-robust）之樣本外平均報酬 t 統計量' : undefined">
-              <span>{{ focusedFamilyRow.metrics.dailyTStat != null ? "群聚穩健 t 值 / 持有期" : "統計與持有期" }}</span>
-              <strong :class="focusedFamilyRow.metrics.dailyTStat != null ? metricTone(focusedFamilyRow.metrics.dailyTStat) : ''">
-                <template v-if="focusedFamilyRow.metrics.dailyTStat != null">
-                  t = {{ focusedFamilyRow.metrics.dailyTStat > 0 ? "+" : "" }}{{ number(focusedFamilyRow.metrics.dailyTStat, 2) }}
-                </template>
-                <template v-else>n = {{ integer(focusedFamilyRow.metrics.sampleCount) }}</template>
+            <div :title="focusedFamilyRow.metrics.sleeveMaxDrawdownPct != null ? '每日 1/H 資金分槽最大回落' : '尾端 P10 單筆報酬'">
+              <span>{{ focusedFamilyRow.metrics.sleeveMaxDrawdownPct != null ? "分槽最大回落" : "尾端 P10" }}</span>
+              <strong class="negative">
+                {{ focusedFamilyRow.metrics.sleeveMaxDrawdownPct != null ? pct(focusedFamilyRow.metrics.sleeveMaxDrawdownPct) : pct(focusedFamilyRow.metrics.p10ReturnPct) }}
               </strong>
-              <small>
-                <template v-if="focusedFamilyRow.metrics.avgHoldingDays != null">平均持有 {{ number(focusedFamilyRow.metrics.avgHoldingDays, 1) }} 日</template>
-                <template v-if="focusedFamilyRow.metrics.exitDayCount != null"> · {{ integer(focusedFamilyRow.metrics.exitDayCount) }} 出場日</template>
-                <template v-if="focusedFamilyRow.metrics.avgHoldingDays == null && focusedFamilyRow.metrics.exitDayCount == null">
-                  樣本數 {{ integer(focusedFamilyRow.metrics.sampleCount) }} · 等級 {{ focusedFamilyRow.metrics.stabilityGrade || "-" }}
-                </template>
-              </small>
+              <small>尾端 P10 {{ pct(focusedFamilyRow.metrics.p10ReturnPct) }} · 最差單筆 {{ pct(focusedFamilyRow.metrics.worstReturnPct) }}</small>
             </div>
           </div>
+
+          <!-- Deep Quant Diagnostics (Collapsible) -->
+          <details class="ui-disclosure detail-fold">
+            <summary>
+              <span>進階統計與成本壓力明細</span>
+              <span v-if="focusedFamilyRow.latestTest?.selectedStrategyId" class="fold-meta num">
+                最新選用：{{ focusedFamilyRow.latestTest.selectedStrategyId }}
+              </span>
+            </summary>
+            <div class="ui-disclosure__body">
+              <div class="detail-metrics-grid num">
+                <div>
+                  <span>成本壓力測試 (+0.20%)</span>
+                  <strong v-if="focusedFamilyRow.stressed" :class="metricTone(focusedFamilyRow.stressed.avgReturnPct)">
+                    {{ signedPct(focusedFamilyRow.stressed.avgReturnPct) }}
+                  </strong>
+                  <strong v-else class="muted">不適用</strong>
+                  <small v-if="focusedFamilyRow.stressed">
+                    壓力後 PF {{ focusedFamilyRow.stressed.profitFactorLabel }} · 勝率 {{ pct(focusedFamilyRow.stressed.winRatePct) }}
+                  </small>
+                  <small v-else>避跌效益非實際多空交易</small>
+                </div>
+                <div>
+                  <span>勝敗結構 / Wilson 95% CI</span>
+                  <strong>{{ interval(focusedFamilyRow.metrics.winRateCi95) }}</strong>
+                  <small v-if="focusedFamilyRow.metrics.avgWinPct != null && focusedFamilyRow.metrics.avgLossPct != null">
+                    勝均 {{ signedPct(focusedFamilyRow.metrics.avgWinPct) }} · 敗均 {{ signedPct(focusedFamilyRow.metrics.avgLossPct) }}
+                  </small>
+                  <small v-else>勝率 95% 信賴區間</small>
+                </div>
+                <div>
+                  <span>盤中波動與群組回落</span>
+                  <strong class="negative">群組 {{ pct(focusedFamilyRow.metrics.maxDrawdownPct) }}</strong>
+                  <small v-if="focusedFamilyRow.metrics.avgMaePct != null && focusedFamilyRow.metrics.avgMfePct != null">
+                    MAE {{ pct(focusedFamilyRow.metrics.avgMaePct) }} / MFE {{ signedPct(focusedFamilyRow.metrics.avgMfePct) }}
+                  </small>
+                  <small v-else>等權出場日重疊群組回落</small>
+                </div>
+                <div :title="focusedFamilyRow.metrics.dailyTStat != null ? '以出場日群聚校正（exit-date cluster-robust）之樣本外平均報酬 t 統計量' : undefined">
+                  <span>{{ focusedFamilyRow.metrics.dailyTStat != null ? "群聚穩健 t 值 / 持有期" : "統計與持有期" }}</span>
+                  <strong :class="focusedFamilyRow.metrics.dailyTStat != null ? metricTone(focusedFamilyRow.metrics.dailyTStat) : ''">
+                    <template v-if="focusedFamilyRow.metrics.dailyTStat != null">
+                      t = {{ focusedFamilyRow.metrics.dailyTStat > 0 ? "+" : "" }}{{ number(focusedFamilyRow.metrics.dailyTStat, 2) }}
+                    </template>
+                    <template v-else>n = {{ integer(focusedFamilyRow.metrics.sampleCount) }}</template>
+                  </strong>
+                  <small>
+                    <template v-if="focusedFamilyRow.metrics.avgHoldingDays != null">平均持有 {{ number(focusedFamilyRow.metrics.avgHoldingDays, 1) }} 日</template>
+                    <template v-if="focusedFamilyRow.metrics.exitDayCount != null"> · {{ integer(focusedFamilyRow.metrics.exitDayCount) }} 出場日</template>
+                  </small>
+                </div>
+              </div>
+            </div>
+          </details>
 
           <!-- Walk-Forward Year-by-Year Selection Audit -->
-          <div v-if="focusedFamilyRow.selections.length" class="sub-section">
-            <div class="sub-head">
-              <h4>Walk-Forward 逐年選模軌跡（僅用過去訓練年選出版本，再測次一曆年）</h4>
-              <span class="muted">對照訓練期（IS）與測試年（OOS），可直接看出是否出現過擬合衰減</span>
-            </div>
-            <div class="table-wrap">
-              <table class="compact-table num">
-                <thead>
-                  <tr>
-                    <th>測試年</th>
-                    <th>訓練期選出版本</th>
-                    <th>訓練期 IS（樣本 / 淨平均）</th>
-                    <th>測試年 n</th>
-                    <th>測試年 OOS {{ focusedFamilyRow.direction === "avoid" ? "避跌效益" : "淨平均" }}</th>
-                    <th>測試年勝率</th>
-                    <th>測試年 PF</th>
-                  </tr>
-                </thead>
-                <tbody>
-                  <tr v-for="fold in focusedFamilyRow.selections" :key="fold.year" :class="{ muted: !fold.selectedStrategyId }">
-                    <td><b>{{ fold.year }}</b></td>
-                    <td>
-                      <span v-if="fold.selectedStrategyId" class="code-tag">{{ fold.selectedStrategyId }}</span>
-                      <span v-else class="muted">{{ foldReasonLabel(fold.reason) }}</span>
-                    </td>
-                    <td>
-                      <template v-if="fold.training && fold.selectedStrategyId">
-                        {{ integer(fold.training.sampleCount) }} 筆 ·
-                        <span :class="metricTone(fold.training.avgReturnPct)">{{ signedPct(fold.training.avgReturnPct) }}</span>
-                      </template>
-                      <span v-else class="muted">-</span>
-                    </td>
-                    <td>{{ fold.selectedStrategyId ? integer(fold.test?.sampleCount) : "-" }}</td>
-                    <td>
-                      <div v-if="fold.selectedStrategyId && fold.test?.avgReturnPct != null" class="bar-cell">
-                        <b :class="metricTone(fold.test.avgReturnPct)">{{ signedPct(fold.test.avgReturnPct) }}</b>
-                        <span class="mini-bar-track" aria-hidden="true">
-                          <i :class="['mini-bar-fill', metricTone(fold.test.avgReturnPct)]" :style="{ width: returnBarWidth(fold.test.avgReturnPct) }"></i>
-                        </span>
-                      </div>
-                      <span v-else class="muted">-</span>
-                    </td>
-                    <td>{{ fold.selectedStrategyId ? pct(fold.test?.winRatePct) : "-" }}</td>
-                    <td>{{ fold.selectedStrategyId ? cleanPf(fold.test?.profitFactorLabel) : "-" }}</td>
-                  </tr>
-                </tbody>
-              </table>
-            </div>
-          </div>
-
-          <!-- Optional OOS Regime & Exit Breakdown (automatically surfaces when backend provides them!) -->
-          <div v-if="focusedFamilyRow.byRegime.length || focusedFamilyRow.exitBreakdown.length" class="oos-extras-grid">
-            <div v-if="focusedFamilyRow.byRegime.length" class="sub-section">
-              <div class="sub-head">
-                <h4>樣本外盤勢分解（OOS）</h4>
-                <span class="muted">標記目前盤勢：{{ regimeLabel(payload.regime?.regime) }}</span>
-              </div>
+          <details v-if="focusedFamilyRow.selections.length" class="ui-disclosure detail-fold" open>
+            <summary>
+              <span>Walk-Forward 逐年選模軌跡（{{ focusedFamilyRow.selections.length }} 年）</span>
+              <span class="fold-meta">對照訓練期 (IS) 與次年測試 (OOS)</span>
+            </summary>
+            <div class="ui-disclosure__body">
               <div class="table-wrap">
                 <table class="compact-table num">
                   <thead>
                     <tr>
-                      <th>盤勢</th>
-                      <th>樣本</th>
-                      <th>{{ focusedFamilyRow.direction === "avoid" ? "避跌效益" : "淨平均" }}</th>
+                      <th>測試年</th>
+                      <th>訓練選出版本</th>
+                      <th>訓練期 IS（樣本 / 淨均）</th>
+                      <th>測試 n</th>
+                      <th>測試年 OOS {{ focusedFamilyRow.direction === "avoid" ? "避跌效益" : "淨平均" }}</th>
                       <th>勝率</th>
                       <th>PF</th>
                     </tr>
                   </thead>
                   <tbody>
-                    <tr
-                      v-for="row in focusedFamilyRow.byRegime"
-                      :key="row.regime"
-                      :class="{ 'current-regime-row': row.regime === payload.regime?.regime }"
-                    >
+                    <tr v-for="fold in focusedFamilyRow.selections" :key="fold.year" :class="{ muted: !fold.selectedStrategyId }">
+                      <td><b>{{ fold.year }}</b></td>
                       <td>
-                        {{ regimeLabel(row.regime) }}
-                        <span v-if="row.regime === payload.regime?.regime" class="now-pill">目前</span>
+                        <span v-if="fold.selectedStrategyId" class="code-tag">{{ fold.selectedStrategyId }}</span>
+                        <span v-else class="muted">{{ foldReasonLabel(fold.reason) }}</span>
                       </td>
-                      <td>{{ integer(row.sample_count) }}</td>
-                      <td :class="metricTone(row.avg_return_pct)"><b>{{ signedPct(row.avg_return_pct) }}</b></td>
-                      <td>{{ pct(row.win_rate_pct) }}</td>
-                      <td>{{ profitFactor(row) }}</td>
+                      <td>
+                        <template v-if="fold.training && fold.selectedStrategyId">
+                          {{ integer(fold.training.sampleCount) }} 筆 ·
+                          <span :class="metricTone(fold.training.avgReturnPct)">{{ signedPct(fold.training.avgReturnPct) }}</span>
+                        </template>
+                        <span v-else class="muted">-</span>
+                      </td>
+                      <td>{{ fold.selectedStrategyId ? integer(fold.test?.sampleCount) : "-" }}</td>
+                      <td>
+                        <div v-if="fold.selectedStrategyId && fold.test?.avgReturnPct != null" class="bar-cell">
+                          <b :class="metricTone(fold.test.avgReturnPct)">{{ signedPct(fold.test.avgReturnPct) }}</b>
+                          <span class="mini-bar-track" aria-hidden="true">
+                            <i :class="['mini-bar-fill', metricTone(fold.test.avgReturnPct)]" :style="{ width: returnBarWidth(fold.test.avgReturnPct) }"></i>
+                          </span>
+                        </div>
+                        <span v-else class="muted">-</span>
+                      </td>
+                      <td>{{ fold.selectedStrategyId ? pct(fold.test?.winRatePct) : "-" }}</td>
+                      <td>{{ fold.selectedStrategyId ? cleanPf(fold.test?.profitFactorLabel) : "-" }}</td>
                     </tr>
                   </tbody>
                 </table>
               </div>
             </div>
+          </details>
 
-            <div v-if="focusedFamilyRow.exitBreakdown.length" class="sub-section">
-              <div class="sub-head">
-                <h4>樣本外出場原因分布（OOS）</h4>
-              </div>
-              <div class="exit-breakdown-list num">
-                <div v-for="eb in focusedFamilyRow.exitBreakdown" :key="eb.reason" class="exit-breakdown-item">
-                  <div class="eb-top">
-                    <strong>{{ eb.label }}</strong>
-                    <span>{{ integer(eb.count) }} 筆（{{ pct(eb.sharePct) }}）</span>
+          <!-- Optional OOS Regime & Exit Breakdown (Collapsed to avoid duplicating Tab 3) -->
+          <details v-if="focusedFamilyRow.byRegime.length || focusedFamilyRow.exitBreakdown.length" class="ui-disclosure detail-fold">
+            <summary>
+              <span>樣本外盤勢與出場原因分布</span>
+              <span class="fold-meta">目前盤勢：{{ regimeLabel(payload.regime?.regime) }}</span>
+            </summary>
+            <div class="ui-disclosure__body">
+              <div class="oos-extras-grid">
+                <div v-if="focusedFamilyRow.byRegime.length" class="sub-section">
+                  <h4>樣本外盤勢分解</h4>
+                  <div class="table-wrap">
+                    <table class="compact-table num">
+                      <thead>
+                        <tr>
+                          <th>盤勢</th>
+                          <th>樣本</th>
+                          <th>{{ focusedFamilyRow.direction === "avoid" ? "避跌效益" : "淨平均" }}</th>
+                          <th>勝率</th>
+                          <th>PF</th>
+                        </tr>
+                      </thead>
+                      <tbody>
+                        <tr
+                          v-for="row in focusedFamilyRow.byRegime"
+                          :key="row.regime"
+                          :class="{ 'current-regime-row': row.regime === payload.regime?.regime }"
+                        >
+                          <td>
+                            {{ regimeLabel(row.regime) }}
+                            <span v-if="row.regime === payload.regime?.regime" class="now-pill">目前</span>
+                          </td>
+                          <td>{{ integer(row.sample_count) }}</td>
+                          <td :class="metricTone(row.avg_return_pct)"><b>{{ signedPct(row.avg_return_pct) }}</b></td>
+                          <td>{{ pct(row.win_rate_pct) }}</td>
+                          <td>{{ profitFactor(row) }}</td>
+                        </tr>
+                      </tbody>
+                    </table>
                   </div>
-                  <div class="eb-bar-wrap">
-                    <span class="eb-bar-track"><i class="eb-bar-fill" :style="{ width: `${Math.min(100, Math.max(0, eb.sharePct || 0))}%` }"></i></span>
-                    <b :class="metricTone(eb.avgReturnPct)">{{ signedPct(eb.avgReturnPct) }}</b>
+                </div>
+
+                <div v-if="focusedFamilyRow.exitBreakdown.length" class="sub-section">
+                  <h4>樣本外出場原因分布</h4>
+                  <div class="exit-breakdown-list num">
+                    <div v-for="eb in focusedFamilyRow.exitBreakdown" :key="eb.reason" class="exit-breakdown-item">
+                      <div class="eb-top">
+                        <strong>{{ eb.label }}</strong>
+                        <span>{{ integer(eb.count) }} 筆（{{ pct(eb.sharePct) }}）</span>
+                      </div>
+                      <div class="eb-bar-wrap">
+                        <span class="eb-bar-track"><i class="eb-bar-fill" :style="{ width: `${Math.min(100, Math.max(0, eb.sharePct || 0))}%` }"></i></span>
+                        <b :class="metricTone(eb.avgReturnPct)">{{ signedPct(eb.avgReturnPct) }}</b>
+                      </div>
+                    </div>
                   </div>
                 </div>
               </div>
             </div>
-          </div>
+          </details>
         </article>
 
-        <!-- Whole-history variant comparison table -->
-        <div class="card table-card">
-          <div class="table-head">
-            <div>
-              <h3>基線 vs 預先定義條件／出場版本（全期診斷）</h3>
-              <p class="muted">全期結果（含訓練與測試）僅用於規則診斷；是否可執行應嚴格以上方樣本外結果與門檻為準。</p>
+        <!-- Whole-history variant comparison table (Collapsed by default so users don't mistake IS+OOS for actionable OOS) -->
+        <details class="card ui-disclosure variants-disclosure">
+          <summary>
+            <span>全期版本診斷對照（{{ (payload.variants || []).length }} 個預先定義版本）</span>
+            <span class="fold-meta">含訓練期・僅供規則比較</span>
+          </summary>
+          <div class="ui-disclosure__body variants-body">
+            <div class="table-head">
+              <p class="muted">全期結果僅用於基線與條件版本對照；是否可執行請以上方樣本外門檻為準。</p>
+              <div class="evidence-controls">
+                <label>篩選家族
+                  <select v-model="variantFamilyFilter">
+                    <option value="">全部家族（{{ (payload.variants || []).length }} 版本）</option>
+                    <option v-for="family in availableFamilies" :key="family" :value="family">{{ familyLabel(family) }}</option>
+                  </select>
+                </label>
+              </div>
             </div>
-            <div class="evidence-controls">
-              <label>篩選家族
-                <select v-model="variantFamilyFilter">
-                  <option value="">全部家族（{{ (payload.variants || []).length }} 版本）</option>
-                  <option v-for="family in availableFamilies" :key="family" :value="family">{{ familyLabel(family) }}</option>
-                </select>
-              </label>
+            <div class="table-wrap">
+              <table class="variants-table num">
+                <thead>
+                  <tr>
+                    <th>策略版本</th>
+                    <th>類型 / 出場規則</th>
+                    <th>持有</th>
+                    <th>樣本</th>
+                    <th>淨平均／避跌</th>
+                    <th>勝率（95% CI）</th>
+                    <th>PF</th>
+                    <th>回落</th>
+                    <th>近 12 月</th>
+                    <th>穩定度</th>
+                    <th>分解</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  <tr v-for="item in filteredVariants" :key="item.id" :class="{ 'active-variant-row': activeSelectedVariantIds.has(item.id) }">
+                    <td>
+                      <div class="variant-name-cell">
+                        <strong>{{ item.label }}</strong>
+                        <span v-if="activeSelectedVariantIds.has(item.id)" class="oos-pick-pill">最新 OOS 選用</span>
+                      </div>
+                      <small>{{ familyLabel(item.family) }} · {{ item.id }}</small>
+                    </td>
+                    <td>
+                      <span :class="['variant-badge', item.optimized && 'optimized']">{{ variantKindLabel(item) }}</span>
+                      <small>{{ exitPolicyLabel(item.exit_policy) }}</small>
+                    </td>
+                    <td>
+                      {{ item.primary_horizon_days }} 日
+                      <small v-if="item.exit_policy === 'time_or_emergency_stop'">災難停損 {{ pct(item.emergency_stop_pct) }}</small>
+                      <small v-else-if="item.exit_policy === 'avoidance_horizon'">固定觀察期，不放空</small>
+                      <small v-else-if="finite(item.stop_pct) != null">停損 {{ pct(item.stop_pct) }} / 目標 {{ pct(item.fixed_target_pct) }}</small>
+                    </td>
+                    <td>{{ integer(item.metrics?.sample_count) }}</td>
+                    <td :class="metricTone(item.metrics?.avg_return_pct)"><b>{{ signedPct(item.metrics?.avg_return_pct) }}</b></td>
+                    <td>{{ pct(item.metrics?.win_rate_pct) }} <small>{{ interval(item.metrics?.win_rate_ci95) }}</small></td>
+                    <td>{{ profitFactor(item.metrics) }}</td>
+                    <td class="negative">
+                      <template v-if="finite(item.metrics?.sleeve_max_drawdown_pct) != null">
+                        {{ pct(item.metrics.sleeve_max_drawdown_pct) }}
+                        <small>分槽</small>
+                      </template>
+                      <template v-else>
+                        {{ pct(item.metrics?.p10_return_pct ?? item.metrics?.max_drawdown_pct) }}
+                        <small>{{ finite(item.metrics?.p10_return_pct) != null ? "P10" : "群組" }}</small>
+                      </template>
+                    </td>
+                    <td :class="metricTone(item.recent_12m?.avg_return_pct)">
+                      {{ signedPct(item.recent_12m?.avg_return_pct) }}
+                      <small>n={{ integer(item.recent_12m?.sample_count) }}</small>
+                    </td>
+                    <td>{{ item.metrics?.stability_grade || "-" }}</td>
+                    <td>
+                      <button type="button" class="mini-action" @click="inspectVariantBreakdown(item.id)">診斷</button>
+                    </td>
+                  </tr>
+                </tbody>
+              </table>
             </div>
           </div>
-          <div class="table-wrap">
-            <table class="variants-table num">
-              <thead>
-                <tr>
-                  <th>策略版本</th>
-                  <th>類型 / 出場規則</th>
-                  <th>持有</th>
-                  <th>樣本</th>
-                  <th>淨平均／避跌</th>
-                  <th>勝率（95% CI）</th>
-                  <th>PF</th>
-                  <th>回落</th>
-                  <th>近 12 月</th>
-                  <th>穩定度</th>
-                  <th>分解</th>
-                </tr>
-              </thead>
-              <tbody>
-                <tr v-for="item in filteredVariants" :key="item.id" :class="{ 'active-variant-row': activeSelectedVariantIds.has(item.id) }">
-                  <td>
-                    <div class="variant-name-cell">
-                      <strong>{{ item.label }}</strong>
-                      <span v-if="activeSelectedVariantIds.has(item.id)" class="oos-pick-pill">最新 OOS 選用</span>
-                    </div>
-                    <small>{{ familyLabel(item.family) }} · {{ item.id }}</small>
-                  </td>
-                  <td>
-                    <span :class="['variant-badge', item.optimized && 'optimized']">{{ variantKindLabel(item) }}</span>
-                    <small>{{ exitPolicyLabel(item.exit_policy) }}</small>
-                  </td>
-                  <td>
-                    {{ item.primary_horizon_days }} 日
-                    <small v-if="item.exit_policy === 'time_or_emergency_stop'">災難停損 {{ pct(item.emergency_stop_pct) }}</small>
-                    <small v-else-if="item.exit_policy === 'avoidance_horizon'">固定觀察期，不放空</small>
-                    <small v-else-if="finite(item.stop_pct) != null">停損 {{ pct(item.stop_pct) }} / 目標 {{ pct(item.fixed_target_pct) }}</small>
-                  </td>
-                  <td>{{ integer(item.metrics?.sample_count) }}</td>
-                  <td :class="metricTone(item.metrics?.avg_return_pct)"><b>{{ signedPct(item.metrics?.avg_return_pct) }}</b></td>
-                  <td>{{ pct(item.metrics?.win_rate_pct) }} <small>{{ interval(item.metrics?.win_rate_ci95) }}</small></td>
-                  <td>{{ profitFactor(item.metrics) }}</td>
-                  <td class="negative">
-                    <template v-if="finite(item.metrics?.sleeve_max_drawdown_pct) != null">
-                      {{ pct(item.metrics.sleeve_max_drawdown_pct) }}
-                      <small>Sleeve</small>
-                    </template>
-                    <template v-else>
-                      {{ pct(item.metrics?.p10_return_pct ?? item.metrics?.max_drawdown_pct) }}
-                      <small>{{ finite(item.metrics?.p10_return_pct) != null ? "P10" : "群組" }}</small>
-                    </template>
-                  </td>
-                  <td :class="metricTone(item.recent_12m?.avg_return_pct)">
-                    {{ signedPct(item.recent_12m?.avg_return_pct) }}
-                    <small>n={{ integer(item.recent_12m?.sample_count) }}</small>
-                  </td>
-                  <td>{{ item.metrics?.stability_grade || "-" }}</td>
-                  <td>
-                    <button type="button" class="mini-action" @click="inspectVariantBreakdown(item.id)">診斷</button>
-                  </td>
-                </tr>
-              </tbody>
-            </table>
-          </div>
-        </div>
+        </details>
       </section>
 
       <!-- ===================== TAB 3: 逐年／盤勢 ===================== -->
@@ -846,7 +822,7 @@
               :class="{ active: breakdownMode === 'oos' }"
               @click="breakdownMode = 'oos'"
             >
-              家族樣本外 (Walk-Forward OOS)
+              家族樣本外 (OOS)
             </button>
             <button
               type="button"
@@ -854,18 +830,18 @@
               :class="{ active: breakdownMode === 'variant' }"
               @click="breakdownMode = 'variant'"
             >
-              單一版本全期診斷 (IS+OOS)
+              單一版本全期診斷
             </button>
           </div>
 
-          <label v-if="breakdownMode === 'oos'">檢視家族（樣本外）
+          <label v-if="breakdownMode === 'oos'">檢視家族
             <select v-model="breakdownFamily">
               <option v-for="row in allEvidenceRows" :key="row.family" :value="row.family">
                 {{ row.label }}（{{ gateBadgeLabel(row) }}）
               </option>
             </select>
           </label>
-          <label v-else>檢視版本（全期診斷）
+          <label v-else>檢視版本
             <select v-model="selectedVariantId">
               <optgroup v-for="group in variantsByFamily" :key="group.family" :label="group.label">
                 <option v-for="item in group.items" :key="item.id" :value="item.id">
@@ -875,9 +851,7 @@
             </select>
           </label>
 
-          <p class="muted">
-            同一策略在不同年份與盤勢可能反轉；目前盤勢為 <b>{{ regimeLabel(payload.regime?.regime) }}</b>，表中已自動標記。
-          </p>
+          <span class="regime-chip">目前盤勢：<b>{{ regimeLabel(payload.regime?.regime) }}</b></span>
         </div>
 
         <!-- Mode A: Family OOS Breakdown -->
@@ -952,14 +926,14 @@
                 </table>
               </div>
               <div v-else class="empty-subnote">
-                <p class="muted">目前快照尚未包含家族級樣本外盤勢切片；可切換檢視其最新選中版本的全期盤勢診斷。</p>
+                <p class="muted">目前無家族級樣本外盤勢切片，可切換檢視最新選用版本的全期盤勢。</p>
                 <button
                   v-if="breakdownFamilyRow.latestTest?.selectedStrategyId"
                   type="button"
                   class="secondary mini-btn"
                   @click="inspectVariantBreakdown(breakdownFamilyRow.latestTest.selectedStrategyId)"
                 >
-                  檢視 {{ breakdownFamilyRow.latestTest.selectedStrategyId }} 全期盤勢
+                  檢視 {{ breakdownFamilyRow.latestTest.selectedStrategyId }} 盤勢 →
                 </button>
               </div>
             </div>
@@ -1060,8 +1034,8 @@
 
           <div class="card horizon-card">
             <div class="sub-head">
-              <h3>持有期敏感度（由短至長 1d → 20d）</h3>
-              <span class="muted">主要評估持有期：{{ selectedVariant.primary_horizon_days }} 日</span>
+              <h3>持有期敏感度（1d → 20d）</h3>
+              <span class="muted">主評估持有期：{{ selectedVariant.primary_horizon_days }} 日</span>
             </div>
             <div class="horizon-grid num">
               <div
@@ -1085,29 +1059,29 @@
       <!-- ===================== TAB 4: 方法與限制 ===================== -->
       <section v-else class="method-panel">
         <div class="card cost-card">
-          <h3>回測執行與完整交易成本</h3>
+          <h3>回測執行與交易成本</h3>
           <div class="method-grid num">
             <div>
               <span>訊號時間</span>
               <strong>第 t 日收盤後</strong>
-              <small>不使用尚未完成的當日資料</small>
+              <small>不使用未完成當日資料</small>
             </div>
             <div>
               <span>進場時間</span>
-              <strong>下一交易日開盤</strong>
-              <small>避免同日收盤偷看未來；漲跌停鎖死自動略過</small>
+              <strong>次一交易日開盤</strong>
+              <small>漲跌停鎖死自動略過</small>
             </div>
             <div>
-              <span>完整來回摩擦成本</span>
+              <span>完整來回成本</span>
               <strong>{{ costSummary?.totalRoundTripPct != null ? `${number(costSummary.totalRoundTripPct, 3)}%` : pct(payload.methodology?.costs?.round_trip_explicit_cost_pct) }}</strong>
               <small v-if="costSummary">
-                明確 {{ number(costSummary.explicitPct, 3) }}%（買 {{ number(costSummary.buyCommissionPct, 4) }}%＋賣 {{ number(costSummary.sellCommissionPct, 4) }}%＋稅 {{ number(costSummary.sellTaxPct, 2) }}%）＋ 雙邊滑價 {{ number(costSummary.roundTripSlippagePct, 2) }}%
+                手續費＋稅 {{ number(costSummary.explicitPct, 3) }}% ＋ 雙邊滑價 {{ number(costSummary.roundTripSlippagePct, 2) }}%
               </small>
             </div>
             <div>
-              <span>同根停損 / 停利與壓力測試</span>
-              <strong>先計停損 · 壓力 +0.20%</strong>
-              <small>採保守成交順序；壓力後總摩擦約 {{ costSummary?.totalRoundTripPct != null ? `${number(costSummary.totalRoundTripPct + 0.2, 3)}%` : "0.985%" }}</small>
+              <span>樣本外執行門檻</span>
+              <strong>n ≥ 30 · 淨均 &gt; 0% · PF &gt; 1.0</strong>
+              <small>同根先計停損 · 壓力測試 +0.20%</small>
             </div>
           </div>
 
@@ -1120,7 +1094,7 @@
         </div>
 
         <div class="card cost-card">
-          <h3>資料覆蓋與研究品質隔離</h3>
+          <h3>資料覆蓋範圍</h3>
           <div class="method-grid coverage-grid num">
             <div>
               <span>回測股票數</span>
@@ -1130,7 +1104,7 @@
             <div>
               <span>五年基線（1,280 根）</span>
               <strong>{{ integer(payload.coverage?.stocks_with_1280_bars ?? payload.coverage?.stocks_with_1200_bars) }} 檔</strong>
-              <small>未滿基線／新股 {{ integer(payload.coverage?.underfilled_or_recent_listings) }} · 十年級 2,400 根 {{ integer(payload.coverage?.stocks_with_2400_bars) }}</small>
+              <small>未滿基線 {{ integer(payload.coverage?.underfilled_or_recent_listings) }} · 十年級 {{ integer(payload.coverage?.stocks_with_2400_bars) }}</small>
             </div>
             <div>
               <span>分點 {{ payload.coverage?.branch?.target_trading_days || 60 }} 日達標</span>
@@ -1144,52 +1118,60 @@
             </div>
           </div>
 
-          <div v-if="payload.coverage?.skipped_trades || payload.coverage?.research_quality" class="quality-telemetry num">
-            <div v-if="payload.coverage?.research_quality">
-              <span>研究品質分段隔離</span>
-              <strong>目前隔離 {{ integer(payload.coverage.research_quality.current_quarantined_stocks) }} 檔</strong>
-              <small>
-                價格斷層／跳空 {{ integer(payload.coverage.research_quality.discontinuity_rows) }} 筆 · 斷層後不足 20 根 {{ integer(payload.coverage.research_quality.post_discontinuity_current_stocks) }} 檔 · 報價落後 {{ integer(payload.coverage.research_quality.stale_current_stocks) }} 檔（原始圖表 K 線保留不改寫）
-              </small>
+          <details v-if="payload.coverage?.skipped_trades || payload.coverage?.research_quality" class="ui-disclosure detail-fold">
+            <summary>
+              <span>資料品質隔離與自動排除統計</span>
+              <span v-if="totalSkippedTrades != null" class="fold-meta num">略過 {{ integer(totalSkippedTrades) }} 筆</span>
+            </summary>
+            <div class="ui-disclosure__body">
+              <div class="quality-telemetry num">
+                <div v-if="payload.coverage?.research_quality">
+                  <span>研究品質分段隔離</span>
+                  <strong>目前隔離 {{ integer(payload.coverage.research_quality.current_quarantined_stocks) }} 檔</strong>
+                  <small>
+                    價格斷層 {{ integer(payload.coverage.research_quality.discontinuity_rows) }} 筆 · 斷層後不足 20 根 {{ integer(payload.coverage.research_quality.post_discontinuity_current_stocks) }} 檔 · 報價落後 {{ integer(payload.coverage.research_quality.stale_current_stocks) }} 檔
+                  </small>
+                </div>
+                <div v-if="payload.coverage?.skipped_trades">
+                  <span>回測自動排除交易</span>
+                  <strong>略過 {{ integer(totalSkippedTrades) }} 筆</strong>
+                  <small>
+                    漲跌停鎖死 {{ integer(payload.coverage.skipped_trades.limit_locked) }} · 品質隔離 {{ integer(payload.coverage.skipped_trades.research_quality_quarantine) }} · 未來 K 線不足 {{ integer(payload.coverage.skipped_trades.insufficient_future) }} · 無效開盤 {{ integer(payload.coverage.skipped_trades.invalid_entry) }}
+                  </small>
+                </div>
+              </div>
             </div>
-            <div v-if="payload.coverage?.skipped_trades">
-              <span>回測自動排除交易</span>
-              <strong>略過 {{ integer(totalSkippedTrades) }} 筆</strong>
-              <small>
-                漲跌停鎖死 {{ integer(payload.coverage.skipped_trades.limit_locked) }} · 品質隔離 {{ integer(payload.coverage.skipped_trades.research_quality_quarantine) }} · 未來 K 線不足 {{ integer(payload.coverage.skipped_trades.insufficient_future) }} · 無效開盤 {{ integer(payload.coverage.skipped_trades.invalid_entry) }}
-              </small>
-            </div>
-            <div>
-              <span>樣本外執行門檻</span>
-              <strong>n ≥ 30 · 淨平均 &gt; 0% · PF &gt; 1.0</strong>
-              <small>三項條件於 walk-forward 樣本外同時滿足才開放執行價位；任一未達標一律鎖定為研究觀察。</small>
-            </div>
-          </div>
+          </details>
         </div>
 
         <div class="card">
-          <h3>資料邊界與不可忽略限制</h3>
+          <h3>資料邊界與限制</h3>
           <ul class="limitation-list">
             <li v-for="item in payload.limitations || []" :key="item">{{ item }}</li>
           </ul>
-          <p class="branch-note">{{ payload.coverage?.branch_note }}</p>
+          <p v-if="payload.coverage?.branch_note" class="branch-note">{{ payload.coverage.branch_note }}</p>
         </div>
 
-        <div class="card">
-          <h3>公開方法來源</h3>
-          <p class="muted">僅獨立實作公開概念，未複製付費資料、原文內容或宣稱作者授權；網站數字均由本專案資料重算。</p>
-          <div class="source-list">
-            <a
-              v-for="(source, index) in payload.sources || []"
-              :key="`${source.url}-${index}`"
-              :href="source.url"
-              target="_blank"
-              rel="noreferrer"
-            >
-              {{ sourceRole(source.role) }}
-            </a>
+        <details v-if="(payload.sources || []).length" class="card ui-disclosure variants-disclosure">
+          <summary>
+            <span>公開方法參考來源（{{ payload.sources.length }} 項）</span>
+            <span class="fold-meta">獨立實作・本專案資料重算</span>
+          </summary>
+          <div class="ui-disclosure__body">
+            <p class="muted source-caption">僅獨立實作公開概念，未複製付費資料或宣稱作者授權；網站數字均由本專案資料重算。</p>
+            <div class="source-list">
+              <a
+                v-for="(source, index) in payload.sources"
+                :key="`${source.url}-${index}`"
+                :href="source.url"
+                target="_blank"
+                rel="noreferrer"
+              >
+                {{ sourceRole(source.role) }}
+              </a>
+            </div>
           </div>
-        </div>
+        </details>
       </section>
     </template>
   </div>
@@ -1346,15 +1328,23 @@ const signalBuckets = computed(() => {
   const c = signalCounts.value;
   const list = [
     { id: "all", label: "全部", count: c.all, tone: "" },
+    { id: "trade_plan", label: "可執行計畫", count: c.tradePlan, tone: "tone-pass" },
     { id: "actionable", label: "門檻通過", count: c.actionable, tone: "tone-pass" },
-    { id: "trade_plan", label: "條件觀察價", count: c.tradePlan, tone: "tone-pass" },
-    { id: "watch_open", label: "待隔日開盤", count: c.watchOpen, tone: "tone-accent" },
-    { id: "chip_wait", label: "待籌碼確認", count: c.chipWait, tone: "tone-warn" },
     { id: "avoid", label: "出貨避開", count: c.avoid, tone: "tone-avoid" },
-    { id: "research_only", label: "門檻未過・觀察", count: c.researchOnly, tone: "tone-muted" },
+    { id: "research_only", label: "僅研究觀察", count: c.researchOnly, tone: "tone-muted" },
   ];
-  if (c.multiFamilyStocks > 0) list.push({ id: "multi_family", label: "多家族重疊", count: c.multiFamilyStocks, tone: "tone-accent" });
-  if (c.exitAlert > 0) list.push({ id: "exit_alert", label: "主力投信同賣", count: c.exitAlert, tone: "tone-avoid" });
+  if (c.watchOpen > 0 || signalBucket.value === "watch_open") {
+    list.push({ id: "watch_open", label: "待隔日開盤", count: c.watchOpen, tone: "tone-accent" });
+  }
+  if (c.chipWait > 0 || signalBucket.value === "chip_wait") {
+    list.push({ id: "chip_wait", label: "待籌碼確認", count: c.chipWait, tone: "tone-warn" });
+  }
+  if (c.multiFamilyStocks > 0 || signalBucket.value === "multi_family") {
+    list.push({ id: "multi_family", label: "多家族重疊", count: c.multiFamilyStocks, tone: "tone-accent" });
+  }
+  if (c.exitAlert > 0 || signalBucket.value === "exit_alert") {
+    list.push({ id: "exit_alert", label: "主力投信同賣", count: c.exitAlert, tone: "tone-avoid" });
+  }
   return list;
 });
 
@@ -1385,6 +1375,12 @@ const filteredUniqueStockCount = computed(
 );
 const visibleSignals = computed(() => filteredSignals.value.slice(0, signalLimit.value));
 const remainingSignalCount = computed(() => Math.max(0, filteredSignals.value.length - visibleSignals.value.length));
+const advancedFilterCount = computed(() => (
+  Number(Boolean(signalDecision.value))
+  + Number(Boolean(signalDirectionFilter.value))
+  + Number(signalChipOnly.value)
+  + Number(signalLiquidOnly.value)
+));
 const hasActiveSignalFilter = computed(() => Boolean(
   signalBucket.value !== "all"
   || signalFamily.value
@@ -1507,12 +1503,6 @@ function itemDateStatus(item) {
 function hasStrategyTradePlan(item) {
   return hasExecutableTradePlan(item, signalDateContext.value);
 }
-function strategyExecutionLabel(item) {
-  const dateStatus = itemDateStatus(item);
-  if (dateStatus.isHistorical) return dateStatus.detail || "歷史訊號，暫不提供可執行價位";
-  if (!dateStatus.isConsistent) return dateStatus.detail || "日期未對齊，暫不提供可執行價位";
-  return hasStrategyTradePlan(item) ? chaseLabel(item.chase) : "方向保留，等待執行條件";
-}
 function marketViewLabel(value) { return value === "bullish" ? "偏多研究觀點" : value === "bearish" ? "偏空研究觀點" : "方向資料不足"; }
 function marketConfidenceLabel(value) { return ownLookup({ high: "高信心", medium: "中等信心", low: "低信心" }, value, "信心待補"); }
 function marketViewDrivers(view) {
@@ -1523,8 +1513,12 @@ function marketDriverLabel(value) {
 }
 function marketDriverSummary(driver) {
   const score = finite(driver?.score) ?? 0;
+  return `${marketDriverLabel(driver?.id)} ${score > 0 ? "+" : ""}${score.toFixed(0)}`;
+}
+function marketDriverTooltip(driver) {
+  const score = finite(driver?.score) ?? 0;
   const direction = score > 0 ? "偏多" : score < 0 ? "偏空" : "中性";
-  return `${marketDriverLabel(driver?.id)} ${direction} ${score > 0 ? "+" : ""}${score.toFixed(0)}`;
+  return `${marketDriverLabel(driver?.id)}：${direction} ${score > 0 ? "+" : ""}${score.toFixed(0)}`;
 }
 function marketDriverClass(driver) {
   const score = finite(driver?.score) ?? 0;
@@ -1753,33 +1747,36 @@ onMounted(() => load(false));
 /* Hero */
 .hero-card { background: linear-gradient(145deg, #fff, #f2f7f8); border-top: 4px solid var(--lab-teal); }
 .hero-head { display: flex; justify-content: space-between; gap: 1rem; align-items: flex-start; }
-.hero-head h2 { margin-bottom: 0.35rem; font-size: 1.45rem; }
-.hero-head p.muted { max-width: 780px; margin: 0; line-height: 1.55; }
-.eyebrow { margin: 0 0 0.15rem; color: var(--lab-teal); font-size: 0.68rem; font-weight: 800; letter-spacing: .06em; }
-.hero-kpis { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); margin-top: 1rem; border: 1px solid var(--border); border-radius: 12px; overflow: hidden; background: rgba(255, 255, 255, .82); }
-.hero-kpis > div { padding: .85rem; min-width: 0; border-right: 1px solid var(--border); }
+.hero-title-wrap { min-width: 0; }
+.hero-head h2 { margin: 0 0 0.28rem; font-size: 1.38rem; }
+.hero-sub { margin: 0; color: var(--muted); font-size: 0.84rem; line-height: 1.5; }
+.asof-inline { color: var(--text-2); font-weight: 600; }
+.hero-error { margin: 0.6rem 0 0; font-size: 0.84rem; }
+.hero-kpis { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); margin-top: 0.9rem; border: 1px solid var(--border); border-radius: 12px; overflow: hidden; background: rgba(255, 255, 255, .86); }
+.hero-kpis > div { padding: .8rem .85rem; min-width: 0; border-right: 1px solid var(--border); }
 .hero-kpis > div:last-child { border-right: 0; }
-.hero-kpis span, .hero-kpis small { display: block; color: var(--muted); font-size: .7rem; line-height: 1.4; }
-.hero-kpis strong { display: block; margin: .2rem 0; font-size: 1.05rem; overflow-wrap: anywhere; }
-.kpi-sub { font-style: normal; font-size: .76rem; font-weight: 600; color: var(--muted); }
+.hero-kpis span, .hero-kpis small { display: block; color: var(--muted); font-size: .75rem; line-height: 1.45; }
+.hero-kpis strong { display: block; margin: .18rem 0; font-size: 1.05rem; overflow-wrap: anywhere; }
+.kpi-sub { font-style: normal; font-size: .78rem; font-weight: 600; color: var(--muted); }
 
-.status-warning, .branch-note, .avoid-note { padding: .55rem .7rem; border-radius: 8px; background: var(--warn-weak); color: var(--warn); font-size: .76rem; line-height: 1.5; margin-top: .65rem; }
-.evidence-veto { display: grid; gap: .2rem; padding: .6rem .75rem; border-radius: 8px; background: var(--negative-weak); color: var(--negative); font-size: .76rem; line-height: 1.45; margin-bottom: .65rem; }
+.status-warning { padding: .58rem .75rem; border-radius: 8px; background: var(--warn-weak); color: var(--warn); font-size: .8rem; line-height: 1.5; margin: .65rem 0 0; }
+.evidence-veto { display: grid; gap: .2rem; padding: .6rem .78rem; border-radius: 8px; background: var(--negative-weak); color: var(--negative); font-size: .8rem; line-height: 1.48; }
 .evidence-veto.compact { margin: .7rem 0 0; }
+.evidence-veto small { font-size: .76rem; }
 
 /* Tabs */
 .lab-tabs { display: flex; flex-wrap: wrap; gap: .45rem; padding-bottom: .1rem; }
-.lab-tabs button { display: inline-flex; align-items: center; gap: .4rem; white-space: nowrap; }
+.lab-tabs button { display: inline-flex; align-items: center; gap: .4rem; white-space: nowrap; font-size: .84rem; }
 .lab-tabs button.active { background: var(--lab-teal); color: #fff; }
-.tab-badge { padding: .08rem .4rem; border-radius: 999px; background: rgba(0, 0, 0, .08); font-size: .68rem; font-weight: 700; }
+.tab-badge { padding: .08rem .42rem; border-radius: 999px; background: rgba(0, 0, 0, .08); font-size: .74rem; font-weight: 700; }
 .lab-tabs button.active .tab-badge { background: rgba(255, 255, 255, .22); color: #fff; }
 
 /* Signal filters & quick bucket pills */
-.filter-card { padding: .95rem 1rem; display: flex; flex-direction: column; gap: .75rem; }
+.filter-card { padding: .9rem 1rem; display: flex; flex-direction: column; gap: .7rem; }
 .bucket-strip { display: flex; flex-wrap: wrap; gap: .4rem; }
-.bucket-pill { display: inline-flex; align-items: center; gap: .35rem; padding: .3rem .65rem; border-radius: 999px; border: 1px solid var(--border); background: var(--panel); color: var(--text-2); font-size: .74rem; font-weight: 600; cursor: pointer; }
+.bucket-pill { display: inline-flex; align-items: center; gap: .38rem; padding: .34rem .7rem; border-radius: 999px; border: 1px solid var(--border); background: var(--panel); color: var(--text-2); font-size: .78rem; font-weight: 600; cursor: pointer; }
 .bucket-pill:hover { background: var(--panel-2); }
-.bucket-pill b { font-size: .7rem; opacity: .85; }
+.bucket-pill b { font-size: .75rem; opacity: .85; }
 .bucket-pill.active { background: var(--lab-teal); border-color: var(--lab-teal); color: #fff; }
 .bucket-pill.tone-pass.active { background: var(--positive); border-color: var(--positive); }
 .bucket-pill.tone-avoid.active { background: var(--negative); border-color: var(--negative); }
@@ -1787,38 +1784,46 @@ onMounted(() => load(false));
 .bucket-pill.tone-accent.active { background: var(--accent); border-color: var(--accent); }
 
 .filters { display: flex; gap: .65rem; align-items: end; flex-wrap: wrap; }
-.filters label, .breakdown-picker label { display: flex; flex-direction: column; gap: .25rem; color: var(--muted); font-size: .74rem; }
-.filters input { min-width: 180px; }
+.filters label, .breakdown-picker label { display: flex; flex-direction: column; gap: .25rem; color: var(--muted); font-size: .76rem; }
+.filters input { min-width: 190px; }
+.filter-advanced { margin-bottom: 0; background: var(--panel); }
+.filter-advanced > summary { padding: .48rem .75rem; font-size: .78rem; }
+.adv-badge { margin-left: auto; padding: .1rem .48rem; border-radius: 999px; background: var(--accent-weak); color: var(--accent); font-size: .74rem; font-weight: 700; }
+.advanced-body { display: flex; flex-direction: column; gap: .65rem; padding: .68rem .8rem; }
 .filter-footer { display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: .5rem 1rem; padding-top: .5rem; border-top: 1px solid var(--border); }
-.filter-toggles { display: flex; flex-wrap: wrap; align-items: center; gap: .55rem 1rem; }
-.inline-check { display: inline-flex; align-items: center; gap: .35rem; color: var(--text-2); font-size: .75rem; cursor: pointer; }
+.filter-toggles { display: flex; flex-wrap: wrap; align-items: center; gap: .55rem 1.1rem; }
+.inline-check { display: inline-flex; align-items: center; gap: .38rem; color: var(--text-2); font-size: .78rem; cursor: pointer; }
 .inline-check input { width: auto; min-width: 0; margin: 0; }
-.link-btn { background: transparent; color: var(--accent); padding: .2rem .45rem; font-size: .76rem; font-weight: 600; border-radius: 6px; }
+.link-btn { background: transparent; color: var(--accent); padding: .22rem .5rem; font-size: .78rem; font-weight: 600; border-radius: 6px; }
 .link-btn:hover { background: var(--accent-weak); }
-.result-count { margin: 0; font-size: .74rem; }
+.result-count { margin: 0; font-size: .78rem; }
+.empty-card { display: flex; align-items: center; justify-content: space-between; gap: .75rem; flex-wrap: wrap; }
+.empty-card p { margin: 0; font-size: .84rem; }
 
 /* Signal cards */
-.signal-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 1rem; margin-top: 1rem; }
-.signal-card { border-top: 4px solid var(--border-strong); display: flex; flex-direction: column; min-width: 0; }
+.signal-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: .95rem; margin-top: 1rem; }
+.signal-card { border-top: 4px solid var(--border-strong); display: flex; flex-direction: column; gap: .6rem; min-width: 0; padding: 1rem 1.1rem; }
 .signal-card.decision-buy { border-top-color: var(--positive); }
 .signal-card.decision-wait { border-top-color: var(--warn); }
 .signal-card.decision-avoid { border-top-color: var(--negative); }
 .signal-card.decision-historical { border-top-color: var(--warn); background: color-mix(in srgb, var(--card) 95%, var(--warn-weak)); }
 .signal-card.signal-blocked { border-top-color: var(--muted); }
 .signal-card.decision-historical.signal-blocked { border-top-color: var(--warn); }
+
 .signal-head, .table-head { display: flex; justify-content: space-between; gap: .75rem; align-items: flex-start; }
 .signal-identity { min-width: 0; }
 .signal-title-row { display: flex; align-items: center; flex-wrap: wrap; gap: .45rem; }
-.stock-title { color: var(--accent); font-size: 1rem; font-weight: 800; text-decoration: none; }
+.stock-title { color: var(--accent); font-size: 1.02rem; font-weight: 800; text-decoration: none; }
 .stock-title:hover { text-decoration: underline; }
 .quick-links { display: inline-flex; gap: .28rem; }
-.mini-link { padding: .1rem .4rem; border-radius: 6px; background: var(--panel); color: var(--text-2); font-size: .66rem; font-weight: 600; text-decoration: none; }
+.mini-link { padding: .12rem .45rem; border-radius: 6px; background: var(--panel); color: var(--text-2); font-size: .74rem; font-weight: 600; text-decoration: none; }
 .mini-link:hover { background: var(--accent-weak); color: var(--accent); }
-.signal-meta { margin: .2rem 0 0; color: var(--muted); font-size: .71rem; line-height: 1.4; overflow-wrap: anywhere; }
-.code-tag { display: inline-block; padding: .04rem .35rem; border-radius: 5px; background: var(--panel); color: var(--text-2); font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: .65rem; font-weight: 600; }
-.signal-badges { display: flex; flex-direction: column; align-items: flex-end; gap: .25rem; flex-shrink: 0; }
-.historical-badge { display: inline-flex; align-items: center; padding: .16rem .48rem; border-radius: 999px; background: var(--warn-weak); color: var(--warn); border: 1px solid color-mix(in srgb, var(--warn) 35%, transparent); font-size: .66rem; font-weight: 800; white-space: nowrap; }
-.decision-badge, .variant-badge, .gate-pill { display: inline-flex; align-items: center; padding: .18rem .5rem; border-radius: 999px; background: var(--panel-2); color: var(--text-2); font-size: .68rem; font-weight: 700; white-space: nowrap; }
+.signal-meta { margin: .22rem 0 0; color: var(--muted); font-size: .76rem; line-height: 1.4; overflow-wrap: anywhere; }
+.code-tag { display: inline-block; padding: .06rem .38rem; border-radius: 5px; background: var(--panel); color: var(--text-2); font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: .74rem; font-weight: 600; }
+
+.signal-badges { display: flex; flex-direction: column; align-items: flex-end; gap: .26rem; flex-shrink: 0; }
+.historical-badge { display: inline-flex; align-items: center; padding: .16rem .5rem; border-radius: 999px; background: var(--warn-weak); color: var(--warn); border: 1px solid color-mix(in srgb, var(--warn) 35%, transparent); font-size: .74rem; font-weight: 800; white-space: nowrap; }
+.decision-badge, .variant-badge, .gate-pill { display: inline-flex; align-items: center; padding: .18rem .52rem; border-radius: 999px; background: var(--panel-2); color: var(--text-2); font-size: .75rem; font-weight: 700; white-space: nowrap; }
 .decision-buy .decision-badge { background: var(--positive-weak); color: var(--positive); }
 .decision-wait .decision-badge { background: var(--warn-weak); color: var(--warn); }
 .decision-avoid .decision-badge { background: var(--negative-weak); color: var(--negative); }
@@ -1828,54 +1833,68 @@ onMounted(() => load(false));
 .gate-pill.avoid-pass { background: var(--lab-teal-weak); color: var(--lab-teal); }
 .gate-pill.fail { background: var(--negative-weak); color: var(--negative); }
 .gate-pill.warn-pill { background: var(--warn-weak); color: var(--warn); }
-.sub-pill { margin-left: .25rem; }
-.conflict-badge, .multi-badge { padding: .14rem .45rem; border-radius: 999px; font-size: .64rem; font-weight: 700; white-space: nowrap; border: none; cursor: pointer; }
+.conflict-badge, .multi-badge { padding: .16rem .48rem; border-radius: 999px; font-size: .74rem; font-weight: 700; white-space: nowrap; border: none; cursor: pointer; }
 .conflict-badge { background: var(--negative-weak); color: var(--negative); }
 .conflict-badge:hover { background: rgba(224, 39, 28, .22); }
 .multi-badge { background: var(--accent-weak); color: var(--accent); }
 .multi-badge:hover { background: rgba(0, 113, 227, .2); }
 
 /* Tech snapshot strip */
-.tech-strip { display: flex; flex-wrap: wrap; gap: .3rem .75rem; margin-top: .6rem; padding: .42rem .58rem; border-radius: 8px; background: var(--panel); color: var(--muted); font-size: .71rem; }
+.tech-strip { display: flex; flex-wrap: wrap; gap: .3rem .8rem; padding: .45rem .62rem; border-radius: 8px; background: var(--panel); color: var(--muted); font-size: .76rem; }
 .tech-strip b { color: var(--text); font-weight: 700; }
 .tech-strip b.tw-up { color: var(--tw-up); }
 .tech-strip b.tw-down { color: var(--tw-down); }
 .tech-strip b.warn-text { color: var(--warn); }
 
 /* Market view summary */
-.market-view-summary { display: grid; gap: .38rem; margin-top: .65rem; padding: .58rem .65rem; border-radius: 0 8px 8px 0; border-left: 3px solid var(--border-strong); background: var(--panel); }
+.market-view-summary { display: grid; gap: .38rem; padding: .55rem .68rem; border-radius: 0 8px 8px 0; border-left: 3px solid var(--border-strong); background: var(--panel); }
 .market-view-title { display: flex; justify-content: space-between; gap: .75rem; align-items: baseline; flex-wrap: wrap; }
-.market-view-title strong { font-size: .92rem; }
-.market-view-title span { color: var(--muted); font-size: .7rem; }
+.market-view-title strong { font-size: .88rem; }
+.market-view-title span { color: var(--muted); font-size: .75rem; }
 .market-view-summary.bullish { border-left-color: var(--positive); }
 .market-view-summary.bullish .market-view-title strong { color: var(--positive); }
 .market-view-summary.bearish { border-left-color: var(--negative); }
 .market-view-summary.bearish .market-view-title strong { color: var(--negative); }
-.market-view-drivers { display: flex; flex-wrap: wrap; gap: .28rem; }
-.market-view-drivers span { display: inline-flex; padding: .16rem .42rem; border-radius: 999px; background: var(--card); color: var(--muted); font-size: .64rem; font-weight: 700; }
+.market-view-drivers { display: flex; flex-wrap: wrap; gap: .3rem; }
+.market-view-drivers span { display: inline-flex; padding: .16rem .48rem; border-radius: 999px; background: var(--card); color: var(--muted); font-size: .74rem; font-weight: 700; }
 .market-view-drivers span.bullish { background: var(--positive-weak); color: var(--positive); }
 .market-view-drivers span.bearish { background: var(--negative-weak); color: var(--negative); }
-.market-view-summary p.market-theme-opportunity { margin: 0; padding-top: .35rem; border-top: 1px dashed var(--border); color: var(--muted); font-size: .66rem; line-height: 1.4; }
+.market-view-summary p.market-theme-opportunity { margin: 0; padding-top: .32rem; border-top: 1px dashed var(--border); color: var(--muted); font-size: .75rem; line-height: 1.4; }
 .market-theme-opportunity strong { color: var(--text-2); font-size: inherit; }
 
-.decision-line { display: flex; justify-content: space-between; gap: .75rem; margin: .7rem 0 .55rem; font-size: .84rem; }
-.decision-line span { color: var(--muted); font-size: .74rem; text-align: right; }
-.chip-confirmation { margin: 0 0 .65rem; }
-.chip-confirmation small { display: block; margin-top: .28rem; color: var(--muted); font-size: .68rem; }
-.exit-alert { margin: 0 0 .65rem; padding: .55rem .65rem; border-radius: 8px; background: var(--negative-weak); color: var(--negative); }
-.exit-alert strong { display: block; margin-bottom: .35rem; font-size: .75rem; }
-
+/* Unified Plan / Status block */
+.plan-block { display: flex; flex-direction: column; gap: .35rem; }
+.plan-chase { font-size: .8rem; font-weight: 700; color: var(--text-2); }
 .trade-plan { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); border: 1px solid var(--border); border-radius: 8px; overflow: hidden; }
-.trade-plan > div { padding: .58rem; border-right: 1px solid var(--border); min-width: 0; }
+.trade-plan > div { padding: .55rem .62rem; border-right: 1px solid var(--border); min-width: 0; }
 .trade-plan > div:last-child { border-right: 0; }
-.trade-plan span, .trade-plan small { display: block; color: var(--muted); font-size: .66rem; }
-.trade-plan strong { display: block; margin: .18rem 0; font-size: .86rem; overflow-wrap: anywhere; }
-.watch-condition { display: grid; gap: .2rem; padding: .6rem .65rem; border-radius: 0 8px 8px 0; border-left: 3px solid var(--accent); background: var(--accent-weak); }
-.watch-condition span, .watch-condition small { color: var(--muted); font-size: .67rem; line-height: 1.45; }
-.watch-condition strong { color: var(--text-2); font-size: .76rem; line-height: 1.45; }
+.trade-plan span, .trade-plan small { display: block; color: var(--muted); font-size: .74rem; line-height: 1.4; }
+.trade-plan strong { display: block; margin: .16rem 0; font-size: .88rem; overflow-wrap: anywhere; }
 
-.validation-strip { display: flex; flex-wrap: wrap; align-items: center; gap: .3rem .7rem; margin-top: auto; padding-top: .7rem; border-top: 1px solid var(--border); color: var(--muted); font-size: .7rem; }
-.inline-jump { margin-left: auto; background: transparent; color: var(--lab-teal); padding: .14rem .4rem; font-size: .7rem; font-weight: 700; border-radius: 6px; }
+.card-status { display: grid; gap: .2rem; padding: .55rem .68rem; border-radius: 0 8px 8px 0; border-left: 3px solid var(--border-strong); background: var(--panel); }
+.card-status strong { font-size: .8rem; line-height: 1.45; color: var(--text-2); }
+.card-status small { font-size: .75rem; line-height: 1.45; color: var(--muted); }
+.card-status.status-watch { border-left-color: var(--accent); background: var(--accent-weak); }
+.card-status.status-watch strong { color: var(--text); }
+.card-status.status-historical { border-left-color: var(--warn); background: var(--warn-weak); }
+.card-status.status-historical strong, .card-status.status-historical small { color: var(--warn); }
+.card-status.status-blocked { border-left-color: var(--negative); background: var(--negative-weak); }
+.card-status.status-blocked strong { color: var(--negative); }
+.card-status.status-blocked small { color: var(--text-2); }
+.card-status.status-avoid { border-left-color: var(--negative); background: var(--negative-weak); }
+.card-status.status-avoid strong { color: var(--negative); }
+.card-status.status-avoid small { color: var(--text-2); }
+
+.exit-alert { padding: .52rem .68rem; border-radius: 8px; background: var(--negative-weak); color: var(--negative); }
+.exit-alert strong { display: block; margin-bottom: .35rem; font-size: .78rem; }
+.chip-confirmation { display: flex; flex-direction: column; gap: .3rem; }
+.chip-label { color: var(--muted); font-size: .75rem; font-weight: 600; }
+
+.validation-strip { display: flex; flex-wrap: wrap; align-items: center; gap: .3rem .72rem; margin-top: auto; padding-top: .6rem; border-top: 1px solid var(--border); color: var(--muted); font-size: .76rem; }
+.validation-strip b { color: var(--text-2); }
+.validation-strip b.positive { color: var(--positive); }
+.validation-strip b.negative { color: var(--negative); }
+.inline-jump { margin-left: auto; background: transparent; color: var(--lab-teal); padding: .16rem .45rem; font-size: .76rem; font-weight: 700; border-radius: 6px; }
 .inline-jump:hover { background: var(--lab-teal-weak); }
 .load-more-bar { display: flex; justify-content: center; align-items: center; gap: .75rem; margin-top: 1rem; flex-wrap: wrap; }
 
@@ -1884,38 +1903,37 @@ onMounted(() => load(false));
 .matrix-card, .family-detail-card { min-width: 0; overflow: hidden; }
 .matrix-card h3, .table-card h3, .horizon-card h3, .cost-card h3, .method-panel h3, .family-detail-card h3 { margin: 0 0 .35rem; font-size: 1.02rem; }
 .evidence-controls { display: flex; flex-wrap: wrap; align-items: center; gap: .6rem 1rem; }
-.evidence-controls label { display: flex; align-items: center; gap: .35rem; color: var(--muted); font-size: .74rem; }
-.evidence-controls select { max-width: 210px; }
-.evidence-context { margin: .45rem 0 .75rem; font-size: .74rem; line-height: 1.5; }
+.evidence-controls label { display: flex; align-items: center; gap: .38rem; color: var(--muted); font-size: .76rem; }
+.evidence-controls select { max-width: 210px; font-size: .82rem; }
 .table-wrap { overflow-x: auto; max-width: 100%; -webkit-overflow-scrolling: touch; }
-.matrix-table { min-width: 820px; font-size: .79rem; }
-.matrix-table th, .matrix-table td { padding: .45rem .38rem; }
+.matrix-table { min-width: 780px; font-size: .82rem; }
+.matrix-table th, .matrix-table td { padding: .5rem .42rem; }
 .matrix-table th, .variants-table th, .compact-table th { white-space: nowrap; }
-.matrix-table td small, .variants-table td small { display: block; margin-top: .12rem; color: var(--muted); font-size: .67rem; }
+.matrix-table td small, .variants-table td small { display: block; margin-top: .12rem; color: var(--muted); font-size: .75rem; }
 .matrix-row { cursor: pointer; transition: background .12s; }
 .matrix-row.selected { background: rgba(23, 92, 115, .07); }
 .matrix-row.blocked td:first-child strong { color: var(--text-2); }
-.family-cell strong { display: block; font-size: .86rem; }
+.family-cell { display: flex; align-items: center; gap: .4rem; flex-wrap: wrap; }
+.family-cell strong { font-size: .86rem; }
+.selected-cue { padding: .08rem .4rem; border-radius: 999px; background: var(--lab-teal); color: #fff; font-size: .72rem; font-weight: 700; white-space: nowrap; }
 .gate-cell-pills { display: flex; flex-wrap: wrap; align-items: center; gap: .25rem; }
-.gate-reasons { color: var(--negative) !important; max-width: 210px; line-height: 1.35; }
 .year-dots { display: flex; gap: 3px; margin-top: .25rem; }
 .year-dot { width: 7px; height: 7px; border-radius: 2px; background: var(--panel-3); }
 .year-dot.dot-pos { background: var(--positive); }
 .year-dot.dot-neg { background: var(--negative); opacity: .75; }
-.mini-action { padding: .24rem .62rem; border-radius: 999px; background: var(--panel-2); color: var(--text-2); font-size: .72rem; font-weight: 600; white-space: nowrap; }
+.mini-action { padding: .24rem .62rem; border-radius: 999px; background: var(--panel-2); color: var(--text-2); font-size: .76rem; font-weight: 600; white-space: nowrap; }
 .mini-action:hover { background: var(--panel-3); }
-.mini-action.active { background: var(--lab-teal); color: #fff; }
 
 .avoid-matrix-block { margin-top: .9rem; padding-top: .8rem; border-top: 1px dashed var(--border-strong); }
-.avoid-matrix-head { font-size: .76rem; color: var(--muted); margin-bottom: .45rem; }
-.avoid-matrix-row { display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: .6rem 1rem; padding: .65rem .75rem; border: 1px solid var(--border); border-radius: 10px; cursor: pointer; background: var(--panel); min-width: 0; }
+.avoid-matrix-head { font-size: .78rem; color: var(--muted); margin-bottom: .45rem; }
+.avoid-matrix-row { display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: .6rem 1rem; padding: .65rem .78rem; border: 1px solid var(--border); border-radius: 10px; cursor: pointer; background: var(--panel); min-width: 0; }
 .avoid-matrix-row.selected { border-color: var(--lab-teal); background: rgba(23, 92, 115, .06); }
 .avoid-row-id { display: flex; align-items: center; flex-wrap: wrap; gap: .4rem; }
-.avoid-row-metrics { display: flex; flex-wrap: wrap; gap: .35rem .9rem; font-size: .78rem; color: var(--text-2); }
+.avoid-row-metrics { display: flex; flex-wrap: wrap; gap: .35rem .9rem; font-size: .8rem; color: var(--text-2); }
 
 /* Family Deep-Dive */
-.family-switcher { display: flex; flex-wrap: wrap; gap: .35rem; margin-bottom: .9rem; }
-.switcher-chip { display: inline-flex; align-items: center; gap: .35rem; padding: .26rem .6rem; border-radius: 999px; border: 1px solid var(--border); background: var(--panel); color: var(--text-2); font-size: .73rem; font-weight: 600; }
+.family-switcher { display: flex; flex-wrap: wrap; gap: .35rem; margin-bottom: .85rem; }
+.switcher-chip { display: inline-flex; align-items: center; gap: .35rem; padding: .28rem .64rem; border-radius: 999px; border: 1px solid var(--border); background: var(--panel); color: var(--text-2); font-size: .76rem; font-weight: 600; }
 .switcher-chip:hover { background: var(--panel-2); }
 .switcher-chip.active { background: var(--lab-teal); border-color: var(--lab-teal); color: #fff; }
 .status-dot { width: 7px; height: 7px; border-radius: 999px; flex-shrink: 0; }
@@ -1926,24 +1944,34 @@ onMounted(() => load(false));
 
 .detail-head { display: flex; justify-content: space-between; align-items: flex-start; gap: 1rem; flex-wrap: wrap; }
 .detail-title-row { display: flex; align-items: center; flex-wrap: wrap; gap: .45rem; }
-.detail-hypothesis { margin: .35rem 0 0; font-size: .78rem; line-height: 1.5; max-width: 760px; }
+.detail-hypothesis { margin: .35rem 0 0; font-size: .8rem; line-height: 1.5; max-width: 760px; }
 .detail-actions { display: flex; flex-wrap: wrap; gap: .45rem; }
-.mini-btn { padding: .35rem .72rem; font-size: .76rem; white-space: nowrap; }
+.mini-btn { padding: .36rem .75rem; font-size: .78rem; white-space: nowrap; }
 
-.detail-metrics-grid { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: .65rem; margin-top: .9rem; }
-.detail-metrics-grid > div { padding: .72rem; border: 1px solid var(--border); border-radius: 10px; background: var(--panel); min-width: 0; }
-.detail-metrics-grid span, .detail-metrics-grid small { display: block; color: var(--muted); font-size: .68rem; line-height: 1.4; }
-.detail-metrics-grid strong { display: block; margin: .18rem 0; font-size: .98rem; overflow-wrap: anywhere; }
+.detail-metrics-grid { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: .65rem; margin-top: .85rem; }
+.detail-metrics-grid > div { padding: .72rem .78rem; border: 1px solid var(--border); border-radius: 10px; background: var(--panel); min-width: 0; }
+.detail-metrics-grid span, .detail-metrics-grid small { display: block; color: var(--muted); font-size: .75rem; line-height: 1.45; }
+.detail-metrics-grid strong { display: block; margin: .18rem 0; font-size: 1rem; overflow-wrap: anywhere; }
 
-.sub-section { margin-top: 1.1rem; min-width: 0; }
+/* Disclosures */
+.detail-fold { margin: .85rem 0 0; background: var(--card); }
+.detail-fold .detail-metrics-grid { margin-top: 0; }
+.fold-meta { margin-left: auto; color: var(--muted); font-size: .75rem; font-weight: 500; }
+.variants-disclosure { padding: 0; overflow: hidden; }
+.variants-disclosure > summary { padding: .82rem 1.1rem; font-size: .92rem; font-weight: 700; color: var(--text); }
+.variants-body { padding: .85rem 1.1rem 1.1rem; }
+.source-caption { margin: 0 0 .65rem; font-size: .8rem; }
+
+.sub-section { min-width: 0; }
+.sub-section h4 { margin: 0 0 .5rem; font-size: .9rem; }
 .sub-head { display: flex; justify-content: space-between; align-items: baseline; flex-wrap: wrap; gap: .4rem 1rem; margin-bottom: .5rem; }
-.sub-head h4, .sub-head h3 { margin: 0; font-size: .92rem; }
-.sub-head span { font-size: .73rem; }
+.sub-head h4, .sub-head h3 { margin: 0; font-size: .94rem; }
+.sub-head span { font-size: .76rem; }
 
 .compact-table { min-width: 460px; font-size: .82rem; }
 .variants-table { min-width: 920px; font-size: .82rem; }
 .variant-name-cell { display: flex; align-items: center; flex-wrap: wrap; gap: .35rem; }
-.oos-pick-pill, .now-pill { display: inline-flex; align-items: center; padding: .08rem .38rem; border-radius: 999px; background: var(--lab-teal-weak); color: var(--lab-teal); font-size: .64rem; font-weight: 700; white-space: nowrap; }
+.oos-pick-pill, .now-pill { display: inline-flex; align-items: center; padding: .08rem .42rem; border-radius: 999px; background: var(--lab-teal-weak); color: var(--lab-teal); font-size: .74rem; font-weight: 700; white-space: nowrap; }
 .active-variant-row { background: rgba(23, 92, 115, .04); }
 .current-regime-row { background: rgba(0, 113, 227, .07); }
 .current-regime-row td:first-child { font-weight: 700; }
@@ -1955,59 +1983,61 @@ onMounted(() => load(false));
 .mini-bar-fill.positive { background: var(--positive); }
 .mini-bar-fill.negative { background: var(--negative); }
 
-.oos-extras-grid { display: grid; grid-template-columns: minmax(0, 1.2fr) minmax(0, 1fr); gap: 1rem; margin-top: .5rem; min-width: 0; }
+.oos-extras-grid { display: grid; grid-template-columns: minmax(0, 1.2fr) minmax(0, 1fr); gap: 1rem; min-width: 0; }
 .oos-extras-grid > * { min-width: 0; }
 .exit-breakdown-list { display: flex; flex-direction: column; gap: .55rem; }
-.exit-breakdown-item { padding: .55rem .7rem; border: 1px solid var(--border); border-radius: 8px; background: var(--panel); }
-.eb-top { display: flex; justify-content: space-between; gap: .5rem; font-size: .78rem; margin-bottom: .35rem; }
-.eb-bar-wrap { display: flex; align-items: center; gap: .6rem; font-size: .78rem; }
+.exit-breakdown-item { padding: .55rem .72rem; border: 1px solid var(--border); border-radius: 8px; background: var(--panel); }
+.eb-top { display: flex; justify-content: space-between; gap: .5rem; font-size: .8rem; margin-bottom: .35rem; }
+.eb-bar-wrap { display: flex; align-items: center; gap: .6rem; font-size: .8rem; }
 .eb-bar-track { flex: 1; height: 7px; border-radius: 999px; background: var(--panel-2); overflow: hidden; }
 .eb-bar-fill { display: block; height: 100%; border-radius: 999px; background: var(--lab-teal); }
 
 /* Breakdowns tab */
 .breakdown-panel { display: flex; flex-direction: column; gap: 1rem; }
-.breakdown-picker { display: flex; align-items: end; gap: .85rem 1.25rem; flex-wrap: wrap; }
+.breakdown-picker { display: flex; align-items: end; gap: .85rem 1.2rem; flex-wrap: wrap; }
 .mode-switch { display: flex; flex-wrap: wrap; gap: .4rem; }
 .mode-switch button.active { background: var(--lab-teal); color: #fff; }
-.breakdown-picker select { min-width: 260px; }
-.breakdown-picker p { margin: 0 0 .35rem; font-size: .78rem; }
+.breakdown-picker select { min-width: 250px; }
+.regime-chip { margin-left: auto; padding: .34rem .72rem; border-radius: 999px; background: var(--panel); color: var(--text-2); font-size: .78rem; white-space: nowrap; }
+.regime-chip b { color: var(--text); }
 .variant-desc-card { padding: .85rem 1.1rem; }
 .variant-desc-head { display: flex; align-items: center; flex-wrap: wrap; gap: .45rem; margin-bottom: .35rem; }
-.variant-desc-card p { margin: 0; font-size: .8rem; line-height: 1.5; }
+.variant-desc-card p { margin: 0; font-size: .82rem; line-height: 1.5; }
 .breakdown-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 1rem; }
 .table-card { overflow: hidden; min-width: 0; }
-.table-head p { margin: .15rem 0 .6rem; font-size: .76rem; }
+.table-head p { margin: .15rem 0 .6rem; font-size: .8rem; }
 .empty-subnote { padding: .75rem 0; display: flex; flex-direction: column; align-items: flex-start; gap: .6rem; }
-.empty-subnote p { margin: 0; font-size: .8rem; }
+.empty-subnote p { margin: 0; font-size: .82rem; }
 
 .horizon-grid, .method-grid { display: grid; grid-template-columns: repeat(5, minmax(0, 1fr)); border: 1px solid var(--border); border-radius: 10px; overflow: hidden; }
 .horizon-grid > div, .method-grid > div { padding: .75rem; border-right: 1px solid var(--border); min-width: 0; }
 .horizon-grid > div:last-child, .method-grid > div:last-child { border-right: 0; }
 .horizon-grid > div.primary-horizon { background: rgba(23, 92, 115, .06); }
-.horizon-grid span, .horizon-grid small, .method-grid span, .method-grid small { display: block; color: var(--muted); font-size: .68rem; line-height: 1.4; }
+.horizon-grid span, .horizon-grid small, .method-grid span, .method-grid small { display: block; color: var(--muted); font-size: .75rem; line-height: 1.45; }
 .horizon-grid strong, .method-grid strong { display: block; margin: .2rem 0; font-size: .98rem; }
 
 /* Method tab */
 .method-panel { display: flex; flex-direction: column; gap: 1rem; }
 .method-grid { grid-template-columns: repeat(4, minmax(0, 1fr)); }
 .policy-list { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: .65rem; margin-top: .85rem; }
-.policy-item { padding: .65rem .75rem; border: 1px solid var(--border); border-radius: 10px; background: var(--panel); }
-.policy-item strong { display: block; font-size: .8rem; margin-bottom: .25rem; color: var(--lab-teal); }
-.policy-item p { margin: 0; font-size: .73rem; color: var(--text-2); line-height: 1.45; }
-.quality-telemetry { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: .65rem; margin-top: .85rem; }
-.quality-telemetry > div { padding: .7rem .75rem; border: 1px solid var(--border); border-radius: 10px; background: var(--panel); }
-.quality-telemetry span, .quality-telemetry small { display: block; color: var(--muted); font-size: .68rem; line-height: 1.45; }
-.quality-telemetry strong { display: block; margin: .18rem 0; font-size: .92rem; }
-.limitation-list { margin: 0; padding-left: 1.2rem; color: var(--text-2); font-size: .82rem; line-height: 1.65; }
-.branch-note { margin: .8rem 0 0; color: var(--text-2); }
+.policy-item { padding: .68rem .78rem; border: 1px solid var(--border); border-radius: 10px; background: var(--panel); }
+.policy-item strong { display: block; font-size: .84rem; margin-bottom: .25rem; color: var(--lab-teal); }
+.policy-item p { margin: 0; font-size: .78rem; color: var(--text-2); line-height: 1.5; }
+.quality-telemetry { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: .65rem; }
+.quality-telemetry > div { padding: .7rem .78rem; border: 1px solid var(--border); border-radius: 10px; background: var(--panel); }
+.quality-telemetry span, .quality-telemetry small { display: block; color: var(--muted); font-size: .75rem; line-height: 1.48; }
+.quality-telemetry strong { display: block; margin: .18rem 0; font-size: .94rem; }
+.limitation-list { margin: 0; padding-left: 1.2rem; color: var(--text-2); font-size: .84rem; line-height: 1.65; }
+.branch-note { margin: .8rem 0 0; padding: .58rem .75rem; border-radius: 8px; background: var(--panel); color: var(--text-2); font-size: .8rem; line-height: 1.55; }
 .source-list { display: flex; flex-wrap: wrap; gap: .45rem; }
-.source-list a { padding: .35rem .65rem; border-radius: 999px; background: var(--accent-weak); color: var(--accent); text-decoration: none; font-size: .76rem; font-weight: 700; }
+.source-list a { padding: .36rem .7rem; border-radius: 999px; background: var(--accent-weak); color: var(--accent); text-decoration: none; font-size: .78rem; font-weight: 700; }
 .source-list a:hover { text-decoration: underline; }
 
 @media (max-width: 1020px) {
   .detail-metrics-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
   .oos-extras-grid, .breakdown-grid { grid-template-columns: 1fr; }
   .policy-list, .quality-telemetry { grid-template-columns: 1fr; }
+  .regime-chip { margin-left: 0; }
 }
 @media (max-width: 900px) {
   .hero-kpis { grid-template-columns: repeat(2, minmax(0, 1fr)); }
@@ -2029,8 +2059,6 @@ onMounted(() => load(false));
   .trade-plan > div:last-child, .horizon-grid > div:last-child, .method-grid > div:last-child { border-bottom: 0; }
   .signal-head { flex-direction: column; }
   .signal-badges { flex-direction: row; flex-wrap: wrap; align-items: center; }
-  .decision-line { display: block; }
-  .decision-line span { display: block; margin-top: .25rem; text-align: left; }
   .market-view-title { flex-direction: column; gap: .18rem; }
   .filters > label, .filters input, .filters select { width: 100%; min-width: 0; }
   .breakdown-picker select { min-width: 0; width: 100%; }

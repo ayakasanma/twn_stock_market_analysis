@@ -2,15 +2,17 @@
   <div class="etf-flow-page">
     <header class="etf-page-head">
       <div>
-        <p class="etf-page-eyebrow">ETF DECISION WORKBENCH</p>
         <h1>ETF 探索工作台</h1>
-        <span>盤面排序、持股揭露、配息、績效與退休情境，一個畫面完成。</span>
       </div>
       <div class="etf-market-context" :class="marketContextTone">
-        <span>當下盤面</span>
-        <strong>{{ recommendations.market_context?.label || "資料整理中" }}</strong>
-        <small>市場分數 {{ fmtScore(recommendations.market_context?.score) }} · 偏多股票 {{ fmtPct(recommendations.market_context?.bullish_ratio_pct) }}</small>
-        <small>盤面 {{ recommendations.as_of || "—" }} · 持股 {{ recommendations.holdings_latest_date || "—" }}</small>
+        <div class="etf-market-context__top">
+          <span>當下盤面</span>
+          <small class="num">{{ contextDateLabel }}</small>
+        </div>
+        <div class="etf-market-context__main">
+          <strong>{{ recommendations.market_context?.label || "資料整理中" }}</strong>
+          <small class="num">分數 {{ fmtScore(recommendations.market_context?.score) }} · 偏多 {{ fmtPct(recommendations.market_context?.bullish_ratio_pct) }}</small>
+        </div>
       </div>
     </header>
 
@@ -88,20 +90,20 @@
     />
 
     <details class="etf-operations">
-      <summary><span><Info :size="16" /> 資料更新狀態與方法說明</span><ChevronDown :size="16" /></summary>
+      <summary><span><Info :size="16" /> 資料狀態與判讀說明</span><ChevronDown :size="16" /></summary>
       <div class="etf-operations__content">
         <section>
           <h2>資料狀態</h2>
-          <p v-if="status.can_compare">持股已可比較：{{ status.snapshot_days }} 個快照日，最新 {{ status.latest_date }}。</p>
-          <p v-else-if="status.latest_date">目前僅 {{ status.snapshot_days }} 個快照日，經理人持股增減仍待下一份揭露。</p>
+          <p v-if="status.can_compare">持股可比較：{{ status.snapshot_days }} 個快照日，最新 {{ status.latest_date }}。</p>
+          <p v-else-if="status.latest_date">目前僅 {{ status.snapshot_days }} 個快照日，持股增減待下一份揭露。</p>
           <p v-else>ETF 持股資料尚待同步。</p>
-          <p>工作台資料日 {{ toolkit.as_of || recommendations.as_of || "—" }}；各 ETF 仍以自己的持股日與價格日為準。</p>
+          <p>工作台資料日 {{ toolkit.as_of || recommendations.as_of || "—" }}；各 ETF 仍以各自揭露日為準。</p>
         </section>
         <section>
           <h2>判讀界線</h2>
           <p>{{ recommendations.methodology || "排名綜合盤面、成分股動能、分散度與資料新鮮度。" }}</p>
-          <p>{{ recommendations.disclaimer || "排序是當下盤面適配度，不是保證獲利或個人化投資建議。" }}</p>
-          <p>持股增減是經理人配置變動，不代表 ETF 申購／贖回；單位數乘收盤價也不等於官方 NAV 或 AUM。</p>
+          <p>{{ recommendations.disclaimer || "排序反映盤面適配度，非投資建議或獲利保證。" }}</p>
+          <p>持股增減為經理人配置調整，不代表申購／贖回；估算市值亦非官方 NAV／AUM。</p>
         </section>
         <section v-if="!isStaticApiMode" class="etf-manual-actions">
           <h2>本機維護</h2>
@@ -187,6 +189,12 @@ const marketContextTone = computed(() => {
   if (score >= 12) return "bullish";
   if (score <= -12) return "bearish";
   return "neutral";
+});
+const contextDateLabel = computed(() => {
+  const asOf = recommendations.value.as_of || "";
+  const holdings = recommendations.value.holdings_latest_date || "";
+  if (asOf && holdings && asOf !== holdings) return `盤面 ${asOf} · 持股 ${holdings}`;
+  return asOf || holdings ? `資料日 ${asOf || holdings}` : "—";
 });
 
 function fmtPct(value) {
@@ -415,45 +423,44 @@ watch(activeTab, (tab) => {
 </script>
 
 <style scoped>
-.etf-flow-page { display: grid; gap: 1rem; }
-.etf-page-head { display: flex; align-items: stretch; justify-content: space-between; gap: 1rem; }
-.etf-page-head > div:first-child { align-self: center; }
-.etf-page-eyebrow { margin: 0; color: var(--accent); font-size: 0.66rem; font-weight: 800; letter-spacing: 0.15em; }
-.etf-page-head h1 { margin: 0.18rem 0 0.25rem; font-size: clamp(1.7rem, 3.4vw, 2.35rem); letter-spacing: -0.04em; }
-.etf-page-head > div:first-child > span { color: var(--muted); font-size: 0.78rem; }
-.etf-market-context { display: grid; min-width: 280px; align-content: center; gap: 0.2rem; padding: 0.8rem 1rem; border: 1px solid var(--border); border-radius: var(--radius-sm); background: var(--card); box-shadow: var(--shadow); }
-.etf-market-context > span, .etf-market-context small { color: var(--muted); font-size: 0.65rem; }
-.etf-market-context > strong { font-size: 1.05rem; }
+.etf-flow-page { display: grid; gap: 0.9rem; }
+.etf-page-head { display: flex; align-items: center; justify-content: space-between; gap: 1rem; }
+.etf-page-head h1 { margin: 0; font-size: clamp(1.35rem, 2.4vw, 1.7rem); letter-spacing: -0.02em; }
+.num { font-variant-numeric: tabular-nums; }
+.etf-market-context { display: grid; min-width: 280px; gap: 0.25rem; padding: 0.65rem 0.95rem; border: 1px solid var(--border); border-radius: var(--radius-sm); background: var(--card); box-shadow: var(--shadow); }
+.etf-market-context__top { display: flex; align-items: center; justify-content: space-between; gap: 0.75rem; }
+.etf-market-context__main { display: flex; align-items: baseline; gap: 0.65rem; flex-wrap: wrap; }
+.etf-market-context span, .etf-market-context small { color: var(--muted); font-size: 0.75rem; }
+.etf-market-context strong { font-size: 1.02rem; }
 .etf-market-context.bullish { border-left: 3px solid var(--positive); }
 .etf-market-context.bearish { border-left: 3px solid var(--negative); }
 .etf-market-context.neutral { border-left: 3px solid var(--accent); }
 .etf-page-tabs { display: flex; overflow-x: auto; border-bottom: 1px solid var(--border); scrollbar-width: none; }
 .etf-page-tabs::-webkit-scrollbar { display: none; }
-.etf-page-tabs button { display: inline-flex; min-height: 46px; align-items: center; gap: 0.4rem; padding: 0.55rem 0.85rem; border-radius: 0; color: var(--muted); background: transparent; box-shadow: none; white-space: nowrap; }
+.etf-page-tabs button { display: inline-flex; min-height: 44px; align-items: center; gap: 0.4rem; padding: 0.5rem 0.85rem; border-radius: 0; color: var(--muted); background: transparent; box-shadow: none; white-space: nowrap; font-size: 0.88rem; }
 .etf-page-tabs button:hover { color: var(--accent); background: var(--accent-weak); }
 .etf-page-tabs button.active { position: relative; color: var(--accent); font-weight: 800; }
 .etf-page-tabs button.active::after { content: ""; position: absolute; right: 0.65rem; bottom: -1px; left: 0.65rem; height: 3px; border-radius: 3px 3px 0 0; background: var(--accent); }
 .etf-operations { border: 1px solid var(--border); border-radius: var(--radius-sm); background: var(--card); }
-.etf-operations summary { display: flex; min-height: 44px; align-items: center; justify-content: space-between; padding: 0 0.8rem; cursor: pointer; list-style: none; }
+.etf-operations summary { display: flex; min-height: 42px; align-items: center; justify-content: space-between; padding: 0 0.9rem; cursor: pointer; list-style: none; color: var(--text-2); }
 .etf-operations summary::-webkit-details-marker { display: none; }
-.etf-operations summary span { display: inline-flex; align-items: center; gap: 0.4rem; font-size: 0.75rem; font-weight: 700; }
+.etf-operations summary span { display: inline-flex; align-items: center; gap: 0.4rem; font-size: 0.82rem; font-weight: 700; }
 .etf-operations summary svg:last-child { transition: transform 0.18s ease; }
 .etf-operations[open] summary svg:last-child { transform: rotate(180deg); }
-.etf-operations__content { display: grid; grid-template-columns: repeat(3, 1fr); gap: 0.8rem; padding: 0.8rem; border-top: 1px solid var(--border); }
-.etf-operations__content section { padding: 0.7rem; border-radius: 8px; background: var(--panel); }
-.etf-operations__content h2 { margin: 0 0 0.35rem; font-size: 0.78rem; }
-.etf-operations__content p { margin: 0.28rem 0; color: var(--muted); font-size: 0.68rem; line-height: 1.5; }
+.etf-operations__content { display: grid; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); gap: 0.8rem; padding: 0.85rem; border-top: 1px solid var(--border); }
+.etf-operations__content section { padding: 0.75rem; border-radius: 8px; background: var(--panel); }
+.etf-operations__content h2 { margin: 0 0 0.35rem; font-size: 0.86rem; }
+.etf-operations__content p { margin: 0.3rem 0; color: var(--text-2); font-size: 0.78rem; line-height: 1.55; }
 .etf-manual-actions > div { display: flex; gap: 0.45rem; flex-wrap: wrap; }
-.etf-manual-actions button { min-height: 36px; padding: 0.4rem 0.65rem; }
+.etf-manual-actions button { min-height: 36px; padding: 0.4rem 0.7rem; }
 @media (max-width: 820px) {
-  .etf-page-head { flex-direction: column; }
+  .etf-page-head { flex-direction: column; align-items: stretch; }
   .etf-market-context { min-width: 0; }
   .etf-operations__content { grid-template-columns: 1fr; }
 }
 @media (max-width: 540px) {
   .etf-flow-page { margin: -0.5rem; }
   .etf-page-head { padding: 0.5rem; }
-  .etf-page-head > div:first-child > span { display: none; }
   .etf-page-tabs { padding: 0 0.25rem; }
   .etf-page-tabs button { padding-inline: 0.65rem; }
 }

@@ -1,7 +1,7 @@
 <template>
   <div class="intraday-chart-box">
     <div class="chart-toolbar">
-      <div class="chart-readout" aria-live="polite">
+      <div class="chart-readout num" aria-live="polite">
         <span class="readout-time">{{ activePoint?.label || "5 分走勢" }}</span>
         <template v-if="activePoint">
           <span>開 <b>{{ formatPrice(activePoint.open) }}</b></span>
@@ -12,15 +12,16 @@
         </template>
       </div>
       <div class="chart-legend">
-        <span v-if="prevClose != null" class="legend-item"><i class="swatch swatch-prev"></i>昨收 {{ formatPrice(prevClose) }}</span>
-        <span v-if="vwap != null" class="legend-item"><i class="swatch swatch-vwap"></i>VWAP {{ formatPrice(vwap) }}</span>
-        <span v-if="strategyStatus?.buyRange" class="legend-item"><i class="swatch swatch-buy"></i>買點區間</span>
+        <span v-if="prevClose != null" class="legend-item" :title="`昨收 ${formatPrice(prevClose)}`"><i class="swatch swatch-prev"></i>昨收</span>
+        <span v-if="vwap != null" class="legend-item" :title="`VWAP ${formatPrice(vwap)}`"><i class="swatch swatch-vwap"></i>VWAP</span>
+        <span v-if="hasActionableBuyRange" class="legend-item"><i class="swatch swatch-buy"></i>買點區間</span>
+        <span v-if="hasActionableStop" class="legend-item"><i class="swatch swatch-stop"></i>停損</span>
       </div>
     </div>
 
-    <div v-if="loading && !sortedPoints.length" class="chart-state">載入 5 分 K 走勢中…</div>
+    <div v-if="loading && !sortedPoints.length" class="chart-state">載入 5 分鐘走勢中…</div>
     <div v-else-if="error && !sortedPoints.length" class="chart-state chart-state-error">{{ error }}</div>
-    <div v-else-if="!sortedPoints.length" class="chart-state">此標的目前無 5 分鐘走勢資料（櫃買指數僅提供即時指數報價）。</div>
+    <div v-else-if="!sortedPoints.length" class="chart-state">{{ emptyMessage || "暫無 5 分鐘走勢資料。" }}</div>
     <div v-show="sortedPoints.length > 0" ref="chartEl" class="chart-canvas" :style="{ height: `${height}px` }"></div>
   </div>
 </template>
@@ -37,8 +38,16 @@ const props = defineProps({
   strategyStatus: { type: Object, default: null },
   loading: { type: Boolean, default: false },
   error: { type: String, default: "" },
+  emptyMessage: { type: String, default: "" },
   height: { type: Number, default: 296 },
 });
+
+const hasActionableBuyRange = computed(() =>
+  Array.isArray(props.strategyStatus?.buyRange) && props.strategyStatus.buyRange.length === 2,
+);
+const hasActionableStop = computed(() =>
+  hasActionableBuyRange.value && Number.isFinite(props.strategyStatus?.riskStop) && props.strategyStatus.riskStop > 0,
+);
 
 const chartEl = ref(null);
 const hoveredPoint = ref(null);
@@ -311,8 +320,8 @@ onUnmounted(destroyChart);
   flex-wrap: wrap;
   justify-content: space-between;
   align-items: center;
-  gap: 0.45rem 0.9rem;
-  font-size: 0.76rem;
+  gap: 0.45rem 0.85rem;
+  font-size: 0.78rem;
   color: var(--text-2);
 }
 .chart-readout {
@@ -340,7 +349,7 @@ onUnmounted(destroyChart);
   flex-wrap: wrap;
   gap: 0.65rem;
   color: var(--muted);
-  font-size: 0.73rem;
+  font-size: 0.75rem;
   font-variant-numeric: tabular-nums;
 }
 .legend-item {
@@ -357,6 +366,7 @@ onUnmounted(destroyChart);
 .swatch-prev { border-color: #64748b; }
 .swatch-vwap { border-color: #0071e3; }
 .swatch-buy { border-color: #0f766e; border-top-style: dotted; }
+.swatch-stop { border-color: #b91c1c; border-top-style: dotted; }
 .chart-canvas {
   width: 100%;
   border: 1px solid var(--border);

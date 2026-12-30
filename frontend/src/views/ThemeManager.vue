@@ -1,50 +1,85 @@
 <template>
   <div class="theme-manager">
     <div class="card">
-      <h2>精細族群與熱門標籤維護</h2>
-      <p class="muted">可搜尋全市場股票，直接編輯精細族群與 hot_tags。</p>
-      <p v-if="isStaticApiMode" class="static-notice">
-        線上靜態版為唯讀檢視模式，支援在已匯出的預設清單中即時篩選；編輯與全量重建僅於本機後端啟用。
-      </p>
-      <div class="tools-row">
-        <input v-model.trim="q" placeholder="搜尋代號/名稱/族群/標籤" @keyup.enter="onSearch" />
-        <button :disabled="loading" @click="onSearch">{{ loading ? "載入中…" : (isStaticApiMode ? "重新載入" : "搜尋") }}</button>
-        <button v-if="!isStaticApiMode" :disabled="rebuilding" @click="bootstrapAll">{{ rebuilding ? "建立中…" : "自動抓資料建庫" }}</button>
-        <button v-if="!isStaticApiMode" :disabled="rebuilding" @click="rebuildAll">{{ rebuilding ? "重建中…" : "全量重建標籤" }}</button>
+      <div class="page-head">
+        <div class="page-head-main">
+          <div class="page-meta">
+            <span class="ui-pill accent num">共 {{ total.toLocaleString() }} 檔</span>
+            <span v-if="displayedItems.length !== total" class="ui-pill muted num">顯示 {{ displayedItems.length }} 筆</span>
+            <span v-if="isStaticApiMode" class="ui-pill muted">唯讀檢視</span>
+          </div>
+        </div>
+        <div class="page-actions">
+          <input
+            v-model.trim="q"
+            type="search"
+            class="search-input"
+            placeholder="搜尋代號、名稱、族群或標籤"
+            @keyup.enter="onEnterSearch"
+          />
+          <button v-if="!isStaticApiMode" type="button" class="btn-sm" :disabled="loading" @click="load(true)">
+            {{ loading ? "搜尋中…" : "搜尋" }}
+          </button>
+          <button v-if="!isStaticApiMode" type="button" class="secondary btn-sm" :disabled="rebuilding" @click="bootstrapAll">
+            {{ rebuilding ? "建立中…" : "更新主檔並建庫" }}
+          </button>
+          <button v-if="!isStaticApiMode" type="button" class="secondary btn-sm" :disabled="rebuilding" @click="rebuildAll">
+            {{ rebuilding ? "重建中…" : "全量重建標籤" }}
+          </button>
+          <button v-if="isStaticApiMode" type="button" class="btn-ghost btn-sm" :disabled="loading" @click="load(true)">
+            {{ loading ? "載入中…" : "重新整理" }}
+          </button>
+        </div>
       </div>
-      <p v-if="msg" class="positive">{{ msg }}</p>
-      <p v-if="error" class="error">{{ error }}</p>
-      <p class="muted">共 {{ total }} 檔，顯示 {{ displayedItems.length }} 筆。</p>
-    </div>
 
-    <div class="card">
+      <p v-if="msg" class="ui-note positive">{{ msg }}</p>
+      <p v-if="error" class="ui-note error">{{ error }}</p>
+
       <div v-if="displayedItems.length" class="table-wrap">
         <table>
           <thead>
             <tr>
-              <th>代碼</th>
-              <th>名稱</th>
+              <th>股票</th>
               <th>原產業</th>
               <th>精細族群</th>
-              <th>熱門標籤（逗號）</th>
-              <th v-if="!isStaticApiMode">操作</th>
+              <th>{{ isStaticApiMode ? "熱門標籤" : "熱門標籤（以逗號分隔）" }}</th>
+              <th v-if="!isStaticApiMode" class="action-col">操作</th>
             </tr>
           </thead>
           <tbody>
             <tr v-for="r in displayedItems" :key="r.stock_id">
-              <td>{{ r.stock_id }}</td>
               <td>
-                <router-link :to="`/chart?stock_id=${encodeURIComponent(r.stock_id)}&auto=1`" class="stock-link">{{ r.name || "-" }}</router-link>
+                <div class="stock-cell-head">
+                  <span class="stock-cell-code">{{ r.stock_id }}</span>
+                  <router-link :to="`/chart?stock_id=${encodeURIComponent(r.stock_id)}&auto=1`" class="stock-link">{{ r.name || "—" }}</router-link>
+                </div>
               </td>
-              <td>{{ r.industry || "-" }}</td>
-              <td><input v-model.trim="r._edit_group" :readonly="isStaticApiMode" /></td>
-              <td><input v-model.trim="r._edit_tags" :readonly="isStaticApiMode" /></td>
-              <td v-if="!isStaticApiMode"><button :disabled="r._saving" @click="saveRow(r)">{{ r._saving ? "儲存中…" : "儲存" }}</button></td>
+              <td class="muted">{{ r.industry || "—" }}</td>
+              <td>
+                <template v-if="isStaticApiMode">
+                  {{ r.precise_group || "—" }}
+                </template>
+                <input v-else v-model.trim="r._edit_group" class="cell-input" placeholder="輸入精細族群" />
+              </td>
+              <td>
+                <template v-if="isStaticApiMode">
+                  <div v-if="r.hot_tags && r.hot_tags.length" class="tag-list">
+                    <span v-for="tag in r.hot_tags" :key="tag" class="inline-tag">{{ tag }}</span>
+                  </div>
+                  <span v-else class="muted">—</span>
+                </template>
+                <input v-else v-model.trim="r._edit_tags" class="cell-input cell-input-wide" placeholder="例如：AI伺服器, 散熱" />
+              </td>
+              <td v-if="!isStaticApiMode" class="action-col">
+                <button type="button" class="secondary btn-sm" :disabled="r._saving" @click="saveRow(r)">
+                  {{ r._saving ? "儲存中…" : "儲存" }}
+                </button>
+              </td>
             </tr>
           </tbody>
         </table>
       </div>
-      <p v-else class="muted">查無資料。</p>
+      <p v-else-if="!loading && !error" class="muted empty-copy">查無相符資料。</p>
     </div>
   </div>
 </template>
@@ -78,11 +113,8 @@ const displayedItems = computed(() => {
   });
 });
 
-function onSearch() {
-  if (isStaticApiMode && items.value.length) {
-    load(true);
-    return;
-  }
+function onEnterSearch() {
+  if (isStaticApiMode) return;
   load(true);
 }
 
@@ -167,19 +199,11 @@ load(false);
 </script>
 
 <style scoped>
-.theme-manager { display: flex; flex-direction: column; gap: 1rem; }
-.tools-row { display: flex; gap: 0.5rem; flex-wrap: wrap; }
-.static-notice {
-  margin: 0.25rem 0 0.75rem;
-  padding: 0.55rem 0.7rem;
-  border-radius: 8px;
-  background: var(--warn-weak);
-  color: var(--warn);
-  font-size: 0.82rem;
-}
-.table-wrap { overflow-x: auto; }
-table { min-width: 780px; }
-input {
-  min-width: 180px;
-}
+.search-input { min-width: 240px; font-size: 0.86rem; padding: 0.38rem 0.65rem; }
+.tag-list { display: flex; flex-wrap: wrap; gap: 0.3rem; }
+.cell-input { min-width: 170px; width: 100%; font-size: 0.84rem; padding: 0.34rem 0.55rem; }
+.cell-input-wide { min-width: 240px; }
+.action-col { width: 88px; text-align: right; white-space: nowrap; }
+.empty-copy { margin: 0.6rem 0 0; }
+table { min-width: 680px; }
 </style>

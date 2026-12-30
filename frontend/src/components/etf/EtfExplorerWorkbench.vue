@@ -2,12 +2,10 @@
   <section class="etf-workbench" :aria-labelledby="showHeader ? 'etf-workbench-title' : undefined" :aria-label="showHeader ? undefined : title">
     <header v-if="showHeader" class="etf-workbench__header">
       <div>
-        <p class="etf-workbench__eyebrow">ETF EXPLORER</p>
         <h1 id="etf-workbench-title">{{ title }}</h1>
-        <p>用同一個畫面完成篩選、判讀與比較，詳細資料按需展開。</p>
       </div>
       <div class="etf-workbench__meta">
-        <span><Database :size="15" aria-hidden="true" /> 資料日期：{{ dataDate }}</span>
+        <span class="num"><Database :size="15" aria-hidden="true" /> 資料日 {{ dataDate }}</span>
         <button type="button" class="etf-icon-button" :disabled="loading" aria-label="重新整理 ETF 資料" @click="$emit('refresh')">
           <RefreshCw :size="17" :class="{ 'is-spinning': loading }" aria-hidden="true" />
         </button>
@@ -22,7 +20,7 @@
 
     <div class="etf-workbench__toolbar" aria-label="ETF 篩選工具">
       <label class="etf-search">
-        <Search :size="18" aria-hidden="true" />
+        <Search :size="17" aria-hidden="true" />
         <span class="sr-only">搜尋 ETF</span>
         <input ref="searchInput" v-model.trim="query" type="search" placeholder="搜尋代號、名稱、主題或投信" />
         <button v-if="query" type="button" aria-label="清除搜尋" @click="query = ''"><X :size="16" aria-hidden="true" /></button>
@@ -64,30 +62,33 @@
         </select>
       </label>
 
-      <div class="etf-segmented" aria-label="ETF 類型">
-        <button v-for="option in typeOptions" :key="option.value" type="button" :aria-pressed="typeFilter === option.value" @click="typeFilter = option.value">
-          {{ option.label }}
-        </button>
+      <div class="etf-toolbar-end">
+        <div class="etf-segmented" aria-label="ETF 類型">
+          <button v-for="option in typeOptions" :key="option.value" type="button" :aria-pressed="typeFilter === option.value" @click="typeFilter = option.value">
+            {{ option.label }}
+          </button>
+        </div>
+        <button v-if="hasActiveFilters" type="button" class="etf-reset-btn" @click="resetFilters">重設</button>
       </div>
     </div>
 
     <div v-if="loading && !items.length" class="etf-workbench__state" role="status">
       <LoaderCircle :size="28" class="is-spinning" aria-hidden="true" />
-      <strong>正在整理 ETF 決策資料</strong>
-      <span>載入完成後會自動顯示盤面排序。</span>
+      <strong>正在整理 ETF 資料</strong>
+      <span>載入完成後將顯示盤面排序。</span>
     </div>
 
     <div v-else-if="!filteredItems.length" class="etf-workbench__state">
       <SearchX :size="30" aria-hidden="true" />
       <strong>沒有符合條件的 ETF</strong>
-      <span>換一個主題或清除搜尋條件再試一次。</span>
+      <span>換一個主題或清除篩選再試。</span>
       <button type="button" @click="resetFilters">清除篩選</button>
     </div>
 
     <div v-else class="etf-workbench__body">
       <section class="etf-list-panel" aria-label="ETF 排序清單">
         <div v-if="viewMode === 'list'" class="etf-list-head" aria-hidden="true">
-          <span>#</span><span>ETF / 主題</span><span>適配</span><span>成分股動能</span><span>風險</span>
+          <span>#</span><span>ETF / 主題</span><span>適配</span><span>20 日動能</span><span>風險</span>
         </div>
 
         <div :class="viewMode === 'grid' ? 'etf-grid' : 'etf-list'">
@@ -100,18 +101,18 @@
             :aria-pressed="item.etfId === selectedId"
             @click="selectItem(item.etfId)"
           >
-            <span class="etf-result__rank">{{ item.rank }}</span>
+            <span class="etf-result__rank num">{{ item.rank }}</span>
             <span class="etf-result__identity">
-              <span><strong>{{ item.etfId }}</strong><Star v-if="compareIds.includes(item.etfId)" :size="14" fill="currentColor" aria-label="已加入比較" /></span>
+              <span><strong class="num">{{ item.etfId }}</strong><Star v-if="compareIds.includes(item.etfId)" :size="14" fill="currentColor" aria-label="已加入比較" /></span>
               <b>{{ item.name }}</b>
               <small>{{ item.theme }} · {{ item.isActive ? "主動式" : "被動式" }}</small>
             </span>
-            <span class="etf-result__score">
+            <span class="etf-result__score num">
               <strong>{{ item.score ?? "—" }}</strong>
               <progress :value="item.score ?? 0" max="100" :aria-label="`${item.etfId} 匹配分 ${item.score ?? '無資料'}`"></progress>
             </span>
-            <span class="etf-result__momentum" :class="`is-${metricTone(item.momentum20d)}`">
-              <component :is="trendIcon(item.momentum20d)" :size="16" aria-hidden="true" />
+            <span class="etf-result__momentum num" :class="`is-${metricTone(item.momentum20d)}`">
+              <component :is="trendIcon(item.momentum20d)" :size="15" aria-hidden="true" />
               {{ formatSignedPercent(item.momentum20d) }}
             </span>
             <span class="etf-result__risk" :class="riskTone(item)">
@@ -123,10 +124,10 @@
         </div>
 
         <footer class="etf-list-footer">
-          <span>顯示 {{ pageStart }}–{{ pageEnd }} / {{ filteredItems.length }} 檔</span>
+          <span class="num">顯示 {{ pageStart }}–{{ pageEnd }} / {{ filteredItems.length }} 檔</span>
           <div class="etf-pagination">
             <button type="button" :disabled="page === 1" aria-label="上一頁" @click="page -= 1"><ChevronLeft :size="16" /></button>
-            <span>第 {{ page }} / {{ totalPages }} 頁</span>
+            <span class="num">第 {{ page }} / {{ totalPages }} 頁</span>
             <button type="button" :disabled="page === totalPages" aria-label="下一頁" @click="page += 1"><ChevronRight :size="16" /></button>
           </div>
         </footer>
@@ -135,14 +136,22 @@
       <aside class="etf-detail-panel" aria-live="polite">
         <template v-if="selectedItem">
           <header class="etf-detail-head">
-            <div>
-              <span class="etf-detail-head__code">{{ selectedItem.etfId }}</span>
-              <h2>{{ selectedItem.name }}</h2>
-              <span class="etf-badge">{{ selectedItem.theme }}</span>
+            <div class="etf-detail-head__title">
+              <div class="etf-detail-head__name-row">
+                <span class="etf-detail-head__code num">{{ selectedItem.etfId }}</span>
+                <h2>{{ selectedItem.name }}</h2>
+              </div>
+              <p class="etf-detail-meta num">
+                <span class="etf-badge">{{ selectedItem.theme }}</span>
+                <span>{{ selectedItem.isActive ? "主動式" : "被動式" }}</span>
+                <span v-if="selectedItem.holdingsCount != null">持股 {{ selectedItem.holdingsCount }} 檔</span>
+                <span>信心 {{ confidenceLabel(selectedItem.confidence) }}</span>
+                <span v-if="selectedItem.asOf">{{ selectedItem.asOf }}</span>
+              </p>
             </div>
             <div class="etf-detail-head__actions">
               <button type="button" class="etf-compare-button" :class="{ 'is-added': compareIds.includes(selectedItem.etfId) }" @click="toggleCompare(selectedItem.etfId)">
-                <component :is="compareIds.includes(selectedItem.etfId) ? Check : Plus" :size="17" aria-hidden="true" />
+                <component :is="compareIds.includes(selectedItem.etfId) ? Check : Plus" :size="16" aria-hidden="true" />
                 {{ compareIds.includes(selectedItem.etfId) ? "已加入比較" : "加入比較" }}
               </button>
               <button type="button" class="etf-icon-button" aria-label="關閉詳細資料" @click="clearSelection"><X :size="18" /></button>
@@ -152,20 +161,27 @@
           <div class="etf-detail-summary">
             <section class="etf-score-card">
               <span>盤面適配度</span>
-              <strong>{{ selectedItem.score ?? "—" }}<small>/100</small></strong>
+              <strong class="num">{{ selectedItem.score ?? "—" }}<small>/100</small></strong>
               <progress v-if="selectedItem.score != null" :value="selectedItem.score" max="100"></progress>
               <b>{{ selectedItem.action }}</b>
             </section>
             <section class="etf-verdict-card">
-              <h3>目前盤面判讀</h3>
-              <p>{{ verdictText(selectedItem) }}</p>
-              <dl>
-                <div><dt>主題</dt><dd>{{ selectedItem.theme }}</dd></div>
-                <div><dt>類型</dt><dd>{{ selectedItem.isActive ? "主動式 ETF" : "被動式 ETF" }}</dd></div>
-                <div><dt>資料日</dt><dd>{{ selectedItem.asOf || "—" }}</dd></div>
-                <div><dt>持股數</dt><dd>{{ selectedItem.holdingsCount ?? "—" }}</dd></div>
-                <div><dt>信心</dt><dd>{{ confidenceLabel(selectedItem.confidence) }}</dd></div>
-              </dl>
+              <h3>重點判讀</h3>
+              <ul v-if="selectedItem.reasons.length" class="etf-reason-list">
+                <li v-for="reason in selectedItem.reasons.slice(0, 3)" :key="reason">
+                  <CircleCheck :size="15" aria-hidden="true" />
+                  <span>{{ reason }}</span>
+                </li>
+              </ul>
+              <p v-else class="etf-empty-inline">資料整理中，先依盤面分數與持股結構判讀。</p>
+
+              <div v-if="selectedItem.riskFlags.length" class="etf-risk-box">
+                <strong><TriangleAlert :size="14" aria-hidden="true" /> 風險留意</strong>
+                <ul>
+                  <li v-for="risk in selectedItem.riskFlags.slice(0, 3)" :key="risk">{{ risk }}</li>
+                </ul>
+              </div>
+              <p v-else class="etf-risk-clear"><CircleCheck :size="14" aria-hidden="true" /> 無顯著集中度或資料警示</p>
             </section>
           </div>
 
@@ -174,19 +190,19 @@
               <h3>盤面適配因子</h3>
               <dl>
                 <div>
-                  <dt>偏多權重</dt><dd>{{ formatPercent(selectedItem.bullishWeight) }}</dd>
+                  <dt>偏多權重</dt><dd class="num">{{ formatPercent(selectedItem.bullishWeight) }}</dd>
                   <progress v-if="selectedItem.bullishWeight != null" :value="selectedItem.bullishWeight" max="100"></progress>
                 </div>
                 <div>
-                  <dt>成分股 20 日動能</dt><dd :class="`is-${metricTone(selectedItem.momentum20d)}`">{{ formatSignedPercent(selectedItem.momentum20d) }}</dd>
+                  <dt>成分股 20 日動能</dt><dd class="num" :class="`is-${metricTone(selectedItem.momentum20d)}`">{{ formatSignedPercent(selectedItem.momentum20d) }}</dd>
                   <progress v-if="selectedItem.momentum20d != null" :value="momentumProgress(selectedItem.momentum20d)" max="100"></progress>
                 </div>
                 <div>
-                  <dt>策略覆蓋</dt><dd>{{ formatPercent(selectedItem.strategyCoverage) }}</dd>
+                  <dt>策略覆蓋</dt><dd class="num">{{ formatPercent(selectedItem.strategyCoverage) }}</dd>
                   <progress v-if="selectedItem.strategyCoverage != null" :value="selectedItem.strategyCoverage" max="100"></progress>
                 </div>
                 <div>
-                  <dt>分散度</dt><dd>{{ diversificationScore(selectedItem.concentration) }}</dd>
+                  <dt>分散度</dt><dd class="num">{{ diversificationScore(selectedItem.concentration) }}</dd>
                   <progress v-if="selectedItem.concentration != null" :value="diversificationScore(selectedItem.concentration, true)" max="100"></progress>
                 </div>
               </dl>
@@ -196,41 +212,25 @@
               <h3>前五大持股 <span>占比</span></h3>
               <ol v-if="selectedItem.topHoldings.length">
                 <li v-for="holding in selectedItem.topHoldings.slice(0, 5)" :key="holding.stock_id">
-                  <span>{{ holding.stock_name || holding.stock_id }} <small>{{ holding.stock_id }}</small></span>
+                  <span>{{ holding.stock_name || holding.stock_id }} <small class="num">{{ holding.stock_id }}</small></span>
                   <progress v-if="holding.weight_pct != null && holding.weight_pct !== ''" :value="Number(holding.weight_pct)" max="100"></progress>
-                  <b>{{ formatPercent(holding.weight_pct, 2) }}</b>
+                  <b class="num">{{ formatPercent(holding.weight_pct, 2) }}</b>
                 </li>
               </ol>
               <p v-else class="etf-empty-copy">目前沒有可顯示的持股占比。</p>
             </section>
-
-            <section class="etf-insight-card etf-insight-card--positive">
-              <h3><CircleCheck :size="17" aria-hidden="true" /> 投資亮點</h3>
-              <ul v-if="selectedItem.reasons.length">
-                <li v-for="reason in selectedItem.reasons.slice(0, 3)" :key="reason">{{ reason }}</li>
-              </ul>
-              <p v-else>資料仍在補齊，先以匹配分與持股結構交叉判讀。</p>
-            </section>
-
-            <section class="etf-insight-card etf-insight-card--risk">
-              <h3><TriangleAlert :size="17" aria-hidden="true" /> 風險關注</h3>
-              <ul v-if="selectedItem.riskFlags.length">
-                <li v-for="risk in selectedItem.riskFlags.slice(0, 3)" :key="risk">{{ risk }}</li>
-              </ul>
-              <p v-else>目前未偵測到顯著資料或集中度警示。</p>
-            </section>
           </div>
 
           <details class="etf-disclosure">
-            <summary><span><TableProperties :size="17" aria-hidden="true" /> 每日持股明細</span><small>{{ selectedHoldingRows.length }} 筆</small></summary>
+            <summary><span><TableProperties :size="16" aria-hidden="true" /> 每日持股明細</span><small class="num">{{ selectedHoldingRows.length }} 筆</small></summary>
             <div v-if="selectedHoldingRows.length" class="etf-disclosure__table-wrap">
               <table>
                 <thead><tr><th>代碼</th><th>名稱</th><th>狀態</th><th>持股變化</th><th>目前權重</th></tr></thead>
                 <tbody>
                   <tr v-for="row in visibleHoldingRows" :key="row.stock_id">
-                    <td>{{ row.stock_id }}</td><td>{{ row.stock_name }}</td><td>{{ holdingStatus(row.status) }}</td>
-                    <td :class="`is-${metricTone(row.change_shares)}`">{{ formatShares(row.change_shares) }}</td>
-                    <td>{{ formatPercent(row.cur_weight_pct, 2) }}</td>
+                    <td class="num">{{ row.stock_id }}</td><td>{{ row.stock_name }}</td><td>{{ holdingStatus(row.status) }}</td>
+                    <td class="num" :class="`is-${metricTone(row.change_shares)}`">{{ formatShares(row.change_shares) }}</td>
+                    <td class="num">{{ formatPercent(row.cur_weight_pct, 2) }}</td>
                   </tr>
                 </tbody>
               </table>
@@ -242,10 +242,10 @@
           </details>
 
           <details class="etf-disclosure">
-            <summary><span><ArrowLeftRight :size="17" aria-hidden="true" /> 跨 ETF 持股調整</span><small>{{ rankingWindow }}</small></summary>
+            <summary><span><ArrowLeftRight :size="16" aria-hidden="true" /> 全市場跨 ETF 持股調整</span><small>{{ rankingWindow }}</small></summary>
             <div class="etf-flow-pairs">
-              <section><h4>調整增加</h4><p v-for="row in ranking?.buys?.slice(0, 5) || []" :key="`buy-${row.stock_id}`"><span>{{ row.stock_name }} {{ row.stock_id }}</span><b class="is-positive">{{ formatCompactValue(row.total_value) }}</b></p></section>
-              <section><h4>調整減少</h4><p v-for="row in ranking?.sells?.slice(0, 5) || []" :key="`sell-${row.stock_id}`"><span>{{ row.stock_name }} {{ row.stock_id }}</span><b class="is-negative">{{ formatCompactValue(row.total_value) }}</b></p></section>
+              <section><h4>調整增加</h4><p v-for="row in ranking?.buys?.slice(0, 5) || []" :key="`buy-${row.stock_id}`"><span>{{ row.stock_name }} <small class="num">{{ row.stock_id }}</small></span><b class="is-positive num">{{ formatCompactValue(row.total_value) }}</b></p></section>
+              <section><h4>調整減少</h4><p v-for="row in ranking?.sells?.slice(0, 5) || []" :key="`sell-${row.stock_id}`"><span>{{ row.stock_name }} <small class="num">{{ row.stock_id }}</small></span><b class="is-negative num">{{ formatCompactValue(row.total_value) }}</b></p></section>
             </div>
           </details>
         </template>
@@ -319,7 +319,7 @@ const props = defineProps({
   error: { type: String, default: "" },
   initialSelectedId: { type: String, default: "" },
   initialCompareIds: { type: Array, default: () => [] },
-  pageSize: { type: Number, default: 5 },
+  pageSize: { type: Number, default: 8 },
   maxCompare: { type: Number, default: 5 },
   rankingDays: { type: Number, default: 1 },
 });
@@ -356,6 +356,9 @@ const typeOptions = [
 const items = computed(() => normalizeEtfWorkbenchItems(props.recommendations?.items || [], props.overview));
 const themes = computed(() => [...new Set(items.value.map((item) => item.theme).filter(Boolean))].sort((a, b) => a.localeCompare(b, "zh-Hant")));
 const actions = computed(() => [...new Set(items.value.map((item) => item.action).filter(Boolean))]);
+const hasActiveFilters = computed(() =>
+  Boolean(query.value || themeFilter.value !== "all" || typeFilter.value !== "all" || actionFilter.value !== "all")
+);
 const filteredItems = computed(() => sortEtfWorkbenchItems(filterEtfWorkbenchItems(items.value, {
   query: debouncedQuery.value,
   theme: themeFilter.value,
@@ -463,11 +466,6 @@ function riskTone(item) {
 
 function confidenceLabel(value) {
   return { high: "高", medium: "中", low: "低" }[value] || "待補";
-}
-
-function verdictText(item) {
-  if (item.reasons.length) return `${item.action}：${item.reasons.slice(0, 2).join("，")}。`;
-  return "資料仍在整理，先觀察盤面匹配、動能與集中度，再決定是否加入比較。";
 }
 
 function momentumProgress(value) {

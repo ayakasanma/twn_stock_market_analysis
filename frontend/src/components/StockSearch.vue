@@ -29,12 +29,12 @@
         :class="{ active: index === activeIndex }"
         @mousedown.prevent="choose(item, true)"
       >
-        <strong>{{ item.stock_id }} {{ item.name }}</strong>
+        <strong><span class="stock-code">{{ item.stock_id }}</span> {{ item.name }}</strong>
         <span>{{ item.precise_group || item.industry || marketLabel(item.market) }}</span>
       </button>
       <p v-if="loadError" class="search-error">{{ loadError }}</p>
       <p v-else-if="loaded && !matches.length">查無相符股票</p>
-      <p v-else-if="!loaded">載入股票索引中...</p>
+      <p v-else-if="!loaded">載入股票索引中…</p>
     </div>
   </div>
 </template>
@@ -207,26 +207,28 @@ onUnmounted(clearBlurTimer);
 
 <style scoped>
 .stock-search { position: relative; min-width: min(280px, 100%); }
-.stock-search input { width: 100%; padding-right: 2rem; }
+.stock-search input { width: 100%; padding-right: 2.1rem; }
 .clear-search {
   position: absolute; top: 50%; right: 0.35rem; z-index: 3; transform: translateY(-50%);
-  width: 1.55rem; height: 1.55rem; padding: 0; border-radius: 4px; background: transparent;
-  color: var(--muted); font-size: 1.05rem;
+  display: inline-flex; align-items: center; justify-content: center;
+  width: 1.55rem; height: 1.55rem; padding: 0; border-radius: 6px; background: transparent;
+  color: var(--muted); font-size: 1.05rem; line-height: 1;
 }
 .clear-search:hover { background: var(--panel); color: var(--text); }
 .stock-options {
-  position: absolute; z-index: 120; inset: calc(100% + 0.3rem) 0 auto; max-height: 320px;
+  position: absolute; z-index: 120; inset: calc(100% + 0.35rem) 0 auto; max-height: 320px;
   overflow: auto; padding: 0.3rem; background: var(--card); border: 1px solid var(--border-strong);
-  border-radius: 8px; box-shadow: var(--shadow-lg);
+  border-radius: var(--radius-sm); box-shadow: var(--shadow-lg);
 }
 .stock-options button {
   display: flex; align-items: center; justify-content: space-between; gap: 0.75rem;
-  width: 100%; padding: 0.55rem 0.65rem; border-radius: 5px; background: transparent;
-  color: var(--text); text-align: left;
+  width: 100%; padding: 0.55rem 0.7rem; border-radius: 7px; background: transparent;
+  color: var(--text); text-align: left; font-weight: 500;
 }
 .stock-options button:hover, .stock-options button.active { background: var(--accent-weak); }
-.stock-options strong { font-size: 0.86rem; }
-.stock-options span { color: var(--muted); font-size: 0.72rem; white-space: nowrap; }
-.stock-options p { margin: 0; padding: 0.65rem; color: var(--muted); font-size: 0.82rem; }
+.stock-options strong { font-size: 0.88rem; font-weight: 600; }
+.stock-code { font-variant-numeric: tabular-nums; margin-right: 0.25rem; }
+.stock-options span { color: var(--muted); font-size: 0.76rem; white-space: nowrap; }
+.stock-options p { margin: 0; padding: 0.65rem 0.7rem; color: var(--muted); font-size: 0.82rem; }
 .stock-options p.search-error { color: var(--negative); }
 </style>
