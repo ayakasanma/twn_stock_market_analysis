@@ -5,11 +5,15 @@
         <div class="brand-icon">籌</div>
         <div class="brand-text">
           <strong>籌碼策略選股</strong>
-          <span>Chip Strategy</span>
+          <span>台股籌碼與策略</span>
         </div>
       </div>
       <nav class="nav">
-        <div v-for="g in groups" :key="g.label" class="nav-group">
+        <div
+          v-for="g in groups"
+          :key="g.label"
+          :class="['nav-group', { 'nav-group-secondary': g.secondary }]"
+        >
           <p class="nav-label">{{ g.label }}</p>
           <router-link
             v-for="item in g.items"
@@ -71,7 +75,6 @@ const groups = [
       { to: "/", name: "首頁", icon: markRaw(House) },
       { to: "/dashboard", name: "儀表板", icon: markRaw(Gauge) },
       { to: "/intraday", name: "盤中速覽", icon: markRaw(Radio) },
-      { to: "/data-manager", name: "資料庫", icon: markRaw(Database) },
     ],
   },
   {
@@ -79,8 +82,8 @@ const groups = [
     items: [
       { to: "/strategies", name: "策略實驗室", icon: markRaw(FlaskConical) },
       { to: "/rising", name: "飆風向上股", icon: markRaw(Rocket) },
-      { to: "/high-risk", name: "高危險出貨股", icon: markRaw(ShieldAlert) },
-      { to: "/triple-confirm", name: "三重驗證策略", icon: markRaw(BadgeCheck) },
+      { to: "/high-risk", name: "高風險出貨", icon: markRaw(ShieldAlert) },
+      { to: "/triple-confirm", name: "三重驗證", icon: markRaw(BadgeCheck) },
       { to: "/seven-factors", name: "七因子模型", icon: markRaw(Target) },
       { to: "/pattern-rankings", name: "技術型態排行", icon: markRaw(ChartNoAxesCombined) },
     ],
@@ -95,11 +98,18 @@ const groups = [
   {
     label: "分析工具",
     items: [
-      { to: "/valuation", name: "估值表", icon: markRaw(CircleDollarSign) },
       { to: "/chart", name: "K 線 AI", icon: markRaw(Bot) },
+      { to: "/valuation", name: "估值表", icon: markRaw(CircleDollarSign) },
       { to: "/industry-map", name: "產業地圖", icon: markRaw(Network) },
       { to: "/watchlist", name: "自選股", icon: markRaw(Star) },
+    ],
+  },
+  {
+    label: "系統資料",
+    secondary: true,
+    items: [
       { to: "/theme-manager", name: "主題標籤", icon: markRaw(Tags) },
+      { to: "/data-manager", name: "資料庫", icon: markRaw(Database) },
     ],
   },
 ];
@@ -187,17 +197,24 @@ body {
 }
 .brand-text { display: flex; flex-direction: column; line-height: 1.2; }
 .brand-text strong { font-size: 0.95rem; letter-spacing: 0.01em; }
-.brand-text span { font-size: 0.7rem; color: var(--muted); }
+.brand-text span { font-size: 0.74rem; color: var(--muted); }
 
 .nav-group { margin-bottom: 0.9rem; }
+.nav-group-secondary {
+  margin-top: 1.1rem;
+  padding-top: 0.85rem;
+  border-top: 1px solid var(--border);
+}
+.nav-group-secondary .nav-item { font-size: 0.86rem; color: var(--muted); }
+.nav-group-secondary .nav-item:hover { color: var(--text); }
+.nav-group-secondary .nav-item.router-link-exact-active { color: #fff; }
 .nav-label {
   margin: 0 0 0.25rem;
   padding: 0 0.6rem;
-  font-size: 0.7rem;
+  font-size: 0.74rem;
   font-weight: 600;
-  letter-spacing: 0.06em;
+  letter-spacing: 0.04em;
   color: var(--muted);
-  text-transform: uppercase;
 }
 .nav-item {
   display: flex;
@@ -326,6 +343,20 @@ button.secondary {
 }
 button.secondary:hover:not(:disabled) { background: var(--panel-3); }
 
+button.btn-sm {
+  padding: 0.36rem 0.82rem;
+  font-size: 0.82rem;
+}
+button.btn-ghost {
+  background: transparent;
+  color: var(--text-2);
+  border: 1px solid var(--border-strong);
+}
+button.btn-ghost:hover:not(:disabled) {
+  background: var(--panel);
+  color: var(--text);
+}
+
 /* ---------- 表單元件 ---------- */
 input, select, textarea {
   background: var(--card);
@@ -354,8 +385,190 @@ button:focus-visible, a:focus-visible {
 .loading { color: var(--muted); }
 .error { color: var(--negative); }
 .warn { color: var(--warn); }
-.stock-link { color: var(--accent); text-decoration: none; font-weight: 500; }
+.stock-link { color: var(--accent); text-decoration: none; font-weight: 600; }
 .stock-link:hover { text-decoration: underline; }
 .score { color: var(--warn); font-weight: 700; }
-.reason { color: var(--muted); font-size: 0.82rem; white-space: normal; line-height: 1.4; }
+.reason { color: var(--muted); font-size: 0.82rem; white-space: normal; line-height: 1.45; }
+.num { font-variant-numeric: tabular-nums; }
+.table-wrap { overflow-x: auto; max-width: 100%; -webkit-overflow-scrolling: touch; }
+
+/* ---------- 共用精簡元件（全站選用） ---------- */
+.page-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.7rem 1rem;
+  flex-wrap: wrap;
+  margin-bottom: 0.9rem;
+}
+.page-head-main {
+  display: flex;
+  flex-direction: column;
+  gap: 0.25rem;
+  min-width: 0;
+}
+.page-meta {
+  display: flex;
+  align-items: center;
+  gap: 0.45rem 0.65rem;
+  flex-wrap: wrap;
+  font-size: 0.82rem;
+  color: var(--muted);
+}
+.page-actions {
+  display: flex;
+  align-items: center;
+  gap: 0.5rem;
+  flex-wrap: wrap;
+}
+
+.ui-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.25rem;
+  padding: 0.18rem 0.58rem;
+  border-radius: 999px;
+  font-size: 0.76rem;
+  font-weight: 600;
+  line-height: 1.3;
+  white-space: nowrap;
+  background: var(--panel);
+  color: var(--text-2);
+}
+.ui-pill.pos { background: var(--positive-weak); color: var(--positive); }
+.ui-pill.neg { background: var(--negative-weak); color: var(--negative); }
+.ui-pill.warn { background: var(--warn-weak); color: var(--warn); }
+.ui-pill.accent { background: var(--accent-weak); color: var(--accent); }
+.ui-pill.muted { background: var(--panel); color: var(--muted); font-weight: 500; }
+
+.ui-note {
+  margin: 0 0 0.85rem;
+  padding: 0.55rem 0.8rem;
+  border-radius: var(--radius-sm);
+  background: var(--panel);
+  color: var(--text-2);
+  font-size: 0.82rem;
+  line-height: 1.5;
+}
+
+.ui-disclosure {
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  background: var(--card);
+  margin-bottom: 0.9rem;
+}
+.ui-disclosure > summary {
+  list-style: none;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.6rem;
+  padding: 0.62rem 0.9rem;
+  cursor: pointer;
+  font-size: 0.84rem;
+  font-weight: 600;
+  color: var(--text-2);
+  user-select: none;
+  border-radius: var(--radius-sm);
+  transition: background 0.15s, color 0.15s;
+}
+.ui-disclosure > summary::-webkit-details-marker { display: none; }
+.ui-disclosure > summary::after {
+  content: "";
+  width: 7px;
+  height: 7px;
+  flex: 0 0 7px;
+  border-right: 1.75px solid var(--muted);
+  border-bottom: 1.75px solid var(--muted);
+  transform: rotate(45deg);
+  transition: transform 0.16s ease;
+  margin-top: -2px;
+  margin-right: 2px;
+}
+.ui-disclosure[open] > summary {
+  border-bottom: 1px solid var(--border);
+  border-radius: var(--radius-sm) var(--radius-sm) 0 0;
+  color: var(--text);
+}
+.ui-disclosure[open] > summary::after {
+  transform: rotate(-135deg);
+  margin-top: 3px;
+}
+.ui-disclosure > summary:hover {
+  background: var(--panel);
+  color: var(--text);
+}
+.ui-disclosure__body {
+  padding: 0.85rem 0.95rem;
+  font-size: 0.84rem;
+  color: var(--text-2);
+  line-height: 1.55;
+}
+.ui-disclosure__body > .card:last-child {
+  box-shadow: none;
+  border: 0;
+  margin-bottom: 0;
+  padding: 0.2rem 0 0;
+}
+.ui-disclosure--plain {
+  background: transparent;
+  border-color: transparent;
+  margin-bottom: 0;
+}
+.ui-disclosure--plain > summary {
+  padding: 0.3rem 0;
+  color: var(--muted);
+  font-size: 0.78rem;
+  font-weight: 500;
+  justify-content: flex-start;
+  gap: 0.45rem;
+}
+.ui-disclosure--plain > summary:hover {
+  background: transparent;
+  color: var(--text-2);
+}
+.ui-disclosure--plain[open] > summary {
+  border-bottom: 0;
+}
+.ui-disclosure--plain .ui-disclosure__body {
+  padding: 0.35rem 0 0.15rem;
+  font-size: 0.78rem;
+  color: var(--muted);
+}
+
+div.stock-cell {
+  display: flex;
+  flex-direction: column;
+  gap: 0.18rem;
+  min-width: 132px;
+}
+.stock-cell-head {
+  display: flex;
+  align-items: baseline;
+  gap: 0.4rem;
+  white-space: nowrap;
+}
+.stock-cell-code {
+  font-size: 0.8rem;
+  color: var(--muted);
+  font-variant-numeric: tabular-nums;
+}
+.stock-cell-sub {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 0.25rem;
+  font-size: 0.75rem;
+  color: var(--muted);
+  line-height: 1.3;
+}
+.inline-tag {
+  display: inline-block;
+  padding: 0.08rem 0.38rem;
+  border-radius: 6px;
+  background: var(--panel);
+  color: var(--text-2);
+  font-size: 0.74rem;
+  line-height: 1.35;
+}
 </style>

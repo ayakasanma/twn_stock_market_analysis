@@ -1,119 +1,133 @@
 <template>
   <div class="watchlist">
     <div class="card">
-      <h2>自選股追蹤</h2>
-      <p class="muted">
-        可指定你要長期觀察的股票，並快速進入 K 線分析或執行分點歷史回補。
-      </p>
+      <div class="page-head">
+        <div>
+          <h2>自選股追蹤</h2>
+          <p class="muted subtitle">
+            {{ isStaticApiMode ? "管理本機自選清單，快速查看 K 線分析與建倉評估。" : "管理追蹤清單，快速查看 K 線、建倉評估或回補分點歷史。" }}
+          </p>
+        </div>
+        <div class="page-actions">
+          <button :disabled="scanLoading || !watchlist.length" @click="scanBuildCandidates">
+            {{ scanLoading ? "掃描中…" : "快速建倉評估" }}
+          </button>
+          <button v-if="!isStaticApiMode" class="secondary" :disabled="historyLoading || !watchlist.length" @click="backfillWatchlist">
+            {{ historyLoading ? "回補中…" : "回補近 3 月分點" }}
+          </button>
+          <button class="secondary" :disabled="!watchlist.length" @click="clearAll">
+            清空自選
+          </button>
+        </div>
+      </div>
 
       <form class="add-row" @submit.prevent="submitWatchlistInput">
-        <StockSearch ref="watchlistSearch" v-model="newStockId" placeholder="輸入股票代號或名稱" @submit="addStock" />
+        <StockSearch ref="watchlistSearch" v-model="newStockId" placeholder="輸入股票代號或名稱，例如 2330、台積電" @submit="addStock" />
         <button type="submit">加入自選</button>
       </form>
 
-      <div class="tools-row">
-        <button v-if="!isStaticApiMode" :disabled="historyLoading || !watchlist.length" @click="backfillWatchlist">
-          {{ historyLoading ? "回補中..." : "回補自選股近 3 個月分點" }}
-        </button>
-        <button :disabled="scanLoading || !watchlist.length" @click="scanBuildCandidates">
-          {{ scanLoading ? "掃描中..." : "快速建倉評估" }}
-        </button>
-        <button class="secondary" :disabled="!watchlist.length" @click="clearAll">
-          清空自選
-        </button>
-      </div>
-
-      <p v-if="error" class="error">{{ error }}</p>
-      <p v-if="message" class="positive">{{ message }}</p>
+      <p v-if="error" class="error feedback">{{ error }}</p>
+      <p v-if="message" class="positive feedback">{{ message }}</p>
     </div>
 
     <div class="card">
-      <h2>快速建倉建議</h2>
-      <p class="muted">以估值、價格位置、法人／ETF 與關鍵分點共同評分；分點資料不足會標示，不會直接排除。</p>
+      <div class="page-head">
+        <div>
+          <h2>快速建倉建議</h2>
+          <p class="muted subtitle">結合估值、價格位置、法人／ETF 與關鍵分點評分；分點不足仍保留標示。</p>
+        </div>
+        <span v-if="scanResult.length && (scanAsOf || entrySignalsAsOf)" class="ui-pill muted num">
+          基準日 {{ scanAsOf || entrySignalsAsOf }} · {{ scanResult.length }} 檔
+        </span>
+      </div>
+
       <p v-if="watchlistHistoricalBanner" class="historical-banner" role="status">
         <strong>{{ watchlistHistoricalBanner.title }}</strong>
         <span>{{ watchlistHistoricalBanner.detail }}</span>
       </p>
+
       <div v-if="scanResult.length" class="table-wrap">
-        <table>
+        <table class="scan-table">
           <thead>
           <tr>
-            <th>標的</th>
-            <th>建倉</th>
-            <th>追價 / 回測</th>
+            <th>標的 / 族群</th>
+            <th>建倉評分</th>
+            <th>策略狀態 / 樣本外</th>
             <th>估值</th>
             <th>分批計畫</th>
             <th>盤勢</th>
-            <th>族群 / 題材</th>
             <th>分點</th>
-            <th>判斷</th>
+            <th>重點判斷</th>
           </tr>
           </thead>
           <tbody>
           <tr v-for="r in scanResult" :key="r.stock_id">
             <td class="stock-cell">
-              <strong>{{ r.stock_id }}</strong>
-              <router-link :to="`/chart?stock_id=${r.stock_id}`" class="stock-link">{{ r.name || "-" }}</router-link>
+              <router-link :to="`/chart?stock_id=${r.stock_id}`" class="stock-link">
+                <strong class="num">{{ r.stock_id }}</strong> {{ r.name || "-" }}
+              </router-link>
+              <span class="sub-meta">{{ r.precise_group || r.industry || "-" }}</span>
+              <span v-if="r.hot_tags?.length" class="tag-line">{{ r.hot_tags.slice(0, 2).join(" · ") }}</span>
             </td>
             <td class="setup-cell">
-              <strong :class="r.setup_score >= 78 ? 'positive' : (r.setup_score >= 66 ? 'warn' : 'muted')">
+              <strong class="num" :class="r.setup_score >= 78 ? 'positive' : (r.setup_score >= 66 ? 'warn' : 'muted')">
                 {{ r.setup_score?.toFixed(1) }}
               </strong>
-              <span v-if="rowDateStatus(r).isHistorical" class="warn">歷史：{{ r.action }}</span>
-              <span v-else>{{ r.action }}</span>
+              <span :class="rowDateStatus(r).isHistorical ? 'warn' : 'sub-meta'">
+                {{ rowDateStatus(r).isHistorical ? `歷史：${r.action}` : r.action }}
+              </span>
             </td>
-            <td class="validation-cell">
+            <td class="validation-cell" :title="rowDateStatus(r).detail || ''">
               <template v-if="rowDateStatus(r).isHistorical">
-                <strong class="warn">{{ r.strategy_validation?.is_active_signal === false ? "策略待更新" : "歷史訊號" }}</strong>
-                <small class="warn">{{ rowDateStatus(r).detail }}</small>
+                <span class="ui-pill warn">{{ r.strategy_validation?.is_active_signal === false ? "歷史・待更新" : "歷史訊號" }}</span>
+                <small v-if="rowDateStatus(r).strategyDate" class="num">策略日 {{ rowDateStatus(r).strategyDate }}</small>
               </template>
               <template v-else-if="!rowDateStatus(r).isConsistent && r.strategy_validation">
-                <strong class="muted">{{ rowDateStatus(r).label || "日期未對齊" }}</strong>
-                <small class="warn">{{ rowDateStatus(r).detail }}</small>
+                <span class="ui-pill muted">{{ rowDateStatus(r).label || "日期未對齊" }}</span>
+                <small>{{ rowDateStatus(r).detail }}</small>
               </template>
-              <strong v-else-if="hasExecutablePlan(r)" :class="chaseClass(r.chase)">{{ chaseLabel(r.chase) }}</strong>
-              <strong v-else class="muted">目前無可執行進場計畫</strong>
+              <span v-else-if="hasExecutablePlan(r)" :class="['ui-pill', r.chase === 'chase_allowed' ? 'pos' : 'warn']">{{ chaseLabel(r.chase) }}</span>
+              <span v-else class="ui-pill muted">無可執行計畫</span>
               <template v-if="r.strategy_validation">
-                <span>{{ strategyFamilyLabel(r.strategy_validation.family) }}</span>
-                <small v-if="!rowDateStatus(r).isHistorical && rowDateStatus(r).strategyDate">策略日 {{ rowDateStatus(r).strategyDate }}</small>
-                <small v-if="r.strategy_validation.is_active_signal === false" class="warn">目前未觸發，只顯示條件式歷史</small>
-                <small>樣本外 n={{ fmtInt(r.strategy_validation.backtest?.walk_forward_market?.sample_count) }}</small>
-                <small>{{ r.strategy_validation.family === "distribution_warning" ? "避跌效益" : "淨平均" }} <b :class="metricClass(r.strategy_validation.backtest?.walk_forward_market?.avg_return_pct)">{{ pct(r.strategy_validation.backtest?.walk_forward_market?.avg_return_pct) }}</b> · 勝率 {{ pct(r.strategy_validation.backtest?.walk_forward_market?.win_rate_pct) }}</small>
+                <span class="family-name">{{ strategyFamilyLabel(r.strategy_validation.family) }}</span>
+                <small v-if="!rowDateStatus(r).isHistorical && r.strategy_validation.is_active_signal === false" class="warn">未觸發（僅歷史統計）</small>
+                <small class="num">
+                  {{ r.strategy_validation.family === "distribution_warning" ? "避跌" : "淨均" }}
+                  <b :class="metricClass(r.strategy_validation.backtest?.walk_forward_market?.avg_return_pct)">{{ pct(r.strategy_validation.backtest?.walk_forward_market?.avg_return_pct) }}</b>
+                  · 勝率 {{ pct(r.strategy_validation.backtest?.walk_forward_market?.win_rate_pct) }}
+                  · n={{ fmtInt(r.strategy_validation.backtest?.walk_forward_market?.sample_count) }}
+                </small>
               </template>
-              <small v-else>今日無經回測策略訊號，維持觀察</small>
+              <small v-else>無策略訊號，維持觀察</small>
             </td>
             <td class="valuation-cell">
-              <span :class="tierClass(r.valuation_tier)">{{ r.valuation_tier || "-" }}</span>
+              <span :class="['tier-text', tierClass(r.valuation_tier)]">{{ r.valuation_tier || "-" }}</span>
               <small v-if="r.cycle_tier && r.cycle_tier !== r.valuation_tier">上緣 {{ r.cycle_tier }}</small>
-              <small v-if="r.forecast_eps != null">前瞻 EPS {{ fmtNumber(r.forecast_eps) }}</small>
+              <small v-if="r.forecast_eps != null" class="num">EPS {{ fmtNumber(r.forecast_eps) }}</small>
             </td>
-            <td class="plan-cell">
+            <td class="plan-cell" :title="hasExecutablePlan(r) ? '' : executionBlockReason(r)">
               <template v-if="hasExecutablePlan(r)">
-                <strong>{{ r.suggest_buy_range?.[0] }} - {{ r.suggest_buy_range?.[1] }}</strong>
+                <strong class="num">{{ r.suggest_buy_range?.[0] }} – {{ r.suggest_buy_range?.[1] }}</strong>
                 <span>{{ trancheLabel(r.entry_plan) }}</span>
-                <small>風險停損 {{ r.suggest_stop_loss }}</small>
-                <small v-if="r.exit_plan?.targets?.length || r.exit_plan?.time_stop_days">
-                  <template v-if="r.exit_plan?.targets?.length">目標 {{ r.exit_plan.targets.join(" / ") }} · </template>時間出場 {{ r.exit_plan.time_stop_days || "-" }} 日
+                <small class="num">停損 {{ r.suggest_stop_loss }}</small>
+                <small v-if="r.exit_plan?.targets?.length || r.exit_plan?.time_stop_days" class="num">
+                  <template v-if="r.exit_plan?.targets?.length">目標 {{ r.exit_plan.targets.join(" / ") }} · </template>{{ r.exit_plan.time_stop_days || "-" }} 日出場
                 </small>
               </template>
               <template v-else>
                 <strong :class="rowDateStatus(r).isHistorical ? 'warn' : 'muted'">
-                  {{ rowDateStatus(r).isHistorical ? "歷史訊號（不提供進場價）" : "不提供進場價" }}
+                  {{ rowDateStatus(r).isHistorical ? "歷史訊號・不提供價位" : "不提供進場價" }}
                 </strong>
-                <small>{{ executionBlockReason(r) }}</small>
+                <small>{{ shortExecutionBlockReason(r) }}</small>
               </template>
             </td>
-            <td class="market-cell">
-              <span>當日 {{ signedPct(r.day_chg_pct) }}</span>
-              <span>MA20 {{ signedPct(r.ma20_gap_pct) }}</span>
+            <td class="market-cell num">
+              <span :class="metricClass(r.day_chg_pct)">日 {{ signedPct(r.day_chg_pct) }}</span>
+              <span class="sub-meta">MA20 {{ signedPct(r.ma20_gap_pct) }}</span>
             </td>
-            <td class="theme-cell">
-              <strong>{{ r.precise_group || r.industry || "-" }}</strong>
-              <span>{{ (r.hot_tags || []).slice(0, 3).join(" / ") || "-" }}</span>
-            </td>
-            <td class="branch-cell">
-              <span>關鍵度 {{ r.key_branch?.key_score ?? "-" }}</span>
-              <span>{{ r.branch_coverage_days ?? 0 }} 日覆蓋</span>
+            <td class="branch-cell num">
+              <strong>{{ r.key_branch?.key_score ?? "-" }}</strong>
+              <span class="sub-meta">{{ r.branch_coverage_days ?? 0 }} 日覆蓋</span>
             </td>
             <td class="judgement-cell">
               <span>{{ (r.reasons || []).slice(0, 2).join("；") || "-" }}</span>
@@ -123,28 +137,35 @@
           </tbody>
         </table>
       </div>
-      <p v-else class="muted">尚未掃描，請先按「快速建倉評估」。</p>
+      <p v-else class="muted empty-hint">
+        {{ watchlist.length ? "按上方「快速建倉評估」即可一次掃描自選清單。" : "加入自選股後即可執行快速建倉評估。" }}
+      </p>
     </div>
 
     <div class="card">
-      <h2>追蹤清單（{{ watchlist.length }} 檔）</h2>
+      <div class="page-head">
+        <h2>追蹤清單（{{ watchlist.length }} 檔）</h2>
+        <span v-if="isStaticApiMode" class="ui-pill muted">儲存於此裝置</span>
+      </div>
       <div v-if="watchlist.length" class="table-wrap">
-        <table>
+        <table class="list-table">
           <thead>
           <tr>
-            <th>股票代號</th>
-            <th>股票名稱</th>
+            <th>標的</th>
             <th>估值帶</th>
-            <th>加入時間</th>
-            <th>連結</th>
+            <th v-if="!isStaticApiMode">加入時間</th>
+            <th>操作</th>
           </tr>
           </thead>
           <tbody>
           <tr v-for="item in watchlist" :key="item.stock_id">
-            <td>{{ item.stock_id }}</td>
-            <td>{{ item.name || "-" }}</td>
+            <td>
+              <router-link :to="`/chart?stock_id=${item.stock_id}`" class="stock-link">
+                <strong class="num">{{ item.stock_id }}</strong> {{ item.name || "-" }}
+              </router-link>
+            </td>
             <td :class="tierClass(item.valuation_tier)">{{ item.valuation_tier || "-" }}</td>
-            <td>{{ formatTime(item.added_at) }}</td>
+            <td v-if="!isStaticApiMode" class="num muted">{{ formatTime(item.added_at) }}</td>
             <td class="ops">
               <router-link :to="`/chart?stock_id=${item.stock_id}`">K 線</router-link>
               <router-link :to="keyBranchLink(item.stock_id)">關鍵分點</router-link>
@@ -154,8 +175,9 @@
           </tbody>
         </table>
       </div>
-      <p v-else-if="isStaticApiMode" class="muted">這台裝置尚未加入自選股。</p>
-      <p v-else class="muted">目前沒有自選股，先加入你想追蹤的股票代號。</p>
+      <p v-else class="muted empty-hint">
+        {{ isStaticApiMode ? "這台裝置尚未加入自選股。" : "尚未加入任何自選股，先從上方搜尋框新增標的。" }}
+      </p>
     </div>
   </div>
 </template>
@@ -464,7 +486,7 @@ async function scanBuildCandidates() {
         .map((id) => entrySignals.value[id])
         .filter(Boolean)
         .sort((a, b) => Number(b.setup_score || 0) - Number(a.setup_score || 0));
-      message.value = `評估完成：${scanResult.value.length} 檔候選（基準日 ${entrySignalsAsOf.value || "-"}，每日靜態快取更新）。`;
+      message.value = `評估完成：${scanResult.value.length} 檔（基準日 ${entrySignalsAsOf.value || "-"}）。`;
       return;
     }
     const data = await fetchJson(
@@ -472,7 +494,7 @@ async function scanBuildCandidates() {
     );
     scanAsOf.value = data.as_of || "";
     scanResult.value = data.items || [];
-    message.value = `掃描完成：${scanResult.value.length} 檔候選（基準日 ${data.as_of || "-"}）。`;
+    message.value = `掃描完成：${scanResult.value.length} 檔（基準日 ${data.as_of || "-"}）。`;
   } catch (e) {
     error.value = e?.message || "掃描失敗";
     scanResult.value = [];
@@ -542,12 +564,23 @@ function executionBlockReason(row) {
   return "訊號或確認條件尚未成立";
 }
 
-function chaseLabel(value) {
-  return ({ chase_allowed: "突破初段可追", pullback_only: "只等回檔", do_not_chase: "暫不追高，等待條件" })[value] || "等待確認";
+function shortExecutionBlockReason(row) {
+  if (!row?.strategy_validation) return "今日無策略訊號";
+  const dateStatus = rowDateStatus(row);
+  if (dateStatus.isHistorical) {
+    return row.strategy_validation.is_active_signal === false
+      ? "待盤後更新（原日未觸發）"
+      : "待盤後完整重算";
+  }
+  if (!dateStatus.isConsistent) return "日期未對齊";
+  if (row.strategy_validation.evidence_gate?.actionable !== true || row.strategy_validation.decision === "wait_backtest_evidence") {
+    return "樣本外門檻未通過";
+  }
+  return "條件尚未成立";
 }
 
-function chaseClass(value) {
-  return value === "chase_allowed" ? "positive" : "warn";
+function chaseLabel(value) {
+  return ({ chase_allowed: "突破初段可追", pullback_only: "只等回檔", do_not_chase: "暫不追高" })[value] || "等待確認";
 }
 
 function formatTime(ts) {
@@ -568,6 +601,18 @@ onMounted(initPage);
   flex-direction: column;
   gap: 1rem;
 }
+.subtitle {
+  margin: 0.2rem 0 0;
+  font-size: 0.85rem;
+}
+.feedback {
+  margin: 0.5rem 0 0;
+  font-size: 0.85rem;
+}
+.empty-hint {
+  margin: 0.25rem 0 0;
+  font-size: 0.88rem;
+}
 .historical-banner {
   display: grid;
   gap: 0.2rem;
@@ -577,14 +622,15 @@ onMounted(initPage);
   border-radius: 6px;
   background: var(--warn-weak);
   color: var(--warn);
-  font-size: 0.82rem;
+  font-size: 0.84rem;
   line-height: 1.48;
 }
 .historical-banner span {
   color: var(--text-2);
-  font-size: 0.76rem;
+  font-size: 0.78rem;
 }
-.watchlist table { min-width: 1320px; }
+.scan-table { min-width: 1020px; }
+.list-table { min-width: 480px; }
 .table-wrap {
   overflow-x: auto;
   max-width: 100%;
@@ -595,62 +641,58 @@ onMounted(initPage);
   flex-wrap: wrap;
   align-items: center;
   gap: 0.5rem;
-  margin: 0.5rem 0 0.75rem 0;
+  margin: 0.75rem 0 0;
 }
 .add-row :deep(.stock-search) {
-  flex: 1 1 220px;
+  flex: 1 1 240px;
 }
 .add-row > button {
   flex: 0 0 auto;
   white-space: nowrap;
-}
-.tools-row {
-  display: flex;
-  gap: 0.5rem;
-  flex-wrap: wrap;
 }
 @media (max-width: 520px) {
   .add-row > button {
     width: 100%;
   }
 }
-.stock-cell strong,
 .stock-cell .stock-link,
+.stock-cell .sub-meta,
+.stock-cell .tag-line,
 .setup-cell strong,
 .setup-cell span,
 .validation-cell > *,
 .valuation-cell > *,
 .plan-cell > *,
 .market-cell span,
-.theme-cell > *,
+.branch-cell strong,
 .branch-cell span,
 .judgement-cell > * { display: block; }
-.setup-cell strong { font-size: 1rem; }
-.setup-cell span,
-.validation-cell span,
+.stock-cell { min-width: 145px; }
+.sub-meta { color: var(--muted); font-size: 0.78rem; line-height: 1.4; }
+.tag-line { color: var(--text-2); font-size: 0.75rem; line-height: 1.35; }
+.setup-cell { min-width: 84px; }
+.setup-cell strong { font-size: 1.02rem; }
+.validation-cell { min-width: 195px; }
+.validation-cell .ui-pill { display: inline-flex; margin-bottom: 0.2rem; }
+.validation-cell .family-name { color: var(--text-2); font-size: 0.8rem; font-weight: 600; line-height: 1.4; }
 .validation-cell small,
 .valuation-cell small,
 .plan-cell small,
-.market-cell span,
-.theme-cell span,
-.branch-cell span,
-.judgement-cell small { color: var(--muted); font-size: 0.78rem; line-height: 1.45; }
-.plan-cell { min-width: 220px; }
-.validation-cell { min-width: 170px; }
-.validation-cell strong,
-.validation-cell span,
-.validation-cell small { display: block; line-height: 1.45; }
-.validation-cell small { color: var(--muted); font-size: .72rem; }
+.judgement-cell small { color: var(--muted); font-size: 0.76rem; line-height: 1.45; }
+.tier-text { font-weight: 700; font-size: 0.86rem; }
+.plan-cell { min-width: 185px; }
+.plan-cell strong { font-size: 0.84rem; line-height: 1.4; }
 .plan-cell span,
-.theme-cell span,
-.judgement-cell span { font-size: 0.8rem; line-height: 1.45; white-space: normal; }
-.market-cell { min-width: 92px; }
-.branch-cell { min-width: 96px; }
+.judgement-cell span { font-size: 0.82rem; line-height: 1.45; white-space: normal; }
+.market-cell { min-width: 96px; font-size: 0.82rem; line-height: 1.45; }
+.branch-cell { min-width: 82px; }
+.branch-cell strong { font-size: 0.9rem; }
 .judgement-cell { min-width: 180px; max-width: 260px; }
 .risk {
   white-space: normal;
   color: var(--negative);
-  font-size: 0.82rem;
+  font-size: 0.78rem;
+  margin-top: 0.15rem;
 }
 .ops {
   display: flex;
@@ -661,13 +703,15 @@ onMounted(initPage);
 .ops a {
   color: var(--accent);
   text-decoration: none;
+  font-size: 0.86rem;
 }
-.stock-link { color: var(--accent); text-decoration: none; font-weight: 700; }
+.ops a:hover { text-decoration: underline; }
+.stock-link { color: var(--accent); text-decoration: none; font-weight: 600; }
 .stock-link:hover { text-decoration: underline; }
 button.danger {
   background: var(--negative);
   padding: 0.3rem 0.65rem;
-  font-size: 0.82rem;
+  font-size: 0.8rem;
 }
 button.danger:hover {
   opacity: 0.85;

@@ -19,8 +19,8 @@
         <span>{{ data.segment.stage }}</span>
         <strong>{{ data.segment.name }}</strong>
         <small v-if="mapMode === 'structure'">{{ structureMeta(data.segment) }}</small>
-        <small v-else>{{ segmentDisplayStockCount(data.segment) }} 檔 · 強度 {{ fmtPct(data.segment.capital_flow?.flow_intensity_pct, 2) }}</small>
-        <em v-if="mapMode === 'capital'" :class="tone(data.segment.capital_flow?.institutional_net_million)">{{ money(data.segment.capital_flow?.institutional_net_million) }}</em>
+        <small v-else>{{ capitalMeta(data.segment) }}</small>
+        <em v-if="mapMode === 'capital'" :class="['num', tone(data.segment.capital_flow?.institutional_net_million)]">{{ money(data.segment.capital_flow?.institutional_net_million) }}</em>
         <em v-else :class="['signal-badge', signalClass(data.segment.signal?.direction)]">{{ signalLabel(data.segment.signal?.direction) }}</em>
       </div>
     </template>
@@ -55,13 +55,13 @@ function freshEvents(segment) {
 
 function layoutGraph(nodes, edges) {
   const graph = new dagre.graphlib.Graph().setDefaultEdgeLabel(() => ({}));
-  graph.setGraph({ rankdir: "LR", ranksep: 105, nodesep: 38, marginx: 30, marginy: 30 });
-  nodes.forEach((node) => graph.setNode(node.id, { width: 190, height: 92 }));
+  graph.setGraph({ rankdir: "LR", ranksep: 108, nodesep: 40, marginx: 30, marginy: 30 });
+  nodes.forEach((node) => graph.setNode(node.id, { width: 196, height: 98 }));
   edges.forEach((edge) => graph.setEdge(edge.source, edge.target));
   dagre.layout(graph);
   return nodes.map((node) => {
     const position = graph.node(node.id);
-    return { ...node, position: { x: position.x - 95, y: position.y - 46 } };
+    return { ...node, position: { x: position.x - 98, y: position.y - 49 } };
   });
 }
 
@@ -97,19 +97,20 @@ function stageClass(stage) { return stage === "上游" ? "upstream" : stage === 
 function signalLabel(value) { return ({ bullish: "綜合偏多", bearish: "綜合偏空", mixed: "多空分歧", neutral: "方向中性", insufficient: "資料不足" }[value] || "資料不足"); }
 function signalClass(value) { return `signal-${value || "insufficient"}`; }
 function chokeShort(value) { return value?.score == null ? "" : `瓶頸 ${Math.round(Number(value.score))}`; }
-function structureMeta(segment) {
+function countLabel(segment) {
   const count = segmentDisplayStockCount(segment);
-  const parts = [];
-  if (count > 0) {
-    parts.push(`${count} 檔`);
-  } else if ((segment?.leaders || []).length) {
-    parts.push("海外指標");
-  } else {
-    parts.push("0 檔");
-  }
+  if (count > 0) return `${count} 檔`;
+  if ((segment?.leaders || []).length) return "海外指標";
+  return "0 檔";
+}
+function structureMeta(segment) {
+  const parts = [countLabel(segment)];
   const choke = chokeShort(segment?.chokepoint);
   if (choke) parts.push(choke);
   return parts.join(" · ");
+}
+function capitalMeta(segment) {
+  return `${countLabel(segment)} · 強度 ${fmtPct(segment.capital_flow?.flow_intensity_pct, 2)}`;
 }
 function tone(value) {
   if (value == null || value === "" || typeof value === "boolean") return "";
@@ -117,14 +118,14 @@ function tone(value) {
   return !Number.isFinite(n) || n === 0 ? "" : n > 0 ? "positive" : "negative";
 }
 function fmtPct(value, digits = 1) {
-  if (value == null || value === "" || typeof value === "boolean") return "-";
+  if (value == null || value === "" || typeof value === "boolean") return "—";
   const n = Number(value);
-  return Number.isFinite(n) ? `${n >= 0 ? "+" : ""}${n.toFixed(digits)}%` : "-";
+  return Number.isFinite(n) ? `${n >= 0 ? "+" : ""}${n.toFixed(digits)}%` : "—";
 }
 function money(value) {
-  if (value == null || value === "" || typeof value === "boolean") return "-";
+  if (value == null || value === "" || typeof value === "boolean") return "—";
   const n = Number(value);
-  if (!Number.isFinite(n)) return "-";
+  if (!Number.isFinite(n)) return "—";
   const sign = n > 0 ? "+" : "";
   return Math.abs(n) >= 100
     ? `${sign}${(n / 100).toFixed(1)} 億`
@@ -140,22 +141,25 @@ function nodeFlowStyle(segment) {
 </script>
 
 <style scoped>
-.industry-flow { height: 680px; background: #fbfbfc; }
-.segment-node { width: 190px; min-height: 88px; display: grid; gap: 0.24rem; padding: 0.65rem; border: 1px solid; border-radius: 6px; background: #fff; box-shadow: 0 2px 9px rgba(0,0,0,0.06); }
-.segment-node span { font-size: 0.62rem; font-weight: 800; }
-.segment-node strong { font-size: 0.86rem; }
-.segment-node small { color: var(--muted); font-size: 0.66rem; }
-.segment-node em { justify-self: start; padding: 0.1rem 0.3rem; border-radius: 3px; background: var(--warn-weak); color: var(--warn); font-size: 0.6rem; font-style: normal; }
+.industry-flow { height: 640px; background: #fbfbfc; }
+.segment-node { width: 196px; min-height: 94px; display: grid; gap: 0.24rem; padding: 0.65rem 0.72rem; border: 1.5px solid; border-radius: 8px; background: #fff; box-shadow: 0 2px 9px rgba(0,0,0,0.06); }
+.segment-node span { font-size: 0.7rem; font-weight: 800; color: var(--muted); }
+.segment-node.upstream span { color: #168a4a; }
+.segment-node.midstream span { color: #2875c7; }
+.segment-node.downstream span { color: #b96818; }
+.segment-node strong { font-size: 0.9rem; line-height: 1.25; }
+.segment-node small { color: var(--muted); font-size: 0.72rem; font-variant-numeric: tabular-nums; }
+.segment-node em { justify-self: start; padding: 0.12rem 0.4rem; border-radius: 4px; background: var(--warn-weak); color: var(--warn); font-size: 0.68rem; font-style: normal; font-weight: 700; }
 .segment-node em.signal-badge.signal-bullish { background: #f8dedb; color: #a82e2a; }
 .segment-node em.signal-badge.signal-bearish { background: #dceee9; color: #187663; }
 .segment-node em.signal-badge.signal-mixed { background: #faead0; color: #8f570d; }
 .segment-node em.signal-badge.signal-neutral,
-.segment-node em.signal-badge.signal-insufficient { background: #ececea; color: #707276; }
+.segment-node em.signal-badge.signal-insufficient { background: #ececea; color: #5f6368; }
 .segment-node.upstream { border-color: #52a875; }
 .segment-node.midstream { border-color: #669bd2; }
 .segment-node.downstream { border-color: #ce985f; }
 .segment-node.capital-node { border-color: var(--node-flow-border); background: var(--node-flow-bg); }
-.segment-node.capital-node em { background: rgba(255,255,255,0.62); color: var(--text-2); }
+.segment-node.capital-node em { background: rgba(255,255,255,0.72); color: var(--text-2); }
 .segment-node.capital-node em.positive { color: #ad322d; }
 .segment-node.capital-node em.negative { color: #187862; }
 .segment-node.selected { outline: 3px solid var(--accent-weak); border-color: var(--accent); }

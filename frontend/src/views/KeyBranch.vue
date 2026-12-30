@@ -1,115 +1,137 @@
 <template>
   <div class="key-branch">
     <div class="tabs card" role="tablist" aria-label="關鍵分點模式">
-      <button type="button" role="tab" :aria-selected="tab === 'screen'" :class="{ active: tab === 'screen' }" @click="tab = 'screen'">關鍵分點（每日掃描）</button>
-      <button type="button" role="tab" :aria-selected="tab === 'deep'" :class="{ active: tab === 'deep' }" @click="tab = 'deep'">個股深度分析（回測驗證）</button>
+      <button type="button" role="tab" :aria-selected="tab === 'screen'" :class="{ active: tab === 'screen' }" @click="tab = 'screen'">每日掃描</button>
+      <button type="button" role="tab" :aria-selected="tab === 'deep'" :class="{ active: tab === 'deep' }" @click="tab = 'deep'">個股分點回測</button>
     </div>
 
     <!-- ============== TAB 1 : 每日掃描 ============== -->
     <div v-if="tab === 'screen'" class="card">
-      <h2>關鍵分點（每日掃描）</h2>
-      <p class="muted">
-        依關鍵分點心法篩選：連續買超、Top3 分點集中度、累積淨買，並避開隔日沖分點主導（會扣分）。
-      </p>
-      <div class="filters">
+      <div class="page-head">
+        <div>
+          <h2>關鍵分點每日掃描</h2>
+          <p class="muted subtitle">
+            篩選連續買超、Top3 分點高集中與累積淨買標的，並扣分過濾隔日沖主導。
+          </p>
+        </div>
+        <div class="page-actions">
+          <span v-if="asOf" class="ui-pill muted num">基準日 {{ asOf }} · {{ items.length }} 檔</span>
+          <button class="secondary" :disabled="loading" @click="fetchData(true)">{{ loading ? "載入中…" : "重新載入" }}</button>
+        </div>
+      </div>
+
+      <div v-if="!isStaticApiMode" class="filters">
         <label>觀察天數
-          <input type="number" min="5" max="30" v-model.number="lookback" :disabled="isStaticApiMode" />
+          <input type="number" min="5" max="30" v-model.number="lookback" />
         </label>
         <label>累積淨買門檻(張)
-          <input type="number" min="50" step="50" v-model.number="minTotalNet" :disabled="isStaticApiMode" />
+          <input type="number" min="50" step="50" v-model.number="minTotalNet" />
         </label>
         <label>集中度下限
-          <input type="number" min="0.05" max="0.95" step="0.05" v-model.number="minConcentration" :disabled="isStaticApiMode" />
+          <input type="number" min="0.05" max="0.95" step="0.05" v-model.number="minConcentration" />
         </label>
-        <button :disabled="loading" @click="fetchData(true)">{{ loading ? "載入中…" : "重新載入" }}</button>
       </div>
+      <p v-else class="static-params muted num">
+        預設條件：近 {{ lookback }} 日 · 累積淨買 ≥ {{ minTotalNet }} 張 · Top3 集中度 ≥ {{ Math.round(minConcentration * 100) }}%
+      </p>
+
       <p v-if="error" class="error">{{ error }}</p>
-      <p v-else-if="asOf" class="muted">基準日：{{ asOf }}（共 {{ items.length }} 檔）</p>
 
       <div v-if="items.length" class="table-wrap">
-      <table>
-        <thead>
-          <tr>
-            <th>代碼</th>
-            <th>名稱</th>
-            <th>機會分數</th>
-            <th>排序依據說明</th>
-            <th>累積淨買</th>
-            <th>連續買超日</th>
-            <th>Top3 集中度</th>
-            <th>Top1 分點</th>
-            <th>分點屬性</th>
-            <th>隔日沖風險</th>
-            <th>深度分析</th>
-          </tr>
-        </thead>
-        <tbody>
-          <tr v-for="r in items" :key="r.stock_id + ':' + r.top_branch_id">
-            <td>{{ r.stock_id }}</td>
-            <td>
-              <router-link :to="`/chart?stock_id=${r.stock_id}&auto=1`" class="stock-link">{{ r.name }}</router-link>
-            </td>
-            <td class="score">{{ r.key_score?.toFixed(2) }}</td>
-            <td class="reason">{{ r.reason }}</td>
-            <td class="positive">{{ r.total_net?.toLocaleString() }}</td>
-            <td>{{ r.buy_days }}/{{ r.active_days }}</td>
-            <td>{{ pct(r.top3_concentration) }}</td>
-            <td>
-              <template v-if="r.top_branch_id">
-                <button
-                  v-if="!isStaticApiMode"
-                  class="link-btn"
-                  @click="openOverlay(r.stock_id, r.top_branch_id, r.top_branch_name)"
-                >
-                  {{ r.top_branch_name || "-" }}
-                </button>
-                <span v-else>{{ r.top_branch_name || "-" }}</span>
-              </template>
-              <span v-else>-</span>
-              <span class="muted">({{ r.top_branch_id }})</span>
-            </td>
-            <td>{{ labelNature(r.top_branch_nature) }}</td>
-            <td :class="r.next_day_risk ? 'negative' : 'positive'">{{ r.next_day_risk ? "高" : "低" }}</td>
-            <td><button class="mini" @click="openDeep(r.stock_id)">回測</button></td>
-          </tr>
-        </tbody>
-      </table>
+        <table class="screen-table">
+          <thead>
+            <tr>
+              <th>標的</th>
+              <th>機會分數</th>
+              <th>累積淨買</th>
+              <th>買超日</th>
+              <th>Top3 集中度</th>
+              <th>Top1 分點 / 屬性</th>
+              <th>隔日沖風險</th>
+              <th>排序依據</th>
+              <th>操作</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr v-for="r in items" :key="r.stock_id + ':' + r.top_branch_id">
+              <td class="stock-cell">
+                <router-link :to="`/chart?stock_id=${r.stock_id}&auto=1`" class="stock-link">
+                  <strong class="num">{{ r.stock_id }}</strong> {{ r.name }}
+                </router-link>
+              </td>
+              <td class="score num">{{ r.key_score?.toFixed(1) }}</td>
+              <td class="positive num">{{ r.total_net?.toLocaleString() }}</td>
+              <td class="num">{{ r.buy_days }}/{{ r.active_days }}</td>
+              <td class="num">{{ pct(r.top3_concentration) }}</td>
+              <td class="branch-cell">
+                <div class="branch-main">
+                  <template v-if="r.top_branch_id">
+                    <button
+                      v-if="!isStaticApiMode"
+                      class="link-btn"
+                      @click="openOverlay(r.stock_id, r.top_branch_id, r.top_branch_name)"
+                    >
+                      {{ r.top_branch_name || "-" }}
+                    </button>
+                    <span v-else>{{ r.top_branch_name || "-" }}</span>
+                    <span class="muted num">({{ r.top_branch_id }})</span>
+                  </template>
+                  <span v-else>-</span>
+                </div>
+                <span class="sub-tag">{{ labelNature(r.top_branch_nature) }}</span>
+              </td>
+              <td>
+                <span :class="['ui-pill', r.next_day_risk ? 'neg' : 'pos']">
+                  {{ r.next_day_risk ? "高風險" : "低風險" }}
+                </span>
+              </td>
+              <td class="reason">{{ r.reason }}</td>
+              <td><button class="mini" @click="openDeep(r.stock_id)">回測</button></td>
+            </tr>
+          </tbody>
+        </table>
       </div>
-      <p v-else-if="!loading && !error" class="muted">
-        尚無符合條件的標的，或目前尚未載入分點資料（`daily_chip`）。可先匯入分點資料後再篩選。
+      <p v-else-if="!loading && !error" class="muted empty-hint">
+        目前尚無符合條件的標的。
       </p>
     </div>
 
     <!-- ============== TAB 2 : 個股深度分析 ============== -->
     <div v-else class="card">
-      <h2>個股深度分析（回測驗證）</h2>
-      <p class="muted">
-        對單一股票回看歷史 daily_chip，逐分點算「隔日沖率、T+5 / T+10 前瞻報酬、勝率、近成本分數、集中度」，
-        依權證小哥心法綜合打分，找出真正關鍵的分點。
-      </p>
+      <div class="page-head">
+        <div>
+          <h2>個股分點回測</h2>
+          <p class="muted subtitle">
+            回看歷史分點進出，計算隔日沖率、前瞻報酬、勝率與成本位置，找出真正具影響力的關鍵分點。
+          </p>
+        </div>
+        <span v-if="isStaticApiMode" class="ui-pill muted num">近 {{ deep.lookbackDays }} 日 · T+5 / T+10</span>
+      </div>
 
       <div class="filters">
         <div class="filter-field">
-          <label for="kb-deep-stock">股票代號</label>
-          <StockSearch ref="deepSearch" v-model="deep.stockId" input-id="kb-deep-stock" placeholder="代號或名稱，例如台積電" @submit="runDeep()" />
+          <label for="kb-deep-stock">標的</label>
+          <StockSearch ref="deepSearch" v-model="deep.stockId" input-id="kb-deep-stock" placeholder="輸入代號或名稱，例如 2330、台積電" @submit="runDeep()" />
         </div>
-        <label>回看天數
-          <input type="number" min="60" max="720" step="30" v-model.number="deep.lookbackDays" :disabled="isStaticApiMode" />
-        </label>
-        <label>前瞻短
-          <input type="number" min="1" max="20" v-model.number="deep.fwdShort" :disabled="isStaticApiMode" />
-        </label>
-        <label>前瞻長
-          <input type="number" min="1" max="40" v-model.number="deep.fwdLong" :disabled="isStaticApiMode" />
-        </label>
-        <label>Top N
-          <input type="number" min="5" max="60" step="5" v-model.number="deep.limit" :disabled="isStaticApiMode" />
-        </label>
+        <template v-if="!isStaticApiMode">
+          <label>回看天數
+            <input type="number" min="60" max="720" step="30" v-model.number="deep.lookbackDays" />
+          </label>
+          <label>前瞻短
+            <input type="number" min="1" max="20" v-model.number="deep.fwdShort" />
+          </label>
+          <label>前瞻長
+            <input type="number" min="1" max="40" v-model.number="deep.fwdLong" />
+          </label>
+          <label>Top N
+            <input type="number" min="5" max="60" step="5" v-model.number="deep.limit" />
+          </label>
+        </template>
         <button :disabled="deep.loading" @click="submitDeepAnalysis()">
           {{ deep.loading ? "分析中…" : "開始分析" }}
         </button>
         <button v-if="!isStaticApiMode" :disabled="deep.loading || !deep.stockId"
-                class="secondary" @click="backfillOne()" title="從永豐主力進出回補該股最近 6 個月歷史">
+                class="secondary" @click="backfillOne()" title="回補該股最近 6 個月主力分點歷史">
           補抓歷史
         </button>
       </div>
@@ -118,118 +140,152 @@
 
       <div v-if="deep.result" class="deep-result">
         <div class="summary">
-          <div>
-            <span class="label">{{ deep.result.stock_id }} {{ deep.result.name }}</span>
-            <span class="muted">
-              · 基準日 {{ deep.result.as_of }}
-              · 回看 {{ deep.result.lookback_days }} 日
-              <template v-if="deep.result.current_close">
-                · 現價 {{ Number(deep.result.current_close).toFixed(2) }}
-              </template>
-            </span>
+          <div class="summary-top">
+            <div>
+              <router-link :to="`/chart?stock_id=${deep.result.stock_id}`" class="label stock-link">
+                <span class="num">{{ deep.result.stock_id }}</span> {{ deep.result.name }}
+              </router-link>
+              <span class="muted num">
+                · 基準日 {{ deep.result.as_of }}
+                · 回看 {{ deep.result.lookback_days }} 日
+                <template v-if="deep.result.current_close">
+                  · 收盤 {{ Number(deep.result.current_close).toFixed(2) }}
+                </template>
+              </span>
+            </div>
+            <div class="coverage num">
+              <span :class="coverageClass">分點覆蓋 {{ deep.result.coverage?.days || 0 }} 天</span>
+              <span class="muted">（{{ deep.result.coverage?.first || "-" }} ~ {{ deep.result.coverage?.last || "-" }}）</span>
+              <span v-if="needBackfill && !isStaticApiMode" class="warn">· 建議補抓歷史</span>
+              <span v-else-if="needBackfill" class="warn">· 樣本偏少</span>
+            </div>
           </div>
-          <div class="muted note">{{ deep.result.note }}</div>
-          <div class="coverage">
-            <span :class="coverageClass">分點歷史覆蓋：{{ deep.result.coverage?.days || 0 }} 天
-              ({{ deep.result.coverage?.first || "-" }} ~ {{ deep.result.coverage?.last || "-" }})</span>
-            <span v-if="needBackfill" class="warn">
-              &nbsp;建議先點「補抓歷史」以取得足夠樣本
-            </span>
-          </div>
+          <div v-if="deep.result.note" class="muted note">{{ deep.result.note }}</div>
         </div>
 
         <div v-if="deep.result.recent_battle" class="recent-battle-card">
-          <div class="battle-title"><strong>近 5 日主要買賣方攻防</strong><span :class="winnerClass(deep.result.recent_battle.winner)">{{ winnerLabel(deep.result.recent_battle.winner) }}</span></div>
+          <div class="battle-title">
+            <strong>近 5 日買賣方攻防</strong>
+            <span :class="['ui-pill', deep.result.recent_battle.winner === 'buyers' ? 'pos' : deep.result.recent_battle.winner === 'sellers' ? 'neg' : 'muted']">
+              {{ winnerLabel(deep.result.recent_battle.winner) }}
+            </span>
+          </div>
           <div class="battle-grid">
             <div class="battle-meter buy">
-              <span>買方強度</span><strong>{{ Number(deep.result.recent_battle.buyers?.score || 0).toFixed(1) }}</strong>
+              <span>買方強度</span><strong class="num">{{ Number(deep.result.recent_battle.buyers?.score || 0).toFixed(1) }}</strong>
               <i><b :style="{ width: `${deep.result.recent_battle.buyers?.score || 0}%` }"></b></i>
-              <small>{{ formatLots(deep.result.recent_battle.buyers?.total_lots) }} 張 · 量能占比 {{ Number(deep.result.recent_battle.buyers?.market_volume_pct || 0).toFixed(2) }}%</small>
+              <small class="num">{{ formatLots(deep.result.recent_battle.buyers?.total_lots) }} 張 · 量能占比 {{ Number(deep.result.recent_battle.buyers?.market_volume_pct || 0).toFixed(2) }}%</small>
             </div>
             <div class="battle-meter sell">
-              <span>賣方強度</span><strong>{{ Number(deep.result.recent_battle.sellers?.score || 0).toFixed(1) }}</strong>
+              <span>賣方強度</span><strong class="num">{{ Number(deep.result.recent_battle.sellers?.score || 0).toFixed(1) }}</strong>
               <i><b :style="{ width: `${deep.result.recent_battle.sellers?.score || 0}%` }"></b></i>
-              <small>{{ formatLots(deep.result.recent_battle.sellers?.total_lots) }} 張 · 量能占比 {{ Number(deep.result.recent_battle.sellers?.market_volume_pct || 0).toFixed(2) }}%</small>
+              <small class="num">{{ formatLots(deep.result.recent_battle.sellers?.total_lots) }} 張 · 量能占比 {{ Number(deep.result.recent_battle.sellers?.market_volume_pct || 0).toFixed(2) }}%</small>
             </div>
           </div>
-          <p>{{ deep.result.recent_battle.conclusion }}</p>
-          <small>{{ deep.result.recent_battle.method }}</small>
+          <p v-if="deep.result.recent_battle.conclusion" class="battle-conclusion">{{ deep.result.recent_battle.conclusion }}</p>
+          <details v-if="deep.result.recent_battle.method" class="ui-disclosure battle-method">
+            <summary>強度計算說明</summary>
+            <div class="ui-disclosure__body">{{ deep.result.recent_battle.method }}</div>
+          </details>
         </div>
 
         <div v-if="deep.result.recent_buying?.length || deep.result.recent_selling?.length" class="recent-flow">
-          <div><span>近 5 日主要買方</span><p><router-link v-for="row in deep.result.recent_buying || []" :key="row.securities_trader_id" :to="branchChartLink(row)">{{ row.securities_trader }} {{ signed(row.recent_5d_net) }} · 強 {{ Number(row.strength_score || 0).toFixed(0) }}</router-link></p></div>
-          <div><span>近 5 日主要賣方</span><p><router-link v-for="row in deep.result.recent_selling || []" :key="row.securities_trader_id" :to="branchChartLink(row)">{{ row.securities_trader }} {{ signed(row.recent_5d_net) }} · 強 {{ Number(row.strength_score || 0).toFixed(0) }}</router-link></p></div>
+          <div>
+            <span>近 5 日主要買方（點擊疊加 K 線）</span>
+            <p>
+              <router-link v-for="row in deep.result.recent_buying || []" :key="row.securities_trader_id" :to="branchChartLink(row)" class="num">
+                {{ row.securities_trader }} {{ signed(row.recent_5d_net) }} · 強 {{ Number(row.strength_score || 0).toFixed(0) }}
+              </router-link>
+            </p>
+          </div>
+          <div>
+            <span>近 5 日主要賣方（點擊疊加 K 線）</span>
+            <p>
+              <router-link v-for="row in deep.result.recent_selling || []" :key="row.securities_trader_id" :to="branchChartLink(row)" class="num">
+                {{ row.securities_trader }} {{ signed(row.recent_5d_net) }} · 強 {{ Number(row.strength_score || 0).toFixed(0) }}
+              </router-link>
+            </p>
+          </div>
         </div>
 
-        <table v-if="deep.result.branches?.length">
-          <thead>
-            <tr>
-              <th>關鍵度</th>
-              <th>分點</th>
-              <th>通道性質</th>
-              <th>事件數</th>
-              <th>樣本信心</th>
-              <th>T+{{ deep.fwdShortUsed }} 報酬</th>
-              <th>T+{{ deep.fwdShortUsed }} 勝率</th>
-              <th>T+{{ deep.fwdLongUsed }} 報酬</th>
-              <th>T+{{ deep.fwdLongUsed }} 勝率</th>
-              <th>隔日沖率</th>
-              <th>累積淨買</th>
-              <th>近 5 日</th>
-              <th>近 20 日</th>
-              <th>最後動作</th>
-              <th>分點均價</th>
-              <th>近成本</th>
-              <th>評分依據</th>
-            </tr>
-          </thead>
-          <tbody>
-            <tr v-for="b in deep.result.branches" :key="b.securities_trader_id"
-                :class="{ keyRow: b.is_key, flipRow: isFlip(b) }">
-              <td class="score">
-                {{ b.key_score?.toFixed(0) }}
-                <span v-if="b.is_key" class="badge">關鍵</span>
-                <span v-else-if="isFlip(b)" class="badge flip">隔日沖</span>
-              </td>
-              <td>
-                <button
-                  v-if="!isStaticApiMode"
-                  class="link-btn"
-                  @click="openOverlay(deep.result.stock_id, b.securities_trader_id, b.securities_trader)"
-                >
-                  {{ b.securities_trader || "-" }}
-                </button>
-                <router-link v-else :to="branchChartLink(b)" class="branch-chart-link">{{ b.securities_trader || "-" }}</router-link>
-                <span class="muted">({{ b.securities_trader_id }})</span>
-                <router-link v-if="!isStaticApiMode" :to="branchChartLink(b)" class="branch-chart-link mini-link">K 線疊圖</router-link>
-              </td>
-              <td>{{ labelNature(b.nature_tag) }}</td>
-              <td>{{ b.events }}</td>
-              <td>{{ b.confidence_score == null ? "-" : Number(b.confidence_score).toFixed(0) + "%" }}</td>
-              <td :class="classForReturn(b.edge_t5)">{{ fmtPct(b.edge_t5) }}</td>
-              <td>{{ fmtRate(b.win_rate_t5) }}</td>
-              <td :class="classForReturn(b.edge_t10)">{{ fmtPct(b.edge_t10) }}</td>
-              <td>{{ fmtRate(b.win_rate_t10) }}</td>
-              <td :class="classForFlip(b.overnight_flip_rate)">{{ fmtRate(rateToPct(b.overnight_flip_rate)) }}</td>
-              <td :class="b.total_net >= 0 ? 'positive' : 'negative'">
-                {{ b.total_net?.toLocaleString() }}
-              </td>
-              <td :class="classForReturn(b.recent_5d_net)">{{ signed(b.recent_5d_net) }}</td>
-              <td :class="classForReturn(b.recent_20d_net)">{{ signed(b.recent_20d_net) }}</td>
-              <td>{{ latestAction(b) }}</td>
-              <td>{{ b.branch_vwap ? b.branch_vwap.toFixed(2) : "-" }}</td>
-              <td>{{ b.near_cost_score == null ? "-" : (b.near_cost_score * 100).toFixed(0) + "%" }}</td>
-              <td class="reason">{{ (b.reasons || []).join("；") || "-" }}</td>
-            </tr>
-          </tbody>
-        </table>
-        <p v-else class="muted">
-          {{ isStaticApiMode ? "區間內尚無該股分點歷史；背景排程會依成交活躍度漸進回補。" : "區間內沒有該股的分點資料，請先補抓歷史。" }}
+        <div v-if="deep.result.branches?.length" class="table-wrap">
+          <table class="deep-table">
+            <thead>
+              <tr>
+                <th>關鍵度</th>
+                <th>分點 / 屬性</th>
+                <th>事件 / 信心</th>
+                <th>T+{{ deep.fwdShortUsed }} 報酬 / 勝率</th>
+                <th>T+{{ deep.fwdLongUsed }} 報酬 / 勝率</th>
+                <th>隔日沖率</th>
+                <th>累積 / 近 5・20 日</th>
+                <th>最後動作</th>
+                <th>均價 / 近成本</th>
+                <th>評分依據</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr v-for="b in deep.result.branches" :key="b.securities_trader_id"
+                  :class="{ keyRow: b.is_key, flipRow: isFlip(b) }">
+                <td class="score num">
+                  <span>{{ b.key_score?.toFixed(0) }}</span>
+                  <span v-if="b.is_key" class="badge">關鍵</span>
+                  <span v-else-if="isFlip(b)" class="badge flip">隔日沖</span>
+                </td>
+                <td class="branch-cell">
+                  <div class="branch-main">
+                    <button
+                      v-if="!isStaticApiMode"
+                      class="link-btn"
+                      @click="openOverlay(deep.result.stock_id, b.securities_trader_id, b.securities_trader)"
+                    >
+                      {{ b.securities_trader || "-" }}
+                    </button>
+                    <router-link v-else :to="branchChartLink(b)" class="branch-chart-link">{{ b.securities_trader || "-" }}</router-link>
+                    <span class="muted num">({{ b.securities_trader_id }})</span>
+                  </div>
+                  <div class="branch-sub">
+                    <span class="sub-tag">{{ labelNature(b.nature_tag) }}</span>
+                    <router-link v-if="!isStaticApiMode" :to="branchChartLink(b)" class="branch-chart-link mini-link">K 線疊圖</router-link>
+                  </div>
+                </td>
+                <td class="stack-cell num">
+                  <strong>{{ b.events }} 次</strong>
+                  <small>信心 {{ b.confidence_score == null ? "-" : Number(b.confidence_score).toFixed(0) + "%" }}</small>
+                </td>
+                <td class="stack-cell num">
+                  <strong :class="classForReturn(b.edge_t5)">{{ fmtPct(b.edge_t5) }}</strong>
+                  <small>勝率 {{ fmtRate(b.win_rate_t5) }}</small>
+                </td>
+                <td class="stack-cell num">
+                  <strong :class="classForReturn(b.edge_t10)">{{ fmtPct(b.edge_t10) }}</strong>
+                  <small>勝率 {{ fmtRate(b.win_rate_t10) }}</small>
+                </td>
+                <td class="num" :class="classForFlip(b.overnight_flip_rate)">{{ fmtRate(rateToPct(b.overnight_flip_rate)) }}</td>
+                <td class="stack-cell num">
+                  <strong :class="b.total_net >= 0 ? 'positive' : 'negative'">{{ b.total_net?.toLocaleString() }}</strong>
+                  <small>
+                    5日 <b :class="classForReturn(b.recent_5d_net)">{{ signed(b.recent_5d_net) }}</b>
+                    · 20日 <b :class="classForReturn(b.recent_20d_net)">{{ signed(b.recent_20d_net) }}</b>
+                  </small>
+                </td>
+                <td class="num action-cell">{{ latestAction(b) }}</td>
+                <td class="stack-cell num">
+                  <strong>{{ b.branch_vwap ? b.branch_vwap.toFixed(2) : "-" }}</strong>
+                  <small>近成本 {{ b.near_cost_score == null ? "-" : (b.near_cost_score * 100).toFixed(0) + "%" }}</small>
+                </td>
+                <td class="reason">{{ (b.reasons || []).join("；") || "-" }}</td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+        <p v-else class="muted empty-hint">
+          {{ isStaticApiMode ? "區間內尚無該股分點歷史，排程會依成交活躍度陸續補齊。" : "區間內尚無該股分點資料，可先點「補抓歷史」。" }}
         </p>
       </div>
 
-      <div v-else class="muted" style="padding-top:.75rem">
-        輸入股票代號並按「開始分析」。建議先搭配「補抓歷史」，有 120~180 天樣本才會穩定。
+      <div v-else class="muted empty-hint">
+        {{ isStaticApiMode ? "輸入股票代號或名稱並按「開始分析」查看分點歷史回測。" : "輸入股票代號或名稱並按「開始分析」；若樣本偏少可先「補抓歷史」。" }}
       </div>
     </div>
 
@@ -238,10 +294,10 @@
       <div class="ov-panel">
         <div class="ov-header">
           <div>
-            <strong>{{ overlay.stockId }}</strong>
+            <strong class="num">{{ overlay.stockId }}</strong>
             <span class="muted">／{{ overlay.branchName || "-" }} ({{ overlay.branchId }})</span>
             <span v-if="overlay.result?.anomalies?.length" class="anomaly-summary">
-              ｜偵測到
+              ｜異常事件
               <span class="sev strong">強 {{ countBySev("strong") }}</span>
               <span class="sev moderate">中 {{ countBySev("moderate") }}</span>
               <span class="sev normal">一般 {{ countBySev("normal") }}</span>
@@ -250,7 +306,7 @@
           <button type="button" class="secondary mini" @click="closeOverlay">關閉</button>
         </div>
         <p class="muted ov-sub">
-          顯示最近 {{ overlay.lookbackDays }} 天：上方 K 線、下方分點淨買賣（張），點下方清單可捲動並高亮該事件。
+          近 {{ overlay.lookbackDays }} 日 K 線與分點淨買賣（張）；點擊下方事件可快速定位。
         </p>
 
         <div v-if="overlay.result" class="ov-filters">
@@ -302,7 +358,7 @@
             </ul>
           </div>
           <p v-else-if="overlay.result.anomalies?.length" class="muted">
-            此類型 / 嚴重度組合目前無事件，請調整篩選。
+            目前篩選條件下無事件。
           </p>
           <p v-else class="muted">此區間未偵測到明顯異常事件。</p>
         </template>
@@ -825,58 +881,74 @@ onUnmounted(() => {
 </script>
 
 <style scoped>
-.tabs { display: flex; flex-wrap: wrap; gap: .5rem; padding: .35rem .5rem; }
+.tabs { display: flex; flex-wrap: wrap; gap: .5rem; padding: .45rem .6rem; }
 .tabs button {
   background: transparent; color: var(--muted); border: 1px solid var(--border-strong);
-  padding: .4rem .9rem; border-radius: 999px; cursor: pointer; font-size: .9rem;
+  padding: .4rem .95rem; border-radius: 999px; cursor: pointer; font-size: .88rem;
 }
 .tabs button.active { background: var(--accent); color: #fff; border-color: var(--accent); }
 
-.filters { display: flex; gap: 0.75rem; align-items: center; flex-wrap: wrap; margin-bottom: 0.75rem; }
-.filters label { font-size: 0.85rem; color: var(--muted); display: inline-flex; align-items: center; gap: 0.3rem; }
-.filter-field { display: inline-flex; align-items: center; gap: 0.4rem; flex-wrap: wrap; }
-.filters input { width: 110px; }
-.reason { max-width: 360px; }
-.table-wrap { overflow-x: auto; max-width: 100%; }
-.table-wrap table { min-width: 1120px; }
-.deep-result { overflow-x: auto; }
-.deep-result table { min-width: 1500px; }
-.recent-flow { display: grid; grid-template-columns: 1fr 1fr; gap: .6rem; margin-bottom: .7rem; }
-.recent-flow > div { padding: .55rem; background: var(--panel); }
-.recent-flow span { color: var(--muted); font-size: .72rem; }
-.recent-flow p { display: flex; flex-wrap: wrap; gap: .35rem .7rem; margin: .3rem 0 0; }
-.recent-flow a { color: var(--accent); font-size: .76rem; text-decoration: underline; }
-.recent-battle-card { margin: 0 0 0.75rem; padding: 0.75rem; border: 1px solid var(--border); background: var(--panel); }
+.subtitle { margin: 0.2rem 0 0; font-size: 0.85rem; }
+.empty-hint { margin: 0.5rem 0 0; font-size: 0.88rem; }
+.static-params { margin: 0.5rem 0 0.75rem; font-size: 0.8rem; }
+
+.filters { display: flex; gap: 0.65rem; align-items: center; flex-wrap: wrap; margin: 0.75rem 0; }
+.filters label { font-size: 0.84rem; color: var(--muted); display: inline-flex; align-items: center; gap: 0.35rem; }
+.filter-field { display: inline-flex; align-items: center; gap: 0.45rem; flex: 1 1 260px; max-width: 380px; }
+.filter-field :deep(.stock-search) { flex: 1 1 auto; }
+.filters input { width: 96px; }
+.reason { max-width: 300px; font-size: 0.8rem; line-height: 1.45; }
+.table-wrap { overflow-x: auto; max-width: 100%; -webkit-overflow-scrolling: touch; }
+.screen-table { min-width: 860px; }
+.deep-table { min-width: 980px; }
+.stock-cell { white-space: nowrap; }
+.branch-cell { min-width: 145px; }
+.branch-main { display: flex; flex-wrap: wrap; align-items: baseline; gap: 0.25rem; }
+.branch-sub { display: flex; align-items: center; gap: 0.45rem; margin-top: 0.15rem; }
+.sub-tag { display: inline-block; color: var(--muted); font-size: 0.75rem; }
+.stack-cell strong, .stack-cell small { display: block; line-height: 1.4; }
+.stack-cell strong { font-size: 0.86rem; }
+.stack-cell small { color: var(--muted); font-size: 0.76rem; }
+.action-cell { font-size: 0.8rem; white-space: nowrap; }
+
+.recent-flow { display: grid; grid-template-columns: 1fr 1fr; gap: .6rem; margin-bottom: .75rem; }
+.recent-flow > div { padding: .6rem .75rem; background: var(--panel); border-radius: var(--radius-sm); }
+.recent-flow span { color: var(--muted); font-size: .76rem; }
+.recent-flow p { display: flex; flex-wrap: wrap; gap: .35rem .75rem; margin: .35rem 0 0; }
+.recent-flow a { color: var(--accent); font-size: .8rem; text-decoration: none; }
+.recent-flow a:hover { text-decoration: underline; }
+.recent-battle-card { margin: 0 0 0.75rem; padding: 0.75rem 0.85rem; border: 1px solid var(--border); border-radius: var(--radius-sm); background: var(--panel); }
 .battle-title { display: flex; justify-content: space-between; align-items: center; gap: 0.75rem; }
-.battle-title span { font-size: 0.82rem; font-weight: 800; }
-.battle-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 0.8rem; margin-top: 0.65rem; }
+.battle-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 0.85rem; margin-top: 0.65rem; }
 .battle-meter { display: grid; grid-template-columns: 1fr auto; gap: 0.25rem 0.5rem; }
-.battle-meter > span, .battle-meter > small { color: var(--muted); font-size: 0.72rem; }
-.battle-meter > i { grid-column: 1 / -1; height: 7px; overflow: hidden; background: var(--panel-2); }
+.battle-meter > span, .battle-meter > small { color: var(--muted); font-size: 0.76rem; }
+.battle-meter > i { grid-column: 1 / -1; height: 7px; border-radius: 999px; overflow: hidden; background: var(--panel-2); }
 .battle-meter > i > b { display: block; height: 100%; max-width: 100%; background: var(--positive); }
 .battle-meter.sell > i > b { background: var(--negative); }
-.recent-battle-card > p { margin: 0.65rem 0 0.2rem; color: var(--text-2); font-size: 0.82rem; }
-.recent-battle-card > small { color: var(--muted); font-size: 0.7rem; }
-.branch-chart-link { color: var(--accent); font-weight: 700; }
-.mini-link { margin-left: 0.4rem; font-size: 0.7rem; font-weight: 500; }
+.battle-conclusion { margin: 0.65rem 0 0; color: var(--text-2); font-size: 0.84rem; line-height: 1.45; }
+.battle-method { margin-top: 0.5rem; }
+.branch-chart-link { color: var(--accent); font-weight: 600; text-decoration: none; }
+.branch-chart-link:hover { text-decoration: underline; }
+.mini-link { font-size: 0.75rem; font-weight: 500; }
 
 button.mini {
-  padding: .25rem .6rem; font-size: .8rem;
+  padding: .28rem .65rem; font-size: .8rem;
 }
 
 .deep-result .summary {
-  padding: .5rem .25rem .75rem; border-bottom: 1px dashed var(--border-strong);
-  margin-bottom: .75rem; display: flex; flex-direction: column; gap: .25rem;
+  padding: .5rem 0 .75rem; border-bottom: 1px solid var(--border);
+  margin-bottom: .75rem; display: flex; flex-direction: column; gap: .3rem;
 }
-.deep-result .summary .label { font-weight: 700; font-size: 1.05rem; margin-right: .5rem; }
-.deep-result .summary .note { font-size: .85rem; }
-.coverage { font-size: .85rem; }
+.summary-top { display: flex; flex-wrap: wrap; justify-content: space-between; align-items: baseline; gap: 0.4rem 1rem; }
+.deep-result .summary .label { font-weight: 700; font-size: 1.05rem; margin-right: .4rem; }
+.deep-result .summary .note { font-size: .84rem; }
+.coverage { font-size: .82rem; }
 
 tr.keyRow { background: var(--positive-weak); }
 tr.flipRow { background: var(--negative-weak); }
 .badge {
-  display: inline-block; padding: 1px 8px; margin-left: 4px;
-  border-radius: 999px; font-size: .7rem; background: var(--positive); color: #fff;
+  display: inline-block; padding: 1px 7px; margin-left: 4px;
+  border-radius: 999px; font-size: .72rem; background: var(--positive); color: #fff;
 }
 .badge.flip { background: var(--negative); }
 
@@ -888,6 +960,7 @@ tr.flipRow { background: var(--negative-weak); }
   cursor: pointer;
   padding: 0;
   font-size: inherit;
+  font-weight: 600;
 }
 .link-btn:hover { color: var(--accent-hover); }
 

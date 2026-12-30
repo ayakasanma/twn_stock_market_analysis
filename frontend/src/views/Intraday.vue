@@ -3,24 +3,24 @@
     <!-- 1. Top Session Command Bar -->
     <header class="card command-bar">
       <div class="command-left">
-        <div class="title-row">
-          <h2>盤中速覽</h2>
-          <span :class="['phase-badge', `phase-${phase.code}`]">{{ phase.label }}</span>
-          <span class="clock-chip" aria-label="台北時間">{{ clockText }} 台北</span>
-        </div>
-        <p class="command-sub">
-          即時報價與五檔來自 TWSE / TPEx MIS，5 分走勢由 Yahoo Finance 提供，上市櫃強弱與排行採證交所／櫃買 OpenAPI；全程獨立於本站盤後資料庫。
-        </p>
+        <h2 class="sr-only">盤中速覽即時狀態</h2>
+        <span :class="['phase-badge', `phase-${phase.code}`]">
+          <span class="phase-dot" aria-hidden="true"></span>
+          {{ phase.label }}
+        </span>
+        <span class="clock-chip num" aria-label="台北時間">{{ clockText }} 台北</span>
       </div>
 
       <div class="command-controls">
         <button
           type="button"
           :class="['toggle-btn', { active: autoPollEnabled }]"
-          :title="phase.shouldAutoPoll ? '盤中每 30 秒自動更新報價，切離分頁會自動暫停' : '目前非台股盤中時段，預設暫停輪詢以節省免費額度'"
+          :aria-pressed="autoPollEnabled ? 'true' : 'false'"
+          :title="phase.shouldAutoPoll ? '盤中每 30 秒自動更新，切離分頁時暫停' : '非盤中時段預設暫停，可手動開啟'"
           @click="toggleAutoPoll"
         >
-          自動更新 30s：{{ autoPollEnabled ? "開" : "關" }}
+          <span :class="['poll-dot', { on: autoPollEnabled }]" aria-hidden="true"></span>
+          自動更新 30s
         </button>
         <button type="button" class="primary-btn" :disabled="refreshingAll" @click="manualRefresh">
           {{ refreshingAll ? "更新中…" : "立即更新" }}
@@ -28,7 +28,10 @@
       </div>
     </header>
 
-    <p v-if="notice" role="status" class="banner banner-info">{{ notice }}</p>
+    <div v-if="notice" role="status" class="banner banner-info">
+      <span>{{ notice }}</span>
+      <button type="button" class="banner-close" aria-label="關閉訊息" @click="clearNotice">×</button>
+    </div>
     <p v-if="quoteError" role="alert" class="banner banner-error">{{ quoteError }}</p>
 
     <!-- 2. Market Pulse Strip -->
@@ -39,20 +42,21 @@
         :class="{ selected: spotlightKey === 'tse_t00' }"
         tabindex="0"
         role="button"
+        :aria-pressed="spotlightKey === 'tse_t00' ? 'true' : 'false'"
         aria-label="檢視加權指數 5 分走勢"
         @click="selectSymbolKey('tse_t00')"
         @keydown.enter.prevent="selectSymbolKey('tse_t00')"
       >
         <div class="pulse-head">
-          <div>
-            <span class="pulse-kicker">TAIEX · 上市</span>
+          <div class="pulse-title-inline">
             <h3>加權指數</h3>
+            <span class="mini-mkt">上市</span>
           </div>
-          <span class="pulse-time">{{ taiexQuote?.trade_time || taiexQuote?.trade_date || "—" }}</span>
+          <span class="pulse-time num">{{ taiexQuote?.trade_time || taiexQuote?.trade_date || "—" }}</span>
         </div>
         <div class="pulse-price-row">
-          <strong :class="['pulse-price', twToneClass(taiexQuote?.change)]">{{ formatPrice(effectivePrice(taiexQuote)) }}</strong>
-          <div :class="['pulse-delta', twToneClass(taiexQuote?.change)]">
+          <strong :class="['pulse-price', 'num', twToneClass(taiexQuote?.change)]">{{ formatPrice(effectivePrice(taiexQuote)) }}</strong>
+          <div :class="['pulse-delta', 'num', twToneClass(taiexQuote?.change)]">
             <span>{{ formatSignedNumber(taiexQuote?.change) }}</span>
             <span>{{ formatSignedPct(taiexQuote?.change_pct) }}</span>
           </div>
@@ -62,7 +66,7 @@
           :prev-close="taiexQuote?.prev_close ?? taiexChart?.prev_close ?? null"
           aria-label="加權指數 5 分鐘走勢"
         />
-        <div v-if="taiexRangePct !== null" class="mini-range">
+        <div v-if="taiexRangePct !== null" class="mini-range num">
           <span>低 {{ formatPrice(taiexQuote?.low) }}</span>
           <div class="range-track"><span class="range-dot" :style="{ left: `${taiexRangePct}%` }"></span></div>
           <span>高 {{ formatPrice(taiexQuote?.high) }}</span>
@@ -75,31 +79,30 @@
         :class="{ selected: spotlightKey === 'otc_o00' }"
         tabindex="0"
         role="button"
+        :aria-pressed="spotlightKey === 'otc_o00' ? 'true' : 'false'"
         aria-label="檢視櫃買指數明細"
         @click="selectSymbolKey('otc_o00')"
         @keydown.enter.prevent="selectSymbolKey('otc_o00')"
       >
         <div class="pulse-head">
-          <div>
-            <span class="pulse-kicker">TPEx · 上櫃</span>
+          <div class="pulse-title-inline">
             <h3>櫃買指數</h3>
+            <span class="mini-mkt">上櫃</span>
           </div>
-          <span class="pulse-time">{{ otcQuote?.trade_time || otcQuote?.trade_date || "—" }}</span>
+          <span class="pulse-time num">{{ otcQuote?.trade_time || otcQuote?.trade_date || "—" }}</span>
         </div>
         <div class="pulse-price-row">
-          <strong :class="['pulse-price', twToneClass(otcQuote?.change)]">{{ formatPrice(effectivePrice(otcQuote)) }}</strong>
-          <div :class="['pulse-delta', twToneClass(otcQuote?.change)]">
+          <strong :class="['pulse-price', 'num', twToneClass(otcQuote?.change)]">{{ formatPrice(effectivePrice(otcQuote)) }}</strong>
+          <div :class="['pulse-delta', 'num', twToneClass(otcQuote?.change)]">
             <span>{{ formatSignedNumber(otcQuote?.change) }}</span>
             <span>{{ formatSignedPct(otcQuote?.change_pct) }}</span>
           </div>
         </div>
-        <dl class="otc-metrics">
+        <dl class="otc-metrics num">
           <div><dt>開盤</dt><dd>{{ formatPrice(otcQuote?.open) }}</dd></div>
           <div><dt>昨收</dt><dd>{{ formatPrice(otcQuote?.prev_close) }}</dd></div>
-          <div><dt>最高</dt><dd class="tw-up">{{ formatPrice(otcQuote?.high) }}</dd></div>
-          <div><dt>最低</dt><dd class="tw-down">{{ formatPrice(otcQuote?.low) }}</dd></div>
         </dl>
-        <div v-if="otcRangePct !== null" class="mini-range">
+        <div v-if="otcRangePct !== null" class="mini-range num">
           <span>低 {{ formatPrice(otcQuote?.low) }}</span>
           <div class="range-track"><span class="range-dot" :style="{ left: `${otcRangePct}%` }"></span></div>
           <span>高 {{ formatPrice(otcQuote?.high) }}</span>
@@ -109,21 +112,25 @@
       <!-- TWSE Market Breadth Card -->
       <article class="card pulse-card" aria-label="上市漲跌家數與成交概況">
         <div class="pulse-head">
-          <div>
-            <span class="pulse-kicker">MARKET BREADTH · 上市公開</span>
-            <h3>漲跌家數與量能</h3>
+          <div class="pulse-title-inline">
+            <h3>上市家數與量能</h3>
+            <span
+              v-if="breadth?.total_equities"
+              class="mini-mkt num"
+              :title="`統計 ${breadth.total_equities} 檔上市普通股與 ETF`"
+            >{{ breadth.total_equities }} 檔</span>
           </div>
-          <span class="pulse-time">{{ marketBoard?.sources?.twse?.as_of || marketBoard?.as_of || "—" }}</span>
+          <span class="pulse-time num">{{ marketBoard?.sources?.twse?.as_of || marketBoard?.as_of || "—" }}</span>
         </div>
         <template v-if="breadth">
           <div class="breadth-summary">
             <div>
               <span class="breadth-label">總成交額</span>
-              <strong class="breadth-turnover">{{ formatBillionTwd(breadth.turnover_billion, 1) }}</strong>
+              <strong class="breadth-turnover num">{{ formatBillionTwd(breadth.turnover_billion, 1) }}</strong>
             </div>
             <div class="limit-counts">
-              <span class="limit-pill limit-up-pill">漲停 {{ breadth.limit_up }}</span>
-              <span class="limit-pill limit-down-pill">跌停 {{ breadth.limit_down }}</span>
+              <span class="limit-pill limit-up-pill num">漲停 {{ breadth.limit_up }}</span>
+              <span class="limit-pill limit-down-pill num">跌停 {{ breadth.limit_down }}</span>
             </div>
           </div>
           <div class="breadth-bar" :aria-label="`上漲 ${breadth.advancers}、平盤 ${breadth.unchanged}、下跌 ${breadth.decliners}`">
@@ -131,12 +138,11 @@
             <div class="breadth-flat" :style="{ width: `${breadthShare.flat}%` }"></div>
             <div class="breadth-down" :style="{ width: `${breadthShare.down}%` }"></div>
           </div>
-          <div class="breadth-legend">
+          <div class="breadth-legend num">
             <span class="tw-up">上漲 <b>{{ breadth.advancers }}</b></span>
             <span class="tw-flat">平盤 <b>{{ breadth.unchanged }}</b></span>
             <span class="tw-down">下跌 <b>{{ breadth.decliners }}</b></span>
           </div>
-          <p class="breadth-footnote">統計 {{ breadth.total_equities }} 檔上市四碼普通股與 ETF（資料日 {{ marketBoard?.sources?.twse?.as_of || "—" }}）。</p>
         </template>
         <div v-else class="pulse-empty">
           {{ boardLoading ? "讀取市場廣度中…" : (boardError || "暫無市場廣度資料") }}
@@ -150,7 +156,8 @@
         v-for="item in BELLWETHER_CHIPS"
         :key="item.key"
         type="button"
-        :class="['bellwether-chip', { active: spotlightKey === item.key }]"
+        :aria-pressed="spotlightKey === item.key ? 'true' : 'false'"
+        :class="['bellwether-chip', 'num', { active: spotlightKey === item.key }]"
         @click="selectSymbolKey(item.key)"
       >
         <span class="chip-id">{{ item.stock_id }}</span>
@@ -172,7 +179,7 @@
               ref="searchRef"
               v-model="searchInput"
               input-id="intraday-stock-search"
-              placeholder="輸入代號或名稱，如 2330、8358、0050、00981A"
+              placeholder="輸入代號或名稱（如 2330、8358、0050）"
               allow-direct-code
               @submit="onSearchSelect"
             />
@@ -180,9 +187,8 @@
           </form>
         </div>
 
-        <div class="spotlight-actions">
+        <div v-if="spotlightStockId && !spotlightIsIndex" class="spotlight-actions">
           <button
-            v-if="spotlightStockId && !spotlightIsIndex"
             type="button"
             :class="['watch-toggle-btn', { watched: isSpotlightWatched }]"
             :disabled="watchBusy"
@@ -191,38 +197,52 @@
             {{ isSpotlightWatched ? "★ 已在自選" : "☆ 加入自選" }}
           </button>
           <router-link
-            v-if="spotlightStockId && !spotlightIsIndex"
             :to="`/chart?stock_id=${encodeURIComponent(spotlightStockId)}&auto=1`"
             class="action-link"
           >
             盤後完整分析 ↗
           </router-link>
+          <a
+            :href="tradingViewUrl"
+            target="_blank"
+            rel="noopener noreferrer"
+            class="action-link action-link-subtle"
+          >
+            TradingView ↗
+          </a>
         </div>
       </div>
 
-      <div class="spotlight-grid">
+      <div :class="['spotlight-grid', { 'is-index': spotlightIsIndex }]">
         <!-- Left: Live Quote + KPI + 5m Chart -->
         <div class="spotlight-main">
           <div class="quote-hero">
             <div class="quote-identity">
               <div class="quote-title-line">
-                <strong class="hero-symbol">{{ spotlightDisplayCode }}</strong>
+                <strong class="hero-symbol num">{{ spotlightDisplayCode }}</strong>
                 <span class="hero-name">{{ spotlightDisplayName }}</span>
                 <span class="market-tag">{{ spotlightMarketLabel }}</span>
                 <span v-if="spotlightQuote?.limit_state === 'limit_up'" class="limit-pill limit-up-pill">漲停</span>
                 <span v-else-if="spotlightQuote?.limit_state === 'limit_down'" class="limit-pill limit-down-pill">跌停</span>
-                <span v-else-if="spotlightQuote?.price_source === 'bid_ask_midpoint' || spotlightQuote?.price_source === 'bid_ask_indicative'" class="tag-neutral">試撮參考</span>
-                <span v-else-if="spotlightQuote?.price_source === 'yahoo_fallback'" class="tag-neutral">Yahoo 備援</span>
+                <span
+                  v-else-if="spotlightQuote?.price_source === 'bid_ask_midpoint' || spotlightQuote?.price_source === 'bid_ask_indicative'"
+                  class="tag-neutral"
+                >試撮參考</span>
+                <span
+                  v-else-if="spotlightQuote?.price_source === 'yahoo_fallback'"
+                  class="tag-neutral"
+                  title="基本市況暫無即時回傳，改用延遲備援報價（無五檔明細）"
+                >備援報價</span>
               </div>
               <div class="quote-subline">
-                <span>資料時間：{{ spotlightTimestamp }}</span>
-                <span v-if="spotlightSignal?.precise_group || spotlightSignal?.industry">
-                  族群：{{ spotlightSignal.precise_group || spotlightSignal.industry }}
+                <span class="num">{{ spotlightTimestamp }}</span>
+                <span v-if="spotlightSignal?.precise_group || spotlightSignal?.industry" class="subline-sector">
+                  {{ spotlightSignal.precise_group || spotlightSignal.industry }}
                 </span>
               </div>
             </div>
 
-            <div class="hero-price-block">
+            <div class="hero-price-block num">
               <strong :class="['hero-price', twToneClass(spotlightQuote?.change)]">
                 {{ formatPrice(spotlightEffectivePrice) }}
               </strong>
@@ -236,11 +256,11 @@
           <div class="kpi-strip">
             <div class="kpi-item">
               <span>開盤</span>
-              <strong>{{ formatPrice(spotlightQuote?.open) }}</strong>
+              <strong class="num">{{ formatPrice(spotlightQuote?.open) }}</strong>
             </div>
             <div class="kpi-item">
               <span>最高 / 最低</span>
-              <strong>
+              <strong class="num">
                 <span class="tw-up">{{ formatPrice(spotlightQuote?.high) }}</span>
                 <span class="kpi-sep">/</span>
                 <span class="tw-down">{{ formatPrice(spotlightQuote?.low) }}</span>
@@ -248,11 +268,14 @@
             </div>
             <div class="kpi-item">
               <span>昨收</span>
-              <strong>{{ formatPrice(spotlightQuote?.prev_close) }}</strong>
+              <strong class="num">{{ formatPrice(spotlightQuote?.prev_close) }}</strong>
             </div>
-            <div class="kpi-item">
-              <span>{{ spotlightVolumeEstimate.isEstimated ? `成交 / 估量 (${spotlightVolumeEstimate.progressPct}%)` : "成交量" }}</span>
-              <strong>
+            <div
+              class="kpi-item"
+              :title="spotlightVolumeEstimate.isEstimated ? `依台股日內量能曲線推算（進度 ${spotlightVolumeEstimate.progressPct}%）` : undefined"
+            >
+              <span>{{ spotlightVolumeEstimate.isEstimated ? "成交量 / 預估量" : "成交量" }}</span>
+              <strong class="num">
                 {{ formatLots(spotlightQuote?.volume_lots) }}
                 <small v-if="spotlightVolumeEstimate.isEstimated && spotlightVolumeEstimate.estimatedLots != null" class="kpi-est">
                   估 {{ spotlightVolumeEstimate.estimatedLots.toLocaleString("zh-TW") }}
@@ -261,7 +284,7 @@
             </div>
             <div class="kpi-item">
               <span>VWAP 均價</span>
-              <strong>
+              <strong class="num">
                 {{ formatPrice(activeSpotlightChart?.vwap) }}
                 <small v-if="vwapBiasPct !== null" :class="['kpi-est', twToneClass(vwapBiasPct)]">
                   {{ formatSignedPct(vwapBiasPct) }}
@@ -270,7 +293,7 @@
             </div>
             <div class="kpi-item">
               <span>漲停 / 跌停</span>
-              <strong>
+              <strong class="num">
                 <span class="tw-up">{{ formatPrice(spotlightQuote?.limit_up) }}</span>
                 <span class="kpi-sep">/</span>
                 <span class="tw-down">{{ formatPrice(spotlightQuote?.limit_down) }}</span>
@@ -285,11 +308,12 @@
             :strategy-status="spotlightStrategyStatus"
             :loading="chartLoading"
             :error="chartError"
+            :empty-message="spotlightChartEmptyMessage"
           />
         </div>
 
         <!-- Right: 5-Level Order Book + Post-Close Strategy Price Check -->
-        <aside class="spotlight-side">
+        <aside v-if="!spotlightIsIndex" class="spotlight-side">
           <IntradayOrderBook
             :bids="spotlightQuote?.bids || []"
             :asks="spotlightQuote?.asks || []"
@@ -301,11 +325,11 @@
             :price-source="spotlightQuote?.price_source || ''"
           />
 
-          <section v-if="!spotlightIsIndex" class="strategy-check-panel" aria-label="盤後策略價位對照">
+          <section class="strategy-check-panel" aria-label="盤後策略價位對照">
             <div class="strategy-check-head">
               <div>
-                <h4>盤後策略價位對照</h4>
-                <small v-if="spotlightStrategyDateLabel" :class="['strategy-ref-date', { stale: spotlightStrategyStatus.isHistorical }]">
+                <h4>盤後策略對照</h4>
+                <small v-if="spotlightStrategyDateLabel && !spotlightStrategyStatus.isHistorical" class="strategy-ref-date num">
                   {{ spotlightStrategyDateLabel }}
                 </small>
               </div>
@@ -315,24 +339,42 @@
             </div>
 
             <template v-if="spotlightSignal">
-              <p v-if="spotlightStrategyStatus.detail" :class="['strategy-detail', { stale: spotlightStrategyStatus.isHistorical }]">{{ spotlightStrategyStatus.detail }}</p>
+              <p v-if="spotlightStrategyStatus.isHistorical" class="strategy-detail stale">
+                策略日 {{ spotlightStrategyStatus.strategyDate }}（K 線 {{ spotlightStrategyStatus.latestKlineDate }}），盤後分析待重算，暫不提供買點價位。<template v-if="spotlightStrategyStatus.label.includes('出場警戒')">先前曾觸發出場警戒。</template>
+              </p>
+              <template v-else>
+                <p v-if="spotlightStrategyStatus.detail" class="strategy-detail">{{ spotlightStrategyStatus.detail }}</p>
 
-              <dl v-if="spotlightStrategyStatus.buyRange" class="strategy-levels">
-                <div>
-                  <dt>實證買點區間</dt>
-                  <dd>{{ formatPrice(spotlightStrategyStatus.buyRange[0]) }} – {{ formatPrice(spotlightStrategyStatus.buyRange[1]) }}</dd>
-                </div>
-                <div v-if="spotlightStrategyStatus.riskStop != null">
-                  <dt>風險停損參考</dt>
-                  <dd class="tw-down">{{ formatPrice(spotlightStrategyStatus.riskStop) }}</dd>
-                </div>
-                <div v-if="spotlightStrategyStatus.targets?.length">
-                  <dt>參考目標價</dt>
-                  <dd class="tw-up">{{ spotlightStrategyStatus.targets.map((v) => formatPrice(v)).join(" / ") }}</dd>
-                </div>
-              </dl>
+                <dl v-if="spotlightStrategyStatus.buyRange" class="strategy-levels num">
+                  <div>
+                    <dt>實證買點區間</dt>
+                    <dd>{{ formatPrice(spotlightStrategyStatus.buyRange[0]) }} – {{ formatPrice(spotlightStrategyStatus.buyRange[1]) }}</dd>
+                  </div>
+                  <div v-if="spotlightStrategyStatus.riskStop != null">
+                    <dt>風險停損</dt>
+                    <dd class="tw-down">{{ formatPrice(spotlightStrategyStatus.riskStop) }}</dd>
+                  </div>
+                  <div v-if="spotlightStrategyStatus.targets?.length">
+                    <dt>參考目標價</dt>
+                    <dd class="tw-up">{{ spotlightStrategyStatus.targets.map((v) => formatPrice(v)).join(" / ") }}</dd>
+                  </div>
+                </dl>
+                <dl v-else-if="spotlightStrategyStatus.state === 'exit_alert' && spotlightStrategyStatus.riskStop != null" class="strategy-levels num">
+                  <div>
+                    <dt>風險停損</dt>
+                    <dd class="tw-down">{{ formatPrice(spotlightStrategyStatus.riskStop) }}</dd>
+                  </div>
+                </dl>
+              </template>
 
-              <dl class="strategy-meta-grid">
+              <p v-if="spotlightSignal.risk_flags?.length" class="risk-note">
+                風險提醒：{{ spotlightSignal.risk_flags.slice(0, 2).join("；") }}
+              </p>
+
+              <dl
+                v-if="spotlightStrategyStatus.buyRange || spotlightStrategyStatus.state === 'exit_alert'"
+                class="strategy-meta-grid num"
+              >
                 <div>
                   <dt>盤後估值帶</dt>
                   <dd>{{ spotlightSignal.valuation_tier || "—" }}</dd>
@@ -350,19 +392,38 @@
                   <dd>{{ spotlightSignal.key_branch?.key_score ?? "—" }}</dd>
                 </div>
               </dl>
-
-              <p v-if="spotlightSignal.risk_flags?.length" class="risk-note">
-                盤後風險提醒：{{ spotlightSignal.risk_flags.slice(0, 2).join("；") }}
-              </p>
+              <details v-else class="ui-disclosure strategy-meta-fold">
+                <summary>
+                  <span class="fold-summary-label">
+                    盤後摘要
+                    <span v-if="spotlightSignal.valuation_tier" class="fold-summary-tag">{{ spotlightSignal.valuation_tier }}</span>
+                  </span>
+                </summary>
+                <div class="ui-disclosure__body">
+                  <dl class="strategy-meta-grid num">
+                    <div>
+                      <dt>盤後估值帶</dt>
+                      <dd>{{ spotlightSignal.valuation_tier || "—" }}</dd>
+                    </div>
+                    <div>
+                      <dt>建倉評分</dt>
+                      <dd>{{ spotlightSignal.setup_score != null && Number.isFinite(Number(spotlightSignal.setup_score)) ? Number(spotlightSignal.setup_score).toFixed(1) : "—" }}</dd>
+                    </div>
+                    <div>
+                      <dt>MA20 乖離</dt>
+                      <dd>{{ formatSignedPct(spotlightSignal.ma20_gap_pct) }}</dd>
+                    </div>
+                    <div>
+                      <dt>關鍵分點度</dt>
+                      <dd>{{ spotlightSignal.key_branch?.key_score ?? "—" }}</dd>
+                    </div>
+                  </dl>
+                </div>
+              </details>
             </template>
             <p v-else class="strategy-empty">
-              {{ postCloseLoaded ? "此標的目前不在盤後建倉策略清單中（例如 ETF 或未達覆蓋門檻）。" : "讀取盤後策略對照中…" }}
+              {{ postCloseLoaded ? "無盤後策略資料。" : "載入盤後策略中…" }}
             </p>
-
-            <div class="external-row">
-              <a href="https://mis.twse.com.tw/stock/index.jsp" target="_blank" rel="noopener noreferrer">證交所基本市況 ↗</a>
-              <a :href="tradingViewUrl" target="_blank" rel="noopener noreferrer">TradingView ↗</a>
-            </div>
           </section>
         </aside>
       </div>
@@ -371,10 +432,7 @@
     <!-- 4. Live Watchlist & Strategy Monitor Table -->
     <section class="card monitor-card" aria-labelledby="monitor-heading">
       <div class="section-head">
-        <div>
-          <h3 id="monitor-heading">即時監控清單</h3>
-          <p class="section-caption">單次批次請求更新整個清單（最多 30 檔），點選任一列即可切換上方即時走勢與五檔。</p>
-        </div>
+        <h3 id="monitor-heading">即時監控清單</h3>
         <div class="sort-control">
           <label for="monitor-sort">排序</label>
           <select id="monitor-sort" v-model="monitorSort">
@@ -398,16 +456,16 @@
           @click="activeMonitorTab = tab.key"
         >
           {{ tab.label }}
-          <span class="tab-count">{{ tab.count }}</span>
+          <span class="tab-count num">{{ tab.count }}</span>
         </button>
       </div>
 
       <p v-if="isPostCloseStrategyHistorical" class="strategy-stale-note" role="status">
-        歷史訊號（策略日 {{ postCloseStrategyDate }}，K 線已更新至 {{ manifestKlineDate }}）：目前盤後完整分析尚未重算，表內策略狀態僅標示歷史訊號，不提供即時買點價位線。
+        歷史訊號（策略日 {{ postCloseStrategyDate }}，K 線 {{ manifestKlineDate }}）：盤後尚未重算，僅標示歷史訊號、不提供買點價位。
       </p>
 
       <div v-if="activeMonitorTab === 'watchlist' && !monitorRows.length" class="empty-monitor">
-        <p>目前尚無自選股。可在上方個股區點擊「☆ 加入自選」，或前往 <router-link to="/watchlist">自選股頁面</router-link> 管理清單。</p>
+        <p>尚無自選股，可點擊上方「加入自選」或至 <router-link to="/watchlist">自選股頁面</router-link> 新增。</p>
       </div>
       <div v-else-if="!monitorRows.length" class="empty-monitor">
         <p>{{ postCloseLoaded ? "此分類目前無符合標的。" : "載入清單中…" }}</p>
@@ -418,24 +476,28 @@
             <tr>
               <th>標的</th>
               <th class="num">現價</th>
-              <th class="num">漲跌 / 漲跌幅</th>
+              <th class="num">漲跌幅</th>
               <th>日內位階</th>
-              <th class="num">成交量</th>
+              <th class="num">成交量 (張)</th>
               <th>五檔買盤比</th>
-              <th>盤後策略對照</th>
+              <th>策略狀態</th>
             </tr>
           </thead>
           <tbody>
             <tr
               v-for="row in sortedMonitorRows"
               :key="row.key"
+              tabindex="0"
               :class="{ active: spotlightKey === row.key }"
               @click="selectMonitorRow(row)"
+              @keydown.enter.prevent="selectMonitorRow(row)"
             >
               <td class="cell-stock">
-                <strong>{{ row.stock_id }}</strong>
+                <strong class="num">{{ row.stock_id }}</strong>
                 <span class="row-name">{{ row.name }}</span>
                 <span class="mini-mkt">{{ row.market === "tpex" ? "櫃" : "市" }}</span>
+                <span v-if="row.limit_state === 'limit_up'" class="limit-pill limit-up-pill">漲停</span>
+                <span v-else-if="row.limit_state === 'limit_down'" class="limit-pill limit-down-pill">跌停</span>
               </td>
               <td class="num price-cell">
                 <strong>{{ formatPrice(row.price) }}</strong>
@@ -443,8 +505,6 @@
               <td :class="['num', twToneClass(row.change)]">
                 <span class="delta-main">{{ formatSignedPct(row.change_pct) }}</span>
                 <small class="delta-sub">{{ formatSignedNumber(row.change) }}</small>
-                <span v-if="row.limit_state === 'limit_up'" class="limit-pill limit-up-pill">漲停</span>
-                <span v-else-if="row.limit_state === 'limit_down'" class="limit-pill limit-down-pill">跌停</span>
               </td>
               <td class="cell-range">
                 <div v-if="row.rangePct !== null" class="table-range-wrap" :title="`低 ${formatPrice(row.low)} · 高 ${formatPrice(row.high)}`">
@@ -453,7 +513,7 @@
                 <span v-else class="muted">—</span>
               </td>
               <td class="num">
-                <span>{{ formatLots(row.volume_lots) }}</span>
+                <span>{{ formatLotsNumber(row.volume_lots) }}</span>
                 <small v-if="row.est.isEstimated && row.est.estimatedLots != null" class="vol-est">
                   估 {{ row.est.estimatedLots.toLocaleString("zh-TW") }}
                 </small>
@@ -463,7 +523,7 @@
                   <div class="mini-pressure">
                     <div class="mini-pressure-bid" :style="{ width: `${row.bid_ratio_pct}%` }"></div>
                   </div>
-                  <span :class="['bid-pct-text', row.bid_ratio_pct >= 55 ? 'tw-up' : (row.bid_ratio_pct <= 45 ? 'tw-down' : 'tw-flat')]">
+                  <span :class="['bid-pct-text', 'num', row.bid_ratio_pct >= 55 ? 'tw-up' : (row.bid_ratio_pct <= 45 ? 'tw-down' : 'tw-flat')]">
                     {{ row.bid_ratio_pct.toFixed(0) }}%
                   </span>
                 </template>
@@ -485,14 +545,18 @@
     <!-- 5. Sector Heat Strip + Dual-Market Rankings -->
     <section class="card rankings-card" aria-labelledby="rankings-heading">
       <div class="section-head">
-        <div>
-          <h3 id="rankings-heading">類股強弱與上市櫃排行快照</h3>
-          <p v-if="marketBoard" class="section-caption">
-            資料日 {{ marketBoard.as_of || "—" }}（{{ boardSnapshotLabel }}）·
-            上市 <b :class="marketBoard.sources?.twse?.status === 'ok' ? 'ok-text' : 'warn-text'">{{ marketBoard.sources?.twse?.status === "ok" ? "正常" : "暫時無法取得" }}</b> ·
-            上櫃 <b :class="marketBoard.sources?.tpex?.status === 'ok' ? 'ok-text' : 'warn-text'">{{ marketBoard.sources?.tpex?.status === "ok" ? "正常" : "暫時無法取得" }}</b> ·
-            取得時間 {{ formatTaipeiTime(marketBoard.fetched_at) }}
-          </p>
+        <div class="rankings-title-row">
+          <h3 id="rankings-heading">類股強弱與上市櫃排行</h3>
+          <span
+            v-if="marketBoard"
+            class="rankings-meta num"
+            :title="`取得時間：${formatTaipeiTime(marketBoard.fetched_at)}`"
+          >
+            {{ marketBoard.as_of || "—" }} · {{ boardSnapshotLabel }}
+          </span>
+          <span v-if="boardDegradedSources.length" class="status-pill pill-warn">
+            {{ boardDegradedSources.join("、") }}暫時無法取得
+          </span>
         </div>
 
         <div class="segment-group" role="group" aria-label="篩選市場別">
@@ -512,12 +576,22 @@
 
       <!-- Sector Heat Pills -->
       <div v-if="marketBoard?.sectors?.length" class="sector-block" aria-label="上市主要類股指數漲跌">
-        <span class="sector-title">上市類股指數</span>
+        <div class="sector-head">
+          <span class="sector-title">上市類股指數</span>
+          <button
+            v-if="hasHiddenSectors"
+            type="button"
+            class="sector-toggle-btn"
+            @click="sectorsExpanded = !sectorsExpanded"
+          >
+            {{ sectorsExpanded ? "只看強弱前 12" : `展開全部 ${marketBoard.sectors.length} 類股` }}
+          </button>
+        </div>
         <div class="sector-pills">
           <span
-            v-for="sec in marketBoard.sectors"
+            v-for="sec in visibleSectors"
             :key="sec.full_name"
-            :class="['sector-pill', sectorToneClass(sec.change_pct)]"
+            :class="['sector-pill', 'num', sectorToneClass(sec.change_pct)]"
             :title="`${sec.full_name} 收盤 ${formatPrice(sec.close)}`"
           >
             <span>{{ sec.name }}</span>
@@ -530,18 +604,25 @@
       <div v-else-if="marketBoard" class="rank-grid">
         <article v-for="cat in RANK_CATEGORIES" :key="cat.key" class="rank-panel" :aria-label="cat.title">
           <div class="rank-panel-head">
-            <h4>{{ cat.title }}</h4>
-            <span class="rank-caption">{{ cat.caption }}</span>
+            <h4 :title="cat.tooltip">{{ cat.title }}</h4>
           </div>
           <ol v-if="visibleRankRows(cat.key).length" class="rank-list">
             <li v-for="(row, idx) in visibleRankRows(cat.key)" :key="`${row.market}-${row.stock_id}`">
               <button type="button" class="rank-row-btn" @click="selectBoardRow(row)">
-                <span class="rank-idx">{{ idx + 1 }}</span>
-                <span class="rank-id">{{ row.stock_id }}</span>
+                <span class="rank-idx num">{{ idx + 1 }}</span>
+                <span class="rank-id num">{{ row.stock_id }}</span>
                 <span class="rank-name">{{ row.name }}</span>
                 <span class="mini-mkt">{{ row.market === "tpex" ? "櫃" : "市" }}</span>
               </button>
-              <span :class="['rank-metric', cat.toneClass ? cat.toneClass : twToneClass(row.change_pct)]">
+              <span v-if="cat.key === 'gainers' || cat.key === 'decliners'" class="rank-values num">
+                <span class="rank-price">{{ formatPrice(row.price) }}</span>
+                <span :class="['rank-metric', cat.toneClass]">{{ formatSignedPct(row.change_pct) }}</span>
+              </span>
+              <span
+                v-else
+                :class="['rank-metric', 'num', cat.toneClass ? cat.toneClass : twToneClass(row.change_pct)]"
+                :title="cat.key === 'active_value' && row.trade_amount_billion == null ? '櫃買中心原始申報成交值' : undefined"
+              >
                 {{ formatRankMetric(cat.key, row) }}
               </span>
             </li>
@@ -559,19 +640,21 @@
       </div>
     </section>
 
-    <!-- 6. Honest Source & Isolation Attribution -->
-    <footer class="card source-footer">
-      <p>
-        <strong>資料來源與隔離說明：</strong>
-        即時個股／指數與五檔報價取自
-        <a href="https://mis.twse.com.tw/stock/index.jsp" target="_blank" rel="noopener noreferrer">證交所／櫃買基本市況 (MIS)</a>
-        （個人研究參考；異常時小批量自動退回 Yahoo Finance），5 分鐘走勢與 VWAP 均價來自 Yahoo Finance，類股與上市櫃排行取自
-        <a href="https://openapi.twse.com.tw/" target="_blank" rel="noopener noreferrer">證交所 OpenAPI</a> 與
-        <a href="https://www.tpex.org.tw/openapi/" target="_blank" rel="noopener noreferrer">櫃買中心 OpenAPI</a>
-        （<a href="https://data.gov.tw/license" target="_blank" rel="noopener noreferrer">政府資料開放授權</a>）。
-        所有盤中資料皆與本站盤後 SQLite 資料庫與策略模型嚴格隔離，不會寫入或改動盤後 K 線、分點與回測結果。
-      </p>
-    </footer>
+    <!-- 6. Collapsible Source & Isolation Attribution -->
+    <details class="ui-disclosure ui-disclosure--plain source-disclosure">
+      <summary>資料來源與隔離說明</summary>
+      <div class="ui-disclosure__body">
+        <p class="source-note">
+          即時報價與五檔取自
+          <a href="https://mis.twse.com.tw/stock/index.jsp" target="_blank" rel="noopener noreferrer">證交所／櫃買基本市況 (MIS)</a>
+          （異常時自動切換備援報價），5 分鐘走勢與 VWAP 均價來自 Yahoo Finance，類股與上市櫃排行取自
+          <a href="https://openapi.twse.com.tw/" target="_blank" rel="noopener noreferrer">證交所 OpenAPI</a> 與
+          <a href="https://www.tpex.org.tw/openapi/" target="_blank" rel="noopener noreferrer">櫃買中心 OpenAPI</a>
+          （<a href="https://data.gov.tw/license" target="_blank" rel="noopener noreferrer">政府資料開放授權</a>）。
+          所有盤中資料皆與本站盤後資料庫與策略模型隔離，不會影響盤後 K 線、分點與回測結果。
+        </p>
+      </div>
+    </details>
   </div>
 </template>
 
@@ -643,15 +726,15 @@ const BELLWETHER_MONITOR = [
 
 const MARKET_FILTERS = [
   { key: "all", label: "全市場" },
-  { key: "twse", label: "上市 TWSE" },
-  { key: "tpex", label: "上櫃 TPEx" },
+  { key: "twse", label: "上市" },
+  { key: "tpex", label: "上櫃" },
 ];
 
 const RANK_CATEGORIES = [
-  { key: "gainers", title: "漲幅排行", caption: "上市四碼 ≥100 張 / 上櫃公開前 30", toneClass: "tw-up" },
-  { key: "decliners", title: "跌幅排行", caption: "上市四碼 ≥100 張 / 上櫃公開前 30", toneClass: "tw-down" },
-  { key: "active_value", title: "成交值排行", caption: "上市以億元計 / 上櫃以來源數值計", toneClass: "tw-flat" },
-  { key: "active_volume", title: "成交量排行", caption: "以張數（千股）排序", toneClass: "tw-flat" },
+  { key: "gainers", title: "漲幅排行", tooltip: "上市四碼 ≥100 張 / 上櫃公開前 30", toneClass: "tw-up" },
+  { key: "decliners", title: "跌幅排行", tooltip: "上市四碼 ≥100 張 / 上櫃公開前 30", toneClass: "tw-down" },
+  { key: "active_value", title: "成交值排行", tooltip: "上市以億元計 / 上櫃以原始申報值排序", toneClass: "tw-flat" },
+  { key: "active_volume", title: "成交量排行", tooltip: "以張數（千股）排序", toneClass: "tw-flat" },
 ];
 
 const route = useRoute();
@@ -693,6 +776,7 @@ const notice = ref("");
 const activeMonitorTab = ref("bellwether");
 const monitorSort = ref("default");
 const boardMarketFilter = ref("all");
+const sectorsExpanded = ref(false);
 const expandedRanks = reactive({
   gainers: false,
   decliners: false,
@@ -702,6 +786,7 @@ const expandedRanks = reactive({
 
 let clockTimer = null;
 let pollTimer = null;
+let noticeTimer = null;
 let lastManualRefreshAt = 0;
 let lastChartFetchAt = 0;
 let lastBoardFetchAt = 0;
@@ -711,6 +796,32 @@ let boardController = null;
 let chartSeq = 0;
 let unmounted = false;
 let initializing = true;
+
+function clearNotice() {
+  if (noticeTimer != null) {
+    window.clearTimeout(noticeTimer);
+    noticeTimer = null;
+  }
+  notice.value = "";
+}
+
+function showNotice(message, ttlMs = 3500) {
+  clearNotice();
+  if (!message) return;
+  notice.value = message;
+  if (ttlMs > 0) {
+    noticeTimer = window.setTimeout(() => {
+      noticeTimer = null;
+      if (!unmounted) notice.value = "";
+    }, ttlMs);
+  }
+}
+
+function formatLotsNumber(value) {
+  if (value === null || value === undefined || value === "" || typeof value === "boolean") return "—";
+  const num = Number(value);
+  return Number.isFinite(num) ? Math.round(num).toLocaleString("zh-TW") : "—";
+}
 
 function effectivePrice(quote) {
   if (!quote) return null;
@@ -816,10 +927,10 @@ const spotlightStrategyDateLabel = computed(() => {
   const status = spotlightStrategyStatus.value;
   if (!spotlightSignal.value || status.state === "none") return "";
   if (status.isHistorical && status.strategyDate && status.latestKlineDate) {
-    return `策略日 ${status.strategyDate} · K 線已更新至 ${status.latestKlineDate}`;
+    return `策略日 ${status.strategyDate} · K 線 ${status.latestKlineDate}`;
   }
   const sDate = status.strategyDate || normalizeIsoDate(spotlightSignal.value?.as_of) || postCloseStrategyDate.value;
-  return sDate ? `盤後策略日 ${sDate}` : "";
+  return sDate ? `策略日 ${sDate}` : "";
 });
 const spotlightDisplayCode = computed(() => {
   if (spotlightStockId.value === "t00") return "TAIEX";
@@ -851,6 +962,11 @@ const activeSpotlightChart = computed(() => {
   if (spotlightKey.value === "tse_t00" && taiexChart.value?.symbol === "tse_t00") return taiexChart.value;
   return null;
 });
+const spotlightChartEmptyMessage = computed(() =>
+  spotlightKey.value === "otc_o00"
+    ? "櫃買指數僅提供即時報價，無 5 分鐘走勢。"
+    : "暫無 5 分鐘走勢資料。",
+);
 const vwapBiasPct = computed(() => {
   const price = spotlightEffectivePrice.value;
   const vwap = activeSpotlightChart.value?.vwap;
@@ -911,11 +1027,11 @@ const monitorTabLists = computed(() => {
 });
 
 const monitorTabs = computed(() => [
-  { key: "watchlist", label: "我的自選股", count: monitorTabLists.value.watchlist.length },
-  { key: "bellwether", label: "權值風向球", count: monitorTabLists.value.bellwether.length },
-  { key: "strategy", label: "盤後策略焦點", count: monitorTabLists.value.strategy.length },
-  { key: "rising", label: "昨日飆風向上", count: monitorTabLists.value.rising.length },
-  { key: "high_risk", label: "高危險警戒", count: monitorTabLists.value.high_risk.length },
+  { key: "watchlist", label: "自選股", count: monitorTabLists.value.watchlist.length },
+  { key: "bellwether", label: "權值股", count: monitorTabLists.value.bellwether.length },
+  { key: "strategy", label: "策略焦點", count: monitorTabLists.value.strategy.length },
+  { key: "rising", label: "飆風向上", count: monitorTabLists.value.rising.length },
+  { key: "high_risk", label: "高危險", count: monitorTabLists.value.high_risk.length },
 ]);
 
 const monitorRows = computed(() => {
@@ -962,11 +1078,27 @@ const sortedMonitorRows = computed(() => {
 });
 
 const boardSnapshotLabel = computed(() => ({
-  session: "今日盤中快照",
-  today: "今日收盤快照",
-  historical: "最近交易日快照",
+  session: "盤中快照",
+  today: "今日收盤",
+  historical: "最近交易日",
   unavailable: "日期未確認",
 }[snapshotState(marketBoard.value?.as_of, now.value)]));
+
+const boardDegradedSources = computed(() => {
+  const src = marketBoard.value?.sources;
+  if (!src) return [];
+  const out = [];
+  if (src.twse && src.twse.status !== "ok") out.push("上市");
+  if (src.tpex && src.tpex.status !== "ok") out.push("上櫃");
+  return out;
+});
+
+const hasHiddenSectors = computed(() => (marketBoard.value?.sectors?.length || 0) > 14);
+const visibleSectors = computed(() => {
+  const list = marketBoard.value?.sectors || [];
+  if (sectorsExpanded.value || list.length <= 14) return list;
+  return [...list.slice(0, 6), ...list.slice(-6)];
+});
 
 function allRankRows(categoryKey) {
   return marketBoard.value?.rankings?.[boardMarketFilter.value]?.[categoryKey] || [];
@@ -980,12 +1112,12 @@ function visibleRankRows(categoryKey) {
 function formatRankMetric(categoryKey, row) {
   if (categoryKey === "active_value") {
     if (row.trade_amount_billion != null) return formatBillionTwd(row.trade_amount_billion, 2);
-    return `來源值 ${formatRankNumber(row.trade_amount, 0)}`;
+    return formatRankNumber(row.trade_amount, 0);
   }
   if (categoryKey === "active_volume") {
     return formatLots(row.volume_lots);
   }
-  return `${formatSignedPct(row.change_pct)} · ${formatPrice(row.price)}`;
+  return formatSignedPct(row.change_pct);
 }
 
 function sectorToneClass(pct) {
@@ -1191,10 +1323,10 @@ async function selectSymbolKey(key, { scroll = false } = {}) {
 async function selectStockById(stockId, explicitMarket = "", { scroll = false } = {}) {
   const id = normalizeIntradayStockId(stockId);
   if (!id) {
-    notice.value = "請輸入有效的台股代號（例如 2330、8358、0050、00981A）。";
+    showNotice("請輸入有效的台股代號（例如 2330、8358、0050）。");
     return;
   }
-  notice.value = "";
+  clearNotice();
   const resolved = resolveKeyForStockId(id, explicitMarket);
   if (resolved) {
     await selectSymbolKey(resolved, { scroll });
@@ -1218,7 +1350,7 @@ function submitSearch() {
     return;
   }
   if (searchRef.value?.submit() === false) {
-    notice.value = "請輸入完整代號或從下拉建議中選擇標的。";
+    showNotice("請輸入完整代號或從下拉建議中選擇標的。");
   }
 }
 
@@ -1239,7 +1371,7 @@ async function toggleSpotlightWatch() {
   const id = spotlightStockId.value;
   if (!id || spotlightIsIndex.value || watchBusy.value) return;
   watchBusy.value = true;
-  notice.value = "";
+  clearNotice();
   const already = watchlistIds.value.includes(id);
   try {
     if (isStaticApiMode) {
@@ -1248,7 +1380,7 @@ async function toggleSpotlightWatch() {
         : [id, ...watchlistIds.value];
       writeLocalWatchlist(next);
       watchlistIds.value = next;
-      notice.value = already ? `已從本機自選移除 ${id}。` : `已將 ${id} 加入本機自選股。`;
+      showNotice(already ? `已從自選移除 ${id}` : `已加入自選 ${id}`);
     } else {
       const endpoint = already
         ? `/api/watchlist/remove?stock_id=${encodeURIComponent(id)}`
@@ -1258,7 +1390,7 @@ async function toggleSpotlightWatch() {
       invalidate("/api/watchlist");
       await loadWatchlist();
       if (unmounted) return;
-      notice.value = already ? `已從自選移除 ${id}。` : `已將 ${id} 加入自選股。`;
+      showNotice(already ? `已從自選移除 ${id}` : `已加入自選 ${id}`);
     }
   } catch (err) {
     if (unmounted) return;
@@ -1268,7 +1400,7 @@ async function toggleSpotlightWatch() {
       : [id, ...watchlistIds.value];
     writeLocalWatchlist(next);
     watchlistIds.value = next;
-    notice.value = already ? `已移除 ${id}。` : `已將 ${id} 暫存至本機自選（${err?.message || "後端未建檔"}）。`;
+    showNotice(already ? `已移除 ${id}` : `已暫存 ${id} 至本機自選`, 4500);
   } finally {
     if (!unmounted) watchBusy.value = false;
   }
@@ -1277,9 +1409,7 @@ async function toggleSpotlightWatch() {
 function toggleAutoPoll() {
   userToggledPoll.value = true;
   autoPollEnabled.value = !autoPollEnabled.value;
-  notice.value = autoPollEnabled.value
-    ? "已開啟自動更新（每 30 秒刷新即時報價；切離分頁時自動暫停）。"
-    : "已暫停自動更新；可隨時點擊「立即更新」。";
+  clearNotice();
 }
 
 async function manualRefresh() {
@@ -1287,11 +1417,11 @@ async function manualRefresh() {
   const elapsed = Date.now() - lastManualRefreshAt;
   if (lastManualRefreshAt > 0 && elapsed < MANUAL_COOLDOWN_MS) {
     const wait = Math.ceil((MANUAL_COOLDOWN_MS - elapsed) / 1000);
-    notice.value = `剛完成更新，請 ${wait} 秒後再手動刷新以節省免費額度。`;
+    showNotice(`請 ${wait} 秒後再手動更新。`, 2500);
     return;
   }
   refreshingAll.value = true;
-  notice.value = "";
+  clearNotice();
   lastManualRefreshAt = Date.now();
   try {
     const tasks = [
@@ -1374,6 +1504,7 @@ onMounted(async () => {
 
 onUnmounted(() => {
   unmounted = true;
+  clearNotice();
   if (clockTimer != null) window.clearInterval(clockTimer);
   if (pollTimer != null) window.clearInterval(pollTimer);
   clockTimer = null;
@@ -1394,15 +1525,16 @@ onUnmounted(() => {
   min-width: 0;
   display: flex;
   flex-direction: column;
-  gap: 1rem;
+  gap: 0.9rem;
 }
 .card {
   min-width: 0;
-  padding: 1.1rem 1.25rem;
+  padding: 1.05rem 1.2rem;
   border: 1px solid var(--border);
   border-radius: var(--radius);
   background: var(--card);
   box-shadow: var(--shadow);
+  margin-bottom: 0;
 }
 .sr-only {
   position: absolute;
@@ -1412,41 +1544,42 @@ onUnmounted(() => {
   clip: rect(0, 0, 0, 0);
   white-space: nowrap;
 }
+.num { font-variant-numeric: tabular-nums; }
 .tw-up { color: var(--tw-up); }
 .tw-down { color: var(--tw-down); }
 .tw-flat { color: var(--tw-flat); }
 .muted { color: var(--muted); }
-.ok-text { color: var(--tw-down); font-weight: 600; }
-.warn-text { color: var(--warn); font-weight: 600; }
 
 /* 1. Command Bar */
 .command-bar {
   display: flex;
   justify-content: space-between;
   align-items: center;
-  gap: 1rem;
+  gap: 0.75rem 1rem;
   flex-wrap: wrap;
+  padding: 0.65rem 1rem;
 }
 .command-left {
   min-width: 0;
-  flex: 1 1 360px;
-}
-.title-row {
   display: flex;
   align-items: center;
   flex-wrap: wrap;
-  gap: 0.55rem;
-}
-.title-row h2 {
-  margin: 0;
-  font-size: 1.22rem;
-  letter-spacing: -0.01em;
+  gap: 0.6rem;
 }
 .phase-badge {
-  padding: 0.18rem 0.58rem;
+  display: inline-flex;
+  align-items: center;
+  gap: 0.38rem;
+  padding: 0.22rem 0.62rem;
   border-radius: 999px;
-  font-size: 0.74rem;
+  font-size: 0.76rem;
   font-weight: 700;
+}
+.phase-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: currentColor;
 }
 .phase-open, .phase-preopen, .phase-closing_auction {
   background: var(--tw-up-bg);
@@ -1461,25 +1594,21 @@ onUnmounted(() => {
   color: var(--text-2);
 }
 .clock-chip {
-  font-size: 0.78rem;
+  font-size: 0.82rem;
   font-weight: 600;
   color: var(--text-2);
-  font-variant-numeric: tabular-nums;
-}
-.command-sub {
-  margin: 0.35rem 0 0;
-  color: var(--muted);
-  font-size: 0.78rem;
-  line-height: 1.45;
 }
 .command-controls {
   display: flex;
   align-items: center;
-  gap: 0.55rem;
+  gap: 0.5rem;
   flex-wrap: wrap;
 }
 .toggle-btn, .secondary-btn, .watch-toggle-btn {
-  padding: 0.5rem 0.85rem;
+  display: inline-flex;
+  align-items: center;
+  gap: 0.4rem;
+  padding: 0.44rem 0.8rem;
   border: 1px solid var(--border-strong);
   border-radius: 9px;
   background: var(--card);
@@ -1488,13 +1617,29 @@ onUnmounted(() => {
   font-weight: 600;
   cursor: pointer;
 }
+.toggle-btn:hover, .secondary-btn:hover, .watch-toggle-btn:hover:not(:disabled) {
+  background: var(--panel);
+}
 .toggle-btn.active {
   border-color: var(--accent);
   background: var(--accent-weak);
   color: var(--accent);
 }
+.toggle-btn.active:hover {
+  background: rgba(0, 113, 227, 0.16);
+}
+.poll-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: var(--muted);
+  transition: background 0.15s;
+}
+.poll-dot.on {
+  background: var(--tw-down);
+}
 .primary-btn {
-  padding: 0.5rem 0.95rem;
+  padding: 0.44rem 0.9rem;
   border: 1px solid transparent;
   border-radius: 9px;
   background: var(--accent);
@@ -1508,18 +1653,38 @@ onUnmounted(() => {
 
 .banner {
   margin: 0;
-  padding: 0.65rem 0.9rem;
+  padding: 0.55rem 0.85rem;
   border-radius: 10px;
   font-size: 0.8rem;
 }
-.banner-info { background: var(--accent-weak); color: var(--accent); }
+.banner-info {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.6rem;
+  background: var(--accent-weak);
+  color: var(--accent);
+}
+.banner-close {
+  padding: 0.05rem 0.4rem;
+  border: 0;
+  border-radius: 6px;
+  background: transparent;
+  color: inherit;
+  font-size: 1rem;
+  line-height: 1;
+  cursor: pointer;
+}
+.banner-close:hover {
+  background: rgba(0, 113, 227, 0.14);
+}
 .banner-error { background: var(--tw-up-bg); color: var(--tw-up); }
 
 /* 2. Market Pulse Grid */
 .pulse-grid {
   display: grid;
   grid-template-columns: repeat(3, minmax(0, 1fr));
-  gap: 0.9rem;
+  gap: 0.85rem;
 }
 .pulse-card {
   display: flex;
@@ -1538,24 +1703,24 @@ onUnmounted(() => {
 .pulse-head {
   display: flex;
   justify-content: space-between;
-  align-items: start;
+  align-items: center;
   gap: 0.5rem;
 }
-.pulse-kicker {
-  display: block;
-  font-size: 0.66rem;
-  font-weight: 700;
-  letter-spacing: 0.06em;
-  color: var(--muted);
+.pulse-title-inline {
+  display: flex;
+  align-items: center;
+  gap: 0.4rem;
+  min-width: 0;
 }
 .pulse-head h3 {
-  margin: 0.12rem 0 0;
+  margin: 0;
   font-size: 0.96rem;
+  font-weight: 700;
 }
 .pulse-time {
-  font-size: 0.72rem;
+  font-size: 0.75rem;
   color: var(--muted);
-  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
 }
 .pulse-price-row {
   display: flex;
@@ -1568,41 +1733,39 @@ onUnmounted(() => {
   font-size: 1.55rem;
   line-height: 1.1;
   letter-spacing: -0.02em;
-  font-variant-numeric: tabular-nums;
 }
 .pulse-delta {
   display: flex;
   gap: 0.35rem;
-  font-size: 0.84rem;
+  font-size: 0.85rem;
   font-weight: 700;
-  font-variant-numeric: tabular-nums;
 }
 .otc-metrics {
   margin: 0;
+  min-height: 56px;
   display: grid;
   grid-template-columns: repeat(2, minmax(0, 1fr));
-  gap: 0.35rem 0.6rem;
-  padding: 0.5rem 0.65rem;
+  align-items: center;
+  gap: 0.4rem 0.75rem;
+  padding: 0.55rem 0.75rem;
   border-radius: 10px;
   background: var(--panel);
 }
 .otc-metrics div {
   display: flex;
-  justify-content: space-between;
-  font-size: 0.76rem;
-  font-variant-numeric: tabular-nums;
+  flex-direction: column;
+  gap: 0.15rem;
 }
-.otc-metrics dt { color: var(--muted); }
-.otc-metrics dd { margin: 0; font-weight: 600; }
+.otc-metrics dt { font-size: 0.75rem; color: var(--muted); }
+.otc-metrics dd { margin: 0; font-size: 0.88rem; font-weight: 700; }
 
 .mini-range {
   display: grid;
   grid-template-columns: auto 1fr auto;
   align-items: center;
   gap: 0.45rem;
-  font-size: 0.71rem;
+  font-size: 0.75rem;
   color: var(--muted);
-  font-variant-numeric: tabular-nums;
 }
 .range-track {
   position: relative;
@@ -1630,12 +1793,11 @@ onUnmounted(() => {
 }
 .breadth-label {
   display: block;
-  font-size: 0.7rem;
+  font-size: 0.75rem;
   color: var(--muted);
 }
 .breadth-turnover {
   font-size: 1.38rem;
-  font-variant-numeric: tabular-nums;
 }
 .limit-counts {
   display: flex;
@@ -1643,11 +1805,10 @@ onUnmounted(() => {
 }
 .limit-pill {
   display: inline-block;
-  padding: 0.12rem 0.42rem;
+  padding: 0.12rem 0.44rem;
   border-radius: 6px;
-  font-size: 0.7rem;
+  font-size: 0.75rem;
   font-weight: 700;
-  font-variant-numeric: tabular-nums;
 }
 .limit-up-pill { background: var(--tw-up); color: #ffffff; }
 .limit-down-pill { background: var(--tw-down); color: #ffffff; }
@@ -1664,18 +1825,12 @@ onUnmounted(() => {
 .breadth-legend {
   display: flex;
   justify-content: space-between;
-  font-size: 0.78rem;
-  font-variant-numeric: tabular-nums;
-}
-.breadth-footnote {
-  margin: 0;
-  font-size: 0.71rem;
-  color: var(--muted);
+  font-size: 0.8rem;
 }
 .pulse-empty {
   padding: 1.2rem 0.5rem;
   color: var(--muted);
-  font-size: 0.8rem;
+  font-size: 0.82rem;
   text-align: center;
 }
 
@@ -1689,7 +1844,7 @@ onUnmounted(() => {
   min-width: 0;
   display: grid;
   grid-template-columns: auto 1fr;
-  gap: 0.12rem 0.4rem;
+  gap: 0.14rem 0.4rem;
   align-items: baseline;
   padding: 0.55rem 0.7rem;
   border: 1px solid var(--border);
@@ -1698,41 +1853,43 @@ onUnmounted(() => {
   color: var(--text);
   text-align: left;
   cursor: pointer;
-  font-variant-numeric: tabular-nums;
-  transition: border-color 0.15s;
+  transition: border-color 0.15s, background 0.15s;
 }
-.bellwether-chip:hover { border-color: var(--accent); }
+.bellwether-chip:hover {
+  border-color: var(--accent);
+  background: var(--card);
+}
 .bellwether-chip.active {
   border-color: var(--accent);
   background: var(--accent-weak);
 }
-.chip-id { font-size: 0.74rem; font-weight: 700; color: var(--muted); }
+.chip-id { font-size: 0.75rem; font-weight: 700; color: var(--muted); }
 .chip-name {
-  font-size: 0.76rem;
+  font-size: 0.78rem;
   font-weight: 600;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
 }
-.chip-price { font-size: 0.88rem; }
-.chip-pct { font-size: 0.78rem; font-weight: 700; text-align: right; }
+.chip-price { font-size: 0.9rem; }
+.chip-pct { font-size: 0.8rem; font-weight: 700; text-align: right; }
 
 /* 3. Spotlight Cockpit */
 .spotlight-card {
   display: flex;
   flex-direction: column;
-  gap: 1rem;
+  gap: 0.95rem;
 }
 .spotlight-toolbar {
   display: flex;
   justify-content: space-between;
   align-items: center;
-  gap: 0.8rem;
+  gap: 0.75rem;
   flex-wrap: wrap;
 }
 .spotlight-search-wrap {
   flex: 1 1 320px;
-  max-width: 520px;
+  max-width: 500px;
 }
 .search-form {
   display: flex;
@@ -1745,7 +1902,7 @@ onUnmounted(() => {
 .spotlight-actions {
   display: flex;
   align-items: center;
-  gap: 0.5rem;
+  gap: 0.45rem;
   flex-wrap: wrap;
 }
 .watch-toggle-btn.watched {
@@ -1753,9 +1910,12 @@ onUnmounted(() => {
   background: rgba(245, 158, 11, 0.12);
   color: #b45309;
 }
+.watch-toggle-btn.watched:hover:not(:disabled) {
+  background: rgba(245, 158, 11, 0.2);
+}
 .action-link {
   display: inline-block;
-  padding: 0.5rem 0.85rem;
+  padding: 0.44rem 0.8rem;
   border: 1px solid var(--border-strong);
   border-radius: 9px;
   text-decoration: none;
@@ -1764,6 +1924,14 @@ onUnmounted(() => {
   font-weight: 600;
 }
 .action-link:hover { background: var(--accent-weak); }
+.action-link-subtle {
+  color: var(--text-2);
+  border-color: var(--border);
+}
+.action-link-subtle:hover {
+  color: var(--accent);
+  background: var(--panel);
+}
 
 .spotlight-grid {
   display: grid;
@@ -1771,11 +1939,14 @@ onUnmounted(() => {
   gap: 1rem;
   align-items: start;
 }
+.spotlight-grid.is-index {
+  grid-template-columns: minmax(0, 1fr);
+}
 .spotlight-main, .spotlight-side {
   min-width: 0;
   display: flex;
   flex-direction: column;
-  gap: 0.85rem;
+  gap: 0.8rem;
 }
 .quote-hero {
   display: flex;
@@ -1783,7 +1954,7 @@ onUnmounted(() => {
   align-items: flex-end;
   gap: 0.8rem;
   flex-wrap: wrap;
-  padding-bottom: 0.7rem;
+  padding-bottom: 0.65rem;
   border-bottom: 1px solid var(--border);
 }
 .quote-title-line {
@@ -1792,30 +1963,35 @@ onUnmounted(() => {
   flex-wrap: wrap;
   gap: 0.45rem;
 }
-.hero-symbol { font-size: 1.35rem; letter-spacing: -0.01em; }
+.hero-symbol { font-size: 1.38rem; letter-spacing: -0.01em; }
 .hero-name { font-size: 1.1rem; font-weight: 600; color: var(--text-2); }
 .market-tag, .tag-neutral {
-  padding: 0.12rem 0.46rem;
+  padding: 0.14rem 0.48rem;
   border-radius: 6px;
   background: var(--panel);
   color: var(--text-2);
-  font-size: 0.7rem;
+  font-size: 0.75rem;
   font-weight: 700;
 }
 .quote-subline {
-  margin-top: 0.25rem;
+  margin-top: 0.28rem;
   display: flex;
+  align-items: center;
   flex-wrap: wrap;
-  gap: 0.75rem;
-  font-size: 0.75rem;
+  gap: 0.55rem;
+  font-size: 0.76rem;
   color: var(--muted);
-  font-variant-numeric: tabular-nums;
+}
+.subline-sector {
+  padding: 0.08rem 0.45rem;
+  border-radius: 6px;
+  background: var(--panel);
+  color: var(--text-2);
 }
 .hero-price-block {
   display: flex;
   align-items: baseline;
   gap: 0.55rem;
-  font-variant-numeric: tabular-nums;
 }
 .hero-price {
   font-size: 2rem;
@@ -1825,31 +2001,30 @@ onUnmounted(() => {
 .hero-delta {
   display: flex;
   gap: 0.3rem;
-  font-size: 0.95rem;
+  font-size: 0.96rem;
   font-weight: 700;
 }
 
 .kpi-strip {
   display: grid;
   grid-template-columns: repeat(3, minmax(0, 1fr));
-  gap: 0.55rem;
+  gap: 0.5rem;
 }
 .kpi-item {
   min-width: 0;
-  padding: 0.55rem 0.7rem;
+  padding: 0.5rem 0.68rem;
   border-radius: 10px;
   background: var(--panel);
   display: flex;
   flex-direction: column;
   gap: 0.16rem;
-  font-variant-numeric: tabular-nums;
 }
 .kpi-item > span {
-  font-size: 0.7rem;
+  font-size: 0.75rem;
   color: var(--muted);
 }
 .kpi-item > strong {
-  font-size: 0.86rem;
+  font-size: 0.88rem;
   color: var(--text);
   display: flex;
   flex-wrap: wrap;
@@ -1857,17 +2032,17 @@ onUnmounted(() => {
   gap: 0.28rem;
 }
 .kpi-sep { color: var(--muted); font-weight: 400; }
-.kpi-est { font-size: 0.72rem; font-weight: 600; color: var(--text-2); }
+.kpi-est { font-size: 0.75rem; font-weight: 600; color: var(--text-2); }
 
 /* Strategy Check Panel */
 .strategy-check-panel {
-  padding: 0.9rem;
+  padding: 0.85rem 0.9rem;
   border: 1px solid var(--border);
   border-radius: 12px;
   background: var(--card);
   display: flex;
   flex-direction: column;
-  gap: 0.65rem;
+  gap: 0.6rem;
 }
 .strategy-check-head {
   display: flex;
@@ -1875,23 +2050,18 @@ onUnmounted(() => {
   align-items: flex-start;
   gap: 0.5rem;
 }
-.strategy-check-head h4 { margin: 0; font-size: 0.88rem; }
+.strategy-check-head h4 { margin: 0; font-size: 0.9rem; }
 .strategy-ref-date {
   display: block;
   margin-top: 0.14rem;
-  font-size: 0.69rem;
+  font-size: 0.75rem;
   color: var(--muted);
-  font-variant-numeric: tabular-nums;
-}
-.strategy-ref-date.stale {
-  color: var(--warn);
-  font-weight: 600;
 }
 .status-pill {
   display: inline-block;
-  padding: 0.16rem 0.5rem;
+  padding: 0.18rem 0.54rem;
   border-radius: 999px;
-  font-size: 0.72rem;
+  font-size: 0.75rem;
   font-weight: 700;
   white-space: nowrap;
 }
@@ -1902,29 +2072,29 @@ onUnmounted(() => {
 
 .strategy-detail {
   margin: 0;
-  font-size: 0.78rem;
+  font-size: 0.8rem;
   color: var(--text-2);
   line-height: 1.45;
 }
 .strategy-detail.stale {
-  padding: 0.45rem 0.6rem;
+  padding: 0.48rem 0.62rem;
   border-radius: 8px;
   background: var(--warn-weak);
   color: var(--warn);
 }
 .strategy-stale-note {
-  margin: 0.55rem 0 0;
-  padding: 0.55rem 0.7rem;
+  margin: 0 0 0.75rem;
+  padding: 0.5rem 0.72rem;
   border-left: 3px solid var(--warn);
   border-radius: 8px;
   background: var(--warn-weak);
   color: var(--warn);
-  font-size: 0.76rem;
+  font-size: 0.78rem;
   line-height: 1.45;
 }
 .strategy-levels {
   margin: 0;
-  padding: 0.6rem 0.7rem;
+  padding: 0.58rem 0.7rem;
   border-radius: 9px;
   background: var(--panel);
   display: flex;
@@ -1934,8 +2104,7 @@ onUnmounted(() => {
 .strategy-levels div {
   display: flex;
   justify-content: space-between;
-  font-size: 0.79rem;
-  font-variant-numeric: tabular-nums;
+  font-size: 0.82rem;
 }
 .strategy-levels dt { color: var(--muted); }
 .strategy-levels dd { margin: 0; font-weight: 700; }
@@ -1943,61 +2112,62 @@ onUnmounted(() => {
   margin: 0;
   display: grid;
   grid-template-columns: repeat(2, minmax(0, 1fr));
-  gap: 0.45rem 0.65rem;
+  gap: 0.45rem 0.6rem;
 }
 .strategy-meta-grid div {
   padding: 0.42rem 0.55rem;
   border-radius: 8px;
   background: var(--panel);
-  font-variant-numeric: tabular-nums;
 }
-.strategy-meta-grid dt { font-size: 0.68rem; color: var(--muted); }
-.strategy-meta-grid dd { margin: 0.1rem 0 0; font-size: 0.82rem; font-weight: 700; }
+.strategy-meta-grid dt { font-size: 0.75rem; color: var(--muted); }
+.strategy-meta-grid dd { margin: 0.1rem 0 0; font-size: 0.84rem; font-weight: 700; }
+.strategy-meta-fold {
+  margin: 0;
+}
+.fold-summary-label {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.4rem;
+}
+.fold-summary-tag {
+  padding: 0.06rem 0.42rem;
+  border-radius: 6px;
+  background: var(--panel-2);
+  color: var(--text-2);
+  font-size: 0.75rem;
+  font-weight: 600;
+}
 .risk-note {
   margin: 0;
   padding: 0.45rem 0.6rem;
   border-radius: 8px;
   background: var(--warn-weak);
   color: var(--warn);
-  font-size: 0.75rem;
+  font-size: 0.78rem;
   line-height: 1.45;
 }
 .strategy-empty {
   margin: 0;
-  font-size: 0.78rem;
+  font-size: 0.8rem;
   color: var(--muted);
   line-height: 1.45;
 }
-.external-row {
-  display: flex;
-  gap: 0.75rem;
-  padding-top: 0.4rem;
-  border-top: 1px solid var(--border);
-  font-size: 0.76rem;
-}
-.external-row a { color: var(--accent); text-decoration: none; }
-.external-row a:hover { text-decoration: underline; }
 
 /* 4. Monitor Table */
 .section-head {
   display: flex;
   justify-content: space-between;
-  align-items: flex-start;
-  gap: 0.8rem;
+  align-items: center;
+  gap: 0.75rem;
   flex-wrap: wrap;
-  margin-bottom: 0.75rem;
+  margin-bottom: 0.7rem;
 }
 .section-head h3 { margin: 0; font-size: 1.02rem; }
-.section-caption {
-  margin: 0.25rem 0 0;
-  font-size: 0.77rem;
-  color: var(--muted);
-}
 .sort-control {
   display: flex;
   align-items: center;
   gap: 0.45rem;
-  font-size: 0.78rem;
+  font-size: 0.8rem;
   color: var(--text-2);
 }
 .sort-control select {
@@ -2006,19 +2176,19 @@ onUnmounted(() => {
   border-radius: 8px;
   background: var(--card);
   color: var(--text);
-  font-size: 0.78rem;
+  font-size: 0.8rem;
 }
 .tab-strip {
   display: flex;
   gap: 0.4rem;
   flex-wrap: wrap;
-  margin-bottom: 0.8rem;
+  margin-bottom: 0.75rem;
 }
 .tab-btn {
   display: inline-flex;
   align-items: center;
   gap: 0.35rem;
-  padding: 0.42rem 0.78rem;
+  padding: 0.4rem 0.76rem;
   border: 1px solid var(--border);
   border-radius: 999px;
   background: var(--panel);
@@ -2027,28 +2197,34 @@ onUnmounted(() => {
   font-weight: 600;
   cursor: pointer;
 }
+.tab-btn:hover {
+  background: var(--panel-2);
+}
 .tab-btn.active {
   border-color: var(--accent);
   background: var(--accent);
   color: #ffffff;
 }
+.tab-btn.active:hover {
+  background: var(--accent-hover);
+}
 .tab-count {
   padding: 0.04rem 0.38rem;
   border-radius: 999px;
   background: rgba(0, 0, 0, 0.08);
-  font-size: 0.7rem;
-  font-variant-numeric: tabular-nums;
+  font-size: 0.75rem;
 }
 .tab-btn.active .tab-count { background: rgba(255, 255, 255, 0.22); }
 
 .empty-monitor {
-  padding: 1.5rem 1rem;
+  padding: 1.4rem 1rem;
   border-radius: 10px;
   background: var(--panel);
   color: var(--muted);
-  font-size: 0.83rem;
+  font-size: 0.84rem;
   text-align: center;
 }
+.empty-monitor p { margin: 0; }
 .empty-monitor a { color: var(--accent); }
 
 .table-wrap {
@@ -2058,14 +2234,14 @@ onUnmounted(() => {
 .monitor-table {
   width: 100%;
   border-collapse: collapse;
-  font-size: 0.83rem;
+  font-size: 0.84rem;
   font-variant-numeric: tabular-nums;
 }
 .monitor-table th {
   padding: 0.55rem 0.65rem;
   border-bottom: 1px solid var(--border-strong);
   color: var(--muted);
-  font-size: 0.73rem;
+  font-size: 0.76rem;
   font-weight: 700;
   text-align: left;
   white-space: nowrap;
@@ -2078,8 +2254,12 @@ onUnmounted(() => {
 }
 .monitor-table tbody tr:hover { background: var(--panel); }
 .monitor-table tbody tr.active { background: var(--accent-weak); }
+.monitor-table tbody tr:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: -2px;
+}
 .monitor-table td {
-  padding: 0.58rem 0.65rem;
+  padding: 0.56rem 0.65rem;
   white-space: nowrap;
 }
 .cell-stock {
@@ -2089,17 +2269,17 @@ onUnmounted(() => {
 }
 .row-name { color: var(--text-2); }
 .mini-mkt {
-  padding: 0.06rem 0.3rem;
+  padding: 0.08rem 0.34rem;
   border-radius: 4px;
   background: var(--panel);
   color: var(--muted);
-  font-size: 0.66rem;
+  font-size: 0.75rem;
   font-weight: 700;
 }
 .delta-main { font-weight: 700; }
 .delta-sub, .vol-est {
   display: block;
-  font-size: 0.71rem;
+  font-size: 0.75rem;
   color: var(--muted);
 }
 .cell-range { min-width: 86px; }
@@ -2107,7 +2287,7 @@ onUnmounted(() => {
 .cell-bidratio {
   display: flex;
   align-items: center;
-  gap: 0.4rem;
+  gap: 0.42rem;
 }
 .mini-pressure {
   width: 56px;
@@ -2120,9 +2300,19 @@ onUnmounted(() => {
   height: 100%;
   background: var(--tw-up);
 }
-.bid-pct-text { font-size: 0.76rem; font-weight: 700; }
+.bid-pct-text { font-size: 0.78rem; font-weight: 700; }
 
 /* 5. Sector Heat + Rankings */
+.rankings-title-row {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 0.5rem 0.65rem;
+}
+.rankings-meta {
+  font-size: 0.78rem;
+  color: var(--muted);
+}
 .segment-group {
   display: inline-flex;
   padding: 0.18rem;
@@ -2136,9 +2326,12 @@ onUnmounted(() => {
   border-radius: 8px;
   background: transparent;
   color: var(--text-2);
-  font-size: 0.78rem;
+  font-size: 0.8rem;
   font-weight: 600;
   cursor: pointer;
+}
+.segment-btn:hover {
+  background: rgba(0, 0, 0, 0.04);
 }
 .segment-btn.active {
   background: var(--card);
@@ -2147,23 +2340,42 @@ onUnmounted(() => {
 }
 
 .sector-block {
-  margin-bottom: 1rem;
-  padding: 0.75rem 0.85rem;
+  margin-bottom: 0.9rem;
+  padding: 0.7rem 0.85rem;
   border-radius: 12px;
   background: var(--panel);
   display: flex;
   flex-direction: column;
   gap: 0.5rem;
 }
+.sector-head {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 0.5rem;
+}
 .sector-title {
-  font-size: 0.74rem;
+  font-size: 0.78rem;
   font-weight: 700;
   color: var(--muted);
+}
+.sector-toggle-btn {
+  padding: 0.15rem 0.45rem;
+  border: 0;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--accent);
+  font-size: 0.76rem;
+  font-weight: 600;
+  cursor: pointer;
+}
+.sector-toggle-btn:hover {
+  background: var(--accent-weak);
 }
 .sector-pills {
   display: flex;
   flex-wrap: wrap;
-  gap: 0.42rem;
+  gap: 0.4rem;
 }
 .sector-pill {
   display: inline-flex;
@@ -2171,8 +2383,7 @@ onUnmounted(() => {
   gap: 0.35rem;
   padding: 0.28rem 0.58rem;
   border-radius: 8px;
-  font-size: 0.76rem;
-  font-variant-numeric: tabular-nums;
+  font-size: 0.78rem;
 }
 .sector-strong-up { background: rgba(217, 45, 32, 0.16); color: #b91c1c; }
 .sector-up { background: rgba(217, 45, 32, 0.08); color: var(--tw-up); }
@@ -2199,8 +2410,7 @@ onUnmounted(() => {
   gap: 0.5rem;
   margin-bottom: 0.45rem;
 }
-.rank-panel-head h4 { margin: 0; font-size: 0.9rem; }
-.rank-caption { font-size: 0.71rem; color: var(--muted); }
+.rank-panel-head h4 { margin: 0; font-size: 0.92rem; }
 .rank-list {
   margin: 0;
   padding: 0;
@@ -2213,8 +2423,7 @@ onUnmounted(() => {
   gap: 0.5rem;
   padding: 0.42rem 0;
   border-bottom: 1px solid var(--border);
-  font-size: 0.8rem;
-  font-variant-numeric: tabular-nums;
+  font-size: 0.82rem;
 }
 .rank-row-btn {
   min-width: 0;
@@ -2229,13 +2438,16 @@ onUnmounted(() => {
   text-align: left;
   cursor: pointer;
 }
+.rank-row-btn:hover {
+  background: transparent;
+}
 .rank-row-btn:hover .rank-name, .rank-row-btn:hover .rank-id {
   color: var(--accent);
 }
 .rank-idx {
   width: 1.35rem;
   color: var(--muted);
-  font-size: 0.73rem;
+  font-size: 0.76rem;
   text-align: right;
   flex: 0 0 auto;
 }
@@ -2246,35 +2458,55 @@ onUnmounted(() => {
   white-space: nowrap;
   color: var(--text-2);
 }
+.rank-values {
+  flex: 0 0 auto;
+  display: inline-flex;
+  align-items: baseline;
+  gap: 0.55rem;
+}
+.rank-price {
+  color: var(--text-2);
+  font-size: 0.8rem;
+  font-weight: 600;
+}
 .rank-metric {
   flex: 0 0 auto;
   font-weight: 700;
-  font-size: 0.79rem;
+  font-size: 0.82rem;
+  min-width: 4.4rem;
+  text-align: right;
 }
 .rank-empty {
   margin: 0.6rem 0;
   color: var(--muted);
-  font-size: 0.78rem;
+  font-size: 0.8rem;
 }
 .expand-btn {
   margin-top: 0.55rem;
-  padding: 0;
+  padding: 0.15rem 0.35rem;
   border: 0;
+  border-radius: 6px;
   background: transparent;
   color: var(--accent);
-  font-size: 0.78rem;
+  font-size: 0.8rem;
   font-weight: 600;
   cursor: pointer;
 }
+.expand-btn:hover {
+  background: var(--accent-weak);
+}
 
-/* 6. Source Footer */
-.source-footer p {
+/* 6. Collapsible Source Attribution */
+.source-disclosure {
   margin: 0;
-  font-size: 0.76rem;
+}
+.source-note {
+  margin: 0;
+  font-size: 0.78rem;
   color: var(--muted);
   line-height: 1.6;
 }
-.source-footer a { color: var(--accent); }
+.source-note a { color: var(--accent); }
 
 /* Responsive */
 @media (max-width: 1180px) {
@@ -2286,7 +2518,7 @@ onUnmounted(() => {
   .rank-grid { grid-template-columns: 1fr; }
 }
 @media (max-width: 640px) {
-  .card { padding: 0.95rem; }
+  .card { padding: 0.9rem; }
   .bellwether-strip { grid-template-columns: repeat(2, minmax(0, 1fr)); }
   .kpi-strip { grid-template-columns: repeat(2, minmax(0, 1fr)); }
   .hero-price { font-size: 1.6rem; }

@@ -10,17 +10,28 @@
       >
         <GitCompareArrows :size="17" aria-hidden="true" />
         <strong>已選比較</strong>
-        <span>{{ items.length }}/{{ maxItems }}</span>
+        <span class="num">{{ items.length }}/{{ maxItems }}</span>
         <ChevronDown :size="16" :class="{ 'is-rotated': !collapsed }" aria-hidden="true" />
       </button>
-      <button
-        type="button"
-        class="etf-compare__clear"
-        :disabled="!items.length"
-        @click="$emit('clear')"
-      >
-        清除全部
-      </button>
+      <div class="etf-compare__header-actions">
+        <button
+          v-if="collapsed && items.length >= 2"
+          type="button"
+          class="etf-compare__quick-open"
+          @click="$emit('open')"
+        >
+          開啟比較
+          <ArrowRight :size="15" aria-hidden="true" />
+        </button>
+        <button
+          type="button"
+          class="etf-compare__clear"
+          :disabled="!items.length"
+          @click="$emit('clear')"
+        >
+          清除全部
+        </button>
+      </div>
     </header>
 
     <div id="etf-compare-content" v-show="!collapsed" class="etf-compare__content">
@@ -34,12 +45,12 @@
           >
             <X :size="15" aria-hidden="true" />
           </button>
-          <strong>{{ item.etfId }}</strong>
+          <strong class="num">{{ item.etfId }}</strong>
           <span class="etf-compare-card__name">{{ item.name }}</span>
           <dl>
-            <div><dt>匹配分</dt><dd>{{ item.score ?? "—" }}</dd></div>
-            <div><dt>成分股 20 日動能</dt><dd :class="`is-${metricTone(item.momentum20d)}`">{{ formatSignedPercent(item.momentum20d) }}</dd></div>
-            <div><dt>前十集中</dt><dd>{{ formatPercent(item.concentration) }}</dd></div>
+            <div><dt>匹配分</dt><dd class="num">{{ item.score ?? "—" }}</dd></div>
+            <div><dt>20 日動能</dt><dd class="num" :class="`is-${metricTone(item.momentum20d)}`">{{ formatSignedPercent(item.momentum20d) }}</dd></div>
+            <div><dt>前十集中</dt><dd class="num">{{ formatPercent(item.concentration) }}</dd></div>
           </dl>
         </article>
 
@@ -50,8 +61,7 @@
           @click="$emit('add')"
         >
           <Plus :size="20" aria-hidden="true" />
-          <span>新增比較標的</span>
-          <small>最多 {{ maxItems }} 檔</small>
+          <span>新增標的</span>
         </button>
       </div>
 

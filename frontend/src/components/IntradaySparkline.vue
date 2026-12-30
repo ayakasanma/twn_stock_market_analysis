@@ -35,15 +35,14 @@
         stroke-linecap="round"
         vector-effect="non-scaling-stroke"
       />
-      <circle
-        v-if="lastCoord"
-        :cx="lastCoord.x"
-        :cy="lastCoord.y"
-        r="2.8"
-        :fill="strokeColor"
-      />
     </svg>
-    <div v-else class="sparkline-empty">尚無 5 分走勢</div>
+    <span
+      v-if="lastDotStyle"
+      class="sparkline-dot"
+      :style="lastDotStyle"
+      aria-hidden="true"
+    ></span>
+    <div v-else-if="coords.length < 2" class="sparkline-empty">尚無 5 分走勢</div>
   </div>
 </template>
 
@@ -109,6 +108,16 @@ const strokeColor = computed(() => {
   return "#64748b";
 });
 
+const lastDotStyle = computed(() => {
+  const pt = lastCoord.value;
+  if (!pt) return null;
+  return {
+    left: `${(pt.x / WIDTH) * 100}%`,
+    top: `${(pt.y / HEIGHT) * 100}%`,
+    backgroundColor: strokeColor.value,
+  };
+});
+
 const linePath = computed(() =>
   coords.value.map((pt, i) => `${i === 0 ? "M" : "L"}${pt.x} ${pt.y}`).join(" "),
 );
@@ -123,6 +132,7 @@ const areaPath = computed(() => {
 
 <style scoped>
 .sparkline-wrap {
+  position: relative;
   width: 100%;
   height: 56px;
   display: flex;
@@ -133,6 +143,15 @@ const areaPath = computed(() => {
   height: 56px;
   display: block;
 }
+.sparkline-dot {
+  position: absolute;
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  transform: translate(-50%, -50%);
+  box-shadow: 0 0 0 2px var(--card);
+  pointer-events: none;
+}
 .sparkline-empty {
   width: 100%;
   height: 56px;
@@ -141,6 +160,6 @@ const areaPath = computed(() => {
   border-radius: 8px;
   background: var(--panel);
   color: var(--muted);
-  font-size: 0.72rem;
+  font-size: 0.75rem;
 }
 </style>
