@@ -10,6 +10,7 @@
               <template v-if="riverModel.skippedCount > 0">· 略過 {{ riverModel.skippedCount }} 月負／缺值</template>
             </template>
             <template v-else-if="riverModel.isPs">同業 P/S 模式</template>
+            <template v-else-if="riverModel.isPb">P/B 主估值模式</template>
             <template v-else>歷史區間</template>
           </span>
         </div>

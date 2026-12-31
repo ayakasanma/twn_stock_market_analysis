@@ -21,10 +21,12 @@ from backend.services.eps_loader import (
     load_real_eps_mops,
 )
 from backend.services.financial_loader import (
+    _decode_mops_csv_bytes,
     _fetch_tpex_per_map,
     _fetch_twse_monthly_revenue,
     _fetch_twse_per_map,
     _load_eps_by_per_quarter,
+    _parse_twse_monthly_csv,
     _pick_eps_from_fs,
     _recalc_monthly_revenue_yoy,
     load_latest_monthly_revenue,
@@ -763,7 +765,7 @@ class ValuationAccuracyV2Tests(unittest.TestCase):
         self.assertTrue(est_season["ytd_seasonality_adjusted"])
         self.assertAlmostEqual(est_season["ytd_annualized"], 12.5, places=4)
 
-        # 3. Conservative revenue_adjusted cap (<= 3.0x general, <= 2.0x lumpy 建材營造)
+        # 3. Tightened revenue_adjusted caps (<= 1.8x std, <= 1.5x lumpy 建材營造, <= 1.45x cyclical, None for 金融保險)
         est_cap_std = estimate_eps(
             None,
             "2330",
@@ -786,8 +788,34 @@ class ValuationAccuracyV2Tests(unittest.TestCase):
             prefetched_group="建案入帳",
             prefetched_industry="建材營造",
         )
-        self.assertAlmostEqual(est_cap_std["revenue_adjusted"], est_cap_std["ttm"] * 3.0, places=4)
-        self.assertAlmostEqual(est_cap_lumpy["revenue_adjusted"], est_cap_lumpy["ttm"] * 2.0, places=4)
+        est_cap_cyc = estimate_eps(
+            None,
+            "2408",
+            as_of,
+            prefetched_eps=df_season.tail(5),
+            prefetched_rev_yoys=[900.0, 900.0, 900.0],
+            prefetched_consensus=None,
+            has_prefetched_consensus=True,
+            prefetched_group="DRAM",
+            prefetched_industry="半導體業",
+        )
+        est_cap_fin = estimate_eps(
+            None,
+            "2881",
+            as_of,
+            prefetched_eps=df_season.tail(5),
+            prefetched_rev_yoys=[120.0, 120.0, 120.0],
+            prefetched_consensus=None,
+            has_prefetched_consensus=True,
+            prefetched_group="金控",
+            prefetched_industry="金融保險",
+        )
+        self.assertAlmostEqual(est_cap_std["revenue_adjusted"], est_cap_std["ttm"] * 1.80, places=4)
+        self.assertAlmostEqual(est_cap_lumpy["revenue_adjusted"], est_cap_lumpy["ttm"] * 1.50, places=4)
+        self.assertTrue(est_cap_cyc["is_cyclical"])
+        self.assertAlmostEqual(est_cap_cyc["revenue_adjusted"], est_cap_cyc["ttm"] * 1.45, places=4)
+        self.assertIsNone(est_cap_fin["revenue_adjusted"])
+        self.assertIn("aggressive_run_rate_extrapolation", est_cap_std["risk_flags"])
 
         # 4. Unprofitable quarter guard: improving loss (-0.30 -> -0.10) accumulates 0 positive signals
         df_loss = pd.DataFrame(
@@ -1016,7 +1044,10 @@ class ValuationAccuracyV2Tests(unittest.TestCase):
             fin_detail = get_valuation(db, "2881", date(2026, 7, 10))
             fin_list = list_valuations(db, stock_ids="2881")[0]
 
-        self.assertIn(fin_detail["snapshot"]["status"], {"ok_own_pe", "ok_peer_pe", "ok_peer_ps", "no_eps", "no_shares", "insufficient_peers", "no_price"})
+        self.assertEqual(fin_detail["snapshot"]["status"], "ok_own_pb")
+        self.assertEqual(fin_detail["snapshot"]["band_metric"], "pb")
+        self.assertEqual(fin_detail["snapshot"]["valuation_method"], "own_pb")
+        self.assertIsNone(fin_list["current_pe"])
         self.assertEqual(fin_detail["tiers"], TIERS)
         self.assertAlmostEqual(fin_list["market_cap_billion"], 11700.0, places=2)  # 90 * 13e9 / 1e8 = 11700 億元
         self.assertAlmostEqual(fin_list["dividend_yield"], 4.5, places=4)
@@ -2237,6 +2268,379 @@ class ValuationAccuracyV2Tests(unittest.TestCase):
         self.assertGreaterEqual(updated, 1)
         self.assertAlmostEqual(float(yoy_2330), 25.0, places=4)
         self.assertAlmostEqual(float(yoy_9999), 20.0, places=4)
+        engine.dispose()
+
+    def test_empirical_quantile_anchors_eliminate_right_tail_special_inflation(self):
+        # 48 normal months around 12..16x + 12 right-tail spike months around 36..58x.
+        # Old linear spacing from p10..p90 put anchor[1] near 21x, mislabeling the 14.5x median as 特價!
+        right_skewed = [12.0 + (i % 16) * 0.25 for i in range(48)] + [36.0 + i * 2.0 for i in range(12)]
+        anchors = robust_six_anchors(right_skewed)
+        self.assertIsNotNone(anchors)
+        assert anchors is not None
+        self.assertEqual(len(anchors), 6)
+        # Strict monotonicity
+        self.assertTrue(all(anchors[i] < anchors[i + 1] for i in range(5)))
+        # Median (~14.5x) must sit inside the 合理 band (anchors[2] < 14.5 <= anchors[3]), NOT 特價 (<= anchors[1])!
+        median_pe = sorted(right_skewed)[len(right_skewed) // 2]
+        self.assertGreater(median_pe, anchors[1])
+        self.assertGreater(median_pe, anchors[2])
+        self.assertLessEqual(median_pe, anchors[3])
+
+    def test_split_and_par_value_change_eps_calibration_via_official_pe(self):
+        as_of = date(2026, 7, 10)
+        engine = self._new_engine()
+        with engine.begin() as conn:
+            # 1) 5904 寶雅* (par-value change * stock): pre-split TTM EPS=23.0 vs post-split close=50.6 & official_pe=17.03
+            # 2) 6669 緯穎 (non-* scale divergence > 2.2x): stale TTM EPS=345 vs close=2000 & official_pe=14.56
+            # 3) 2330 台積電 (normal stock, ratio=1.15 < 2.2): must NOT be calibrated
+            conn.execute(
+                text(
+                    """
+                    INSERT INTO stock_basic(stock_id, name, industry) VALUES
+                      ('5904', '寶雅*', '貿易百貨'),
+                      ('6669', '緯穎', '電腦及週邊設備業'),
+                      ('2330', '台積電', '半導體業')
+                    """
+                )
+            )
+            conn.execute(
+                text(
+                    """
+                    INSERT INTO kline_technical(date, stock_id, open, high, low, close, volume) VALUES
+                      ('2026-07-10', '5904', 50.6, 51.0, 50.0, 50.6, 3000),
+                      ('2026-07-10', '6669', 2000.0, 2010.0, 1990.0, 2000.0, 3000),
+                      ('2026-07-10', '2330', 1000.0, 1010.0, 990.0, 1000.0, 5000)
+                    """
+                )
+            )
+            for qd, y, q in [("2025-06-30", 2025, 2), ("2025-09-30", 2025, 3), ("2025-12-31", 2025, 4), ("2026-03-31", 2026, 1)]:
+                conn.execute(
+                    text(
+                        """
+                        INSERT INTO quarterly_eps(date, stock_id, eps_basic, year, quarter, source) VALUES
+                          (:d, '5904', 5.75, :y, :q, 'mops'),
+                          (:d, '6669', 86.25, :y, :q, 'mops'),
+                          (:d, '2330', 12.50, :y, :q, 'mops')
+                        """
+                    ),
+                    {"d": qd, "y": y, "q": q},
+                )
+            for idx in range(24):
+                yr = 2024 + ((6 + idx) // 12)
+                mo = ((6 + idx) % 12) + 1
+                ym = f"{yr:04d}-{mo:02d}"
+                for sid, base_pe in [("5904", 16.0), ("6669", 12.0), ("2330", 14.0)]:
+                    conn.execute(
+                        text("INSERT INTO monthly_pe(ym, stock_id, close_avg, ttm_eps, pe) VALUES (:ym, :sid, 100, 5, :pe)"),
+                        {"ym": ym, "sid": sid, "pe": base_pe + idx * 0.5},
+                    )
+            conn.execute(
+                text(
+                    """
+                    INSERT INTO daily_market_valuation(date, stock_id, official_pe, pb_ratio, dividend_yield, source, updated_at) VALUES
+                      ('2026-07-10', '5904', 17.03, 7.5, 3.0, 'tpex_openapi', '2026-07-10'),
+                      ('2026-07-10', '6669', 14.56, 6.2, 2.5, 'twse_openapi', '2026-07-10'),
+                      ('2026-07-10', '2330', 23.00, 6.0, 1.8, 'twse_openapi', '2026-07-10')
+                    """
+                )
+            )
+        with Session(engine) as db:
+            rebuild_valuation_snapshot(db, as_of)
+            poya = get_valuation(db, "5904", as_of)
+            wiwynn = get_valuation(db, "6669", as_of)
+            tsmc = get_valuation(db, "2330", as_of)
+
+        # 5904 calibrated to 50.6 / 17.03 ≈ 2.9712 instead of unadjusted 23.0!
+        self.assertAlmostEqual(poya["snapshot"]["ttm_eps"], 50.6 / 17.03, places=3)
+        self.assertAlmostEqual(poya["snapshot"]["forecast_eps"], 50.6 / 17.03, places=3)
+        self.assertAlmostEqual(poya["estimates"]["forecast_eps"], 50.6 / 17.03, places=3)
+        self.assertIn("official_pe_eps_calibrated", poya["quality_flags"])
+        self.assertLess(poya["fair_price"], 90.0)
+
+        # 6669 calibrated to 2000 / 14.56 ≈ 137.36 instead of 345.0!
+        self.assertAlmostEqual(wiwynn["snapshot"]["forecast_eps"], 2000.0 / 14.56, places=2)
+        self.assertIn("official_pe_eps_calibrated", wiwynn["quality_flags"])
+
+        # 2330 stays untouched (50.0 TTM)
+        self.assertAlmostEqual(tsmc["snapshot"]["ttm_eps"], 50.0, places=3)
+        self.assertNotIn("official_pe_eps_calibrated", tsmc["quality_flags"])
+        engine.dispose()
+
+    def test_quarter_seasonality_bounds_and_reported_run_rate_cap_prevent_4967_explosion(self):
+        as_of = date(2026, 12, 31)
+        # Prior years had distorted Q1-Q3 share of 0.15 (outside [0.58, 0.88] for k=3),
+        # while 2026 Q1-Q3 boomed to 75.0 (Q4 2025=15.0 -> TTM=90.0).
+        df = pd.DataFrame(
+            [
+                {"date": pd.Timestamp("2024-03-31"), "eps": 0.5, "year": 2024, "quarter": 1, "source": "mops"},
+                {"date": pd.Timestamp("2024-06-30"), "eps": 0.5, "year": 2024, "quarter": 2, "source": "mops"},
+                {"date": pd.Timestamp("2024-09-30"), "eps": 0.5, "year": 2024, "quarter": 3, "source": "mops"},
+                {"date": pd.Timestamp("2024-12-31"), "eps": 8.5, "year": 2024, "quarter": 4, "source": "mops"},
+                {"date": pd.Timestamp("2025-03-31"), "eps": 0.5, "year": 2025, "quarter": 1, "source": "mops"},
+                {"date": pd.Timestamp("2025-06-30"), "eps": 0.5, "year": 2025, "quarter": 2, "source": "mops"},
+                {"date": pd.Timestamp("2025-09-30"), "eps": 0.5, "year": 2025, "quarter": 3, "source": "mops"},
+                {"date": pd.Timestamp("2025-12-31"), "eps": 15.0, "year": 2025, "quarter": 4, "source": "mops"},
+                {"date": pd.Timestamp("2026-03-31"), "eps": 15.0, "year": 2026, "quarter": 1, "source": "mops"},
+                {"date": pd.Timestamp("2026-06-30"), "eps": 25.0, "year": 2026, "quarter": 2, "source": "mops"},
+                {"date": pd.Timestamp("2026-09-30"), "eps": 35.0, "year": 2026, "quarter": 3, "source": "mops"},
+            ]
+        )
+        est = estimate_eps(
+            None,
+            "4967",
+            as_of,
+            prefetched_eps=df,
+            prefetched_rev_yoys=[200.0, 200.0, 200.0],
+            prefetched_consensus=None,
+            has_prefetched_consensus=True,
+            prefetched_group="記憶體模組",
+            prefetched_industry="半導體業",
+        )
+        # Share 0.15 is rejected for k=3 -> falls back to linear 75/3*4 = 100.0 instead of 75/0.15 = 500.0!
+        self.assertFalse(est["ytd_seasonality_adjusted"])
+        self.assertAlmostEqual(est["ytd_annualized"], 100.0, places=3)
+        self.assertTrue(est["is_cyclical"])
+        # Forecast EPS capped at <= TTM * 1.45 (90 * 1.45 = 130.5)
+        self.assertLessEqual(est["forecast_eps"], est["ttm"] * 1.45 + 1e-6)
+
+    def test_etf_and_tdr_excluded_and_purged_from_valuation_snapshot(self):
+        as_of = date(2026, 7, 10)
+        engine = self._new_engine()
+        with engine.begin() as conn:
+            conn.execute(
+                text(
+                    """
+                    INSERT INTO stock_basic(stock_id, name, industry) VALUES
+                      ('0050', '元大台灣50', 'ETF'),
+                      ('00878', '國泰永續高股息', 'ETF'),
+                      ('9103', '美德醫-DR', '生技醫療業'),
+                      ('2330', '台積電', '半導體業')
+                    """
+                )
+            )
+            conn.execute(
+                text(
+                    """
+                    INSERT INTO kline_technical(date, stock_id, open, high, low, close, volume) VALUES
+                      ('2026-07-10', '0050', 180, 181, 179, 180.0, 9000),
+                      ('2026-07-10', '00878', 22, 22.1, 21.9, 22.0, 9000),
+                      ('2026-07-10', '9103', 6, 6.1, 5.9, 6.0, 1000),
+                      ('2026-07-10', '2330', 1000, 1010, 990, 1000.0, 5000)
+                    """
+                )
+            )
+            # Pre-seed stale ETF snapshot row to verify purge on rebuild
+            conn.execute(
+                text(
+                    """
+                    INSERT INTO valuation_snapshot(stock_id, as_of, current_close, tier, status)
+                    VALUES ('0050', '2026-07-09', 179.0, '未知', 'no_shares')
+                    """
+                )
+            )
+        with Session(engine) as db:
+            res = rebuild_valuation_snapshot(db, as_of)
+            sids = {
+                str(r[0])
+                for r in db.execute(text("SELECT stock_id FROM valuation_snapshot")).fetchall()
+            }
+        self.assertEqual(sids, {"2330"})
+        self.assertGreaterEqual(res["purged_stale"], 1)
+        engine.dispose()
+
+    def test_pb_primary_promotion_for_steel_cyclical_dram_and_loss_rescue(self):
+        as_of = date(2026, 7, 10)
+        engine = self._new_engine()
+        with engine.begin() as conn:
+            # 1) 7 steel stocks (2002 + 6 peers >= MIN_PB_INDUSTRY_PEERS=6): 2002 has tiny positive EPS (400x PE)
+            #    -> must promote to ok_peer_pb with band_metric='pb', current_pe=None, cyclical_pb_primary flag!
+            steel_ids = ["2002", "2006", "2009", "2010", "2012", "2013", "2014"]
+            for idx, sid in enumerate(steel_ids):
+                conn.execute(
+                    text("INSERT INTO stock_basic(stock_id, name, industry) VALUES (:s, :n, '鋼鐵工業')"),
+                    {"s": sid, "n": f"鋼鐵{sid}"},
+                )
+                conn.execute(
+                    text("INSERT INTO kline_technical(date, stock_id, open, high, low, close, volume) VALUES ('2026-07-10', :s, 20, 21, 19, 20.0, 2000)"),
+                    {"s": sid},
+                )
+                conn.execute(
+                    text("INSERT INTO daily_market_valuation(date, stock_id, pb_ratio, source, updated_at) VALUES ('2026-07-10', :s, :pb, 'twse_openapi', '2026-07-10')"),
+                    {"s": sid, "pb": 0.70 + idx * 0.15},
+                )
+            for qd, y, q in [("2025-06-30", 2025, 2), ("2025-09-30", 2025, 3), ("2025-12-31", 2025, 4), ("2026-03-31", 2026, 1)]:
+                conn.execute(
+                    text("INSERT INTO quarterly_eps(date, stock_id, eps_basic, year, quarter, source) VALUES (:d, '2002', 0.0125, :y, :q, 'mops')"),
+                    {"d": qd, "y": y, "q": q},
+                )
+
+            # 2) 2408 南亞科 (DRAM cyclical peak with fwd_pe=4.6x < 6.0 and 24m own PB history) -> ok_own_pb!
+            conn.execute(text("INSERT INTO stock_basic(stock_id, name, industry) VALUES ('2408', '南亞科', '半導體業')"))
+            conn.execute(text("INSERT INTO stock_theme_cache(stock_id, name, industry, precise_group) VALUES ('2408', '南亞科', '半導體業', 'DRAM')"))
+            conn.execute(text("INSERT INTO kline_technical(date, stock_id, open, high, low, close, volume) VALUES ('2026-07-10', '2408', 230, 232, 228, 230.0, 5000)"))
+            for qd, y, q in [("2025-06-30", 2025, 2), ("2025-09-30", 2025, 3), ("2025-12-31", 2025, 4), ("2026-03-31", 2026, 1)]:
+                conn.execute(
+                    text("INSERT INTO quarterly_eps(date, stock_id, eps_basic, year, quarter, source) VALUES (:d, '2408', 12.5, :y, :q, 'mops')"),
+                    {"d": qd, "y": y, "q": q},
+                )
+            for idx in range(24):
+                yr = 2024 + ((6 + idx) // 12)
+                mo = ((6 + idx) % 12) + 1
+                conn.execute(
+                    text("INSERT INTO daily_market_valuation(date, stock_id, pb_ratio, source, updated_at) VALUES (:d, '2408', :pb, 'twse_openapi', '2026-07-10')"),
+                    {"d": f"{yr:04d}-{mo:02d}-15", "pb": 0.90 + idx * 0.08},
+                )
+
+            # 3) Loss-making non-cyclical tech stock 6999 without 12M revenue, but 24m own PB history -> rescued to ok_own_pb!
+            conn.execute(text("INSERT INTO stock_basic(stock_id, name, industry) VALUES ('6999', '虧損科技', '其他電子業')"))
+            conn.execute(text("INSERT INTO kline_technical(date, stock_id, open, high, low, close, volume) VALUES ('2026-07-10', '6999', 50, 51, 49, 50.0, 1000)"))
+            for qd, y, q in [("2025-06-30", 2025, 2), ("2025-09-30", 2025, 3), ("2025-12-31", 2025, 4), ("2026-03-31", 2026, 1)]:
+                conn.execute(
+                    text("INSERT INTO quarterly_eps(date, stock_id, eps_basic, year, quarter, source) VALUES (:d, '6999', -1.0, :y, :q, 'mops')"),
+                    {"d": qd, "y": y, "q": q},
+                )
+            for idx in range(24):
+                yr = 2024 + ((6 + idx) // 12)
+                mo = ((6 + idx) % 12) + 1
+                conn.execute(
+                    text("INSERT INTO daily_market_valuation(date, stock_id, pb_ratio, source, updated_at) VALUES (:d, '6999', :pb, 'twse_openapi', '2026-07-10')"),
+                    {"d": f"{yr:04d}-{mo:02d}-15", "pb": 1.0 + idx * 0.05},
+                )
+
+            # 4) Windfall <4.5x PE stock 4967 (misclassified in non-cyclical group) with 24m own PB -> ok_own_pb!
+            conn.execute(text("INSERT INTO stock_basic(stock_id, name, industry) VALUES ('4967', '十銓', '半導體業')"))
+            conn.execute(text("INSERT INTO stock_theme_cache(stock_id, name, industry, precise_group) VALUES ('4967', '十銓', '半導體業', '伺服器代工-ODM/OEM')"))
+            conn.execute(text("INSERT INTO kline_technical(date, stock_id, open, high, low, close, volume) VALUES ('2026-07-10', '4967', 206, 208, 204, 206.0, 4000)"))
+            for qd, y, q in [("2025-06-30", 2025, 2), ("2025-09-30", 2025, 3), ("2025-12-31", 2025, 4), ("2026-03-31", 2026, 1)]:
+                conn.execute(
+                    text("INSERT INTO quarterly_eps(date, stock_id, eps_basic, year, quarter, source) VALUES (:d, '4967', 22.5, :y, :q, 'mops')"),
+                    {"d": qd, "y": y, "q": q},
+                )
+            for idx in range(24):
+                yr = 2024 + ((6 + idx) // 12)
+                mo = ((6 + idx) % 12) + 1
+                conn.execute(
+                    text("INSERT INTO daily_market_valuation(date, stock_id, pb_ratio, source, updated_at) VALUES (:d, '4967', :pb, 'twse_openapi', '2026-07-10')"),
+                    {"d": f"{yr:04d}-{mo:02d}-15", "pb": 1.1 + idx * 0.06},
+                )
+
+            # 5) Healthy financial stock 2882 with 24m own PE (~12x) and ONLY spot PB (no 20m own PB) -> preserves ok_own_pe!
+            fin_peers = ["2882", "2883", "2884", "2885", "2886", "2887", "2888"]
+            for idx, fsid in enumerate(fin_peers):
+                conn.execute(text("INSERT INTO stock_basic(stock_id, name, industry) VALUES (:s, :s, '金融保險')"), {"s": fsid})
+                conn.execute(text("INSERT INTO kline_technical(date, stock_id, open, high, low, close, volume) VALUES ('2026-07-10', :s, 60, 61, 59, 60.0, 3000)"), {"s": fsid})
+                conn.execute(
+                    text("INSERT INTO daily_market_valuation(date, stock_id, pb_ratio, source, updated_at) VALUES ('2026-07-10', :s, :pb, 'twse_openapi', '2026-07-10')"),
+                    {"s": fsid, "pb": 0.70 + idx * 0.12},
+                )
+            for qd, y, q in [("2025-06-30", 2025, 2), ("2025-09-30", 2025, 3), ("2025-12-31", 2025, 4), ("2026-03-31", 2026, 1)]:
+                conn.execute(
+                    text("INSERT INTO quarterly_eps(date, stock_id, eps_basic, year, quarter, source) VALUES (:d, '2882', 1.25, :y, :q, 'mops')"),
+                    {"d": qd, "y": y, "q": q},
+                )
+            for idx in range(24):
+                yr = 2024 + ((6 + idx) // 12)
+                mo = ((6 + idx) % 12) + 1
+                conn.execute(
+                    text("INSERT INTO monthly_pe(ym, stock_id, close_avg, ttm_eps, pe) VALUES (:ym, '2882', 60, 5, :pe)"),
+                    {"ym": f"{yr:04d}-{mo:02d}", "pe": 9.0 + idx * 0.3},
+                )
+
+        with Session(engine) as db:
+            rebuild_valuation_snapshot(db, as_of)
+            csc = get_valuation(db, "2002", as_of)
+            csc_row = list_valuations(db, stock_ids="2002")[0]
+            nanya = get_valuation(db, "2408", as_of)
+            loss_tech = get_valuation(db, "6999", as_of)
+            teamgroup = get_valuation(db, "4967", as_of)
+            cathay = get_valuation(db, "2882", as_of)
+
+        # 2002 中鋼 -> ok_peer_pb, current_pe=None, scenario_valuations has pb entry
+        self.assertEqual(csc["snapshot"]["status"], "ok_peer_pb")
+        self.assertEqual(csc["snapshot"]["band_metric"], "pb")
+        self.assertIsNone(csc_row["current_pe"])
+        self.assertIn("cyclical_pb_primary", csc["quality_flags"])
+        self.assertTrue(csc["pb_reference"]["cross_sectional_only"])
+        self.assertEqual(len(csc["scenario_valuations"]), 1)
+        self.assertEqual(csc["scenario_valuations"][0]["band_metric"], "pb")
+
+        # 2408 南亞科 (ttm=50, close=230 -> PE=4.6x < 6.0) -> ok_own_pb
+        self.assertEqual(nanya["snapshot"]["status"], "ok_own_pb")
+        self.assertEqual(nanya["snapshot"]["band_metric"], "pb")
+        self.assertIsNone(nanya["snapshot"]["current_pe"])
+        self.assertIn("cyclical_pb_primary", nanya["quality_flags"])
+        self.assertFalse(nanya["pb_reference"]["cross_sectional_only"])
+
+        # 6999 loss-making rescued by P/B when P/S has no 12M revenue
+        self.assertEqual(loss_tech["snapshot"]["status"], "ok_own_pb")
+        self.assertEqual(loss_tech["snapshot"]["band_metric"], "pb")
+        self.assertNotIn("cyclical_pb_primary", loss_tech["quality_flags"])
+
+        # 4967 windfall PE=2.29x < 4.5x -> ok_own_pb even outside cyclical group labels
+        self.assertEqual(teamgroup["snapshot"]["status"], "ok_own_pb")
+        self.assertEqual(teamgroup["snapshot"]["band_metric"], "pb")
+        self.assertIn("cyclical_pb_primary", teamgroup["quality_flags"])
+
+        # 2882 healthy 12x own PE without 20m own PB history -> keeps ok_own_pe (with pb_reference still attached)
+        self.assertEqual(cathay["snapshot"]["status"], "ok_own_pe")
+        self.assertEqual(cathay["snapshot"]["band_metric"], "pe")
+        self.assertIsNotNone(cathay["pb_reference"])
+        engine.dispose()
+
+    def test_mops_utf8_sig_csv_decoding_yoy_parsing_and_12m_backfill(self):
+        csv_text = (
+            "出表日期,資料年月,公司代號,公司名稱,產業別,營業收入-當月營收,營業收入-上月營收,營業收入-去年當月營收,營業收入-上月比較增減(%),營業收入-去年同月增減(%)\n"
+            "115/09/10,115/08,2330,台積電,半導體業,250000000,240000000,200000000,4.17,25.00\n"
+            "115/09/10,115/08,8358,金居,電子零組件業,650000,620000,500000,4.84,30.00\n"
+        )
+        # 1) UTF-8-SIG bytes (modern mopsov format) & CP950 bytes (legacy format) both decode cleanly
+        utf8_sig_bytes = csv_text.encode("utf-8-sig")
+        cp950_bytes = csv_text.encode("cp950")
+        decoded_utf8 = _decode_mops_csv_bytes(utf8_sig_bytes)
+        decoded_cp950 = _decode_mops_csv_bytes(cp950_bytes)
+        self.assertIn("公司代號", decoded_utf8)
+        self.assertIn("公司代號", decoded_cp950)
+        parsed = _parse_twse_monthly_csv(decoded_utf8, 2026, 8)
+        self.assertEqual(len(parsed), 2)
+        by_sid = {r["stock_id"]: r for r in parsed}
+        self.assertAlmostEqual(by_sid["2330"]["revenue"], 250000000.0)
+        self.assertAlmostEqual(by_sid["2330"]["yoy_pct"], 25.0)
+        self.assertAlmostEqual(by_sid["8358"]["yoy_pct"], 30.0)
+
+        # 2) load_latest_monthly_revenue backfills missing trailing months from MOPS UTF-8-SIG CSVs
+        engine = self._new_engine()
+        with engine.begin() as conn:
+            conn.execute(text("INSERT INTO stock_basic(stock_id, name, industry) VALUES ('2330', '台積電', '半導體業')"))
+            # Seed only latest month (2026-11) -> 11 missing months in trailing 12M window
+            conn.execute(
+                text("INSERT INTO monthly_revenue(date, stock_id, revenue, revenue_year, revenue_month, yoy_pct) VALUES ('2026-11-01', '2330', 300000, 2026, 11, 20.0)")
+            )
+
+        def fake_get(url, **kwargs):
+            resp = MagicMock()
+            resp.raise_for_status.return_value = None
+            if "openapi" in url:
+                resp.status_code = 200
+                resp.json.return_value = [
+                    {"公司代號": "2330", "資料年月": "11511", "營業收入-當月營收": "300000", "營業收入-去年同月增減(%)": "20.0"},
+                ]
+                return resp
+            if "mopsov.twse.com.tw/nas/t21/sii/" in url:
+                resp.status_code = 200
+                resp.content = utf8_sig_bytes
+                return resp
+            resp.status_code = 404
+            resp.content = b""
+            return resp
+
+        with Session(engine) as db:
+            with patch("backend.services.financial_loader.requests.get", side_effect=fake_get):
+                res = load_latest_monthly_revenue(db)
+            distinct_months = db.execute(
+                text("SELECT COUNT(DISTINCT date) FROM monthly_revenue WHERE stock_id='2330'")
+            ).scalar()
+        self.assertEqual(res["backfill_months_filled"], 11)
+        self.assertEqual(int(distinct_months or 0), 12)
         engine.dispose()
 
 

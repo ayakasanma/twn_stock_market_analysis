@@ -223,10 +223,24 @@ def _to_float(v: Any) -> float | None:
         return None
 
 
+def _decode_mops_csv_bytes(content: Any) -> str:
+    """Decode MOPS CSV payloads (UTF-8-SIG on modern mopsov mirrors, CP950 on legacy archives)."""
+    if not isinstance(content, (bytes, bytearray)):
+        return ""
+    for enc, errors in (("utf-8-sig", "strict"), ("cp950", "ignore"), ("utf-8", "ignore")):
+        try:
+            txt = content.decode(enc, errors=errors)
+        except UnicodeDecodeError:
+            continue
+        if "公司代號" in txt and "當月營收" in txt:
+            return txt
+    return ""
+
+
 def _parse_twse_monthly_csv(raw: str, revenue_year: int, revenue_month: int) -> list[dict[str, Any]]:
     """
     解析 MOPS 月營收 CSV（sii/otc 共用）。
-    只抽：公司代號 + 當月營收。
+    抽取：公司代號 + 當月營收 +（若有）去年同月增減(%)。
     """
     rows: list[dict[str, Any]] = []
     if not raw:
@@ -235,6 +249,7 @@ def _parse_twse_monthly_csv(raw: str, revenue_year: int, revenue_month: int) -> 
     reader = csv.reader(io.StringIO(raw))
     idx_sid = None
     idx_rev = None
+    idx_yoy = None
 
     for line in reader:
         if not line:
@@ -246,6 +261,7 @@ def _parse_twse_monthly_csv(raw: str, revenue_year: int, revenue_month: int) -> 
         if "公司代號" in head and "當月營收" in head:
             idx_sid = next((i for i, c in enumerate(cells) if "公司代號" in c), None)
             idx_rev = next((i for i, c in enumerate(cells) if "當月營收" in c), None)
+            idx_yoy = next((i for i, c in enumerate(cells) if "去年同月增減" in c), None)
             continue
         if idx_sid is None or idx_rev is None:
             continue
@@ -257,6 +273,11 @@ def _parse_twse_monthly_csv(raw: str, revenue_year: int, revenue_month: int) -> 
         rev = _to_float(cells[idx_rev])
         if rev is None:
             continue
+        yoy_val = (
+            _to_float(cells[idx_yoy])
+            if (idx_yoy is not None and idx_yoy < len(cells))
+            else None
+        )
         rows.append(
             {
                 "date": date(revenue_year, revenue_month, 1).isoformat(),
@@ -264,6 +285,7 @@ def _parse_twse_monthly_csv(raw: str, revenue_year: int, revenue_month: int) -> 
                 "revenue": float(rev),
                 "revenue_year": int(revenue_year),
                 "revenue_month": int(revenue_month),
+                "yoy_pct": yoy_val,
             }
         )
     return rows
@@ -275,28 +297,28 @@ def _fetch_twse_monthly_revenue(roc_year: int, month: int, market: str) -> list[
     - market='sii'：上市
     - market='otc'：上櫃
     """
-    # MOPS 歷史檔不同時期有不同網域/檔名格式，逐一嘗試
+    # MOPS 歷史檔目前以 mopsov.twse.com.tw 最穩定且回傳 UTF-8-SIG，優先嘗試再 fallback 舊網域
     candidates = [
+        f"https://mopsov.twse.com.tw/nas/t21/{market}/t21sc03_{roc_year}_{month}.csv",
+        f"https://mopsov.twse.com.tw/nas/t21/{market}/t21sc03_{roc_year}_{month:02d}.csv",
         f"https://mops.twse.com.tw/nas/t21/{market}/t21sc03_{roc_year}_{month}.csv",
         f"https://mops.twse.com.tw/nas/t21/{market}/t21sc03_{roc_year}_{month:02d}.csv",
         f"https://mopsfin.twse.com.tw/nas/t21/{market}/t21sc03_{roc_year}_{month}.csv",
         f"https://mopsfin.twse.com.tw/nas/t21/{market}/t21sc03_{roc_year}_{month:02d}.csv",
-        f"https://mopsov.twse.com.tw/nas/t21/{market}/t21sc03_{roc_year}_{month}.csv",
-        f"https://mopsov.twse.com.tw/nas/t21/{market}/t21sc03_{roc_year}_{month:02d}.csv",
     ]
     raw = ""
     for url in candidates:
         try:
             resp = requests.get(
                 url,
-                timeout=25,
+                timeout=20,
                 verify=True,
                 headers={"User-Agent": "Mozilla/5.0"},
             )
             if resp.status_code != 200:
                 continue
-            txt = resp.content.decode("cp950", errors="ignore")
-            if "公司代號" in txt and "當月營收" in txt:
+            txt = _decode_mops_csv_bytes(resp.content)
+            if txt:
                 raw = txt
                 break
         except Exception:
@@ -325,12 +347,12 @@ def _fetch_mops_monthly_revenue_via_browser(
     用真實瀏覽器 session 嘗試抓 MOPS 歷史月報 CSV 內容。
     """
     candidates = [
+        f"https://mopsov.twse.com.tw/nas/t21/{market}/t21sc03_{roc_year}_{month}.csv",
+        f"https://mopsov.twse.com.tw/nas/t21/{market}/t21sc03_{roc_year}_{month:02d}.csv",
         f"https://mops.twse.com.tw/nas/t21/{market}/t21sc03_{roc_year}_{month}.csv",
         f"https://mops.twse.com.tw/nas/t21/{market}/t21sc03_{roc_year}_{month:02d}.csv",
         f"https://mopsfin.twse.com.tw/nas/t21/{market}/t21sc03_{roc_year}_{month}.csv",
         f"https://mopsfin.twse.com.tw/nas/t21/{market}/t21sc03_{roc_year}_{month:02d}.csv",
-        f"https://mopsov.twse.com.tw/nas/t21/{market}/t21sc03_{roc_year}_{month}.csv",
-        f"https://mopsov.twse.com.tw/nas/t21/{market}/t21sc03_{roc_year}_{month:02d}.csv",
     ]
     raw = ""
     for u in candidates:
@@ -543,17 +565,101 @@ def _load_monthly_revenue_from_twse_openapi_latest(db: Session, sid_set: set[str
     return _upsert_monthly_revenue_rows(db, list(dedup.values()))
 
 
-def load_latest_monthly_revenue(db: Session) -> dict[str, Any]:
-    """快速同步最新公告月營收並立即重算缺失 YoY，供每日估值刷新使用。"""
+def _backfill_missing_recent_monthly_revenue(
+    db: Session,
+    sid_set: set[str],
+    *,
+    target_months: int = 12,
+    as_of: date | None = None,
+) -> dict[str, int]:
+    """Fail-soft backfill of missing months in the trailing 12-month revenue window via MOPS CSVs.
+
+    Ensures the valuation engine has a contiguous 12-month TTM revenue history for `current_ps`
+    and `peer_ps` without re-fetching months that are already populated in SQLite.
+    """
+    if not sid_set or target_months <= 0:
+        return {"rows_upserted": 0, "months_filled": 0}
+    today = as_of or date.today()
+    latest_row = db.execute(text("SELECT MAX(date) FROM monthly_revenue")).fetchone()
+    anchor_month: date | None = None
+    if latest_row and latest_row[0]:
+        try:
+            anchor_month = _month_start(date.fromisoformat(str(latest_row[0])[:10]))
+        except ValueError:
+            anchor_month = None
+    if anchor_month is None:
+        anchor_month = _add_months(_month_start(today), -1 if today.day >= 11 else -2)
+
+    coverage_rows = db.execute(
+        text(
+            """
+            SELECT revenue_year, revenue_month, COUNT(DISTINCT stock_id)
+            FROM monthly_revenue
+            WHERE revenue_year IS NOT NULL AND revenue_month IS NOT NULL
+            GROUP BY revenue_year, revenue_month
+            """
+        )
+    ).fetchall()
+    covered_counts: dict[tuple[int, int], int] = {}
+    for ry_raw, rm_raw, cnt_raw in coverage_rows:
+        ry = _parse_valid_int_in_range(ry_raw, 1900, 2200)
+        rm = _parse_valid_int_in_range(rm_raw, 1, 12)
+        if ry is not None and rm is not None:
+            covered_counts[(ry, rm)] = int(cnt_raw or 0)
+
+    min_stocks_for_covered = min(500, max(1, int(len(sid_set) * 0.5)))
+    missing_months: list[date] = []
+    for offset in range(int(target_months)):
+        m_dt = _add_months(anchor_month, -offset)
+        if covered_counts.get((m_dt.year, m_dt.month), 0) < min_stocks_for_covered:
+            missing_months.append(m_dt)
+
+    if not missing_months:
+        return {"rows_upserted": 0, "months_filled": 0}
+
+    rows_written = 0
+    months_filled = 0
+    consecutive_empty = 0
+    for m_dt in missing_months:
+        roc_y = m_dt.year - 1911
+        if roc_y <= 0:
+            continue
+        month_rows: list[dict[str, Any]] = []
+        month_rows.extend(_fetch_twse_monthly_revenue(roc_y, m_dt.month, "sii"))
+        month_rows.extend(_fetch_twse_monthly_revenue(roc_y, m_dt.month, "otc"))
+        filtered = [r for r in month_rows if r.get("stock_id") in sid_set]
+        if not filtered:
+            consecutive_empty += 1
+            if consecutive_empty >= 2:
+                break
+            continue
+        consecutive_empty = 0
+        dedup: dict[tuple[str, str], dict[str, Any]] = {}
+        for r in filtered:
+            dedup[(r["date"], r["stock_id"])] = r
+        rows_written += _upsert_monthly_revenue_rows(db, list(dedup.values()))
+        months_filled += 1
+    return {"rows_upserted": rows_written, "months_filled": months_filled}
+
+
+def load_latest_monthly_revenue(db: Session, *, backfill_months: int = 12) -> dict[str, Any]:
+    """快速同步最新公告月營收、補齊近 12 個月缺口並立即重算缺失 YoY，供每日估值刷新使用。"""
     ensure_financial_tables(db)
     sid_set = set(_stock_ids_4digit(db))
     if not sid_set:
         return {"rows_upserted": 0, "yoy_updated": 0, "stocks": 0, "status": "no_stock_basic"}
     rows = _load_monthly_revenue_from_twse_openapi_latest(db, sid_set)
+    backfill = _backfill_missing_recent_monthly_revenue(
+        db,
+        sid_set,
+        target_months=max(0, int(backfill_months)),
+    )
+    rows += int(backfill.get("rows_upserted") or 0)
     yoy_updated = _recalc_monthly_revenue_yoy(db)
     latest = db.execute(text("SELECT MAX(date) FROM monthly_revenue")).fetchone()
     return {
         "rows_upserted": rows,
+        "backfill_months_filled": int(backfill.get("months_filled") or 0),
         "yoy_updated": yoy_updated,
         "stocks": len(sid_set),
         "latest_date": str(latest[0]) if latest and latest[0] else None,

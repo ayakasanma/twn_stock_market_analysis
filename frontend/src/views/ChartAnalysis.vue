@@ -1084,6 +1084,7 @@ import {
   formatPercent,
   formatRowMultiple,
   formatSignedPercent,
+  isPbValuation,
   isPsValuation,
   parseMetricAnchors,
   parseNumberList,
@@ -1718,26 +1719,32 @@ const valuationIsPs = computed(() => {
   if (valuationIsNonOk.value) return false;
   return isPsValuation(valuationSnapshot.value) || isPsValuation(valuation.value?.primary_valuation);
 });
+const valuationIsPb = computed(() => {
+  if (valuationIsNonOk.value || valuationIsPs.value) return false;
+  return isPbValuation(valuationSnapshot.value) || isPbValuation(valuation.value?.primary_valuation);
+});
 const valuationSummaryRow = computed(() => {
   const val = valuation.value;
   const snap = valuationSnapshot.value;
   if (!val && !snap) return null;
   const isPs = valuationIsPs.value;
+  const isPb = valuationIsPb.value;
+  const isNonPe = isPs || isPb;
   const currentClose = valuationFinite(snap?.current_close)
     ?? valuationFinite(val?.current_close)
     ?? valuationFinite(latestBar.value?.close);
   return {
     ...(snap || {}),
     status: snap?.status ?? val?.primary_valuation?.status ?? null,
-    band_metric: isPs ? "ps" : (snap?.band_metric || val?.primary_valuation?.band_metric || "pe"),
+    band_metric: isPs ? "ps" : (isPb ? "pb" : (snap?.band_metric || val?.primary_valuation?.band_metric || "pe")),
     valuation_method: snap?.valuation_method || val?.primary_valuation?.method || null,
     current_close: currentClose,
-    current_pe: isPs ? null : (valuationFinite(snap?.current_pe) ?? valuationFinite(val?.current_pe)),
+    current_pe: isNonPe ? null : (valuationFinite(snap?.current_pe) ?? valuationFinite(val?.current_pe)),
     current_ps: valuationFinite(val?.current_ps) ?? valuationFinite(snap?.current_ps),
     fair_price: valuationFinite(val?.fair_price) ?? valuationFinite(snap?.fair_price),
     upside_to_fair_pct: valuationFinite(val?.upside_to_fair_pct) ?? valuationFinite(snap?.upside_to_fair_pct),
-    pe_percentile: isPs ? null : (valuationFinite(val?.pe_percentile) ?? valuationFinite(snap?.pe_percentile)),
-    peer_pe_percentile: isPs ? null : (valuationFinite(val?.peer_pe_percentile) ?? valuationFinite(snap?.peer_pe_percentile)),
+    pe_percentile: isNonPe ? null : (valuationFinite(val?.pe_percentile) ?? valuationFinite(snap?.pe_percentile)),
+    peer_pe_percentile: isNonPe ? null : (valuationFinite(val?.peer_pe_percentile) ?? valuationFinite(snap?.peer_pe_percentile)),
     pb_ratio: valuationFinite(val?.pb_ratio) ?? valuationFinite(snap?.pb_ratio) ?? valuationFinite(val?.pb_reference?.pb_ratio),
     dividend_yield: valuationFinite(val?.dividend_yield) ?? valuationFinite(snap?.dividend_yield),
     official_pe: valuationFinite(val?.official_pe) ?? valuationFinite(snap?.official_pe),
@@ -1758,7 +1765,7 @@ const valuationBounds = computed(() => {
   return bounds.length === 5 && bounds.every((v, i) => v > 0 && (i === 0 || v > bounds[i - 1])) ? bounds : [];
 });
 const valuationCurrentPe = computed(() => (
-  valuationIsPs.value || valuationIsNonOk.value ? null : computeRowPe(valuationSummaryRow.value)
+  valuationIsPs.value || valuationIsPb.value || valuationIsNonOk.value ? null : computeRowPe(valuationSummaryRow.value)
 ));
 const valuationMultipleDisplay = computed(() => (
   valuationIsNonOk.value ? EM_DASH : formatRowMultiple(valuationSummaryRow.value)
@@ -1770,7 +1777,7 @@ const valuationUpsidePct = computed(() => (
   valuationIsNonOk.value ? null : computeUpsidePct(valuationSummaryRow.value)
 ));
 const valuationPercentileMeta = computed(() => {
-  if (valuationIsPs.value || valuationIsNonOk.value) return null;
+  if (valuationIsPs.value || valuationIsPb.value || valuationIsNonOk.value) return null;
   const row = valuationSummaryRow.value;
   const ownPct = valuationFinite(row?.pe_percentile);
   if (ownPct !== null) return { label: "歷史分位", value: formatPercent(ownPct, 0) };
@@ -1878,6 +1885,20 @@ const valuationOverlayPlan = computed(() => {
       mode: "flat_ps",
       isTimeVarying: false,
       label: "同業前瞻 P/S 估值帶",
+      legendBounds: flatBounds,
+      peMultiples: [],
+      series: flatBounds.map((v) => [{ time: start, value: v }, { time: end, value: v }]),
+    };
+  }
+
+  if (valuationIsPb.value) {
+    if (flatBounds.length !== 5) return empty;
+    const isOwnPb = snap?.status === "ok_own_pb" || snap?.valuation_method === "own_pb";
+    return {
+      available: true,
+      mode: "flat_pb",
+      isTimeVarying: false,
+      label: isOwnPb ? "自身歷史 P/B 估值帶" : "同業 P/B 淨值估值帶",
       legendBounds: flatBounds,
       peMultiples: [],
       series: flatBounds.map((v) => [{ time: start, value: v }, { time: end, value: v }]),

@@ -46,6 +46,7 @@ import {
   formatSignedPercent,
   formatTierRange,
   hasMeaningfulConsensus,
+  isPbValuation,
   isPsValuation,
   isSafeHttpUrl,
   matchesValuationPreset,
@@ -2224,4 +2225,160 @@ test("T5 BUG-VAL-08 & BUG-VAL-11: mergeValuationDetail strips non-plain-object s
   assert.equal(bySid["2303"], null);
   assert.equal(bySid["8358"], "https://ok.example/report?id=1");
 });
+
+test("First-class P/B primary valuation: detection, formatters, river mode, merge transitions, compare/CSV & quality flags", () => {
+  const pbRow = {
+    stock_id: "2002",
+    name: "中鋼",
+    industry: "鋼鐵工業",
+    precise_group: "鋼鐵",
+    status: "ok_peer_pb",
+    valuation_method: "peer_pb",
+    band_metric: "pb",
+    band_source: "industry",
+    peer_count: 18,
+    current_close: 19.5,
+    annual_eps_est: 0.05,
+    ttm_eps: 0.05,
+    pb_ratio: 0.88,
+    dividend_yield: 2.1,
+    pe_percentile: 99.0,
+    peer_pe_percentile: 95.0,
+    price_b1: 18.0,
+    price_b2: 21.0,
+    price_b3: 24.0,
+    price_b4: 28.0,
+    price_b5: 32.0,
+    anchor_values_json: JSON.stringify([0.7, 0.81, 0.95, 1.08, 1.26, 1.44]),
+    price_anchors_json: JSON.stringify([15.5, 18.0, 21.0, 24.0, 28.0, 32.0]),
+    tier: "便宜",
+    quality_flags: [
+      "cyclical_pb_primary",
+      "official_pe_eps_calibrated",
+      "aggressive_run_rate_extrapolation",
+    ],
+  };
+
+  assert.equal(isPbValuation(pbRow), true);
+  assert.equal(isPsValuation(pbRow), false);
+  assert.equal(isPbValuation({ status: "ok_own_pb" }), true);
+  assert.equal(isPbValuation({ valuation_method: "own_pb" }), true);
+  assert.equal(isPbValuation({ status: "ok_own_pe", band_metric: "pe" }), false);
+
+  assert.equal(computeRowPe(pbRow), null);
+  assert.equal(formatRowMultiple(pbRow), "0.88x P/B");
+  assert.equal(formatRowMultiple({ band_metric: "pb", pb_ratio: null }), "P/B 估值");
+  assert.equal(valuationStatusLabel("ok_own_pb"), "自身 P/B");
+  assert.equal(valuationStatusLabel("ok_peer_pb"), "同業 P/B");
+  assert.equal(valuationMethodLabel("own_pb"), "自身歷史 P/B");
+  assert.equal(valuationMethodLabel("peer_pb"), "同業 P/B 估值");
+  assert.equal(forecastMethodLabel("own_pb"), "自身 P/B");
+  assert.equal(forecastMethodLabel("peer_pb"), "同業 P/B");
+
+  // New accuracy quality flags resolve with proper metadata
+  const flagDescs = describeQualityFlags(pbRow.quality_flags);
+  assert.equal(flagDescs.length, 3);
+  assert.equal(flagDescs[0].shortLabel, "P/B 主估值");
+  assert.equal(flagDescs[1].shortLabel, "官方PE校正EPS");
+  assert.equal(flagDescs[2].shortLabel, "推估偏樂觀");
+  assert.equal(flagDescs[2].tone, "warn");
+
+  // buildDetailFromRow scrubs PE/percentiles on P/B rows
+  const pbDetail = buildDetailFromRow(pbRow);
+  assert.equal(pbDetail.snapshot.current_pe, null);
+  assert.equal(pbDetail.snapshot.pe_percentile, null);
+  assert.equal(pbDetail.peer_pe_percentile, null);
+  assert.deepEqual(pbDetail.pe_quantiles, []);
+  assert.equal(pbDetail.primary_valuation.band_metric, "pb");
+  assert.equal(pbDetail.primary_valuation.status, "ok_peer_pb");
+
+  // buildFallbackScenarios emits P/B base scenario
+  const scenarios = buildFallbackScenarios(pbDetail);
+  assert.equal(scenarios.length, 1);
+  assert.equal(scenarios[0].band_metric, "pb");
+  assert.equal(scenarios[0].method, "peer_pb");
+  assert.equal(scenarios[0].current_pe, null);
+  assert.equal(scenarios[0].eps, null);
+  assert.deepEqual(scenarios[0].price_bounds, [18.0, 21.0, 24.0, 28.0, 32.0]);
+
+  // River chart enters pb_mode empty state cleanly
+  const river = buildPeRiverChartModel(pbDetail);
+  assert.equal(river.status, "pb_mode");
+  assert.equal(river.isPb, true);
+  assert.equal(river.isPs, false);
+
+  // Sorting by pe_percentile pushes P/B rows to NULLS LAST
+  const peRow = {
+    stock_id: "2330",
+    name: "台積電",
+    status: "ok_own_pe",
+    band_metric: "pe",
+    current_close: 1000,
+    annual_eps_est: 50,
+    current_pe: 20,
+    pe_percentile: 40,
+    price_b2: 950,
+    price_b3: 1100,
+    tier: "合理",
+  };
+  const sortedByPct = sortValuationRows([pbRow, peRow], "pe_percentile", "asc");
+  assert.equal(sortedByPct[0].stock_id, "2330");
+  assert.equal(sortedByPct[1].stock_id, "2002");
+
+  // Mode transitions: PE -> PB scrubs stale PE fields; PB -> PE restores PE cleanly
+  const peDetail = buildDetailFromRow(peRow);
+  const peToPb = mergeValuationDetail(peDetail, {
+    stock_id: "2330",
+    snapshot: {
+      status: "ok_own_pb",
+      valuation_method: "own_pb",
+      band_metric: "pb",
+      current_close: 90,
+      pb_ratio: 1.2,
+      price_b1: 70,
+      price_b2: 85,
+      price_b3: 100,
+      price_b4: 115,
+      price_b5: 130,
+      tier: "合理",
+    },
+  });
+  assert.equal(peToPb.snapshot.band_metric, "pb");
+  assert.equal(peToPb.snapshot.status, "ok_own_pb");
+  assert.equal(peToPb.snapshot.current_pe, null);
+  assert.equal(peToPb.snapshot.pe_percentile, null);
+  assert.equal(peToPb.primary_valuation.band_metric, "pb");
+  assert.equal(peToPb.primary_valuation.method, "own_pb");
+
+  const pbToPe = mergeValuationDetail(peToPb, {
+    stock_id: "2330",
+    snapshot: {
+      status: "ok_own_pe",
+      valuation_method: "own_pe",
+      band_metric: "pe",
+      current_close: 1000,
+      annual_eps_est: 50,
+      tier: "合理",
+    },
+  });
+  assert.equal(pbToPe.snapshot.band_metric, "pe");
+  assert.equal(pbToPe.snapshot.status, "ok_own_pe");
+  assert.equal(pbToPe.snapshot.current_pe, 20);
+  assert.equal(pbToPe.primary_valuation.band_metric, "pe");
+
+  // Compare tray & CSV exclude P/B rows from PE/percentile & lowestPe highlight
+  const compare = buildValuationCompareItems([pbRow, peRow], ["2002", "2330"]);
+  assert.equal(compare.items[0].isPb, true);
+  assert.equal(compare.items[0].current_pe, null);
+  assert.equal(compare.items[0].pe_percentile, null);
+  assert.equal(compare.highlights.lowestPeId, "2330");
+
+  const csv = buildValuationCsv([pbRow]);
+  const dataCols = csv.replace(/^\uFEFF/, "").trim().split("\r\n")[1].split(",");
+  assert.equal(dataCols[9], "");   // 本益比(PE) blank
+  assert.equal(dataCols[11], "0.88"); // P/B populated
+  assert.equal(dataCols[17], "");  // PE百分位 blank
+  assert.equal(dataCols[19], "同業 P/B");
+});
+
 
