@@ -3,7 +3,9 @@ import test from "node:test";
 import {
   assessStrategyDecisionDate,
   assessWatchlistRowDate,
+  describeWatchlistBlock,
   detectStandardTrendlines,
+  isScreenerStale,
   isStrategyDecisionExecutable,
   isWatchlistPlanExecutable,
   latestIsoDate,
@@ -749,6 +751,125 @@ test("detectStandardTrendlines detects MA20/MA60 and horizontal S/R confluences 
   );
   assert.ok(withConfluence.uptrend.confluenceSummary.includes("水平支撐"));
   assert.ok(withConfluence.uptrend.confluences.length <= 2);
+});
+
+test("isScreenerStale detects K-line manifest ahead of screener as_of and fails safe on missing dates", () => {
+  const stale = isScreenerStale("2026-12-24", {
+    as_of: "2026-12-24",
+    incremental_updates: { kline: { as_of: "2026-12-28" } },
+  });
+  assert.equal(stale.isStale, true);
+  assert.equal(stale.manifestKlineDate, "2026-12-28");
+  assert.match(stale.label, /2026-12-28/);
+
+  assert.equal(isScreenerStale("2026-12-28", { as_of: "2026-12-28" }).isStale, false);
+  assert.equal(isScreenerStale("2026-12-28", null).isStale, false);
+  assert.equal(isScreenerStale("bad-date", { as_of: "2026-12-28" }).isStale, false);
+});
+
+test("describeWatchlistBlock distinguishes every block reason and isWatchlistPlanExecutable blocks exit_alert", () => {
+  const ctx = { latestKlineDate: "2026-12-28", payloadAsOf: "2026-12-28" };
+  const baseRow = {
+    stock_id: "2330",
+    as_of: "2026-12-28",
+    suggest_buy_range: [1000, 1020],
+    setup_score: 80,
+    valuation_tier: "合理",
+    strategy_validation: {
+      as_of: "2026-12-28",
+      signal_date: "2026-12-28",
+      is_active_signal: true,
+      decision: "wait_pullback",
+      evidence_gate: { actionable: true },
+    },
+  };
+  assert.equal(isWatchlistPlanExecutable(baseRow, ctx), true);
+
+  // Triggered exit_alert vetoes execution even if range & actionable are present
+  const exitRow = {
+    ...baseRow,
+    strategy_validation: { ...baseRow.strategy_validation, exit_alert: { triggered: true } },
+  };
+  assert.equal(isWatchlistPlanExecutable(exitRow, ctx), false);
+  const exitBlock = describeWatchlistBlock(exitRow, ctx);
+  assert.equal(exitBlock.code, "exit_alert");
+  assert.equal(exitBlock.badgeTone, "neg");
+  assert.equal(exitBlock.shortReason, "主力投信同賣");
+
+  // wait_chip_confirmation
+  const chipBlock = describeWatchlistBlock({
+    ...baseRow,
+    strategy_validation: {
+      ...baseRow.strategy_validation,
+      decision: "wait_chip_confirmation",
+      chip_confirmation: { pass_count: 1, required_count: 3 },
+    },
+  }, ctx);
+  assert.equal(chipBlock.code, "wait_chip_confirmation");
+  assert.equal(chipBlock.shortReason, "待籌碼確認（1/3）");
+
+  // wait_entry_open
+  const openBlock = describeWatchlistBlock({
+    ...baseRow,
+    strategy_validation: { ...baseRow.strategy_validation, decision: "wait_entry_open" },
+  }, ctx);
+  assert.equal(openBlock.code, "wait_entry_open");
+  assert.equal(openBlock.shortReason, "待隔日開盤");
+
+  // wait_integrated_confirmation (valuation expensive vs low score)
+  const valBlock = describeWatchlistBlock({
+    ...baseRow,
+    valuation_tier: "昂貴",
+    action: "等待綜合條件確認",
+    strategy_validation: { ...baseRow.strategy_validation, final_decision: "wait_integrated_confirmation" },
+  }, ctx);
+  assert.equal(valBlock.code, "wait_integrated_confirmation");
+  assert.equal(valBlock.shortReason, "估值偏貴");
+
+  const scoreBlock = describeWatchlistBlock({
+    ...baseRow,
+    setup_score: 55,
+    action: "等待綜合條件確認",
+    strategy_validation: { ...baseRow.strategy_validation, final_decision: "wait_integrated_confirmation" },
+  }, ctx);
+  assert.equal(scoreBlock.code, "wait_integrated_confirmation");
+  assert.equal(scoreBlock.shortReason, "建倉分偏低");
+
+  // avoid_or_reduce
+  const avoidBlock = describeWatchlistBlock({
+    ...baseRow,
+    strategy_validation: { ...baseRow.strategy_validation, decision: "avoid_or_reduce" },
+  }, ctx);
+  assert.equal(avoidBlock.code, "avoid_or_reduce");
+  assert.equal(avoidBlock.badgeTone, "neg");
+  assert.equal(avoidBlock.shortReason, "出貨警示");
+
+  // inactive wait_for_signal
+  const inactiveBlock = describeWatchlistBlock({
+    ...baseRow,
+    strategy_validation: { ...baseRow.strategy_validation, is_active_signal: false, decision: "wait_for_signal" },
+  }, ctx);
+  assert.equal(inactiveBlock.code, "wait_for_signal");
+  assert.equal(inactiveBlock.shortReason, "今日未觸發");
+
+  // isStrategyDecisionExecutable also blocks exit_alert.triggered === true in 3-way lockstep
+  const executableDecision = {
+    as_of: "2026-12-28",
+    signal_date: "2026-12-28",
+    is_active_signal: true,
+    decision: "buy_on_confirmation",
+    evidence_gate: { actionable: true },
+    entry: { range: [100, 105] },
+  };
+  assert.equal(isStrategyDecisionExecutable(executableDecision, "2026-12-28"), true);
+  assert.equal(
+    isStrategyDecisionExecutable({ ...executableDecision, exit_alert: { triggered: true } }, "2026-12-28"),
+    false,
+  );
+  assert.equal(
+    isStrategyDecisionExecutable({ ...executableDecision, exit_alert: { triggered: false } }, "2026-12-28"),
+    true,
+  );
 });
 
 

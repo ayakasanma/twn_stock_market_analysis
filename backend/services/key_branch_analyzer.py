@@ -175,8 +175,8 @@ def _overnight_flip_rate(branch_df: pd.DataFrame) -> tuple[Optional[float], int]
         buy_sum = 0.0
         sample = 0
         for i in range(len(dates) - 1):
-            # 僅接受相隔不超過 4 個日曆日（含週末/連假之相鄰交易日），避免把 5 日波段誤判成隔日沖。
-            if (dates[i + 1] - dates[i]).days > 4:
+            # 僅接受真正相鄰交易日（次日或週五→週一），避免把週一買週五賣之多日波段誤判為隔日沖。
+            if not _is_consecutive_trading_pair(dates[i], dates[i + 1], None):
                 continue
             bi = float(b_scaled[i])
             sn = float(s_scaled[i + 1])
@@ -400,6 +400,7 @@ def _build_recent_battle(
     if not math.isfinite(market_volume_5d) or market_volume_5d < 0.0:
         market_volume_5d = 0.0
     coverage_factor = min(1.0, max(0.0, float(coverage_days) / 5.0))
+
     def enrich(row: dict[str, Any]) -> None:
         net = abs(float(row.get("recent_5d_net") or 0))
         if not math.isfinite(net):
@@ -409,13 +410,31 @@ def _build_recent_battle(
             volume_pct = 0.0
         confidence = float(row.get("confidence_score") or 0) / 100.0
         weighted_key = float(row.get("key_score") or 0) * confidence
-        volume_component = min(volume_pct / 2.0, 1.0) * 100.0
+        # Symmetric quality for battle: excludes the ±5 recent_net tilt and avoids
+        # crushing sell-dominant branches that lack historical buy-event samples.
+        battle_base = float(row.get("battle_quality_score") if row.get("battle_quality_score") is not None else (row.get("key_score") or 40.0))
+        volume_component = min(volume_pct / 5.0, 1.0) * 100.0
         row["market_volume_pct"] = round(volume_pct, 3)
         row["weighted_key_score"] = round(weighted_key, 2)
-        row["strength_score"] = round(0.55 * volume_component + 0.45 * weighted_key, 2)
+        row["strength_score"] = round(0.60 * volume_component + 0.40 * battle_base, 2)
 
     for row in results:
         enrich(row)
+
+    buyers = [row for row in results if int(row.get("recent_5d_net") or 0) > 0]
+    sellers = [row for row in results if int(row.get("recent_5d_net") or 0) < 0]
+
+    def _side_total(rows: list[dict[str, Any]]) -> float:
+        tot = 0.0
+        for row in rows:
+            v = abs(float(row.get("recent_5d_net") or 0))
+            if math.isfinite(v) and v > 0:
+                tot += v
+        return tot if math.isfinite(tot) else 0.0
+
+    total_buyers = _side_total(buyers)
+    total_sellers = _side_total(sellers)
+    total_both = total_buyers + total_sellers
 
     def side_summary(rows: list[dict[str, Any]], side: str) -> dict[str, Any]:
         values = [(row, abs(float(row.get("recent_5d_net") or 0))) for row in rows]
@@ -434,8 +453,32 @@ def _build_recent_battle(
         )
         if not math.isfinite(weighted_key):
             weighted_key = 0.0
-        activity_score = min(market_pct / 5.0, 1.0) * 100.0
-        raw_score = 0.50 * activity_score + 0.35 * weighted_key + 0.15 * concentration
+        weighted_battle_quality = (
+            sum(
+                float(
+                    row.get("battle_quality_score")
+                    if row.get("battle_quality_score") is not None
+                    else (row.get("key_score") or 40.0)
+                )
+                * value
+                for row, value in values
+            )
+            / total
+            if total
+            else 0.0
+        )
+        if not math.isfinite(weighted_battle_quality):
+            weighted_battle_quality = 0.0
+        # Widen market-volume saturation to 15% and blend relative buyer-vs-seller share
+        # so equal volume/quality produces an unbiased tie rather than saturating both sides at 5%.
+        activity_score = min(market_pct / 15.0, 1.0) * 100.0
+        relative_share = (total / total_both * 100.0) if total_both > 0 else 0.0
+        raw_score = (
+            0.40 * activity_score
+            + 0.30 * relative_share
+            + 0.20 * weighted_battle_quality
+            + 0.10 * concentration
+        )
         score = raw_score * coverage_factor
         top = max(values, key=lambda item: item[1], default=(None, 0.0))[0]
         return {
@@ -456,8 +499,6 @@ def _build_recent_battle(
             ),
         }
 
-    buyers = [row for row in results if int(row.get("recent_5d_net") or 0) > 0]
-    sellers = [row for row in results if int(row.get("recent_5d_net") or 0) < 0]
     buyer_summary = side_summary(buyers, "buyers")
     seller_summary = side_summary(sellers, "sellers")
     gap = float(buyer_summary["score"]) - float(seller_summary["score"])
@@ -466,10 +507,10 @@ def _build_recent_battle(
         conclusion = f"最近 5 個交易日僅有 {coverage_days} 日分點資料，暫不判定買賣方勝負。"
     elif gap >= 7:
         winner = "buyers"
-        conclusion = "近 5 日買方在量能占比與可靠關鍵度加權後勝出，短線承接較強。"
+        conclusion = "近 5 日買方在量能占比、相對淨額比重與去偏分點品質加權後勝出，短線承接較強。"
     elif gap <= -7:
         winner = "sellers"
-        conclusion = "近 5 日賣方在量能占比與可靠關鍵度加權後勝出，短線賣壓較強。"
+        conclusion = "近 5 日賣方在量能占比、相對淨額比重與去偏分點品質加權後勝出，短線賣壓較強。"
     else:
         winner = "balanced"
         conclusion = "近 5 日買賣方加權強度接近，暫無明確主導方。"
@@ -483,19 +524,19 @@ def _build_recent_battle(
         "winner": winner,
         "score_gap": round(abs(gap), 1),
         "conclusion": conclusion,
-        "method": "強度 =（50% 分點淨額占全股量能 + 35% 關鍵度×樣本信心 + 15% 主導分點集中度）×五日資料覆蓋率；少於 3 日不判定勝負。",
+        "method": "強度 =（40% 分點淨額占全股量能[15%上限] + 30% 買賣相對淨額占比 + 20% 去偏分點品質 + 10% 主導分點集中度）×五日資料覆蓋率；少於 3 日不判定勝負。",
     }
 
 
 def _compose_key_score(stats: dict[str, Any]) -> tuple[float, list[str]]:
     """
-    綜合分數（0~100）— 權證小哥心法參數版本。
-    - 前瞻報酬 edge_t5 / edge_t10 正向 -> 加分
+    綜合分數（0~100）— 權證小哥心法參數版本（含超額報酬去漂移）。
+    - 前瞻超額報酬 edge_t5 / edge_t10 正向 -> 加分
     - 勝率 >55% 額外加分
     - 隔日沖率 >= 0.7 大扣分；0.5~0.7 小扣分
     - 近期淨買正向 -> 加分
     - 近成本分數 -> 加分（避免把舊爆量早就離場的分點誤列）
-    - 集中度 top3_conc 高 -> 加分
+    - 單一分點同側佔比 top3_conc 高（>= 8% / 15%） -> 加分
     - 事件樣本 < 8 -> 大扣且不可列為關鍵
     """
     reasons: list[str] = []
@@ -519,31 +560,52 @@ def _compose_key_score(stats: dict[str, Any]) -> tuple[float, list[str]]:
     if e5 is not None and math.isfinite(float(e5)):
         effective_e5 = float(e5) * reliability
         score += max(min(effective_e5 * 1.0, 12.0), -12.0)
-        if e5 >= 2.0 and ev >= MIN_BRANCH_EVENTS:
-            reasons.append(f"T+5 平均報酬 {e5:.2f}%")
+        if e5 >= 1.5 and ev >= MIN_BRANCH_EVENTS:
+            reasons.append(f"T+5 超額報酬 {e5:+.2f}%")
     if e10 is not None and math.isfinite(float(e10)):
         effective_e10 = float(e10) * reliability
         score += max(min(effective_e10 * 0.65, 10.0), -10.0)
-        if e10 >= 3.0 and ev >= MIN_BRANCH_EVENTS:
-            reasons.append(f"T+10 平均報酬 {e10:.2f}%")
+        if e10 >= 2.5 and ev >= MIN_BRANCH_EVENTS:
+            reasons.append(f"T+10 超額報酬 {e10:+.2f}%")
 
-    # 勝率
+    # 勝率（相對於個股基準漂移之超額勝率）
     if w5 is not None and w5 >= 55 and (stats.get("samples_t5") or 0) >= MIN_BRANCH_EVENTS:
         score += 7.0
-        reasons.append(f"T+5 勝率 {w5:.1f}%")
+        reasons.append(f"T+5 超額勝率 {w5:.1f}%")
     if w10 is not None and w10 >= 55 and (stats.get("samples_t10") or 0) >= MIN_BRANCH_EVENTS:
         score += 4.0
 
     # 隔日沖率懲罰
+    flip_penalty = 0.0
     if of is not None:
         if of >= OVERNIGHT_FLIP_STRONG:
-            score -= 25.0
+            flip_penalty = -25.0
+            score += flip_penalty
             reasons.append(f"隔日沖率 {of*100:.0f}%（扣）")
         elif of >= OVERNIGHT_FLIP_MODERATE:
-            score -= 10.0
+            flip_penalty = -10.0
+            score += flip_penalty
             reasons.append(f"半隔日沖 {of*100:.0f}%（扣）")
 
-    # 近期動能
+    # 單一分點佔同側總淨額集中度（已修正分母並校準門檻 8% / 15%）
+    conc_bonus = 0.0
+    if conc >= 0.08:
+        conc_bonus += 4.0
+    if conc >= 0.15:
+        conc_bonus += 3.0
+    score += conc_bonus
+
+    # Symmetric battle quality (excludes ±5 recent_net tilt and avoids penalizing
+    # pure sell-side branches for lacking historical buy-event samples).
+    battle_quality = 40.0 + flip_penalty + conc_bonus
+    if ev >= MIN_BRANCH_EVENTS:
+        if e5 is not None and math.isfinite(float(e5)):
+            battle_quality += max(min(float(e5) * reliability * 0.8, 10.0), -10.0)
+        if e10 is not None and math.isfinite(float(e10)):
+            battle_quality += max(min(float(e10) * reliability * 0.5, 8.0), -8.0)
+    stats["battle_quality_score"] = round(max(0.0, min(100.0, battle_quality)), 2)
+
+    # 近期動能（僅用於 key_score 排序，不注入 battle_quality_score）
     if recent > 0:
         score += 5.0
         reasons.append(f"近期淨買 {int(recent)}")
@@ -555,12 +617,6 @@ def _compose_key_score(stats: dict[str, Any]) -> tuple[float, list[str]]:
     if near_cost is not None and near_cost >= 1 - NEAR_COST_RANGE_PCT:
         score += 4.0
         reasons.append("股價仍在分點均價附近")
-
-    # 集中度
-    if conc >= 0.40:
-        score += 4.0
-    if conc >= 0.65:
-        score += 3.0
 
     # Sample confidence is an explicit score component, not a footnote.
     if ev < MIN_BRANCH_EVENTS:
@@ -746,8 +802,30 @@ def _load_kline_lookup(
     return _build_kline_lookup_from_rows(rows, start_dt, end_dt)
 
 
+def _is_consecutive_trading_pair(
+    d0: date,
+    d1: date,
+    kline_date_idx: dict[date, int] | None,
+) -> bool:
+    if d1 <= d0:
+        return False
+    if kline_date_idx is not None:
+        i0 = kline_date_idx.get(d0)
+        i1 = kline_date_idx.get(d1)
+        if i0 is not None and i1 is not None:
+            return (i1 - i0) == 1
+    # Fallback when K-line calendar is absent: accept next calendar day or Friday -> Monday.
+    gap = (d1 - d0).days
+    if gap == 1:
+        return True
+    if d0.weekday() == 4 and d1.weekday() == 0 and gap == 3:
+        return True
+    return False
+
+
 def _fast_overnight_flip_rate(
     rows_g: list[tuple[datetime, str, Any, float, float, float]],
+    kline_date_idx: dict[date, int] | None = None,
 ) -> tuple[Optional[float], int]:
     n = len(rows_g)
     if n < 2:
@@ -765,7 +843,9 @@ def _fast_overnight_flip_rate(
     buy_sum = 0.0
     sample = 0
     for i in range(n - 1):
-        if (rows_g[i + 1][0].date() - rows_g[i][0].date()).days > 4:
+        d0 = rows_g[i][0].date()
+        d1 = rows_g[i + 1][0].date()
+        if not _is_consecutive_trading_pair(d0, d1, kline_date_idx):
             continue
         bi = rows_g[i][3] / scale if scale != 1.0 else rows_g[i][3]
         sn = rows_g[i + 1][4] / scale if scale != 1.0 else rows_g[i + 1][4]
@@ -815,6 +895,39 @@ def _fast_branch_vwap(
     return vwap if math.isfinite(vwap) and vwap > 0.0 else None
 
 
+def _compute_stock_baseline_forward_returns(
+    kline_closes: list[float],
+    fwd_days: tuple[int, ...],
+) -> dict[int, float]:
+    """Compute unconditional average T+L forward return over the stock's own lookback window."""
+    n_kline = len(kline_closes)
+    baselines: dict[int, float] = {}
+    for L in fwd_days:
+        step = int(L)
+        if step <= 0 or n_kline <= step + 1:
+            baselines[L] = 0.0
+            continue
+        total = 0.0
+        cnt = 0
+        # Entry matches event study semantics: signal on bar i -> entry close[i+1], exit close[i+1+L].
+        for entry in range(1, n_kline - step):
+            e_close = kline_closes[entry]
+            x_close = kline_closes[entry + step]
+            if (
+                math.isfinite(e_close)
+                and math.isfinite(x_close)
+                and e_close > 0.0
+                and x_close > 0.0
+            ):
+                r = (x_close - e_close) / e_close
+                if math.isfinite(r):
+                    total += r
+                    cnt += 1
+        avg = (total / cnt) if cnt > 0 else 0.0
+        baselines[L] = avg if math.isfinite(avg) else 0.0
+    return baselines
+
+
 def _fast_evaluate_branch_events(
     rows_g: list[tuple[datetime, str, Any, float, float, float]],
     kline_dates: list[datetime],
@@ -822,10 +935,13 @@ def _fast_evaluate_branch_events(
     kline_vol_by_dt: dict[datetime, float],
     fwd_days: tuple[int, ...],
     min_net_ratio: float = 0.003,
+    baseline_fwd: dict[int, float] | None = None,
 ) -> dict[str, Any]:
     n_kline = len(kline_dates)
     if not rows_g or n_kline == 0:
         return {"events": 0}
+    if baseline_fwd is None:
+        baseline_fwd = _compute_stock_baseline_forward_returns(kline_closes, fwd_days)
     returns: dict[int, list[float]] = {d: [] for d in fwd_days}
     event_count = 0
     for dt, _trader, _raw_p, buy_f, _sell_f, net_f in rows_g:
@@ -856,11 +972,15 @@ def _fast_evaluate_branch_events(
         arr = returns[L]
         if arr:
             n_arr = len(arr)
-            avg = sum(arr) / n_arr
-            if not math.isfinite(avg):
-                avg = sum(x / n_arr for x in arr)
-            edge = avg * 100.0 if math.isfinite(avg) else float("nan")
-            win = sum(1 for x in arr if x > 0.0) / n_arr
+            base_r = float(baseline_fwd.get(L, 0.0))
+            if not math.isfinite(base_r):
+                base_r = 0.0
+            excess_arr = [x - base_r for x in arr]
+            avg_ex = sum(excess_arr) / n_arr
+            if not math.isfinite(avg_ex):
+                avg_ex = sum(x / n_arr for x in excess_arr)
+            edge = avg_ex * 100.0 if math.isfinite(avg_ex) else float("nan")
+            win = sum(1 for x in excess_arr if x > 0.0) / n_arr
             out[f"edge_t{L}"] = round(edge, 3) if math.isfinite(edge) else None
             out[f"win_rate_t{L}"] = round(win * 100.0, 2)
             out[f"samples_t{L}"] = n_arr
@@ -876,6 +996,7 @@ def _fast_recent_activity(
     as_of: date,
     recent_5_dates: set[datetime],
     recent_20_dates: set[datetime],
+    kline_date_idx: dict[date, int] | None = None,
 ) -> dict[str, Any]:
     if not rows_g:
         return {}
@@ -910,22 +1031,36 @@ def _fast_recent_activity(
                 r5_sell_days += 1
         if (dt in recent_20_dates) if use_r20_set else (dt > r20_cut):  # type: ignore[operator]
             r20_sum += net_f
-    streak = 0
-    streak_side = None
-    for row in reversed(rows_g):
-        value = row[5]
-        side = "buy" if value > 0.0 else "sell" if value < 0.0 else None
-        if side is None:
-            if streak:
-                break
-            continue
-        if streak_side is None:
-            streak_side = side
-        if side != streak_side:
-            break
-        streak += 1
+
     last_dt = rows_g[-1][0]
     last_net = rows_g[-1][5]
+    # Anchor activity_streak to recent 5 sessions: if the branch has been inactive for
+    # more than 5 trading days (or its latest row has zero net), do not report a stale streak.
+    is_recent = (last_dt in recent_5_dates) if use_r5_set else (last_dt > r5_cut)  # type: ignore[operator]
+    streak = 0
+    streak_side = None
+    if is_recent:
+        prev_row_d: date | None = None
+        for row in reversed(rows_g):
+            cur_d = row[0].date()
+            value = row[5]
+            side = "buy" if value > 0.0 else "sell" if value < 0.0 else None
+            if side is None:
+                break
+            if prev_row_d is not None:
+                if kline_date_idx is not None:
+                    i_prev = kline_date_idx.get(prev_row_d)
+                    i_cur = kline_date_idx.get(cur_d)
+                    if i_prev is not None and i_cur is not None and (i_prev - i_cur) > 2:
+                        break
+                elif (prev_row_d - cur_d).days > 5:
+                    break
+            if streak_side is None:
+                streak_side = side
+            if side != streak_side:
+                break
+            streak += 1
+            prev_row_d = cur_d
     return {
         "recent_5d_net": int(round(r5_sum)) if math.isfinite(r5_sum) else 0,
         "recent_20d_net": int(round(r20_sum)) if math.isfinite(r20_sum) else 0,
@@ -1067,11 +1202,26 @@ def analyze_stock_key_branches(
 
     if not math.isfinite(total_stock_activity) or total_stock_activity <= 0.0:
         total_stock_activity = 1.0
+    total_stock_buy_activity = 0.0
+    total_stock_sell_activity = 0.0
+    for rows_g in branch_groups.values():
+        for _dt, _trader, _raw_p, _buy_f, _sell_f, net_f in rows_g:
+            if net_f > 0.0:
+                total_stock_buy_activity += net_f
+            elif net_f < 0.0:
+                total_stock_sell_activity += -net_f
+    if not math.isfinite(total_stock_buy_activity) or total_stock_buy_activity <= 0.0:
+        total_stock_buy_activity = total_stock_activity
+    if not math.isfinite(total_stock_sell_activity) or total_stock_sell_activity <= 0.0:
+        total_stock_sell_activity = total_stock_activity
+
     recent_delta = int(round(RECENT_WINDOW_DAYS * 1.6))
     recent_cutoff_d = as_of - timedelta(days=recent_delta) if as_of.toordinal() > recent_delta else date.min
     recent_cutoff_dt = datetime(recent_cutoff_d.year, recent_cutoff_d.month, recent_cutoff_d.day)
     recent_5_dates = set(kline_dates[-5:])
     recent_20_dates = set(kline_dates[-20:])
+    kline_date_idx = {dt.date(): idx for idx, dt in enumerate(kline_dates)} if kline_dates else None
+    baseline_fwd = _compute_stock_baseline_forward_returns(kline_closes, fwd_days)
     market_volume_5d = float(sum(kline_vols[-5:])) if kline_vols else 0.0
     if not math.isfinite(market_volume_5d) or market_volume_5d < 0.0:
         market_volume_5d = 0.0
@@ -1111,7 +1261,15 @@ def analyze_stock_key_branches(
                 buy_side_net += net_f
             elif net_f < 0.0:
                 sell_side_net += -net_f
-        if not math.isfinite(total_net) or abs(total_net) < min_total_net_shares:
+        activity = _fast_recent_activity(
+            rows_g, as_of, recent_5_dates, recent_20_dates, kline_date_idx=kline_date_idx
+        )
+        recent_5d_net_val = abs(int(activity.get("recent_5d_net") or 0))
+        # Retain active 5d buyers/sellers even if 180d cumulative total_net nets near zero
+        # (e.g. a branch that accumulated earlier and just finished dumping this week).
+        if not math.isfinite(total_net) or (
+            abs(total_net) < min_total_net_shares and recent_5d_net_val < min_total_net_shares
+        ):
             continue
         if not math.isfinite(recent_net):
             recent_net = 0.0
@@ -1121,12 +1279,17 @@ def analyze_stock_key_branches(
             sell_side_net = 0.0
 
         trader = rows_g[-1][1] or ""
-        side_activity = buy_side_net if total_net >= 0.0 else sell_side_net
-        share_conc = side_activity / total_stock_activity if total_stock_activity > 0.0 else 0.0
+        if total_net >= 0.0:
+            side_activity = buy_side_net
+            side_denom = total_stock_buy_activity
+        else:
+            side_activity = sell_side_net
+            side_denom = total_stock_sell_activity
+        share_conc = side_activity / side_denom if side_denom > 0.0 else 0.0
         if not math.isfinite(share_conc):
             share_conc = 0.0
 
-        flip_rate, flip_samples = _fast_overnight_flip_rate(rows_g)
+        flip_rate, flip_samples = _fast_overnight_flip_rate(rows_g, kline_date_idx=kline_date_idx)
         vwap = _fast_branch_vwap(rows_g, kline_mid_by_dt)
         near_cost = None
         if vwap and current_close:
@@ -1135,7 +1298,12 @@ def analyze_stock_key_branches(
                 near_cost = max(0.0, 1.0 - deviation)
 
         stats = _fast_evaluate_branch_events(
-            rows_g, kline_dates, kline_closes, kline_vol_by_dt, fwd_days=fwd_days
+            rows_g,
+            kline_dates,
+            kline_closes,
+            kline_vol_by_dt,
+            fwd_days=fwd_days,
+            baseline_fwd=baseline_fwd,
         )
 
         nature = classify_branch_from_history(
@@ -1148,7 +1316,6 @@ def analyze_stock_key_branches(
             as_of=as_of,
             use_nature_cache=use_nature_cache,
         )
-        activity = _fast_recent_activity(rows_g, as_of, recent_5_dates, recent_20_dates)
         behavior = nature or "retail"
         if nature != "foreign":
             if (flip_rate or 0.0) >= OVERNIGHT_FLIP_STRONG:
@@ -1192,6 +1359,7 @@ def analyze_stock_key_branches(
 
         key_score, reasons = _compose_key_score(score_stats)
         entry["key_score"] = key_score
+        entry["battle_quality_score"] = score_stats.get("battle_quality_score", 40.0)
         entry["confidence_score"] = round(min(100.0, float(entry["events"]) / 12.0 * 100.0), 1)
         entry["reasons"] = reasons
         entry["is_key"] = (

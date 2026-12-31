@@ -56,7 +56,7 @@
             <th>估值</th>
             <th>分批計畫</th>
             <th>盤勢</th>
-            <th>分點</th>
+            <th>10日分點分</th>
             <th>重點判斷</th>
           </tr>
           </thead>
@@ -70,14 +70,14 @@
               <span v-if="r.hot_tags?.length" class="tag-line">{{ r.hot_tags.slice(0, 2).join(" · ") }}</span>
             </td>
             <td class="setup-cell">
-              <strong class="num" :class="r.setup_score >= 78 ? 'positive' : (r.setup_score >= 66 ? 'warn' : 'muted')">
+              <strong class="num" :class="setupScoreClass(r)">
                 {{ r.setup_score?.toFixed(1) }}
               </strong>
-              <span :class="rowDateStatus(r).isHistorical ? 'warn' : 'sub-meta'">
+              <span :class="actionToneClass(r)">
                 {{ rowDateStatus(r).isHistorical ? `歷史：${r.action}` : r.action }}
               </span>
             </td>
-            <td class="validation-cell" :title="rowDateStatus(r).detail || ''">
+            <td class="validation-cell" :title="rowDateStatus(r).detail || rowBlockMeta(r).detailReason || ''">
               <template v-if="rowDateStatus(r).isHistorical">
                 <span class="ui-pill warn">{{ r.strategy_validation?.is_active_signal === false ? "歷史・待更新" : "歷史訊號" }}</span>
                 <small v-if="rowDateStatus(r).strategyDate" class="num">策略日 {{ rowDateStatus(r).strategyDate }}</small>
@@ -87,9 +87,12 @@
                 <small>{{ rowDateStatus(r).detail }}</small>
               </template>
               <span v-else-if="hasExecutablePlan(r)" :class="['ui-pill', r.chase === 'chase_allowed' ? 'pos' : 'warn']">{{ chaseLabel(r.chase) }}</span>
-              <span v-else class="ui-pill muted">無可執行計畫</span>
+              <span v-else :class="['ui-pill', rowBlockMeta(r).badgeTone]">{{ rowBlockMeta(r).badgeLabel }}</span>
               <template v-if="r.strategy_validation">
-                <span class="family-name">{{ strategyFamilyLabel(r.strategy_validation.family) }}</span>
+                <span class="family-name">
+                  {{ strategyFamilyLabel(r.strategy_validation.family) }}
+                  <em v-if="r.strategy_validation.market_view" :class="['mv-mini', `mv-${rowMarketViewMeta(r).tone}`]">{{ rowMarketViewMeta(r).shortLabel }}</em>
+                </span>
                 <small v-if="!rowDateStatus(r).isHistorical && r.strategy_validation.is_active_signal === false" class="warn">未觸發（僅歷史統計）</small>
                 <small class="num">
                   {{ r.strategy_validation.family === "distribution_warning" ? "避跌" : "淨均" }}
@@ -123,7 +126,7 @@
                 </small>
               </template>
               <template v-else>
-                <strong :class="rowDateStatus(r).isHistorical ? 'warn' : 'muted'">
+                <strong :class="rowDateStatus(r).isHistorical ? 'warn' : (rowBlockMeta(r).badgeTone === 'neg' ? 'negative' : 'muted')">
                   {{ rowDateStatus(r).isHistorical ? "歷史訊號・不提供價位" : "不提供進場價" }}
                 </strong>
                 <small>{{ shortExecutionBlockReason(r) }}</small>
@@ -135,7 +138,7 @@
             </td>
             <td class="branch-cell num">
               <strong>{{ r.key_branch?.key_score ?? "-" }}</strong>
-              <span class="sub-meta">{{ r.branch_coverage_days ?? 0 }} 日覆蓋</span>
+              <span class="sub-meta">180日覆蓋 {{ r.branch_coverage_days ?? 0 }} 日</span>
             </td>
             <td class="judgement-cell">
               <span>{{ (r.reasons || []).slice(0, 2).join("；") || "-" }}</span>
@@ -211,11 +214,12 @@ import { computed, ref, shallowRef, onMounted, onBeforeUnmount } from "vue";
 import { cachedFetch, fetchJson, fetchStaticManifest, invalidate, isStaticApiMode } from "../stores/apiCache";
 import {
   assessWatchlistRowDate,
+  describeWatchlistBlock,
   isWatchlistPlanExecutable,
   normalizeIsoDate,
   resolveManifestKlineDate,
 } from "../models/chartModel.js";
-import { strategyFamilyLabel } from "../models/strategyEvidenceModel.js";
+import { describeMarketView, strategyFamilyLabel } from "../models/strategyEvidenceModel.js";
 import {
   EM_DASH,
   WATCHLIST_STORAGE_KEY,
@@ -732,41 +736,40 @@ function rowDateStatus(row) {
   return assessWatchlistRowDate(row, watchlistDateContext.value);
 }
 
+function rowBlockMeta(row) {
+  return describeWatchlistBlock(row, watchlistDateContext.value);
+}
+
+function rowMarketViewMeta(row) {
+  return describeMarketView(row?.strategy_validation?.market_view);
+}
+
 function hasExecutablePlan(row) {
   return isWatchlistPlanExecutable(row, watchlistDateContext.value);
 }
 
+function setupScoreClass(row) {
+  const block = rowBlockMeta(row);
+  if (block.code === "exit_alert" || block.code === "avoid_or_reduce") return "negative";
+  if (!hasExecutablePlan(row) && !rowDateStatus(row).isHistorical) {
+    return row.setup_score >= 78 ? "warn" : "muted";
+  }
+  return row.setup_score >= 78 ? "positive" : (row.setup_score >= 66 ? "warn" : "muted");
+}
+
+function actionToneClass(row) {
+  if (rowDateStatus(row).isHistorical) return "warn";
+  const block = rowBlockMeta(row);
+  if (block.code === "exit_alert" || block.code === "avoid_or_reduce") return "negative";
+  return "sub-meta";
+}
+
 function executionBlockReason(row) {
-  if (!row?.strategy_validation) return "今日沒有經回測且已觸發的策略訊號";
-  const dateStatus = rowDateStatus(row);
-  if (dateStatus.isHistorical) {
-    if (row.strategy_validation.is_active_signal === false) {
-      return `盤後策略基準日 ${dateStatus.strategyDate}（K 線已更新至 ${dateStatus.latestKlineDate}），當日未觸發訊號`;
-    }
-    return dateStatus.detail || "歷史訊號，待完整盤後分析更新";
-  }
-  if (!dateStatus.isConsistent) {
-    return dateStatus.detail || "策略與 K 線日期未對齊，暫不提供進場價";
-  }
-  if (row.strategy_validation.evidence_gate?.actionable !== true || row.strategy_validation.decision === "wait_backtest_evidence") {
-    return "樣本外淨期望／PF 門檻尚未通過或未知";
-  }
-  return "訊號或確認條件尚未成立";
+  return rowBlockMeta(row).detailReason;
 }
 
 function shortExecutionBlockReason(row) {
-  if (!row?.strategy_validation) return "今日無策略訊號";
-  const dateStatus = rowDateStatus(row);
-  if (dateStatus.isHistorical) {
-    return row.strategy_validation.is_active_signal === false
-      ? "待盤後更新（原日未觸發）"
-      : "待盤後完整重算";
-  }
-  if (!dateStatus.isConsistent) return "日期未對齊";
-  if (row.strategy_validation.evidence_gate?.actionable !== true || row.strategy_validation.decision === "wait_backtest_evidence") {
-    return "樣本外門檻未通過";
-  }
-  return "條件尚未成立";
+  return rowBlockMeta(row).shortReason;
 }
 
 function chaseLabel(value) {
@@ -870,6 +873,21 @@ onMounted(initPage);
 .validation-cell { min-width: 195px; }
 .validation-cell .ui-pill { display: inline-flex; margin-bottom: 0.2rem; }
 .validation-cell .family-name { color: var(--text-2); font-size: 0.8rem; font-weight: 600; line-height: 1.4; }
+.validation-cell .mv-mini {
+  display: inline-flex;
+  align-items: center;
+  margin-left: 0.3rem;
+  padding: 0.05rem 0.35rem;
+  border-radius: 4px;
+  font-style: normal;
+  font-size: 0.7rem;
+  font-weight: 700;
+  background: var(--panel);
+  color: var(--muted);
+}
+.validation-cell .mv-mini.mv-bullish { background: var(--positive-weak); color: var(--positive); }
+.validation-cell .mv-mini.mv-bearish { background: var(--negative-weak); color: var(--negative); }
+.validation-cell .mv-mini.mv-quarantined { background: var(--warn-weak); color: var(--warn); }
 .validation-cell small,
 .valuation-cell small,
 .plan-cell small,

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from datetime import date, datetime
+import math
 import time
 from typing import Any
 
@@ -133,6 +134,186 @@ def _resolve_branch_nature_cache(
     bucket = dict(base_cache) if isinstance(base_cache, dict) else {}
     by_as_of[as_of_key] = bucket
     return bucket
+
+
+def build_signal_alignment(
+    chip_summary: dict[str, Any] | None,
+    key_branches: dict[str, Any] | None,
+    strategy_decision: dict[str, Any] | None,
+    valuation: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Reconcile Strategy Lab OHLCV view, 5–20d chip flow, and execution gate."""
+    decision_obj = strategy_decision if isinstance(strategy_decision, dict) else {}
+    mv = decision_obj.get("market_view") if isinstance(decision_obj.get("market_view"), dict) else {}
+    quality_status = str(mv.get("quality_status") or "")
+    mv_stance = str(mv.get("stance") or "")
+    if quality_status == "quarantined":
+        mv_direction = "quarantined"
+    elif mv_stance == "bullish":
+        mv_direction = "bullish"
+    elif mv_stance == "bearish":
+        mv_direction = "bearish"
+    else:
+        mv_direction = "neutral"
+
+    mv_conviction = str(mv.get("conviction") or "").strip().lower()
+    raw_mv_score = mv.get("score")
+    mv_score_num: float | None = None
+    if raw_mv_score is not None and not isinstance(raw_mv_score, bool):
+        try:
+            cand = float(raw_mv_score)
+            if math.isfinite(cand):
+                mv_score_num = cand
+        except (TypeError, ValueError):
+            pass
+    is_low_conviction = (
+        mv_conviction == "low"
+        or (mv_score_num is not None and abs(mv_score_num) < 15.0)
+    )
+
+    chip_obj = chip_summary if isinstance(chip_summary, dict) else {}
+    chip_level = str(chip_obj.get("level") or "neutral")
+    if chip_level == "good":
+        chip_direction = "bullish"
+    elif chip_level == "bad":
+        chip_direction = "bearish"
+    else:
+        chip_direction = "neutral"
+
+    eff_decision = str(decision_obj.get("final_decision") or decision_obj.get("decision") or "")
+    family = str(decision_obj.get("family") or "")
+    is_active = decision_obj.get("is_active_signal")
+    evidence_gate = decision_obj.get("evidence_gate") if isinstance(decision_obj.get("evidence_gate"), dict) else {}
+    is_actionable_gate = evidence_gate.get("actionable") is True
+    exit_alert = decision_obj.get("exit_alert") if isinstance(decision_obj.get("exit_alert"), dict) else {}
+    exit_triggered = bool(exit_alert.get("triggered"))
+    integrated = decision_obj.get("integrated") if isinstance(decision_obj.get("integrated"), dict) else {}
+    risk_flags = [str(f) for f in (integrated.get("risk_flags") or []) if f]
+    val_tier = str(
+        integrated.get("valuation_tier")
+        or ((valuation or {}).get("tier") if isinstance(valuation, dict) else "")
+        or ""
+    )
+
+    blocker: str | None = None
+    if quality_status == "quarantined":
+        blocker = "資料品質隔離"
+    elif exit_triggered:
+        blocker = "主力與投信同步賣壓警戒"
+    elif eff_decision == "avoid_or_reduce":
+        blocker = "高檔量價轉弱出貨警示" if family == "distribution_warning" else "風險控管避開／減碼"
+    elif eff_decision == "wait_chip_confirmation":
+        blocker = "近期分點／集保確認未齊全"
+    elif eff_decision == "wait_integrated_confirmation":
+        blocker = risk_flags[0] if risk_flags else (f"估值為{val_tier}" if val_tier in {"昂貴", "瘋狂"} else "估值或綜合建倉評分未達門檻")
+    elif eff_decision == "wait_backtest_evidence":
+        blocker = "樣本外回測證據未達門檻"
+
+    status = "neutral"
+    severity = "none"
+    conflict_code = "none"
+    summary = "策略量價觀點與籌碼資金流未見明顯衝突。"
+
+    if quality_status == "quarantined":
+        status = "diverged"
+        severity = "warning"
+        conflict_code = "quarantined_data"
+        summary = "資料品質異常已隔離，暫停量價方向與執行判讀；請勿單憑籌碼訊號操作。"
+    elif exit_triggered and (
+        chip_direction == "bullish"
+        or mv_direction == "bullish"
+        or eff_decision in {"buy_on_confirmation", "wait_pullback", "wait_entry_open"}
+    ):
+        status = "diverged"
+        severity = "warning"
+        conflict_code = "exit_alert_override"
+        summary = "出場警戒優先：近 5 日主力與近 2 日投信同步達賣壓門檻，強制覆蓋偏多訊號，建議避開或減碼。"
+    elif (
+        eff_decision == "avoid_or_reduce"
+        and family == "distribution_warning"
+        and is_active is not False
+        and chip_direction == "bullish"
+    ):
+        status = "diverged"
+        severity = "warning"
+        conflict_code = "distribution_candle_vs_chip"
+        summary = "量價與籌碼分歧：5–20 日籌碼偏多，但當日觸發高檔量價轉弱出貨警示，以風險控管為優先。"
+    elif eff_decision == "wait_chip_confirmation" and chip_direction == "bullish":
+        status = "diverged"
+        severity = "info"
+        conflict_code = "chip_gate_mismatch"
+        summary = "籌碼口徑差異：法人 5–20 日資金流偏多，但策略進場閘門另要求近期分點／有效集保同步確認，暫不提供進場價。"
+    elif eff_decision == "wait_integrated_confirmation" and (
+        chip_direction == "bullish" or mv_direction == "bullish"
+    ):
+        status = "diverged"
+        severity = "info"
+        conflict_code = "valuation_or_setup_veto"
+        summary = "綜合條件攔截：技術訊號已觸發，但估值偏貴或綜合建倉評分未達門檻，暫緩提供進場價。"
+    elif mv_direction == "bearish" and not is_low_conviction and chip_direction == "bullish":
+        status = "diverged"
+        severity = "info"
+        conflict_code = "low_vol_vs_chip"
+        summary = "方向分歧：5–20 日籌碼資金流偏多，但策略量價觀點（年度高點接近度＋下行波動防禦，不含籌碼）偏空；實務操作以執行閘門為準。"
+    elif mv_direction == "bullish" and not is_low_conviction and chip_direction == "bearish":
+        status = "diverged"
+        severity = "info"
+        conflict_code = "low_vol_vs_chip"
+        summary = "方向分歧：策略量價防禦觀點偏多（波動較低），但近 5–20 日法人籌碼偏空調節，請留意資金流向。"
+    elif (
+        eff_decision in {"buy_on_confirmation", "wait_pullback", "wait_entry_open"}
+        and is_actionable_gate
+        and mv_direction == "bearish"
+        and not is_low_conviction
+    ):
+        status = "diverged"
+        severity = "info"
+        conflict_code = "low_vol_vs_chip"
+        summary = "訊號與大局分歧：單一家族條件已觸發，但個股量價防禦分數偏低；操作請嚴格依停損與執行條件控管。"
+    elif mv_direction == "bullish" and not is_low_conviction and chip_direction == "bullish":
+        status = "aligned_bullish"
+        severity = "none"
+        conflict_code = "none"
+        summary = "策略量價防禦與 5–20 日籌碼資金流同向偏多。"
+    elif mv_direction == "bearish" and not is_low_conviction and chip_direction == "bearish":
+        status = "aligned_bearish"
+        severity = "none"
+        conflict_code = "none"
+        summary = "策略量價防禦與 5–20 日籌碼資金流同向偏空。"
+
+    battle_winner = (
+        ((key_branches or {}).get("recent_battle") or {}).get("winner")
+        if isinstance(key_branches, dict)
+        else None
+    )
+    return {
+        "status": status,
+        "severity": severity,
+        "conflict_code": conflict_code,
+        "summary": summary,
+        "axes": [
+            {
+                "axis": "strategy_view",
+                "label": "策略量價防禦",
+                "horizon": "5–20日",
+                "direction": mv_direction,
+            },
+            {
+                "axis": "chip_flow",
+                "label": "籌碼資金流",
+                "horizon": "5–20日",
+                "direction": chip_direction,
+                "battle_winner": battle_winner,
+            },
+            {
+                "axis": "execution_gate",
+                "label": "執行閘門",
+                "horizon": "當日",
+                "state": eff_decision or "none",
+                "blocker": blocker,
+            },
+        ],
+    }
 
 
 def stock_analysis_payload(
@@ -273,6 +454,13 @@ def stock_analysis_payload(
 
     derivatives_preload = export_context.get("derivatives_cache") if export_context else None
     warrant_preload = export_context.get("warrant_cache") if export_context else None
+    chip_summary = chip_conclusion(chip, institutional, key_branches)
+    signal_alignment = build_signal_alignment(
+        chip_summary,
+        key_branches,
+        strategy_decision,
+        valuation=valuation_payload,
+    )
 
     payload = {
         "stock_id": stock_id,
@@ -284,8 +472,9 @@ def stock_analysis_payload(
         "patterns": patterns,
         "key_branches": key_branches,
         "institutional": institutional,
-        "chip_conclusion": chip_conclusion(chip, institutional, key_branches),
+        "chip_conclusion": chip_summary,
         "strategy_decision": strategy_decision,
+        "signal_alignment": signal_alignment,
         "etf": etf_payload,
         "derivatives": derivative_snapshot(
             db,

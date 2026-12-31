@@ -341,11 +341,30 @@ def screening_rising_storm(
         trust_ratio_ok = trust_ratio is not None and float(trust_ratio) >= 10.0
         trust_two_day_ok = bool(trust.get("two_day_buy"))
         retail = custodian_structure.get(stock_id, {})
-        retail_people_change = retail.get("small_people_change") if retail.get("available") else None
+        retail_stale = bool(retail.get("tdcc_stale"))
+        retail_people_change = (
+            retail.get("small_people_change")
+            if (retail.get("available") and not retail_stale)
+            else None
+        )
         retail_sell_ok = retail_people_change is not None and float(retail_people_change) < 0
         cust = cust_map.get(stock_id, {})
-        cust_delta = cust.get("delta")
+        cust_stale = bool(cust.get("tdcc_stale"))
+        cust_delta = None if cust_stale else cust.get("delta")
         cust_people = cust.get("people")
+        tdcc_stale = retail_stale or cust_stale
+        # Deduplicate collinear TDCC small-holder & total-holder counts into ONE combined
+        # concentration confirmation vote (86.7% collinear across TW market).
+        cust_ok = None if cust_delta is None else bool(float(cust_delta) < 0)
+        retail_ok_opt = None if retail_people_change is None else bool(retail_sell_ok)
+        if retail_ok_opt is not None and cust_ok is not None:
+            tdcc_concentrating_ok: bool | None = bool(retail_ok_opt and cust_ok)
+        elif retail_ok_opt is not None:
+            tdcc_concentrating_ok = retail_ok_opt
+        elif cust_ok is not None:
+            tdcc_concentrating_ok = cust_ok
+        else:
+            tdcc_concentrating_ok = None
         name = stock_meta.get(stock_id, {}).get("name", "")
         industry = stock_meta.get(stock_id, {}).get("industry", "未知")
         tc = theme_cache.get(stock_id, {})
@@ -366,8 +385,7 @@ def screening_rising_storm(
             top10_ok,
             trust_ratio_ok,
             trust_two_day_ok,
-            retail_sell_ok,
-            bool(cust_delta is not None and cust_delta < 0),
+            bool(tdcc_concentrating_ok),
         ]
         confirmation_pass = sum(1 for value in confirmation_values if value)
         available_confirmation = (
@@ -375,8 +393,7 @@ def screening_rising_storm(
             + int(top10_avail)
             + int(trust_ratio is not None)
             + int(bool(trust.get("available")))
-            + int(retail_people_change is not None)
-            + int(cust_delta is not None)
+            + int(tdcc_concentrating_ok is not None)
         )
         # The public method calls for several independent confirmations. Do not
         # lower the bar when data is missing; disclose proxy/coverage instead.
@@ -411,6 +428,7 @@ def screening_rising_storm(
             "retail_people_change": retail_people_change,
             "custodian_change": cust_delta,
             "custodian_people": cust_people,
+            "tdcc_stale": tdcc_stale,
             "ranking_score": ranking_score,
             "ranking_reason": ranking_reason,
             "factor_states": [
@@ -451,8 +469,8 @@ def screening_high_risk(
     strict_pit: bool = False,
 ) -> List[dict]:
     """
-    高危險出貨股：四特徵中至少三項。
-    1. 短線漲幅過大  2. 主力持續賣超  3. TDCC 小額級距散戶增加  4. 集保總戶數增加
+    高危險出貨股：四特徵固定達三項，且必備主力持續賣超（避免共線/逾期集保單獨覆蓋主力大買股）。
+    1. 短線漲幅過大  2. 主力持續賣超（必要）  3. TDCC 小額級距散戶增加  4. 集保總戶數增加
     """
     kdf = bulk_kline_on_date(db, as_of)
     if kdf.empty:
@@ -491,21 +509,33 @@ def screening_high_risk(
             else bool(main_1 < 0 and main_5 < 0 and main_10 < 0)
         )
         structure = custodian_structure.get(stock_id, {})
-        retail_people_change = structure.get("small_people_change")
-        retail_percent_change = structure.get("small_percent_change")
+        retail_stale = bool(structure.get("tdcc_stale"))
+        retail_people_change = None if retail_stale else structure.get("small_people_change")
+        retail_percent_change = None if retail_stale else structure.get("small_percent_change")
         cond_retail_buy = (
             None
-            if not structure.get("available")
+            if (not structure.get("available") or retail_stale)
             else bool((retail_people_change or 0) > 0 or (retail_percent_change or 0) > 0)
         )
         cust = cust_map.get(stock_id, {})
-        cust_delta = cust.get("delta")
+        cust_stale = bool(cust.get("tdcc_stale"))
+        cust_delta = None if cust_stale else cust.get("delta")
         cond_cust_up = None if cust_delta is None else (cust_delta > 0)
+        tdcc_stale = retail_stale or cust_stale
         checks = [cond_rise, cond_main_sell, cond_retail_buy, cond_cust_up]
         available = [x for x in checks if x is not None]
         score = sum(1 for x in available if x)
         need = 3
-        if len(available) >= 3 and score >= need:
+        # Keep the fixed 3-of-4 threshold AND require active main-force selling
+        # plus non-negative recent price position (never flag actively accumulated
+        # stocks via collinear TDCC double-voting, nor deep-downtrend stocks as "高檔出貨").
+        not_already_crashing = (rise is None) or (float(rise) >= 0.0)
+        if (
+            len(available) >= 3
+            and score >= need
+            and cond_main_sell is True
+            and not_already_crashing
+        ):
             cust_people = cust.get("people")
             name = stock_meta.get(stock_id, {}).get("name", "")
             industry = stock_meta.get(stock_id, {}).get("industry", "未知")
@@ -551,6 +581,7 @@ def screening_high_risk(
                 "custodian_people": cust_people,
                 "retail_people_change": retail_people_change,
                 "retail_percent_change": retail_percent_change,
+                "tdcc_stale": tdcc_stale,
                 "score": score,
                 "required": need,
                 "available_factor_count": len(available),
@@ -824,9 +855,9 @@ def screening_seven_factors(
                 f1_bear = side == "sell"
             buy_t = float(branch_factor.get("top10_buy_net") or 0.0)
             sell_t = float(branch_factor.get("top10_sell_net") or 0.0)
-            if sell_t < 0 and buy_t > abs(sell_t) * 1.5:
+            if (sell_t < 0 and buy_t > abs(sell_t) * 1.5) or (sell_t == 0 and buy_t > 0):
                 f2_bull = True
-            elif sell_t < 0 and abs(sell_t) > buy_t * 1.5:
+            elif (sell_t < 0 and abs(sell_t) > buy_t * 1.5) or (buy_t == 0 and sell_t < 0):
                 f2_bear = True
         f3_bull = f_consec_buy >= consecutive_days
         f3_bear = f_consec_sell >= consecutive_days
@@ -851,6 +882,7 @@ def screening_seven_factors(
         ]
         count_bull = sum(factors_bull)
         count_bear = sum(factors_bear)
+        net_score = count_bull - count_bear
         result.append({
             "stock_id": stock_id,
             "name": stock_meta.get(stock_id, {}).get("name", ""),
@@ -860,6 +892,8 @@ def screening_seven_factors(
             "factor_available": factor_available,
             "count_bull": count_bull,
             "count_bear": count_bear,
+            "net_score": net_score,
+            "max_achievable_factors": 5,
             "available_count": sum(factor_available),
             "f3_f_consec": f_consec_buy or -f_consec_sell,
             "f4_t_consec": t_consec_buy or -t_consec_sell,
@@ -879,6 +913,10 @@ def screening_seven_factors(
                 )
             ],
         })
+    result.sort(
+        key=lambda x: (x.get("net_score", 0), x.get("count_bull", 0), -x.get("count_bear", 0), x.get("volume", 0)),
+        reverse=True,
+    )
     return result
 
 
@@ -893,8 +931,9 @@ def generate_signal(
 ) -> dict:
     """
     依七因子與高危險結果產生買賣訊號與建議倉位、停損。
-    強勢買進：七因子>=5 多頭；一般：主力短多+技術確認；觀察：部分符合。
-    強勢賣出：高危險四特徵>=3；一般：主力轉賣+技術轉弱；停利：達目標或籌碼鬆動。
+    註：七因子中（外資連買/外資轉買）與（投信連買/投信轉買）互斥，單側實質上限為 5 項。
+    強勢買進：七因子多頭>=4 且無空頭因子（淨分>=4）；一般：淨多且主力短多+技術確認；
+    強勢賣出：高危險出貨特徵 或 七因子空頭>=4 且淨分<=-3；一般賣出：淨空頭優勢或主力轉賣+KD死叉。
     """
     stock_id = str(stock_id)
     name_row = db.execute(text("SELECT name FROM stock_basic WHERE stock_id = :sid"), {"sid": stock_id}).fetchone()
@@ -918,6 +957,11 @@ def generate_signal(
     def _safe_price(val: float) -> Optional[float]:
         return round(val, 2) if math.isfinite(val) else None
 
+    has_seven = bool(seven_result and seven_result.get("stock_id") == stock_id)
+    count_bull = int(seven_result.get("count_bull", 0)) if has_seven else 0
+    count_bear = int(seven_result.get("count_bear", 0)) if has_seven else 0
+    net_score = count_bull - count_bear
+
     # 預設
     out = {
         "stock_id": stock_id,
@@ -925,6 +969,7 @@ def generate_signal(
         "as_of": str(as_of),
         "close": close,
         "signal_type": "neutral",
+        "net_score": net_score,
         "position_pct_min": 0,
         "position_pct_max": 0,
         "target_price": None,
@@ -943,21 +988,17 @@ def generate_signal(
         out["reason"].append("高危險出貨特徵")
         out["stop_loss_price"] = _safe_price(close * stop_factor)
         return out
-    # 七因子
-    count_bull = 0
-    if seven_result and seven_result.get("stock_id") == stock_id:
-        count_bull = seven_result.get("count_bull", 0)
-        count_bear = seven_result.get("count_bear", 0)
-        if count_bear >= 5:
-            out["signal_type"] = "strong_sell"
-            out["reason"].append("七因子空頭>=5")
-            out["stop_loss_price"] = _safe_price(close * stop_factor)
-            return out
-    if count_bull >= 5:
+    # 七因子（單側可達成上限 5 項，以 >=4 且淨分主導判定強勢）
+    if has_seven and count_bear >= 4 and net_score <= -3:
+        out["signal_type"] = "strong_sell"
+        out["reason"].append(f"七因子空頭 {count_bear} 項（淨分 {net_score}）")
+        out["stop_loss_price"] = _safe_price(close * stop_factor)
+        return out
+    if has_seven and count_bull >= 4 and count_bear == 0:
         out["signal_type"] = "strong_buy"
         out["position_pct_min"] = 70
         out["position_pct_max"] = 100
-        out["reason"].append("七因子多頭>=5")
+        out["reason"].append(f"七因子多頭 {count_bull} 項（無空頭對沖）")
         out["target_price"] = _safe_price(close * 1.15)
         out["stop_loss_price"] = _safe_price(close * stop_factor)
         return out
@@ -965,24 +1006,37 @@ def generate_signal(
     main_5 = _get_institutional_net(db, stock_id, as_of, 5, strict_recency=strict_recency)
     main_10 = _get_institutional_net(db, stock_id, as_of, 10, strict_recency=strict_recency)
     kd = _kd_cross(db, stock_id, as_of, strict_recency=strict_recency)
-    if main_1 and main_5 and main_10 and main_1 > 0 and main_5 > 0 and main_10 > 0 and kd == "golden":
+    # 淨空頭優勢優先於觀察買進（避免 bull=1 / bear=4 誤發 observe_buy）
+    if (
+        (has_seven and count_bear > count_bull and count_bear >= 2)
+        or (main_1 is not None and main_5 is not None and main_1 < 0 and main_5 < 0 and kd == "death" and net_score <= 0)
+    ):
+        out["signal_type"] = "normal_sell"
+        if has_seven and count_bear > count_bull and count_bear >= 2:
+            out["reason"].append(f"七因子空頭占優（多 {count_bull} / 空 {count_bear}）")
+        else:
+            out["reason"].append("主力轉賣+KD死亡交叉")
+        out["stop_loss_price"] = _safe_price(close * stop_factor)
+        return out
+    if (
+        (main_1 and main_5 and main_10 and main_1 > 0 and main_5 > 0 and main_10 > 0 and kd == "golden" and net_score >= 0)
+        or (has_seven and count_bull >= 3 and net_score >= 2)
+    ):
         out["signal_type"] = "normal_buy"
         out["position_pct_min"] = 40
         out["position_pct_max"] = 70
-        out["reason"].append("主力短多+KD黃金交叉")
+        if has_seven and count_bull >= 3 and net_score >= 2:
+            out["reason"].append(f"七因子多頭占優（多 {count_bull} / 空 {count_bear}）")
+        else:
+            out["reason"].append("主力短多+KD黃金交叉")
         out["target_price"] = _safe_price(close * 1.10)
         out["stop_loss_price"] = _safe_price(close * stop_factor)
         return out
-    if count_bull >= 1 or (main_1 and main_1 > 0):
+    if (has_seven and net_score > 0) or (not has_seven and main_1 is not None and main_1 > 0):
         out["signal_type"] = "observe_buy"
         out["position_pct_min"] = 0
         out["position_pct_max"] = 20
-        out["reason"].append("部分條件符合")
-        out["stop_loss_price"] = _safe_price(close * stop_factor)
-        return out
-    if main_1 is not None and main_5 is not None and main_1 < 0 and main_5 < 0 and kd == "death":
-        out["signal_type"] = "normal_sell"
-        out["reason"].append("主力轉賣+KD死亡交叉")
+        out["reason"].append("部分多頭條件符合")
         out["stop_loss_price"] = _safe_price(close * stop_factor)
         return out
     return out
@@ -1361,6 +1415,16 @@ def screening_triple_confirmation(
             trust_by_sid[str(sid)] = s
 
     # 先算每檔「技術熱度」供產業廣度使用
+    market_dates_sorted = sorted(
+        {
+            pd.Timestamp(d).date()
+            for d in kdf["date"].dropna().unique()
+            if pd.Timestamp(d).date() <= as_of_d
+        }
+    )
+    market_date_idx = {d: i for i, d in enumerate(market_dates_sorted)}
+    latest_market_idx = len(market_dates_sorted) - 1
+
     stock_hot: dict[str, bool] = {}
     stock_signal: dict[str, dict[str, Any]] = {}
     for sid, g in kdf.groupby("stock_id", sort=False):
@@ -1371,7 +1435,9 @@ def screening_triple_confirmation(
         if pd.Timestamp(cur["date"]).date() != as_of_d:
             continue
 
+        open_px = _safe_finite_float(cur["open"])
         close = _safe_finite_float(cur["close"])
+        prev_close = _safe_finite_float(g.iloc[-2]["close"]) if len(g) >= 2 else None
         vol = _safe_finite_float(cur["volume"])
         if close is None or close <= 0.0 or vol is None or vol <= 0.0:
             continue
@@ -1399,6 +1465,11 @@ def screening_triple_confirmation(
         breakout_recent = (recent_max_close is not None) and (recent_max_close >= pressure * 0.98)
         breakout_ok = close >= pressure * 0.98 or breakout_recent
         trend_ok = (ma20 is not None) and (close >= ma20 * 0.98) and (slope >= -0.05)
+        # Reject high-volume down-close black distribution candles on the non-breakout path.
+        positive_candle = bool(
+            (prev_close is not None and close >= prev_close)
+            or (open_px is not None and close >= open_px)
+        )
         hot = trend_ok and vol_ratio >= 1.0
         stock_hot[str(sid)] = bool(hot)
 
@@ -1410,7 +1481,11 @@ def screening_triple_confirmation(
             "pressure_break_price": round(pressure, 2),
             "volume_ratio": round(vol_ratio, 2),
             "breakout_ok": bool(breakout_ok),
-            "tech_breakout_ok": bool((breakout_ok and vol_ratio >= 0.9) or (trend_ok and vol_ratio >= 1.2)),
+            "positive_candle": positive_candle,
+            "tech_breakout_ok": bool(
+                (breakout_ok and vol_ratio >= 0.9 and positive_candle)
+                or (trend_ok and vol_ratio >= 1.2 and positive_candle)
+            ),
             "tech_hot": bool(hot),
         }
 
@@ -1428,7 +1503,6 @@ def screening_triple_confirmation(
             industry_hot[precise] = industry_hot.get(precise, 0) + 1
 
     # 投信剛介入 + 三重交集
-    trust_recency_floor = pd.Timestamp(_safe_date_minus(as_of_d, 12))
     out: list[dict[str, Any]] = []
     for sid, sig in stock_signal.items():
         if sig["volume"] < min_volume:
@@ -1437,10 +1511,17 @@ def screening_triple_confirmation(
         trust_ok = False
         trust_recent3 = 0.0
         trust_prior7 = 0.0
+        trust_buy_days_3 = 0
+        trust_fresh = False
         by_d_full = trust_by_sid.get(sid)
         if by_d_full is not None and not by_d_full.empty:
             by_d = by_d_full.tail(12)
-            latest_trust_ts = pd.Timestamp(by_d.index[-1])
+            latest_trust_d = pd.Timestamp(by_d.index[-1]).date()
+            if latest_market_idx >= 0 and latest_trust_d in market_date_idx:
+                sessions_behind = latest_market_idx - market_date_idx[latest_trust_d]
+            else:
+                sessions_behind = sum(1 for d in market_dates_sorted if d > latest_trust_d)
+            trust_fresh = sessions_behind <= 3
             recent3 = by_d.tail(3)
             recent5 = by_d.tail(5)
             prior7 = by_d.iloc[max(0, len(by_d) - 10): max(0, len(by_d) - 3)]
@@ -1451,10 +1532,13 @@ def screening_triple_confirmation(
             if math.isfinite(r3_sum) and math.isfinite(r5_sum) and math.isfinite(p7_sum):
                 trust_recent3 = r3_sum
                 trust_prior7 = p7_sum
+                trust_buy_days_3 = int((recent3 > 0).sum())
+                # Require fresh <=3 trading days AND >=2 positive buy sessions in last 3 rows.
                 trust_ok = (
-                    latest_trust_ts >= trust_recency_floor
+                    trust_fresh
                     and len(recent3) >= 2
-                    and (recent3 > 0).sum() >= 1
+                    and trust_buy_days_3 >= 2
+                    and r3_sum > 0
                     and r5_sum > 0
                     and (trust_prior7 <= 0 or r5_sum >= trust_prior7 * 0.2)
                 )
@@ -1480,13 +1564,25 @@ def screening_triple_confirmation(
         if pillar_ok < 3:
             continue
 
-        # 綜合分數
-        tech_score = (40.0 if sig["tech_breakout_ok"] else 20.0) + min(max((sig["volume_ratio"] - 1.0) * 10.0, 0.0), 15.0)
-        trust_score = (25.0 if trust_ok else 8.0) + min(max(trust_recent3 / 1000.0, 0.0), 18.0) - min(max(trust_prior7 / 1500.0, 0.0), 8.0)
-        group_score = (20.0 if industry_ok else 6.0) + min(max((breadth - min_industry_breadth) * 35.0, 0.0), 12.0)
-        fundamental_score = 10.0 + min(max((yoy or 0.0) / 10.0, 0.0), 12.0) + min(max((eps_basic or 0.0), 0.0), 8.0)
+        # 綜合分數（底分 60 + 最高 40 分超額強度，避免全部擠在 100.0 喪失排序力）
+        tech_score = (
+            24.0
+            + (5.0 if sig.get("breakout_ok") else 0.0)
+            + min(max((sig["volume_ratio"] - 1.0) * 4.0, 0.0), 7.0)
+        )
+        trust_score = (
+            16.0
+            + min(max(trust_recent3 / 1500.0 * 10.0, 0.0), 10.0)
+            - min(max(trust_prior7 / 2000.0 * 4.0, 0.0), 4.0)
+        )
+        group_score = 12.0 + min(max((breadth - min_industry_breadth) * 20.0, 0.0), 8.0)
+        fundamental_score = (
+            8.0
+            + min(max((yoy or 0.0) / 100.0 * 6.0, 0.0), 6.0)
+            + min(max((eps_basic or 0.0) / 10.0 * 4.0, 0.0), 4.0)
+        )
         raw_ranking = tech_score + trust_score + group_score + fundamental_score
-        ranking_score = round(min(100.0, raw_ranking), 2) if math.isfinite(raw_ranking) else 0.0
+        ranking_score = round(max(0.0, min(100.0, raw_ranking)), 2) if math.isfinite(raw_ranking) else 0.0
 
         tech_reason = (
             f"壓力突破：收盤 {sig['close']:.2f} 逼近／突破壓力 {sig['pressure_break_price']:.2f}"
@@ -1496,16 +1592,10 @@ def screening_triple_confirmation(
         reasons = [
             tech_reason,
             f"量能放大：量比 {sig['volume_ratio']:.2f}",
-            f"投信剛介入：近3日淨買 {int(trust_recent3)} 張（前7日 {int(trust_prior7)} 張）",
+            f"投信剛介入：近3日買超 {trust_buy_days_3} 日合計 {int(trust_recent3)} 張（前7日 {int(trust_prior7)} 張）",
             f"族群熱度：{precise_group} {hot_n}/{total_n}（{breadth*100:.1f}%）",
             f"月營收YOY：{yoy:.1f}%；EPS：{eps_basic:.2f}",
         ]
-        if not sig["tech_breakout_ok"]:
-            reasons.append("技術面：未完全突破，先列觀察")
-        if not trust_ok:
-            reasons.append("投信：連買力道偏弱")
-        if not industry_ok:
-            reasons.append("族群熱度：尚未全面共振")
 
         hot_tags = compose_hot_tags(
             stock_id=sid,
@@ -1524,6 +1614,34 @@ def screening_triple_confirmation(
             if t not in hot_tags:
                 hot_tags.insert(0, t)
         hot_tags = hot_tags[:8]
+
+        factor_states = [
+            {
+                "id": "technical_breakout",
+                "state": "pass" if sig["tech_breakout_ok"] else "fail",
+                "value": sig["volume_ratio"],
+            },
+            {
+                "id": "trust_new_entry",
+                "state": "pass" if trust_ok else "fail",
+                "value": int(round(trust_recent3)),
+            },
+            {
+                "id": "industry_consensus",
+                "state": "pass" if industry_ok else "fail",
+                "value": round(breadth, 4),
+            },
+        ]
+        pillar_details = {
+            "breakout_ok": bool(sig.get("breakout_ok")),
+            "positive_candle": bool(sig.get("positive_candle")),
+            "tech_breakout_ok": bool(sig["tech_breakout_ok"]),
+            "trust_ok": bool(trust_ok),
+            "trust_buy_days_3": trust_buy_days_3,
+            "trust_fresh": trust_fresh,
+            "industry_ok": bool(industry_ok),
+            "fundamental_ok": bool(fundamental_ok),
+        }
 
         out.append(
             {
@@ -1550,6 +1668,8 @@ def screening_triple_confirmation(
                 "pillar_ok_count": pillar_ok,
                 "ranking_score": ranking_score,
                 "ranking_reason": "；".join(reasons),
+                "factor_states": factor_states,
+                "pillar_details": pillar_details,
             }
         )
 

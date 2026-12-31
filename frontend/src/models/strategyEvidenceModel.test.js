@@ -1,9 +1,12 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import {
+  buildSignalAlignment,
   buildStockSignalMap,
   buildStrategyEvidence,
   computeCostSummary,
+  describeMarketView,
+  effectiveStrategyDecision,
   evidenceNumber,
   exitReasonLabel,
   filterAndSortSignals,
@@ -18,6 +21,7 @@ import {
   selectMarketViewDrivers,
   sortHorizonEntries,
   sortRegimeRows,
+  strategyDecisionLabel,
   strategyExitPolicyDescription,
   strategyExitPolicyLabel,
   strategyFamilyLabel,
@@ -547,4 +551,172 @@ test("hasExecutableTradePlan and trade_plan bucket suppress stale historical sig
     }).length,
     0,
   );
+});
+
+test("describeMarketView never renders quarantined data as bearish and softens low-conviction stances", () => {
+  const quarantined = describeMarketView({
+    stance: "bearish",
+    score: 0,
+    confidence: "low",
+    quality_status: "quarantined",
+  });
+  assert.equal(quarantined.isQuarantined, true);
+  assert.equal(quarantined.tone, "quarantined");
+  assert.equal(quarantined.label, "資料隔離・暫停方向判讀");
+  assert.doesNotMatch(quarantined.label, /偏空/);
+
+  const weakBear = describeMarketView({
+    stance: "bearish",
+    score: -4.2,
+    confidence: "low",
+    horizon_label: "5–20日量價防禦",
+  });
+  assert.equal(weakBear.isLowConviction, true);
+  assert.equal(weakBear.tone, "neutral");
+  assert.equal(weakBear.label, "偏空（弱）");
+  assert.equal(weakBear.scopeLabel, "5–20日量價防禦・不含籌碼");
+
+  const lowConvFlag = describeMarketView({
+    stance: "bullish",
+    score: 18,
+    conviction: "low",
+  });
+  assert.equal(lowConvFlag.isLowConviction, true);
+  assert.equal(lowConvFlag.tone, "neutral");
+  assert.equal(lowConvFlag.label, "偏多（弱）");
+
+  const strongBull = describeMarketView({
+    stance: "bullish",
+    score: 62,
+    conviction: "high",
+  });
+  assert.equal(strongBull.tone, "bullish");
+  assert.equal(strongBull.label, "偏多研究觀點");
+  assert.equal(marketDriverLabel("downside_volatility20"), "下檔波動防禦");
+});
+
+test("effectiveStrategyDecision, wait_integrated_confirmation, and exit_alert work uniformly in filterAndSortSignals", () => {
+  const base = {
+    stock_id: "2330",
+    name: "台積電",
+    family: "ma20_pullback",
+    is_active_signal: true,
+    decision: "buy_on_confirmation",
+    final_decision: "wait_integrated_confirmation",
+    evidence_gate: { actionable: true, direction: "long" },
+    entry: { range: [1000, 1020] },
+  };
+  assert.equal(effectiveStrategyDecision(base), "wait_integrated_confirmation");
+  assert.equal(strategyDecisionLabel("wait_integrated_confirmation"), "等待綜合條件確認");
+  assert.equal(strategyDecisionLabel("toString", "策略觀察"), "策略觀察");
+  assert.equal(hasExecutableTradePlan(base), false);
+
+  const exitTriggered = {
+    ...base,
+    stock_id: "2317",
+    final_decision: "buy_on_confirmation",
+    exit_alert: { triggered: true },
+  };
+  assert.equal(hasExecutableTradePlan(exitTriggered), false);
+
+  const list = [
+    { ...base, stock_id: "3008", decision: "buy_on_confirmation", final_decision: "avoid_or_reduce" },
+    base,
+    { ...base, stock_id: "2454", decision: "buy_on_confirmation", final_decision: "wait_chip_confirmation" },
+  ];
+  assert.equal(filterAndSortSignals(list, { bucket: "integrated_wait" }).length, 1);
+  assert.equal(filterAndSortSignals(list, { decision: "wait_integrated_confirmation" }).length, 1);
+  assert.equal(filterAndSortSignals(list, { bucket: "avoid" }).length, 1);
+  assert.equal(filterAndSortSignals(list, { bucket: "chip_wait" }).length, 1);
+  assert.deepEqual(
+    filterAndSortSignals(list, { sortBy: "priority" }).map((s) => s.stock_id),
+    ["2454", "2330", "3008"],
+  );
+});
+
+test("buildSignalAlignment passes through backend alignment and computes client fallback cleanly", () => {
+  // Backend passthrough
+  const fromBackend = buildSignalAlignment({
+    signal_alignment: {
+      status: "diverged",
+      severity: "warning",
+      conflict_code: "low_vol_vs_chip",
+      summary: "後端提供之分歧說明",
+      axes: [{ axis: "strategy_view", direction: "bearish" }],
+    },
+  });
+  assert.equal(fromBackend.source, "backend");
+  assert.equal(fromBackend.status, "diverged");
+  assert.equal(fromBackend.summary, "後端提供之分歧說明");
+
+  // Client fallback: quarantined
+  const quarantined = buildSignalAlignment({
+    strategy_decision: { market_view: { quality_status: "quarantined", stance: "bearish", score: 0 } },
+    chip_conclusion: { level: "good", label: "偏多籌碼" },
+  });
+  assert.equal(quarantined.status, "diverged");
+  assert.equal(quarantined.conflictCode, "quarantined_data");
+
+  // Client fallback: exit_alert override
+  const exitOverride = buildSignalAlignment({
+    strategy_decision: {
+      decision: "avoid_or_reduce",
+      exit_alert: { triggered: true },
+      market_view: { stance: "bullish", score: 45 },
+    },
+    chip_conclusion: { level: "good", label: "偏多籌碼" },
+  });
+  assert.equal(exitOverride.status, "diverged");
+  assert.equal(exitOverride.conflictCode, "exit_alert_override");
+  assert.equal(exitOverride.severity, "warning");
+
+  // Client fallback: valuation/setup veto
+  const intVeto = buildSignalAlignment({
+    strategy_decision: {
+      decision: "buy_on_confirmation",
+      final_decision: "wait_integrated_confirmation",
+      integrated: { valuation_tier: "昂貴", setup_score: 55 },
+      market_view: { stance: "bullish", score: 40 },
+    },
+    chip_conclusion: { level: "good", label: "偏多籌碼" },
+  });
+  assert.equal(intVeto.status, "diverged");
+  assert.equal(intVeto.conflictCode, "valuation_or_setup_veto");
+  assert.match(intVeto.summary, /昂貴/);
+
+  // Client fallback: chip gate mismatch
+  const chipGate = buildSignalAlignment({
+    strategy_decision: {
+      decision: "wait_chip_confirmation",
+      chip_confirmation: { pass_count: 1, required_count: 3 },
+      market_view: { stance: "bullish", score: 40 },
+    },
+    chip_conclusion: { level: "good", label: "偏多籌碼" },
+  });
+  assert.equal(chipGate.status, "diverged");
+  assert.equal(chipGate.conflictCode, "chip_gate_mismatch");
+  assert.match(chipGate.summary, /1\/3/);
+
+  // Client fallback: strong bearish market_view vs bullish chip
+  const mvVsChip = buildSignalAlignment({
+    strategy_decision: {
+      decision: "wait_for_signal",
+      market_view: { stance: "bearish", score: -65, conviction: "high" },
+    },
+    chip_conclusion: { level: "good", label: "偏多籌碼" },
+  });
+  assert.equal(mvVsChip.status, "diverged");
+  assert.equal(mvVsChip.conflictCode, "low_vol_vs_chip");
+
+  // Aligned stays silent
+  const aligned = buildSignalAlignment({
+    strategy_decision: {
+      decision: "wait_for_signal",
+      market_view: { stance: "bullish", score: 50, conviction: "high" },
+    },
+    chip_conclusion: { level: "good", label: "偏多籌碼" },
+  });
+  assert.equal(aligned.status, "aligned_bullish");
+  assert.equal(aligned.severity, "none");
+  assert.equal(aligned.summary, "");
 });

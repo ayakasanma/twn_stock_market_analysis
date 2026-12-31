@@ -76,9 +76,31 @@ const DECISION_PRIORITY = {
   wait_pullback: 1,
   wait_entry_open: 2,
   wait_chip_confirmation: 3,
-  avoid_or_reduce: 4,
-  wait_backtest_evidence: 5,
+  wait_integrated_confirmation: 4,
+  avoid_or_reduce: 5,
+  wait_backtest_evidence: 6,
+  wait_for_signal: 7,
 };
+
+const DECISION_LABELS = {
+  buy_on_confirmation: "確認後買進",
+  wait_pullback: "等待回檔條件",
+  wait_entry_open: "等待隔日開盤",
+  wait_chip_confirmation: "等待籌碼確認",
+  wait_integrated_confirmation: "等待綜合條件確認",
+  wait_backtest_evidence: "等待樣本外證據",
+  avoid_or_reduce: "避開／減碼",
+  wait_for_signal: "等待策略觸發",
+};
+
+export function effectiveStrategyDecision(item) {
+  const raw = item?.final_decision || item?.decision || "";
+  return typeof raw === "string" ? raw.trim() : "";
+}
+
+export function strategyDecisionLabel(value, fallback = "策略觀察") {
+  return own(DECISION_LABELS, value) || fallback;
+}
 
 export function evidenceNumber(value) {
   if (value == null || typeof value === "boolean" || (typeof value === "string" && !value.trim())) return null;
@@ -129,6 +151,8 @@ export function exitReasonLabel(reason) {
 export const MARKET_DRIVER_NAMES = {
   annual_high_proximity: "年度高點接近度",
   volatility: "低波動防禦",
+  downside_volatility20: "下檔波動防禦",
+  downside_volatility: "下檔波動防禦",
   trend: "趨勢",
   signed_volume: "量價延續",
   industry_relative_strength: "產業相對強弱",
@@ -141,6 +165,246 @@ const EXCLUDED_MARKET_DRIVER_IDS = new Set(["theme_opportunity", "data_quality"]
 export function marketDriverLabel(value) {
   const key = String(value ?? "");
   return Object.hasOwn(MARKET_DRIVER_NAMES, key) ? MARKET_DRIVER_NAMES[key] : key;
+}
+
+export function describeMarketView(view) {
+  const defaultScope = "量價防禦觀點（5–20日・不含籌碼）";
+  if (!view || typeof view !== "object") {
+    return {
+      state: "missing",
+      label: "方向資料不足",
+      shortLabel: "資料不足",
+      tone: "neutral",
+      isQuarantined: false,
+      isLowConviction: false,
+      scopeLabel: defaultScope,
+    };
+  }
+  const rawHorizon = typeof view.horizon_label === "string" ? view.horizon_label.trim() : "";
+  const scopeLabel = rawHorizon
+    ? (rawHorizon.includes("不含籌碼") ? rawHorizon : `${rawHorizon}・不含籌碼`)
+    : defaultScope;
+
+  if (view.quality_status === "quarantined") {
+    return {
+      state: "quarantined",
+      label: "資料隔離・暫停方向判讀",
+      shortLabel: "資料隔離",
+      tone: "quarantined",
+      isQuarantined: true,
+      isLowConviction: true,
+      scopeLabel,
+    };
+  }
+
+  const score = evidenceNumber(view.score);
+  const stance = String(view.stance || "").trim();
+  const conviction = String(view.conviction || "").trim();
+  const isLowConviction = conviction === "low" || (score != null && Math.abs(score) < 15);
+
+  if (stance === "bullish") {
+    return isLowConviction
+      ? {
+        state: "bullish_weak",
+        label: "偏多（弱）",
+        shortLabel: "偏多(弱)",
+        tone: "neutral",
+        isQuarantined: false,
+        isLowConviction: true,
+        scopeLabel,
+      }
+      : {
+        state: "bullish",
+        label: "偏多研究觀點",
+        shortLabel: "偏多觀點",
+        tone: "bullish",
+        isQuarantined: false,
+        isLowConviction: false,
+        scopeLabel,
+      };
+  }
+
+  if (stance === "bearish") {
+    return isLowConviction
+      ? {
+        state: "bearish_weak",
+        label: "偏空（弱）",
+        shortLabel: "偏空(弱)",
+        tone: "neutral",
+        isQuarantined: false,
+        isLowConviction: true,
+        scopeLabel,
+      }
+      : {
+        state: "bearish",
+        label: "偏空研究觀點",
+        shortLabel: "偏空觀點",
+        tone: "bearish",
+        isQuarantined: false,
+        isLowConviction: false,
+        scopeLabel,
+      };
+  }
+
+  return {
+    state: "unknown",
+    label: "方向資料不足",
+    shortLabel: "資料不足",
+    tone: "neutral",
+    isQuarantined: false,
+    isLowConviction: false,
+    scopeLabel,
+  };
+}
+
+export function buildSignalAlignment(analysis) {
+  const empty = {
+    status: "neutral",
+    severity: "none",
+    conflictCode: "none",
+    summary: "",
+    axes: [],
+    source: "client_fallback",
+  };
+  if (!analysis || typeof analysis !== "object") return empty;
+
+  const backend = analysis.signal_alignment;
+  if (backend && typeof backend === "object" && typeof backend.status === "string" && backend.status.trim()) {
+    const status = backend.status.trim();
+    const summary = typeof backend.summary === "string" ? backend.summary.trim() : "";
+    const severity = typeof backend.severity === "string" && backend.severity.trim()
+      ? backend.severity.trim()
+      : (status === "diverged" ? "info" : "none");
+    return {
+      status,
+      severity,
+      conflictCode: typeof backend.conflict_code === "string" ? backend.conflict_code.trim() : "none",
+      summary,
+      axes: Array.isArray(backend.axes) ? backend.axes : [],
+      source: "backend",
+    };
+  }
+
+  const sd = analysis.strategy_decision;
+  if (!sd || typeof sd !== "object") return empty;
+  const mv = sd.market_view;
+  const mvMeta = describeMarketView(mv);
+  const effDecision = effectiveStrategyDecision(sd);
+  const chip = analysis.chip_conclusion;
+  const chipLevel = chip?.level || "neutral";
+  const battleWinner = analysis.key_branches?.recent_battle?.winner || "balanced";
+  const chipBullish = chipLevel === "good" || (chipLevel === "neutral" && battleWinner === "buyers");
+  const chipBearish = chipLevel === "bad" || (chipLevel === "neutral" && battleWinner === "sellers");
+
+  if (mvMeta.isQuarantined) {
+    return {
+      status: "diverged",
+      severity: "info",
+      conflictCode: "quarantined_data",
+      summary: "策略研究資料因報價落後或斷層暫時隔離，方向與進場判讀暫停；下方籌碼與 K 線僅供查核。",
+      axes: [],
+      source: "client_fallback",
+    };
+  }
+
+  if (sd.exit_alert?.triggered === true && (chipBullish || mv?.stance === "bullish")) {
+    return {
+      status: "diverged",
+      severity: "warning",
+      conflictCode: "exit_alert_override",
+      summary: "出場警戒優先：近 5 日分點主力與近 2 日投信同步轉賣，已覆蓋既有偏多訊號並停用買點。",
+      axes: [],
+      source: "client_fallback",
+    };
+  }
+
+  if (effDecision === "avoid_or_reduce" && sd.family === "distribution_warning" && chipBullish) {
+    return {
+      status: "diverged",
+      severity: "warning",
+      conflictCode: "distribution_candle_vs_chip",
+      summary: "量價與籌碼分歧：高檔爆量轉弱已觸發避開警示，雖近期法人／分點仍偏多，執行以風險控管優先。",
+      axes: [],
+      source: "client_fallback",
+    };
+  }
+
+  if (effDecision === "wait_integrated_confirmation") {
+    const tier = String(sd.integrated?.valuation_tier || "").trim();
+    const score = evidenceNumber(sd.integrated?.setup_score);
+    const reasons = [];
+    if (tier === "昂貴" || tier === "瘋狂") reasons.push(`估值為${tier}`);
+    if (score != null && score < 62) reasons.push(`綜合建倉分 ${Math.round(score)} 低於 62`);
+    const reasonText = reasons.length ? `但${reasons.join("且")}` : "但估值或綜合條件尚未達標";
+    return {
+      status: "diverged",
+      severity: "info",
+      conflictCode: "valuation_or_setup_veto",
+      summary: `綜合條件攔截：技術訊號已觸發，${reasonText}，暫不提供可執行進場價。`,
+      axes: [],
+      source: "client_fallback",
+    };
+  }
+
+  if (effDecision === "wait_chip_confirmation" && chipBullish) {
+    const pass = count(sd.chip_confirmation?.pass_count);
+    const req = count(sd.chip_confirmation?.required_count);
+    const progress = pass != null && req != null && req > 0 ? `（目前 ${pass}/${req}）` : "";
+    return {
+      status: "diverged",
+      severity: "info",
+      conflictCode: "chip_gate_mismatch",
+      summary: `籌碼口徑差異：下方綜合籌碼偏多，但策略進場門檻另要求近期主力與集保條件同時達標${progress}，暫列等待。`,
+      axes: [],
+      source: "client_fallback",
+    };
+  }
+
+  if (mv?.stance === "bearish" && !mvMeta.isLowConviction && chipLevel === "good") {
+    return {
+      status: "diverged",
+      severity: "info",
+      conflictCode: "low_vol_vs_chip",
+      summary: "模型與籌碼分歧：近 5–20 日籌碼偏多，但策略觀點以量價防禦與年度高點位置為主（不含籌碼），波動較高或離高點較遠時仍判偏空。",
+      axes: [],
+      source: "client_fallback",
+    };
+  }
+
+  if (mv?.stance === "bullish" && !mvMeta.isLowConviction && chipLevel === "bad") {
+    return {
+      status: "diverged",
+      severity: "info",
+      conflictCode: "low_vol_vs_chip",
+      summary: "模型與籌碼分歧：量價防禦結構偏穩健，但近期法人／分點呈現調節賣壓，仍須留意籌碼承接。",
+      axes: [],
+      source: "client_fallback",
+    };
+  }
+
+  if (
+    ["buy_on_confirmation", "wait_pullback", "wait_entry_open"].includes(effDecision)
+    && sd.evidence_gate?.actionable === true
+    && mv?.stance === "bearish"
+    && !mvMeta.isLowConviction
+  ) {
+    return {
+      status: "diverged",
+      severity: "info",
+      conflictCode: "low_vol_vs_chip",
+      summary: "訊號與大局分歧：單一家族條件已觸發，但個股量價防禦分數偏低；操作請嚴格依停損與執行條件控管。",
+      axes: [],
+      source: "client_fallback",
+    };
+  }
+
+  if (mv?.stance === "bullish" && !mvMeta.isLowConviction && chipLevel === "good") {
+    return { ...empty, status: "aligned_bullish" };
+  }
+  if (mv?.stance === "bearish" && !mvMeta.isLowConviction && chipBearish) {
+    return { ...empty, status: "aligned_bearish" };
+  }
+  return empty;
 }
 
 export function selectMarketViewDrivers(view, limit = 3) {
@@ -440,11 +704,12 @@ export function buildStrategyEvidence(payload, { evidenceOnly = true, sortBy = "
 /** Strictly enforces server evidence_gate.actionable === true and date consistency before exposing trade levels. */
 export function hasExecutableTradePlan(item, dateContext = null) {
   const values = item?.entry?.range;
-  const effectiveDecision = item?.final_decision || item?.decision;
+  const effectiveDecision = effectiveStrategyDecision(item);
   if (
     !item
     || item.is_active_signal === false
     || item.evidence_gate?.actionable !== true
+    || item.exit_alert?.triggered === true
     || !["buy_on_confirmation", "wait_pullback"].includes(effectiveDecision)
     || !Array.isArray(values)
     || values.length !== 2
@@ -506,17 +771,19 @@ export function filterAndSortSignals(signals, options = {}) {
   const filtered = list.filter((item) => {
     if (!item || typeof item !== "object") return false;
     const actionable = item.evidence_gate?.actionable === true;
+    const effDecision = effectiveStrategyDecision(item);
     if (bucket === "actionable" && !actionable) return false;
     if (bucket === "trade_plan" && !hasExecutableTradePlan(item, dateContext)) return false;
-    if (bucket === "watch_open" && !(actionable && item.decision === "wait_entry_open")) return false;
-    if (bucket === "chip_wait" && !(actionable && item.decision === "wait_chip_confirmation")) return false;
-    if (bucket === "avoid" && !(actionable && item.decision === "avoid_or_reduce")) return false;
+    if (bucket === "watch_open" && !(actionable && effDecision === "wait_entry_open")) return false;
+    if (bucket === "chip_wait" && !(actionable && effDecision === "wait_chip_confirmation")) return false;
+    if (bucket === "integrated_wait" && !(actionable && effDecision === "wait_integrated_confirmation")) return false;
+    if (bucket === "avoid" && !(actionable && effDecision === "avoid_or_reduce")) return false;
     if (bucket === "research_only" && actionable) return false;
     if (bucket === "multi_family" && (stockMap.get(String(item.stock_id || "").trim())?.count || 0) < 2) return false;
     if (bucket === "exit_alert" && !item.exit_alert?.triggered) return false;
 
     if (family && item.family !== family) return false;
-    if (decision && item.decision !== decision) return false;
+    if (decision && effDecision !== decision) return false;
     if (direction && signalDirection(item) !== direction) return false;
     if (stance && item.market_view?.stance !== stance) return false;
     if (chipPassedOnly && item.chip_confirmation?.status !== "pass") return false;
@@ -529,8 +796,9 @@ export function filterAndSortSignals(signals, options = {}) {
   });
 
   const decisionRank = (item) => {
-    const base = own(DECISION_PRIORITY, item?.decision) ?? 6;
-    return item?.evidence_gate?.actionable === true ? base : Math.max(base, 5);
+    const effDecision = effectiveStrategyDecision(item);
+    const base = own(DECISION_PRIORITY, effDecision) ?? 8;
+    return item?.evidence_gate?.actionable === true ? base : Math.max(base, 6);
   };
   const stockKey = (item) => String(item?.stock_id || "");
 

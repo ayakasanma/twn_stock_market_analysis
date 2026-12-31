@@ -57,22 +57,22 @@ v9 額外在**已選中的樣本外測試交易**上，記錄不同股票數、�
 `stock_decisions` 對每個有 K 線的四碼股票只輸出一筆當日決策：
 
 - `buy_on_confirmation`：觸發後三根內且未過度乖離，可在確認後分批。
-- `wait_pullback`：有近期訊號但不宜追價，只等月線／突破區回測。
-- `avoid_or_reduce`：出現高檔轉弱 veto，優先於多方訊號。
+- `wait_pullback`：有近期訊號但不宜追價，只等月線／突破區回測；`ma20_pullback` 對應其月線回測規則，其餘非回檔家族不再以未回測月線掛單價標示 `backtest_rule_aligned=true`。
+- `avoid_or_reduce`：出現高檔轉弱 veto 或近期 `exit_alert`，優先於多方訊號並同步寫入 `final_decision`。
 - `wait_for_signal`：目前沒有有效訊號；不製造買點，`entry.range=[]`。
-- `wait_chip_confirmation`：技術訊號存在，但近 5 日分點主力續買、TDCC 小額級距戶數下降、TDCC 總戶數下降未全數可用且通過；三項必須全過才可升級為買進。
+- `wait_chip_confirmation`：技術訊號存在，但去共線化後的近期籌碼確認未通過——需近 5 日資金流（分點 5 日淨買，或新鮮外資＋投信 5 日淨買且佔量 ≥0.5%，且雙邊皆無 `≤ -1.5%` 重賣）通過，且新鮮集保（≤21 日，合併小額與總戶數為單一 `tdcc_concentration`）未同步發散；若 TDCC 超過 `MAX_TDCC_STALE_DAYS = 21` 日未更新則標記 `tdcc_stale=true`／`unknown`，改依已驗證資金流放行而不再以過期資料鎖死。
 - `wait_backtest_evidence`：技術訊號存在，但同家族 walk-forward 樣本外淨期望不大於 0、Profit Factor 不大於 1，或樣本少於 30。此狀態不得顯示進場區、停損或目標，也不得由高建倉分數覆蓋。
-- `wait_entry_open`：v9 新家族即使樣本外證據過關，今日也只知道收盤後訊號；隔日開盤尚未出現，不能沿用收盤價臆造可執行 entry/stop/target。只能顯示研究規則和下一步觀察，後續仍受籌碼與估值 veto。
+- `wait_entry_open`：隔日開盤進場家族（`trend_filtered_reversion`、`annual_high_proximity` 以及 `persistent_momentum`／`signed_volume_continuation` 之 `time_or_emergency_stop` 變體）即使樣本外證據過關，今日也只知道收盤後訊號；隔日開盤尚未出現，不能沿用收盤價臆造可執行 entry/stop/target 或套用未回測之月線回檔掛單價。僅顯示研究規則（含 `research_execution.reference_close_stop`）與下一步觀察，後續仍受籌碼與估值 veto。
 
-每筆決策另有 `market_view`，無論是否已有可執行訊號，都必須輸出 `bullish` 或 `bearish` 的當下方向傾向、`-100..100` 分數、信心與實際 coverage。經 10 年（`2,175` 個樣本外交易日、9 個曆年、`M = 289` 全域多重檢定）嚴格 walk-forward 實證（`docs/reports/strategy_regression_analysis.md`），`market_view` 方向核心由原 `trend`／`signed_volume`（5d OOS RankIC `-0.0407`、IC-IR `-0.2969`、`0/9` 正年）升級為 **30% 年度高點接近度（`annual_high_proximity`）＋70% 低波動防禦（`volatility`）**（`mv_low_vol_only_v1`，在 1.00 總權重預算中對應 `0.27`／`0.63` 搭配 `0.10` `theme_opportunity`，模型版本維持 `open-data-strategy-research-v9` 並以 watermark `market_view_calibration` 自動失效舊快取；5d OOS RankIC `+0.0830`、IC-IR `+0.3896`、`ic_t = +18.170`、`Q5−Q1 = +0.444%`、`9/9` 正報酬年、`BH-FDR q = 0.000000`、`DSR = 1.0000`）；缺少可用因子（例如新股未滿 252 根無 `annual_high_proximity` 或單股日期無跨斷面 `volatility`）時維持 unknown 並從分母排除，絕不補零。題材只是一個最高 10% 權重的機會 overlay：已確認產品／公司揭露／驗證導入／市場敘事依證據狀態給不同強度。有可追溯來源的未實現題材不能只因尚未貢獻營收就被排除，應保留為 qualification/ramp 或 market-narrative opportunity；但它不能進入歷史標籤、不能代表已量產或已實現營收，也不能繞過樣本外 evidence gate。即使沒有其他因子，仍以當日 K 棒的確定性 tie-breaker 給方向，但信心必須維持 low。
+每筆決策另有 `market_view`，無論是否已有可執行訊號，都必須輸出 `bullish` 或 `bearish` 的當下方向傾向、`-100..100` 分數、信心、`conviction`（`low <15`／`medium <35`／`high ≥35`）、`factor_scope="ohlcv_trend_defense"`、`horizon_label="5–20日量價防禦"` 與實際 coverage。為消除對稱波動度處罰強勢上漲波動與 5 日 Spearman 偏態倒掛（純對稱低波 20 日 Q5−Q1 反而為負 `-0.501%`、且造成 67.7% 多方訊號自相矛盾），`market_view` 方向核心由 `mv_low_vol_only_v1` 升級為 **`mv_ahp_downside_vol_v2`：60% 年度高點接近度（`annual_high_proximity`，以 `0.75` 為中心線性映射 `[0.50, 1.00]`）＋40% 下檔半波動防禦（`downside_volatility20` 跨斷面低波排序，僅懲罰負報酬日波動而不處罰上漲突破）**，在 `1.00` 總權重預算中對應 `0.54`／`0.36` 搭配 `0.10` `theme_opportunity`，模型版本維持 `open-data-strategy-research-v9` 並以 watermark `market_view_calibration` 自動失效舊快取。缺少可用因子（例如新股未滿 252 根無 `annual_high_proximity` 或單股日期無跨斷面 `volatility`）時維持 unknown 並從分母排除，絕不補零；**未滿 252 根缺少 `annual_high_proximity` 時，信心一律封頂為 `medium`（絕不輸出 `high`）**。題材只是一個最高 10% 權重的機會 overlay：已確認產品／公司揭露／驗證導入／市場敘事依證據狀態給不同強度。有可追溯來源的未實現題材不能只因尚未貢獻營收就被排除，應保留為 qualification/ramp 或 market-narrative opportunity；但它不能進入歷史標籤、不能代表已量產或已實現營收，也不能繞過樣本外 evidence gate。即使沒有其他因子，仍以當日 K 棒的確定性 tie-breaker 給方向，但信心必須維持 low。
 
-`current_signals` 只列目前有效觸發，可能一檔多策略；每個家族的今日規則必須使用最近一個 walk-forward fold 實際選出的 variant，不得固定挑「優化版」或事後最好看的版本。`stock_decisions` 每檔最多一筆，供 entry signals 與個股 analysis 使用。沒有 active signal 時，偏空股票監看 `distribution_warning`，偏多股票依自身相對動能與趨勢監看 `persistent_momentum`、`breakout` 或 `ma20_pullback`；不可再用全市場 bear regime 將大多數股票一律指派為 `floor_reversal`。`backtest.stock` 只計該 selected variant 在該股的實際樣本。
+`current_signals` 只列目前有效觸發，可能一檔多策略；每個家族的今日規則必須使用最近一個 walk-forward fold 實際選出的 variant，不得固定挑「優化版」或事後最好看的版本。`stock_decisions` 每檔最多一筆，供 entry signals 與個股 analysis 使用。沒有 active signal 時，僅當 `market_view` 偏空且短線過熱（`ret5_pct ≥ 5%` 或 `ma20_gap_pct ≥ 8%`）才監看 `distribution_warning`；其餘個股依自身相對動能與趨勢監看 `annual_high_proximity`、`persistent_momentum`、`breakout` 或 `ma20_pullback`，不再把非過熱的偏空／高波強勢股一律標記為 `distribution_warning`（近期 `exit_alert` 觸發時以 `final_decision="avoid_or_reduce"` 疊加警示而不覆寫原監看家族與回測數據）。`backtest.stock` 只計該 selected variant 在該股的實際樣本。
 
 「樣本可評估」與「可執行」是兩件事。`evidence_policy` 只有在樣本外 `sample_count>=30`、扣成本 `avg_return_pct>0` 且 `profit_factor>1` 時才讓該家族產生技術買進／減碼建議。唯一的表示例外是「沒有任何虧損交易」：此時 JSON 的 `profit_factor=null` 代表數學上的無限大，只有 `win_rate_pct=100` 且其他門檻都通過時才視為 PF 分支通過；一般缺值不可套用這個例外。未通過則保留研究訊號但套用 `wait_backtest_evidence`。分點＋投信同步賣出的近期 exit veto 仍可獨立成立。
 
-entry signals 會再把估值、價格位置、法人、ETF 與分點分數合併為 `integrated` 判斷。即使技術＋近期籌碼通過，若綜合建倉分數低於 62 或估值為昂貴／瘋狂，最終仍是等待，不可讓技術卡覆蓋風險 veto。
+entry signals 會再把前瞻估值與 `eps_grade`、價格結構與下檔半波動、5/20 日外資投信佔量資金流、ETF 與分點分數合併為 `integrated` 判斷。即使技術＋近期籌碼通過（涵蓋 `buy_on_confirmation` 與 `wait_pullback`），若綜合建倉分數低於 62 或估值為昂貴／瘋狂，最終仍是 `wait_integrated_confirmation` 並清空進場／停損價，不可讓技術卡覆蓋風險 veto。
 
-出場另有近期 veto：近 5 日分點主力與近 2 日投信同時淨賣時，`exit_alert.triggered=true`，entry signal 最終改為避開／減碼。公開規則另提到投信持股超過 15% 的出場準備，但目前沒有可長期、可稽核的權威持股比例序列，因此明示 `unavailable_no_authoritative_holding_series`，不可自行估算成已通過或失敗。
+出場另有近期 veto：以 `strict_recency=True` 確保投信資料新鮮（≤3 交易日），並要求近 5 日分點主力佔量賣超 `≤ -1.5%` 且近 2 日投信佔量賣超 `≤ -1.0%`（僅在缺成交量比例時退回分點 `≤ -50` 張且投信 `≤ -20` 張）時，`exit_alert.triggered=true`，於 Strategy Lab 與 entry signal 同步輸出 `final_decision="avoid_or_reduce"`（避開／減碼）並清空可執行價位。公開規則另提到投信持股超過 15% 的出場準備，但目前沒有可長期、可稽核的權威持股比例序列，因此明示 `unavailable_no_authoritative_holding_series`，不可自行估算成已通過或失敗。
 
 ## 資料與更新
 
@@ -103,7 +103,7 @@ entry signals 會再把估值、價格位置、法人、ETF 與分點分數合�
 
 ## 離線全策略歷史回歸、Walk-Forward 參數補正與點時（PIT）防呆
 
-- **封存實證報告**：`docs/reports/strategy_regression_analysis.md` 與 `docs/reports/strategy_regression_summary.json`（`strategy-regression-summary-v1`，`as_of = 2026-12-24`）覆蓋全系統 22 個 canonical 策略與 28 個 Strategy Lab 變體。在 `M = 289` 全域多重檢定（BH-FDR `alpha = 0.10`、`DSR >= 0.50`、L1 參數高原 `>= 50%`、選股器 `< 250` 交易日 `diagnostic_only` 上限）下，28 個評測面僅 **`strategy_lab:market_view`** 獲評 `promote`（1 項），其餘 9 個 Strategy Lab 家族與 6 個研究候選（含表現最佳但受全域 DSR 保留之 `low_vol_52w_leader`）皆為 `retain_baseline`（15 項），12 個非 Strategy Lab 選股器（僅 `6–11` 個有效交易日）一律鎖定 `diagnostic_only`（12 項），不修改既有策略參數、9 個不可變 `_base` 變體、4 個鎖定延伸變體或 12 個選股器門檻。
+- **封存實證報告與校正閘門硬化**：`docs/reports/strategy_regression_analysis.md` 與 `docs/reports/strategy_regression_summary.json`（`strategy-regression-summary-v1`，`as_of = 2026-12-24`）覆蓋全系統 22 個 canonical 策略與 28 個 Strategy Lab 變體。後續對 `strategy_optimizer.py` 的統計閘門再硬化：`market_view` 選權改採「Newey-West 滯後修正 RankIC-IR＋5 日／20 日 Q5−Q1 報酬價差」複合目標並要求樣本外多空價差（`bull_bear_spread_pct > 0`），其 DSR 改採跨候選 IC-IR 變異與 Newey-West 有效樣本數；長歷史策略（≥250 交易日之家族與候選）的 DSR 則使用同層級試次變異數，避免短視窗（6–11 日）選股器極端 Sharpe 污染 10 年策略檢定。
 - **M1 點時（PIT）硬化選用契約**：為支援歷史回歸而不改動既有線上預設，10 個服務已補齊防前瞻選項——`screening_triple_confirmation(..., pit_strict=True, group_map=...)`（月營收次月 10 日、季報 EPS Q1 5/15／Q2 8/14／Q3 11/14／Q4 次年 3/31 法定延遲）、`screening_bulk`（`strict_recency=True` 強制同日、`strict_pit=True` 對 TDCC 採 `< as_of`）、`pattern_ranker`（`rebuild_pattern_rank_cache` 補傳 `end=as_of` 並新增零寫入 `compute_pattern_rankings_pit`）、`pattern_backtester`（`apply_costs`／`include_weighted`／`avoidance_for_bearish`／`persist=False`）、`branch_classifier`＆`key_branch_analyzer`（`use_nature_cache=False`）、`valuation_engine`（零寫入 `evaluate_valuation_pit`）、`etf_holdings_loader`（支援 `as_of`）、`entry_signal`（注入 `valuation_map`／`group_map`／`use_nature_cache`）與 `backtest_strong_buy`（`execution_mode="next_open", apply_costs=True`）。
 - **嚴格唯讀與離線資源邊界**：`scripts/run_strategy_regression.py`（10 年 22 策略全量峰值 `VmHWM = 7,439.80 MB`，超過 OCI 6 GB 90% 上限 `5,529.6 MB`）與 `scripts/run_strategy_calibration.py`（峰值 `3,694.61 MB`）皆以 `?mode=ro&immutable=1`／`PRAGMA query_only=ON` 開啟 SQLite 並檢驗 DB／WAL／SHM SHA-256 不變；`scripts/fetch_research_dataset.py` 預設拒絕覆寫 repo 根目錄 `chip_strategy.db`（回傳 `rc=2`）。三者皆屬純離線研究工具，絕不可放入線上 `build_strategy_lab_payload()` 或 OCI systemd 排程。
 

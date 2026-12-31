@@ -47,7 +47,7 @@
       <div>
         <span>盤後收盤價</span>
         <strong class="num">{{ fmtNumber(latestBar?.close, 2) }}</strong>
-        <em class="num" :class="metricTone(priceChangePct, true)">{{ fmtPct(priceChangePct) }}</em>
+        <em class="num" :class="twPriceTone(priceChangePct)">{{ fmtPct(priceChangePct) }}</em>
       </div>
       <div>
         <span>技術結構</span>
@@ -55,7 +55,7 @@
         <em>{{ technicalSummary.reason }}</em>
       </div>
       <div v-if="!isGlobal">
-        <span>籌碼判定</span>
+        <span>籌碼判定（近5–20日）</span>
         <strong :class="'tone-' + chipSummary.level">{{ chipSummary.label }}</strong>
         <em>{{ chipSummary.reason }}</em>
       </div>
@@ -127,7 +127,7 @@
             <select v-model="selectedBranchId">
               <option value="">不顯示</option>
               <option v-for="row in availableBranches" :key="row.securities_trader_id" :value="row.securities_trader_id">
-                {{ row.securities_trader || row.securities_trader_id }}｜5日 {{ signedInteger(row.recent_5d_net) }}｜強 {{ fmtNumber(row.strength_score, 0) }}
+                {{ row.securities_trader || row.securities_trader_id }}｜5日{{ Number(row.recent_5d_net || 0) > 0 ? "買" : Number(row.recent_5d_net || 0) < 0 ? "賣" : "平" }} {{ signedInteger(row.recent_5d_net) }}｜強 {{ fmtNumber(row.strength_score, 0) }}
               </option>
             </select>
           </label>
@@ -201,15 +201,16 @@
         'strategy-decision-card',
         (strategyDateStatus.isHistorical || !strategyDateStatus.isConsistent)
           ? 'decision-historical'
-          : strategyDecisionClass(analysis.strategy_decision.final_decision || analysis.strategy_decision.decision),
+          : strategyDecisionClass(strategyEffectiveDecision),
       ]"
     >
       <div class="strategy-decision-head">
         <div>
           <div class="strategy-title-row">
-            <h3 v-if="strategyMarketView" :class="strategyMarketViewClass(strategyMarketView.stance)">{{ strategyMarketViewLabel(strategyMarketView.stance) }}</h3>
-            <h3 v-else-if="strategyDateStatus.isHistorical">{{ analysis.strategy_decision.is_active_signal === false ? "歷史策略判定" : "歷史訊號" }}（{{ strategyDecisionLabel(analysis.strategy_decision.final_decision || analysis.strategy_decision.decision) }}）</h3>
-            <h3 v-else>{{ strategyDecisionLabel(analysis.strategy_decision.final_decision || analysis.strategy_decision.decision) }}</h3>
+            <h3 v-if="strategyMarketView" :class="strategyMarketViewClass(strategyViewMeta.tone)">{{ strategyViewMeta.label }}</h3>
+            <h3 v-else-if="strategyDateStatus.isHistorical">{{ analysis.strategy_decision.is_active_signal === false ? "歷史策略判定" : "歷史訊號" }}（{{ strategyDecisionLabel(strategyEffectiveDecision) }}）</h3>
+            <h3 v-else>{{ strategyDecisionLabel(strategyEffectiveDecision) }}</h3>
+            <span v-if="strategyMarketView" class="strategy-scope-pill">{{ strategyViewMeta.scopeLabel }}</span>
             <span v-if="strategyDateStatus.isHistorical" class="strategy-historical-pill">
               {{ analysis.strategy_decision.is_active_signal === false ? "歷史判定（待更新）" : "歷史訊號" }}
             </span>
@@ -218,7 +219,7 @@
             </span>
           </div>
           <p class="strategy-meta num">
-            <template v-if="strategyMarketView">
+            <template v-if="strategyMarketView && !strategyViewMeta.isQuarantined">
               方向分數 <b>{{ fmtNumber(strategyMarketView.score, 0) }}</b> · {{ strategyMarketConfidenceLabel(strategyMarketView.confidence) }}
               <template v-if="strategyMarketView.coverage_ratio != null"> · 覆蓋 {{ Math.round(Number(strategyMarketView.coverage_ratio) * 100) }}%</template>
               ·
@@ -228,7 +229,7 @@
             · {{ analysis.strategy_decision.signal_date ? `訊號日 ${analysis.strategy_decision.signal_date}` : "目前未觸發" }}
             · {{ strategyRegimeLabel(analysis.strategy_decision.regime) }}
           </p>
-          <div v-if="strategyViewDrivers.length" class="strategy-view-drivers" aria-label="方向主要驅動">
+          <div v-if="strategyViewDrivers.length || strategyThemeOpportunity || strategyBlockingPills.length" class="strategy-view-drivers" aria-label="方向主要驅動與閘門">
             <span
               v-for="driver in strategyViewDrivers"
               :key="driver.id"
@@ -239,19 +240,39 @@
             <span v-if="strategyThemeOpportunity" class="theme-chip" title="僅作當前機會加權，不代表已實現營收">
               題材：{{ strategyThemeOpportunity.name }}（{{ strategyThemeStatusLabel(strategyThemeOpportunity.status) }}）
             </span>
+            <span
+              v-for="pill in strategyBlockingPills"
+              :key="pill.key"
+              :class="['blocker-chip', `is-${pill.tone}`]"
+              :title="pill.title || undefined"
+            >
+              {{ pill.label }}
+            </span>
           </div>
         </div>
         <div class="strategy-decision-action">
           <strong v-if="strategyDateStatus.isHistorical">
-            {{ analysis.strategy_decision.is_active_signal === false ? "歷史判定" : "歷史訊號" }}（原：{{ strategyDecisionLabel(analysis.strategy_decision.final_decision || analysis.strategy_decision.decision) }}）
+            {{ analysis.strategy_decision.is_active_signal === false ? "歷史判定" : "歷史訊號" }}（原：{{ strategyDecisionLabel(strategyEffectiveDecision) }}）
           </strong>
           <strong v-else-if="!strategyDateStatus.isConsistent">
             {{ strategyDateStatus.label || "日期未對齊" }}
           </strong>
-          <strong v-else>{{ strategyDecisionLabel(analysis.strategy_decision.final_decision || analysis.strategy_decision.decision) }}</strong>
+          <strong v-else>{{ strategyDecisionLabel(strategyEffectiveDecision) }}</strong>
           <small v-if="strategyExecutionActive">{{ strategyChaseLabel(analysis.strategy_decision.integrated?.chase || analysis.strategy_decision.chase) }}</small>
-          <router-link :to="{ path: '/strategies', query: { family: analysis.strategy_decision.family } }">完整回測 →</router-link>
+          <div class="strategy-action-links">
+            <router-link v-if="analysis.strategy_decision.is_active_signal !== false && stockId" :to="{ path: '/strategies', query: { stock_id: stockId } }">策略訊號</router-link>
+            <router-link :to="{ path: '/strategies', query: { family: analysis.strategy_decision.family } }">完整回測 →</router-link>
+          </div>
         </div>
+      </div>
+
+      <div
+        v-if="strategyAlignment.status === 'diverged' && strategyAlignment.summary"
+        :class="['strategy-reconcile-note', `is-${strategyAlignment.severity || 'info'}`]"
+        role="status"
+      >
+        <strong>判讀差異</strong>
+        <span>{{ strategyAlignment.summary }}</span>
       </div>
 
       <div v-if="strategyDateStatus.isHistorical" class="strategy-historical-banner" role="status">
@@ -272,7 +293,7 @@
         <strong>
           {{ strategyDateStatus.isHistorical ? `歷史出場警戒（策略日 ${strategyDateStatus.strategyDate}）：當時主力與投信同步轉賣，請待最新完整分析更新` : "主力與投信同步轉賣：避開新倉，持股檢查減碼／出場" }}
         </strong>
-        <FactorStateBadges :items="analysis.strategy_decision.exit_alert.factors" />
+        <FactorStateBadges :items="analysis.strategy_decision.exit_alert.factors" polarity="risk" />
       </div>
 
       <div class="strategy-decision-grid">
@@ -299,7 +320,7 @@
           </template>
         </div>
         <div v-if="strategyExecutionActive">
-          <span>{{ (analysis.strategy_decision.final_decision || analysis.strategy_decision.decision) === "buy_on_confirmation" ? "建議進場區" : "條件觀察區" }}</span>
+          <span>{{ strategyEffectiveDecision === "buy_on_confirmation" ? "建議進場區" : "條件觀察區" }}</span>
           <strong class="num">{{ strategyRange(analysis.strategy_decision.entry?.range) }}</strong>
           <small class="num">有效 {{ analysis.strategy_decision.entry?.valid_bars ?? "-" }} 根 K</small>
         </div>
@@ -334,7 +355,7 @@
         <div class="ui-disclosure__body strategy-more-body">
           <div v-if="analysis.strategy_decision.chip_confirmation" class="strategy-chip-confirmation">
             <FactorStateBadges :items="analysis.strategy_decision.chip_confirmation.factors" />
-            <small>近期籌碼通過 {{ analysis.strategy_decision.chip_confirmation.pass_count }}/{{ analysis.strategy_decision.chip_confirmation.required_count }}；缺資料不算通過，不納入長期技術回測。</small>
+            <small>近期籌碼通過 {{ analysis.strategy_decision.chip_confirmation.pass_count }}/{{ analysis.strategy_decision.chip_confirmation.required_count }}；缺資料或過期不強行視同失敗或通過，不納入長期技術回測。</small>
           </div>
           <div v-if="analysis.strategy_decision.integrated" class="strategy-integrated-line num">
             <span>綜合分數 <b>{{ fmtNumber(analysis.strategy_decision.integrated.setup_score, 0) }}</b></span>
@@ -351,6 +372,7 @@
         <div class="section-head">
           <div class="head-inline">
             <h3>籌碼與集保</h3>
+            <span class="ui-pill muted">近5日＋20日綜合籌碼</span>
             <span v-if="chip?.as_of" class="ui-pill muted num">資料日 {{ chip.as_of }}</span>
             <span v-if="chipAsOfMismatch" class="ui-pill warn">與 K 線最新日不同</span>
           </div>
@@ -360,35 +382,36 @@
         <p v-else-if="chipError" class="error">{{ chipError }}</p>
         <template v-else-if="chip">
           <div class="chip-metrics">
-            <div class="chip-item" title="法人合計淨額佔當日成交量；若無法人則改以分點合計淨額。數值越高偏買盤、越低偏賣壓。">
-              <p class="k">主力買賣超比</p>
+            <div class="chip-item" title="最新交易日法人合計淨額佔成交量；若無法人則改以分點合計淨額。數值越高偏買盤、越低偏賣壓。">
+              <p class="k">最新單日主力比</p>
               <p class="v num" :class="metricTone(chip.main_force_ratio_pct, true)">
                 {{ fmtPct(chip.main_force_ratio_pct) }}
               </p>
               <p v-if="mainForceSub" class="chip-sub num">{{ mainForceSub }}</p>
             </div>
             <div class="chip-item" title="集保股東戶數週變化；戶數下降常見於籌碼集中。">
-              <p class="k">集保戶數變化</p>
-              <p class="v num" :class="metricTone(chip.custodian_change_rate_pct, false)">
-                {{ fmtPct(chip.custodian_change_rate_pct) }}
+              <p class="k">集保週變化</p>
+              <p class="v num" :class="chipCustodianStale ? 'tone-na' : metricTone(chip.custodian_change_rate_pct, false)">
+                {{ chipCustodianStale ? "資料較舊" : fmtPct(chip.custodian_change_rate_pct) }}
               </p>
               <p v-if="chip.custodian?.current_people != null" class="chip-sub num">
-                {{ formatInteger(chip.custodian.current_people) }} 戶（{{ chip.custodian.current_date }}）
+                {{ formatInteger(chip.custodian.current_people) }} 戶（{{ chip.custodian.current_date }}<template v-if="chipCustodianStale">・已過期</template>）
                 <template v-if="chip.custodian.previous_people != null">／前期 {{ formatInteger(chip.custodian.previous_people) }} 戶</template>
               </p>
             </div>
-            <div class="chip-item" title="股價相對近 20 日量加權成本；過高須留意獲利調節。">
-              <p class="k">主力成本獲利比</p>
-              <p class="v num" :class="metricTone(chip.profit_ratio_pct, false)">
+            <div class="chip-item" title="股價相對近 20 日全市場量加權均價位置；高於成本代表近期買盤獲利。">
+              <p class="k">20日成本位置</p>
+              <p class="v num" :class="metricTone(chip.profit_ratio_pct, true)">
                 {{ fmtPct(chip.profit_ratio_pct) }}
               </p>
-              <p class="chip-sub">相對近 20 日量加權成本</p>
+              <p class="chip-sub">相對近 20 日量加權均價</p>
             </div>
           </div>
 
           <div class="chip-conclusion">
             <span class="tag-chip" :class="chipSummary.level">{{ chipSummary.label }}</span>
             <span class="chip-reason">{{ chipSummary.reason }}</span>
+            <span v-if="analysis?.chip_conclusion?.method" class="muted small">（口徑：{{ analysis.chip_conclusion.method }}）</span>
             <span v-if="chip.custodian?.snapshot_count < 2" class="muted small">（集保目前 {{ chip.custodian?.snapshot_count || 0 }} 期，待累積第二期計算週變化）</span>
           </div>
 
@@ -407,7 +430,7 @@
           </div>
 
           <div v-if="tf === 'D' && (chipSeries?.items?.length || chipSeriesLoading)" class="chip-series-block">
-            <h4>近 20 交易日籌碼走勢</h4>
+            <h4>近 {{ chipSeries?.items?.length || 20 }} 交易日籌碼走勢</h4>
             <p v-if="chipSeriesLoading" class="muted">走勢圖載入中…</p>
             <div v-else class="chip-mini-grid">
               <div class="chip-mini">
@@ -419,7 +442,7 @@
                 <div ref="chipChartCustEl" class="chip-mini-el"></div>
               </div>
               <div class="chip-mini">
-                <p class="chip-mini-t">量加權成本獲利比 %</p>
+                <p class="chip-mini-t">20 日量加權成本位置 %</p>
                 <div ref="chipChartProfitEl" class="chip-mini-el"></div>
               </div>
             </div>
@@ -428,9 +451,10 @@
           <details class="ui-disclosure card-disclosure">
             <summary>籌碼指標與計算說明</summary>
             <div class="ui-disclosure__body chip-help">
-              <p><strong>主力買賣超比：</strong>法人合計淨額佔當日成交量；無法人資料時改採分點淨額，數值越高偏買盤。</p>
-              <p><strong>集保戶數變化：</strong>股東戶數週變動率；戶數下降常見於籌碼集中。</p>
-              <p><strong>主力成本獲利比：</strong>股價相對近 20 日量加權成本位置；過高留意獲利調節。</p>
+              <p><strong>最新單日主力比：</strong>最新一日法人合計淨額佔成交量；無法人資料時改採分點淨額，數值越高偏買盤。</p>
+              <p><strong>集保週變化：</strong>股東戶數週變動率；戶數下降常見於籌碼集中（超過 21 日未更新不納入投票）。</p>
+              <p><strong>20日成本位置：</strong>股價相對近 20 日全市場量加權均價位置；高於成本顯示近期買盤處於獲利區。</p>
+              <p v-if="analysis?.chip_conclusion?.method"><strong>綜合籌碼判定：</strong>{{ analysis.chip_conclusion.method }}。</p>
               <p v-if="institutional?.method_note">{{ institutional.method_note }}</p>
             </div>
           </details>
@@ -812,7 +836,7 @@
     <div v-if="bars.length && !isGlobal" class="card kb-block">
       <div class="kb-head">
         <div class="head-inline">
-          <h3>關鍵分點回測</h3>
+          <h3>關鍵分點回測（近 {{ kbResult?.lookback_days || 180 }} 日）</h3>
           <span v-if="kbResult && !kbLoading" class="ui-pill muted num">
             {{ kbResult.as_of }} · 核心 {{ kbResult.key_branch_count }} / {{ kbResult.branches_total }} · 覆蓋 {{ kbResult.coverage?.days || 0 }} 天
           </span>
@@ -940,7 +964,10 @@
 
     <div v-if="patternsTried || patterns.length || patternsLoading || patternsError" class="card">
       <div class="section-head">
-        <h3>技術型態偵測（{{ tfLabel(tf) }}線）</h3>
+        <div class="head-inline">
+          <h3>技術型態偵測（{{ tfLabel(tf) }}線）</h3>
+          <span v-if="!isGlobal && analysis?.strategy_decision && !strategyExecutionActive" class="ui-pill muted">型態理論價位（非策略執行價）</span>
+        </div>
         <span v-if="patterns.length" class="muted small">點擊卡片可疊加型態線至上方 K 線</span>
       </div>
       <p v-if="patternsLoading" class="muted">型態分析中…</p>
@@ -1060,6 +1087,9 @@ import {
   selectAnalysisPatternsForTimeframe,
 } from "../models/chartModel.js";
 import {
+  buildSignalAlignment,
+  describeMarketView,
+  effectiveStrategyDecision,
   marketDriverLabel,
   selectMarketViewDrivers,
 } from "../models/strategyEvidenceModel.js";
@@ -1134,6 +1164,9 @@ const warrants = shallowRef(null);
 const supplyChain = shallowRef(null);
 const selectedSegmentId = ref("");
 const strategyMarketView = computed(() => analysis.value?.strategy_decision?.market_view || null);
+const strategyEffectiveDecision = computed(() => effectiveStrategyDecision(analysis.value?.strategy_decision));
+const strategyViewMeta = computed(() => describeMarketView(strategyMarketView.value));
+const strategyAlignment = computed(() => buildSignalAlignment(analysis.value));
 const strategyViewDrivers = computed(() => topStrategyViewDrivers(strategyMarketView.value));
 const strategyThemeOpportunity = computed(() => strategyThemeFromView(strategyMarketView.value));
 const manifestKlineDate = computed(() => resolveManifestKlineDate(manifest.value));
@@ -1149,6 +1182,37 @@ const strategyDateStatus = computed(() =>
 const strategyExecutionActive = computed(() =>
   isStrategyDecisionExecutable(analysis.value?.strategy_decision, strategyDateContext.value)
 );
+const strategyBlockingPills = computed(() => {
+  const sd = analysis.value?.strategy_decision;
+  if (!sd || strategyExecutionActive.value || strategyDateStatus.value.isHistorical || !strategyDateStatus.value.isConsistent) {
+    return [];
+  }
+  const pills = [];
+  const eff = strategyEffectiveDecision.value;
+  if (eff === "wait_chip_confirmation" && sd.chip_confirmation) {
+    const pass = sd.chip_confirmation.pass_count ?? 0;
+    const req = sd.chip_confirmation.required_count ?? 0;
+    pills.push({
+      key: "chip-gate",
+      label: `籌碼待確認 ${pass}/${req}`,
+      tone: "warn",
+      title: sd.chip_confirmation.coverage_note || "近期籌碼條件尚未全數通過",
+    });
+  }
+  if (eff === "wait_integrated_confirmation" && sd.integrated) {
+    const flags = Array.isArray(sd.integrated.risk_flags) ? sd.integrated.risk_flags.slice(0, 2) : [];
+    for (let i = 0; i < flags.length; i += 1) {
+      pills.push({ key: `int-flag-${i}`, label: flags[i], tone: "warn", title: "綜合條件攔截原因" });
+    }
+    if (!flags.length && sd.integrated.valuation_tier) {
+      pills.push({ key: "int-val", label: `估值 ${sd.integrated.valuation_tier}`, tone: "warn", title: "綜合條件攔截" });
+    }
+  }
+  if (sd.exit_alert?.triggered) {
+    pills.push({ key: "exit-alert", label: "出場警戒", tone: "neg", title: "近 5 日分點主力與近 2 日投信同步轉賣" });
+  }
+  return pills;
+});
 const hasSpeculativeThemes = computed(() => (supplyChain.value?.themes || []).some((theme) =>
   ["qualification_and_ramp_watch", "market_narrative_watch"].includes(theme?.status)
 ));
@@ -1332,12 +1396,19 @@ function strategyChaseLabel(value) {
   return ownLookup({ chase_allowed: "突破初段可分批評估", pullback_only: "以回檔條件為主", do_not_chase: "等待更合適的觸發條件" }, value, "等待確認");
 }
 
-function strategyMarketViewLabel(value) {
-  return value === "bullish" ? "偏多研究觀點" : value === "bearish" ? "偏空研究觀點" : "方向資料不足";
+function strategyMarketViewClass(value) {
+  return ownLookup({
+    bullish: "strategy-view-bullish",
+    bearish: "strategy-view-bearish",
+    quarantined: "strategy-view-quarantined",
+    neutral: "strategy-view-neutral",
+  }, value, "");
 }
 
-function strategyMarketViewClass(value) {
-  return value === "bullish" ? "strategy-view-bullish" : value === "bearish" ? "strategy-view-bearish" : "";
+function twPriceTone(v) {
+  const n = valuationFinite(v);
+  if (n === null || n === 0) return "tone-na";
+  return n > 0 ? "tw-up" : "tw-down";
 }
 
 function strategyMarketConfidenceLabel(value) {
@@ -1622,6 +1693,10 @@ const mainForceSub = computed(() => {
   return "";
 });
 
+const chipCustodianStale = computed(() =>
+  Boolean(chip.value?.custodian_stale || chip.value?.custodian?.tdcc_stale)
+);
+
 const chipSummary = computed(() => {
   if (analysis.value?.chip_conclusion?.label) return analysis.value.chip_conclusion;
   const c = chip.value;
@@ -1630,7 +1705,7 @@ const chipSummary = computed(() => {
   const reasons = [];
   const parseOpt = (v) => (v == null || v === "" || typeof v === "boolean" ? Number.NaN : Number(v));
   const main = parseOpt(c.main_force_ratio_pct);
-  const cust = parseOpt(c.custodian_change_rate_pct);
+  const cust = (c.custodian_stale || c.custodian?.tdcc_stale) ? Number.NaN : parseOpt(c.custodian_change_rate_pct);
   const prof = parseOpt(c.profit_ratio_pct);
   if (Number.isFinite(main)) {
     if (main >= 1.5) { score += 2; reasons.push("主力買盤偏強"); }
@@ -1643,8 +1718,8 @@ const chipSummary = computed(() => {
     else if (cust >= 0.8) { score -= 1; reasons.push("戶數增加偏分散"); }
   }
   if (Number.isFinite(prof)) {
-    if (prof >= 12) { score -= 1; reasons.push("短線獲利高，留意調節"); }
-    else if (prof <= -5) { score += 1; reasons.push("價格接近/低於成本區"); }
+    if (prof >= 3 && prof < 25) { score += 1; reasons.push("股價站穩 20 日均價成本"); }
+    else if (prof <= -5) { score -= 1; reasons.push("股價低於 20 日均價成本"); }
   }
   if (score >= 2) return { level: "good", label: "偏多籌碼", reason: reasons.join("、") || "籌碼結構偏正向" };
   if (score <= -2) return { level: "bad", label: "偏空籌碼", reason: reasons.join("、") || "籌碼結構偏弱勢" };
@@ -3421,10 +3496,12 @@ onUnmounted(() => {
 }
 .branch-overlay-meta { color: var(--text-2); font-size: 0.8rem; }
 .branch-history-strip { display: flex; gap: 0.35rem; overflow-x: auto; padding: 0.1rem 0; scrollbar-width: thin; }
-.branch-history-strip span { flex: 0 0 auto; padding: 0.22rem 0.45rem; border-radius: 4px; border-left: 2px solid var(--positive); background: var(--positive-weak); color: var(--text-2); font-size: 0.76rem; }
-.branch-history-strip span.sell { border-color: var(--negative); background: var(--negative-weak); }
-.branch-history-strip b { color: var(--positive); }
-.branch-history-strip .sell b { color: var(--negative); }
+.branch-history-strip span { flex: 0 0 auto; padding: 0.22rem 0.45rem; border-radius: 4px; border-left: 2px solid #e0271c; background: rgba(224, 39, 28, 0.1); color: var(--text-2); font-size: 0.76rem; }
+.branch-history-strip span.sell { border-color: #1d9a44; background: rgba(29, 154, 68, 0.12); }
+.branch-history-strip b { color: #e0271c; }
+.branch-history-strip .sell b { color: #1d9a44; }
+.tw-up { color: #d92d20 !important; }
+.tw-down { color: #15803d !important; }
 
 .ai-block h3 { margin-top: 0; }
 .engine { color: var(--muted); font-size: 0.84rem; }
@@ -3664,25 +3741,35 @@ onUnmounted(() => {
 .strategy-decision-card.decision-wait { border-top-color: var(--warn); }
 .strategy-decision-card.decision-avoid { border-top-color: var(--negative); }
 .strategy-decision-card.decision-historical { border-top-color: var(--warn); background: color-mix(in srgb, var(--card) 94%, var(--warn-weak)); }
-.strategy-title-row { display: flex; align-items: center; flex-wrap: wrap; gap: 0.5rem; }
+.strategy-title-row { display: flex; align-items: center; flex-wrap: wrap; gap: 0.45rem 0.5rem; }
+.strategy-scope-pill { display: inline-flex; align-items: center; padding: 0.14rem 0.5rem; border-radius: 999px; background: var(--panel); border: 1px solid var(--border); color: var(--muted); font-size: 0.72rem; font-weight: 600; line-height: 1.25; }
 .strategy-historical-pill { display: inline-flex; align-items: center; padding: 0.16rem 0.55rem; border-radius: 999px; background: var(--warn-weak); color: var(--warn); border: 1px solid color-mix(in srgb, var(--warn) 35%, transparent); font-size: 0.75rem; font-weight: 700; line-height: 1.25; }
 .strategy-historical-banner { display: grid; gap: 0.2rem; margin-top: 0.7rem; padding: 0.6rem 0.75rem; border-left: 3px solid var(--warn); border-radius: 6px; background: var(--warn-weak); color: var(--warn); font-size: 0.82rem; line-height: 1.48; }
 .strategy-historical-banner span { color: var(--text-2); font-size: 0.78rem; }
+.strategy-reconcile-note { display: flex; align-items: baseline; gap: 0.55rem; margin-top: 0.65rem; padding: 0.5rem 0.72rem; border-left: 3px solid var(--warn); border-radius: 6px; background: var(--warn-weak); color: var(--text-2); font-size: 0.8rem; line-height: 1.48; }
+.strategy-reconcile-note strong { flex-shrink: 0; color: var(--warn); font-size: 0.78rem; }
+.strategy-reconcile-note.is-warning { border-left-color: var(--negative); background: var(--negative-weak); }
+.strategy-reconcile-note.is-warning strong { color: var(--negative); }
 .strategy-decision-head { display: flex; justify-content: space-between; gap: 1rem; align-items: flex-start; }
 .strategy-decision-head h3 { margin: 0; font-size: 1.15rem; }
 .strategy-decision-head h3.strategy-view-bullish { color: var(--positive); }
 .strategy-decision-head h3.strategy-view-bearish { color: var(--negative); }
+.strategy-decision-head h3.strategy-view-neutral { color: var(--text-2); }
+.strategy-decision-head h3.strategy-view-quarantined { color: var(--warn); }
 .strategy-meta { margin: 0.25rem 0 0; color: var(--muted); font-size: 0.8rem; line-height: 1.45; }
 .strategy-meta b { color: var(--text); }
 .strategy-view-drivers { display: flex; flex-wrap: wrap; gap: 0.35rem; margin-top: 0.5rem; }
 .strategy-view-drivers span { padding: 0.2rem 0.55rem; border-radius: 999px; background: var(--panel-2); color: var(--muted); font-size: 0.76rem; font-weight: 600; }
 .strategy-view-drivers span.bullish { background: var(--positive-weak); color: var(--positive); }
 .strategy-view-drivers span.bearish { background: var(--negative-weak); color: var(--negative); }
-.strategy-view-drivers span.theme-chip { background: var(--warn-weak); color: var(--warn); }
+.strategy-view-drivers span.theme-chip,
+.strategy-view-drivers span.blocker-chip.is-warn { background: var(--warn-weak); color: var(--warn); }
+.strategy-view-drivers span.blocker-chip.is-neg { background: var(--negative-weak); color: var(--negative); }
 .strategy-decision-action { text-align: right; flex-shrink: 0; }
 .strategy-decision-action strong { display: block; font-size: 0.92rem; }
 .strategy-decision-action small { display: block; margin-top: 0.15rem; color: var(--muted); font-size: 0.78rem; }
-.strategy-decision-action a { display: inline-block; margin-top: 0.25rem; color: var(--accent); text-decoration: none; font-size: 0.82rem; font-weight: 600; }
+.strategy-action-links { display: inline-flex; align-items: center; gap: 0.65rem; margin-top: 0.25rem; }
+.strategy-decision-action a { display: inline-block; color: var(--accent); text-decoration: none; font-size: 0.82rem; font-weight: 600; }
 .strategy-decision-action a:hover { text-decoration: underline; }
 .strategy-decision-grid { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); margin-top: 0.75rem; border: 1px solid var(--border); border-radius: var(--radius-sm); overflow: hidden; }
 .strategy-decision-grid > div { min-width: 0; padding: 0.7rem 0.8rem; border-right: 1px solid var(--border); }

@@ -8,6 +8,9 @@ from sqlalchemy import text
 from sqlalchemy.orm import Session
 
 
+from backend.services.screening_bulk import MAX_TDCC_STALE_DAYS
+
+
 def _to_iso(value: date | datetime | str) -> str:
     if isinstance(value, datetime):
         return value.date().isoformat()
@@ -108,7 +111,7 @@ def main_force_ratio_branch(db: Session, stock_id: str, as_of: date) -> Optional
 def resolve_main_force_ratio(
     db: Session, stock_id: str, as_of: date, lookback_trading_days: int = 15
 ) -> tuple[Optional[float], Optional[date], Optional[str]]:
-    """優先當日法人；否則分點；再向前若干交易日內找第一筆有值者。"""
+    """優先當日法人（有實質進出）；否則當日分點；再逐交易日向前找第一筆有值者。"""
     krows = db.execute(
         text("""
             SELECT date, volume FROM kline_technical
@@ -130,7 +133,9 @@ def resolve_main_force_ratio(
 
     inst_rows = db.execute(
         text("""
-            SELECT date, SUM(COALESCE(buy, 0) - COALESCE(sell, 0)) AS net
+            SELECT date,
+                   SUM(COALESCE(buy, 0) - COALESCE(sell, 0)) AS net,
+                   SUM(ABS(COALESCE(buy, 0)) + ABS(COALESCE(sell, 0))) AS gross
             FROM institutional_daily
             WHERE stock_id = :sid AND date BETWEEN :sd AND :ed
             GROUP BY date
@@ -138,11 +143,7 @@ def resolve_main_force_ratio(
         {"sid": stock_id, "sd": min_d, "ed": max_d},
     ).fetchall()
     inst_map = {_to_iso(r[0]): float(r[1] or 0.0) / 1000.0 for r in inst_rows if r and r[0] is not None}
-    for d_iso, d_obj, vol in ordered_dates:
-        if d_iso in inst_map:
-            ratio = _ratio_from_lots_and_volume(inst_map[d_iso], vol)
-            if ratio is not None:
-                return ratio, d_obj, "institutional"
+    inst_gross = {_to_iso(r[0]): float(r[2] or 0.0) for r in inst_rows if r and r[0] is not None}
 
     branch_rows = db.execute(
         text("""
@@ -154,8 +155,18 @@ def resolve_main_force_ratio(
         {"sid": stock_id, "sd": min_d, "ed": max_d},
     ).fetchall()
     branch_map = {_to_iso(r[0]): float(r[1] or 0.0) for r in branch_rows if r and r[0] is not None}
+
+    # Walk newest -> oldest day-by-day: on each session prefer non-zero institutional flow,
+    # then branch flow, then zero-activity institutional row so fresh branch data is never
+    # shadowed by a stale or all-zero institutional row.
     for d_iso, d_obj, vol in ordered_dates:
-        if d_iso in branch_map:
+        has_inst = d_iso in inst_map
+        has_branch = d_iso in branch_map
+        if has_inst and (inst_gross.get(d_iso, 0.0) > 0.0 or not has_branch):
+            ratio = _ratio_from_lots_and_volume(inst_map[d_iso], vol)
+            if ratio is not None:
+                return ratio, d_obj, "institutional"
+        if has_branch:
             ratio = _ratio_from_lots_and_volume(branch_map[d_iso], vol)
             if ratio is not None:
                 return ratio, d_obj, "branch"
@@ -167,46 +178,83 @@ def main_force_ratio(db: Session, stock_id: str, as_of: date) -> Optional[float]
     return main_force_ratio_institutional(db, stock_id, as_of)
 
 
-def custodian_change_rate(db: Session, stock_id: str, as_of: date, weeks: int = 2) -> Optional[float]:
-    """集保戶數變化率 %。(本期-上期)/上期*100。"""
-    summary = custodian_change_summary(db, stock_id, as_of)
+def custodian_change_rate(
+    db: Session,
+    stock_id: str,
+    as_of: date,
+    weeks: int = 1,
+    *,
+    max_stale_days: int | None = MAX_TDCC_STALE_DAYS,
+) -> Optional[float]:
+    """集保戶數變化率 %。(本期-上期)/上期*100；逾期快照回傳 None。"""
+    summary = custodian_change_summary(
+        db,
+        stock_id,
+        as_of,
+        weeks=weeks,
+        max_stale_days=max_stale_days,
+    )
     return summary["change_rate_pct"]
 
 
-def custodian_change_summary(db: Session, stock_id: str, as_of: date) -> dict[str, Any]:
-    """回傳最近兩期集保總戶數與日期，避免 UI 只看到無法解釋的百分比。"""
+def custodian_change_summary(
+    db: Session,
+    stock_id: str,
+    as_of: date,
+    *,
+    weeks: int = 1,
+    max_stale_days: int | None = MAX_TDCC_STALE_DAYS,
+) -> dict[str, Any]:
+    """回傳最近兩期（或 weeks 期）集保總戶數與日期；超過逾期上限時標註 tdcc_stale 且不輸出變化率。"""
+    as_of_d = _to_date(as_of)
+    limit_n = max(2, int(weeks) + 1)
     rows = db.execute(
         text("""
             SELECT date, people AS total FROM custodian_shareholders
             WHERE stock_id = :sid AND holding_shares_level = '17' AND date <= :ed
-            ORDER BY date DESC LIMIT 2
+            ORDER BY date DESC LIMIT :n
         """),
-        {"sid": stock_id, "ed": _to_iso(as_of)},
+        {"sid": stock_id, "ed": as_of_d.isoformat(), "n": limit_n},
     ).fetchall()
-    current_date = str(rows[0][0]) if rows else None
+    current_date = str(rows[0][0])[:10] if rows else None
     current_people = int(rows[0][1]) if rows and rows[0][1] is not None else None
-    previous_date = str(rows[1][0]) if len(rows) >= 2 else None
-    previous_people = int(rows[1][1]) if len(rows) >= 2 and rows[1][1] is not None else None
-    change_rate = None
-    if current_people is not None and previous_people and previous_people > 0:
-        change_rate = (current_people - previous_people) / previous_people * 100.0
+    previous_date = str(rows[-1][0])[:10] if len(rows) >= 2 else None
+    previous_people = int(rows[-1][1]) if len(rows) >= 2 and rows[-1][1] is not None else None
+
+    stale_days: int | None = None
+    if current_date:
+        try:
+            stale_days = max(0, (as_of_d - _to_date(current_date)).days)
+        except Exception:
+            stale_days = None
+    tdcc_stale = bool(
+        max_stale_days is not None
+        and stale_days is not None
+        and stale_days > int(max_stale_days)
+    )
+
+    change_people: int | None = None
+    change_rate: float | None = None
+    if not tdcc_stale and current_people is not None and previous_people is not None:
+        change_people = current_people - previous_people
+        if previous_people > 0:
+            change_rate = change_people / previous_people * 100.0
     return {
         "current_date": current_date,
+        "tdcc_date": current_date,
         "current_people": current_people,
         "previous_date": previous_date,
         "previous_people": previous_people,
-        "change_people": (
-            current_people - previous_people
-            if current_people is not None and previous_people is not None
-            else None
-        ),
+        "change_people": change_people,
         "change_rate_pct": change_rate,
         "snapshot_count": len(rows),
+        "tdcc_stale": tdcc_stale,
+        "stale_days": stale_days,
     }
 
 
 def profit_ratio(db: Session, stock_id: str, as_of: date, lookback: int = 20) -> Optional[float]:
-    """獲利比率：(當前價 - 主力成本) / 主力成本 * 100%。主力成本用近 lookback 日成交量加權均價近似。"""
+    """獲利比率：(當前價 - 近 lookback 日市場量加權均價) / 均價 * 100%。"""
     d_iso = _to_iso(as_of)
     rows = db.execute(
         text("""
@@ -233,22 +281,14 @@ def profit_ratio(db: Session, stock_id: str, as_of: date, lookback: int = 20) ->
     cost = vwap / total_v
     if cost <= 0:
         return None
-    close_row = db.execute(
-        text("""
-            SELECT close FROM kline_technical
-            WHERE stock_id = :sid AND date = :d
-              AND close IS NOT NULL AND close > 0
-              AND volume IS NOT NULL AND volume > 0
-        """),
-        {"sid": stock_id, "d": d_iso},
-    ).fetchone()
-    if not close_row or not close_row[0]:
+    latest_close = float(rows[0][4]) if rows[0][4] else 0.0
+    if latest_close <= 0:
         return None
-    return (float(close_row[0]) - cost) / cost * 100.0
+    return (latest_close - cost) / cost * 100.0
 
 
 def chip_strength_summary(db: Session, stock_id: str, as_of: date) -> dict:
-    """籌碼強弱摘要。主力比會自動回補至最近一筆法人或分點資料日。"""
+    """籌碼強弱摘要。主力比會自動回補至最近一筆法人或分點資料日；逾期集保不參與判讀。"""
     m_pct, m_date, m_src = resolve_main_force_ratio(db, stock_id, as_of)
     custodian = custodian_change_summary(db, stock_id, as_of)
     return {
@@ -258,13 +298,19 @@ def chip_strength_summary(db: Session, stock_id: str, as_of: date) -> dict:
         "main_force_ratio_date": str(m_date) if m_date else None,
         "main_force_ratio_source": m_src,
         "custodian_change_rate_pct": custodian["change_rate_pct"],
+        "custodian_stale": custodian["tdcc_stale"],
         "custodian": custodian,
         "profit_ratio_pct": profit_ratio(db, stock_id, as_of),
     }
 
 
 def chip_strength_series(
-    db: Session, stock_id: str, end_date: date, days: int = 20
+    db: Session,
+    stock_id: str,
+    end_date: date,
+    days: int = 20,
+    *,
+    max_stale_days: int | None = MAX_TDCC_STALE_DAYS,
 ) -> dict[str, Any]:
     """近 N 個交易日的籌碼指標走勢（用於圖表）。當日無法人則以分點淨額佔比。
 
@@ -314,7 +360,9 @@ def chip_strength_series(
 
     inst_rows = db.execute(
         text("""
-            SELECT date, SUM(COALESCE(buy, 0) - COALESCE(sell, 0)) AS net
+            SELECT date,
+                   SUM(COALESCE(buy, 0) - COALESCE(sell, 0)) AS net,
+                   SUM(ABS(COALESCE(buy, 0)) + ABS(COALESCE(sell, 0))) AS gross
             FROM institutional_daily
             WHERE stock_id = :sid AND date BETWEEN :sd AND :ed
             GROUP BY date
@@ -322,6 +370,7 @@ def chip_strength_series(
         {"sid": stock_id, "sd": min_d, "ed": max_d},
     ).fetchall()
     inst_map = {_to_iso(r[0]): float(r[1] or 0.0) / 1000.0 for r in inst_rows if r and r[0] is not None}
+    inst_gross = {_to_iso(r[0]): float(r[2] or 0.0) for r in inst_rows if r and r[0] is not None}
 
     branch_rows = db.execute(
         text("""
@@ -344,7 +393,7 @@ def chip_strength_series(
         {"sid": stock_id, "ed": max_d},
     ).fetchall()
     cust_points = [
-        (_to_iso(r[0]), int(r[1]) if r[1] is not None else None)
+        (_to_iso(r[0]), _to_date(r[0]), int(r[1]) if r[1] is not None else None)
         for r in cust_rows
         if r and r[0] is not None
     ]
@@ -363,10 +412,12 @@ def chip_strength_series(
     cust_len = len(cust_points)
     for offset, (d_iso, _h, _lo, close_val, vol) in enumerate(target_bars):
         bar_idx = start_idx + offset
-        if d_iso in inst_map:
+        has_inst = d_iso in inst_map
+        has_branch = d_iso in branch_map
+        if has_inst and (inst_gross.get(d_iso, 0.0) > 0.0 or not has_branch):
             m_pct = _ratio_from_lots_and_volume(inst_map[d_iso], vol)
             m_src = "institutional" if m_pct is not None else None
-        elif d_iso in branch_map:
+        elif has_branch:
             m_pct = _ratio_from_lots_and_volume(branch_map[d_iso], vol)
             m_src = "branch" if m_pct is not None else None
         else:
@@ -384,10 +435,17 @@ def chip_strength_series(
             cust_ptr += 1
         cust_rate = None
         if cust_ptr >= 1:
-            cur_p = cust_points[cust_ptr][1]
-            prev_p = cust_points[cust_ptr - 1][1]
-            if cur_p is not None and prev_p and prev_p > 0:
-                cust_rate = (cur_p - prev_p) / prev_p * 100.0
+            cur_d_obj = cust_points[cust_ptr][1]
+            bar_d_obj = _to_date(d_iso)
+            stale = (
+                max_stale_days is not None
+                and (bar_d_obj - cur_d_obj).days > int(max_stale_days)
+            )
+            if not stale:
+                cur_p = cust_points[cust_ptr][2]
+                prev_p = cust_points[cust_ptr - 1][2]
+                if cur_p is not None and prev_p and prev_p > 0:
+                    cust_rate = (cur_p - prev_p) / prev_p * 100.0
 
         items.append(
             {

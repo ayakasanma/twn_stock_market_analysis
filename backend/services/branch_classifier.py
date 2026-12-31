@@ -320,15 +320,19 @@ def classify_branch_from_history(
             if not is_sorted:
                 entries.sort(key=lambda item: item[0])
             for idx_e in range(n_ent - 1):
-                # 僅相鄰交易日（含連假最多 4 日曆日）視為隔日沖，避免把週一買週五賣算作隔日沖。
-                if (entries[idx_e + 1][0] - entries[idx_e][0]).days > 4:
+                # 僅接受相鄰交易日（次日或週五→週一），避免把週一買週五賣算作隔日沖。
+                d0 = entries[idx_e][0]
+                d1 = entries[idx_e + 1][0]
+                gap_days = (d1 - d0).days
+                is_adj_td = (gap_days == 1) or (d0.weekday() == 4 and d1.weekday() == 0 and gap_days == 3)
+                if not is_adj_td:
                     continue
                 net0 = entries[idx_e][1]
                 if net0 > 0.0:
                     buy_then_sell_count += 1
                     if entries[idx_e + 1][1] < 0.0:
                         next_day_sell_count += 1
-        if buy_then_sell_count > 0 and next_day_sell_count / buy_then_sell_count > 0.5:
+        if buy_then_sell_count >= 5 and next_day_sell_count / buy_then_sell_count > 0.5:
             result = NATURE_NEXT_DAY
         else:
             if math.isfinite(net_sum) and math.isfinite(vol_sum) and vol_sum > 0.0:
@@ -349,7 +353,11 @@ def classify_branch_from_history(
             n_unique_dates = len(unique_dates)
             if ratio is not None and math.isfinite(ratio) and ratio > 0.3 and n_unique_dates > 20:
                 result = NATURE_ACCUMULATE
-            elif net_positive and n_unique_dates >= 5:
+            elif n_unique_dates >= 5 and (
+                net_positive or (ratio is not None and math.isfinite(ratio) and abs(ratio) >= 0.05)
+            ):
+                # Large active brokers (avg_vol >= 50) that are net selling over the window
+                # are still swing/institutional channels, never retail.
                 result = NATURE_SWING
             else:
                 result = NATURE_RETAIL
@@ -696,6 +704,7 @@ def swing_main_stocks(
         return []
 
     candidate_ids = sorted(inst_map)
+    kline_start = _safe_date_minus(as_of_d, max(60, max(lookback, 20) * 3 + 12))
     kline_rows: list[Any] = []
     kline_stmt = text(
         """
@@ -714,7 +723,7 @@ def swing_main_stocks(
         kline_rows.extend(
             db.execute(
                 kline_stmt,
-                {"ed": as_of_d.isoformat(), "sd": start.isoformat(), "sids": chunk},
+                {"ed": as_of_d.isoformat(), "sd": kline_start.isoformat(), "sids": chunk},
             ).fetchall()
         )
     if not kline_rows:
@@ -766,13 +775,14 @@ def swing_main_stocks(
     result: List[dict] = []
     for stock_id, g in kdf.groupby("stock_id", sort=False):
         sid = str(stock_id)
-        g = g.sort_values("date").tail(lookback + 5)
+        g = g.sort_values("date").tail(max(lookback + 5, 25))
         if strict_recency and (g.empty or g["date"].iloc[-1] != as_of_ts):
             continue
         if len(g) < max(10, lookback // 2):
             continue
         last_close = _finite_float(g["close"].iloc[-1])
-        close_tail = g["close"].tail(lookback).to_numpy(dtype=np.float64)
+        # Always compute true 20-session MA20 regardless of institutional lookback window.
+        close_tail = g["close"].tail(20).to_numpy(dtype=np.float64)
         with np.errstate(over="ignore", divide="ignore", invalid="ignore"):
             raw_ma20 = float(close_tail.mean()) if len(close_tail) else float("nan")
             if not math.isfinite(raw_ma20) and len(close_tail):
@@ -805,7 +815,8 @@ def swing_main_stocks(
             {
                 "stock_id": sid,
                 "name": name_map.get(sid, ""),
-                "net_10d": net_val,  # 維持前端欄位名；實質為近 lookback 個交易日累計（張）
+                "net_10d": net_val,  # backward-compat alias for lookback-session cumulative lots
+                "net_20d": net_val,  # accurate lookback/20d cumulative institutional net lots
                 "lookback": int(lookback),
                 "price_above_ma20_pct": round(above_ma20_pct, 2),
                 "volume_stability": round(1.0 - vol_cv, 2),
@@ -813,7 +824,7 @@ def swing_main_stocks(
             }
         )
 
-    result.sort(key=lambda r: (r["net_10d"], r["volume_stability"]), reverse=True)
+    result.sort(key=lambda r: (r["net_20d"], r["volume_stability"]), reverse=True)
     return result[:limit]
 
 
@@ -831,8 +842,8 @@ def key_branch_stocks(
 ) -> List[dict]:
     """
     關鍵分點（參考常見分點心法的可程式化版本）：
-    1) 近 lookback 個交易日有淨買超且累積達門檻
-    2) 買盤集中度（Top3 淨買分點 / 全市場淨買）夠高
+    1) 近 lookback 個交易日累積淨買超達 min_total_net 門檻
+    2) 買盤集中度（Top3 淨買分點 / 全部淨買超分點合計）夠高
     3) 連續性（近 lookback 日中淨買日數夠多）
     4) 盡量避開隔日沖分點主導
 
@@ -921,7 +932,7 @@ def key_branch_stocks(
             if by_date.empty:
                 continue
             total_net = float(by_date.sum())
-        if not math.isfinite(total_net) or total_net <= 0:
+        if not math.isfinite(total_net) or total_net <= 0 or total_net < float(min_total_net):
             continue
         buy_days = int((by_date > 0).sum())
         active_days = int(len(by_date))
@@ -932,12 +943,16 @@ def key_branch_stocks(
             by_branch = recent.groupby(["tid", "trader"])["net"].sum().sort_values(ascending=False)
             if by_branch.empty:
                 continue
-            top_buy = by_branch[by_branch > 0].head(3)
+            positive_branches = by_branch[by_branch > 0]
+            total_positive_buy_net = float(positive_branches.sum()) if len(positive_branches) else 0.0
+            top_buy = positive_branches.head(3)
             top_buy_net = float(top_buy.sum()) if len(top_buy) else 0.0
-        if not math.isfinite(top_buy_net) or top_buy_net <= 0:
+        if not math.isfinite(top_buy_net) or top_buy_net <= 0 or not math.isfinite(total_positive_buy_net) or total_positive_buy_net <= 0:
             continue
         with np.errstate(over="ignore", divide="ignore", invalid="ignore"):
-            concentration = min(1.0, top_buy_net / max(total_net, 1e-9))
+            # Divide top-3 positive buy net by total positive buy net (never buyers - sellers),
+            # preventing 77%+ of stocks from falsely saturating at 1.0.
+            concentration = min(1.0, top_buy_net / max(total_positive_buy_net, 1e-9))
         if not math.isfinite(concentration):
             continue
         below_concentration = concentration < min_concentration
@@ -983,11 +998,7 @@ def key_branch_stocks(
         net_score = min(100.0, total_net / max(min_total_net, 1) * 18.0)
         concentration_score = concentration * 100.0
         next_day_penalty = 35.0 if is_next_day else 0.0
-        threshold_penalty = 0.0
-        if total_net < min_total_net:
-            threshold_penalty += 20.0
-        if below_concentration:
-            threshold_penalty += 20.0
+        threshold_penalty = 20.0 if below_concentration else 0.0
         key_score = round(
             continuity_score * 0.35
             + concentration_score * 0.35
@@ -1001,7 +1012,7 @@ def key_branch_stocks(
 
         reason = (
             f"連續買超日 {buy_days}/{active_days}、"
-            f"Top3 集中度 {concentration*100:.1f}% 、"
+            f"Top3 買盤佔比 {concentration*100:.1f}% 、"
             f"累積淨買 {int(round(total_net))} 張"
             + ("，Top1 為隔日沖分點（已扣分）" if is_next_day else "")
         )
@@ -1020,7 +1031,7 @@ def key_branch_stocks(
                 "top_branch_net": int(round(top_net)),
                 "top_branch_nature": top_nature,
                 "next_day_risk": bool(is_next_day),
-                "below_min_total_net": bool(total_net < min_total_net),
+                "below_min_total_net": False,
                 "below_min_concentration": bool(below_concentration),
             }
         )

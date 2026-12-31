@@ -19,9 +19,11 @@ from sqlalchemy import inspect as sa_inspect, text
 from sqlalchemy.orm import Session
 
 from backend.services.screening_bulk import (
+    MAX_TDCC_STALE_DAYS,
     bulk_branch_nets,
     bulk_custodian_change,
     bulk_custodian_structure,
+    bulk_institutional_5d_net,
     bulk_trust_metrics,
 )
 
@@ -35,15 +37,18 @@ SLIPPAGE_BPS_PER_SIDE = 10.0
 ROUND_TRIP_COST_PCT = BUY_COMMISSION_PCT + SELL_COMMISSION_PCT + SELL_TAX_PCT
 ADDITIONAL_STRESS_COST_PCT = 0.20
 NEXT_OPEN_RESEARCH_FAMILIES = {"trend_filtered_reversion", "annual_high_proximity"}
+NEXT_OPEN_HOLD_FAMILIES = {"persistent_momentum", "signed_volume_continuation"}
 
-MARKET_VIEW_CALIBRATION_ID = "mv_low_vol_only_v1"
+MARKET_VIEW_CALIBRATION_ID = "mv_ahp_downside_vol_v2"
+ANNUAL_HIGH_PROXIMITY_CENTER = 0.75
+ANNUAL_HIGH_PROXIMITY_HALF_WIDTH = 0.25
 MARKET_VIEW_CALIBRATED_OHLCV_WEIGHTS = {
-    "annual_high_proximity": 0.30,
-    "volatility": 0.70,
+    "annual_high_proximity": 0.60,
+    "volatility": 0.40,
 }
 _MARKET_VIEW_WEIGHTS = {
-    "annual_high_proximity": 0.27,
-    "volatility": 0.63,
+    "annual_high_proximity": 0.54,
+    "volatility": 0.36,
     "theme_opportunity": 0.10,
 }
 
@@ -527,21 +532,34 @@ def _research_quality(stock_history: pd.DataFrame) -> dict[str, Any]:
     }
 
 
+def _market_view_conviction(absolute_score: float, *, quarantined: bool) -> str:
+    if quarantined or not math.isfinite(absolute_score) or absolute_score < 15.0:
+        return "low"
+    if absolute_score < 35.0:
+        return "medium"
+    return "high"
+
+
 def _market_view(stock_history: pd.DataFrame) -> dict[str, Any]:
     """Return a deterministic OHLCV inclination, independent of trade permission.
 
-    Uses the M2b walk-forward calibrated OHLCV factors (30% annual_high_proximity,
-    70% defensive low-volatility cross-sectional rank, scaled to 0.27/0.63 of the
-    1.00 budget alongside the optional 0.10 theme_opportunity overlay). Renormalizes
-    strictly over available positive-weight factors so missing factors never become
-    zero scores. This is a directional view, not a probability, and never bypasses
-    the walk-forward evidence gate.
+    Uses the walk-forward calibrated OHLCV factors (60% annual_high_proximity
+    centered at 0.75 of 252-bar high, 40% downside semi-volatility cross-sectional
+    rank, scaled to 0.54/0.36 of the 1.00 budget alongside the optional 0.10
+    theme_opportunity overlay). Downside semi-volatility avoids penalizing upside
+    breakout volatility as bearish. Renormalizes strictly over available
+    positive-weight factors so missing factors never become zero scores. This is
+    a directional view, not a probability, and never bypasses the walk-forward
+    evidence gate.
     """
     if stock_history.empty:
         return {
             "stance": "bearish",
             "score": 0.0,
             "confidence": "low",
+            "conviction": "low",
+            "factor_scope": "ohlcv_trend_defense",
+            "horizon_label": "5–20日量價防禦",
             "coverage_ratio": 0.0,
             "drivers": [],
             "tie_breaker": {"used": "non_positive_default", "value": None},
@@ -575,7 +593,13 @@ def _market_view(stock_history: pd.DataFrame) -> dict[str, Any]:
         and annual_high252_raw > 0.0
     ):
         ratio = close_raw / annual_high252_raw
-        ahp_raw_score = max(-100.0, min(100.0, (ratio - 0.85) / 0.15 * 100.0))
+        ahp_raw_score = max(
+            -100.0,
+            min(
+                100.0,
+                (ratio - ANNUAL_HIGH_PROXIMITY_CENTER) / ANNUAL_HIGH_PROXIMITY_HALF_WIDTH * 100.0,
+            ),
+        )
         drivers.append(
             {
                 "id": "annual_high_proximity",
@@ -595,7 +619,9 @@ def _market_view(stock_history: pd.DataFrame) -> dict[str, Any]:
                 "weight": _MARKET_VIEW_WEIGHTS["volatility"],
                 "score": _finite(vol_score_raw, 2),
                 "components": {
+                    "downside_volatility20": _finite(latest.get("downside_volatility20"), 4),
                     "volatility20": _finite(latest.get("volatility20"), 4),
+                    "volatility_basis": "downside_semi_volatility_20d",
                 },
             }
         )
@@ -650,19 +676,24 @@ def _market_view(stock_history: pd.DataFrame) -> dict[str, Any]:
 
     coverage_ratio = available_weight / sum(_MARKET_VIEW_WEIGHTS.values())
     absolute_score = abs(weighted_score)
+    has_ahp = any(str(driver.get("id") or "") == "annual_high_proximity" for driver in scoring_drivers)
     if quality_quarantined:
         confidence = "low"
-    elif coverage_ratio >= 0.50 and absolute_score >= 45.0:
+    elif has_ahp and coverage_ratio >= 0.50 and absolute_score >= 45.0:
         confidence = "high"
-    elif coverage_ratio >= 0.40 and absolute_score >= 20.0:
+    elif coverage_ratio >= 0.30 and absolute_score >= 20.0:
         confidence = "medium"
     else:
         confidence = "low"
+    conviction = _market_view_conviction(absolute_score, quarantined=quality_quarantined)
     available_ids = {str(driver["id"]) for driver in drivers}
     return {
         "stance": stance,
         "score": _finite(weighted_score, 2) or 0.0,
         "confidence": confidence,
+        "conviction": conviction,
+        "factor_scope": "ohlcv_trend_defense",
+        "horizon_label": "5–20日量價防禦",
         "coverage_ratio": _finite(coverage_ratio, 2) or 0.0,
         "drivers": drivers,
         "tie_breaker": tie_breaker,
@@ -745,15 +776,21 @@ def _with_theme_opportunity(
     weighted_score = base_score if quality_quarantined else base_score * 0.90 + theme_score * 0.10
     coverage_ratio = available_weight / sum(_MARKET_VIEW_WEIGHTS.values())
     absolute_score = abs(weighted_score)
+    has_ahp = any(
+        str(driver.get("id") or "") == "annual_high_proximity"
+        and float(driver.get("weight") or 0.0) > 0.0
+        for driver in drivers
+    )
     confidence = (
         "low"
         if quality_quarantined
         else "high"
-        if coverage_ratio >= 0.60 and absolute_score >= 45.0
+        if has_ahp and coverage_ratio >= 0.60 and absolute_score >= 45.0
         else "medium"
-        if coverage_ratio >= 0.50 and absolute_score >= 20.0
+        if coverage_ratio >= 0.40 and absolute_score >= 20.0
         else "low"
     )
+    conviction = _market_view_conviction(absolute_score, quarantined=quality_quarantined)
     available_ids = {str(driver.get("id") or "") for driver in drivers}
     if quality_quarantined:
         next_tie_breaker = market_view.get("tie_breaker") or {
@@ -771,6 +808,9 @@ def _with_theme_opportunity(
         ),
         "score": _finite(weighted_score, 2) or 0.0,
         "confidence": confidence,
+        "conviction": conviction,
+        "factor_scope": str(market_view.get("factor_scope") or "ohlcv_trend_defense"),
+        "horizon_label": str(market_view.get("horizon_label") or "5–20日量價防禦"),
         "coverage_ratio": _finite(coverage_ratio, 2) or 0.0,
         "drivers": drivers,
         "tie_breaker": next_tie_breaker,
@@ -975,9 +1015,14 @@ def build_kline_features(
     true_range = pd.Series(np.fmax(tr_hl, np.fmax(tr_hc, tr_lc)), index=df.index)
     df["atr14"] = _series_rolling(true_range, seg_key_series, 14, 10, "mean")
     df["volatility20"] = _series_rolling(df["day_return_pct"], seg_key_series, 20, 15, "std")
+    with np.errstate(over="ignore", divide="ignore", invalid="ignore"):
+        neg_day_ret = np.where(np.isfinite(day_ret), np.minimum(0.0, day_ret), np.nan)
+        neg_sq_series = pd.Series(neg_day_ret * neg_day_ret, index=df.index)
+        downside_var20 = _series_rolling(neg_sq_series, seg_key_series, 20, 15, "mean")
+        df["downside_volatility20"] = np.sqrt(np.maximum(0.0, downside_var20))
     df["volatility20_market_score"] = _compute_volatility_market_score(
         df["date"],
-        df["volatility20"],
+        df["downside_volatility20"],
         disc_arr,
     )
 
@@ -2523,6 +2568,11 @@ def _current_signal_rows(
             atr = _finite(row.get("atr14"), 4) or close * 0.025
             gap = _finite(row.get("ma20_gap_pct"), 3)
             day_ret = _finite(row.get("day_return_pct"), 4)
+            is_next_open_hold = (
+                definition.family in NEXT_OPEN_HOLD_FAMILIES
+                and definition.exit_policy == "time_or_emergency_stop"
+            )
+            is_next_open_plan = definition.family in NEXT_OPEN_RESEARCH_FAMILIES or is_next_open_hold
             if definition.direction == "avoid":
                 decision = "avoid_or_reduce"
                 chase = "do_not_chase"
@@ -2530,7 +2580,8 @@ def _current_signal_rows(
                 stop = None
                 targets: list[float] = []
                 risk_reward = None
-            elif definition.family in NEXT_OPEN_RESEARCH_FAMILIES:
+                rule_aligned = True
+            elif is_next_open_plan:
                 # The tested entry is tomorrow's open, which is not known now.
                 # Do not substitute an untested MA20 pullback or fabricate a fill.
                 decision = "wait_entry_open"
@@ -2539,6 +2590,7 @@ def _current_signal_rows(
                 stop = None
                 targets = []
                 risk_reward = None
+                rule_aligned = True
             else:
                 can_buy_confirm = (
                     definition.family in {"breakout", "boll_squeeze"}
@@ -2558,6 +2610,7 @@ def _current_signal_rows(
                     if math.isfinite(entry_low) and math.isfinite(entry_high) and entry_low <= entry_high:
                         decision = "buy_on_confirmation"
                         chase = "chase_allowed"
+                        rule_aligned = True
                     else:
                         # If breakout floor sits above entry_high (or entry_high overflows),
                         # fall back cleanly to a non-inverted pullback band.
@@ -2565,11 +2618,13 @@ def _current_signal_rows(
                         chase = "pullback_only"
                         centre = ma20 or close * 0.97
                         entry_low, entry_high = centre * 0.99, centre * 1.02
+                        rule_aligned = definition.family == "ma20_pullback"
                 else:
                     decision = "wait_pullback"
                     chase = "pullback_only"
                     centre = ma20 or close * 0.97
                     entry_low, entry_high = centre * 0.99, centre * 1.02
+                    rule_aligned = definition.family == "ma20_pullback"
                 if math.isfinite(entry_low) and math.isfinite(entry_high):
                     if entry_low > entry_high:
                         entry_low, entry_high = entry_high, entry_low
@@ -2607,6 +2662,11 @@ def _current_signal_rows(
             finite_targets = [v for v in (_finite(value, 2) for value in targets) if v is not None]
             history_positions = trade_groups.get((sid, definition.id))
             stock_history = trades.iloc[history_positions] if history_positions is not None else trades.iloc[0:0]
+            ref_close_stop = (
+                _finite(close * (1.0 - definition.stop_pct / 100.0), 2)
+                if is_next_open_plan and definition.stop_pct > 0
+                else None
+            )
             current.append(
                 {
                     "stock_id": sid,
@@ -2619,6 +2679,7 @@ def _current_signal_rows(
                     "close": _finite(close, 2),
                     "regime": str(row.get("regime") or "unknown"),
                     "decision": decision,
+                    "final_decision": decision,
                     "technical_decision": technical_decision,
                     "chase": chase,
                     "entry": {
@@ -2626,15 +2687,16 @@ def _current_signal_rows(
                         "valid_bars": 3 if finite_entry_range else 0,
                         "trigger": (
                             "收盤條件成立；回測使用下一交易日開盤。尚無真實成交價，不提供月線掛單價或保證成交；先確認近期籌碼與開盤流動性。"
-                            if definition.family in NEXT_OPEN_RESEARCH_FAMILIES else None
+                            if is_next_open_plan else None
                         ),
                     },
                     "research_execution": {
                         "entry_timing": "next_trading_day_open",
                         "holding_sessions": definition.primary_horizon,
                         "stop_pct": definition.stop_pct,
+                        "reference_close_stop": ref_close_stop,
                         "live_fill_verified": False,
-                    } if definition.family in NEXT_OPEN_RESEARCH_FAMILIES else None,
+                    } if is_next_open_plan else None,
                     "exit": {
                         "stop": _finite(stop, 2),
                         "targets": finite_targets,
@@ -2645,7 +2707,7 @@ def _current_signal_rows(
                             else None
                         ),
                         "policy": definition.exit_policy if evidence_gate["actionable"] else None,
-                        "backtest_rule_aligned": True,
+                        "backtest_rule_aligned": rule_aligned,
                     },
                     "risk_reward": _finite(risk_reward, 2),
                     "evidence_gate": evidence_gate,
@@ -2753,12 +2815,29 @@ def _stock_decision_rows(
         latest = sorted_features.iloc[g_end - 1]
         trend = str(latest.get("trend_regime") or "range")
         stance = str(market_view.get("stance") or "bearish")
+        ret5_val = _finite(latest.get("ret5_pct"), 6)
         ret126_pct = _finite(latest.get("ret126_market_pct"), 6)
         close_val = _finite(latest.get("close"), 6)
         ma60_val = _finite(latest.get("ma60"), 6)
+        ma120_val = _finite(latest.get("ma120"), 6)
         ma20_gap_val = _finite(latest.get("ma20_gap_pct"), 6)
-        if stance == "bearish":
+        ah252_val = _finite(latest.get("annual_high252"), 6)
+        overextended_risk = bool(
+            (ret5_val is not None and ret5_val >= 5.0)
+            or (ma20_gap_val is not None and ma20_gap_val >= 8.0)
+        )
+        if stance == "bearish" and overextended_risk:
             family = "distribution_warning"
+        elif (
+            ah252_val is not None
+            and ah252_val > 0
+            and close_val is not None
+            and ma60_val is not None
+            and ma120_val is not None
+            and close_val > ma60_val > ma120_val
+            and (close_val / ah252_val) >= 0.90
+        ):
+            family = "annual_high_proximity"
         elif (
             ret126_pct is not None
             and ret126_pct >= 0.80
@@ -2787,6 +2866,7 @@ def _stock_decision_rows(
                 "close": _finite(latest.get("close"), 2),
                 "regime": "unknown" if quality_quarantined else str(latest.get("regime") or "unknown"),
                 "decision": "wait_for_signal",
+                "final_decision": "wait_for_signal",
                 "chase": "do_not_chase",
                 "is_active_signal": False,
                 "entry": {
@@ -2830,16 +2910,41 @@ def _apply_current_chip_confirmations(
     as_of: date,
     decisions: list[dict[str, Any]],
 ) -> list[dict[str, Any]]:
-    """Overlay recent chip rules without pretending they have long-horizon history."""
+    """Overlay recent chip rules without pretending they have long-horizon history.
+
+    Deduplicates collinear TDCC small-account and total-account metrics into one
+    staleness-guarded ``tdcc_concentration`` factor (stale > 21d -> ``unknown``
+    so stale TDCC never deadlocks active longs), pairs it with combined 5d
+    capital-flow sponsorship (broker branch OR fresh Foreign+Trust net buying),
+    and enforces volume-normalized fresh-session thresholds on ``exit_alert``.
+    """
     branch_map = bulk_branch_nets(db, as_of, (5,))
     retail_map = bulk_custodian_structure(db, as_of)
     custodian_map = bulk_custodian_change(db, as_of)
-    trust_map = bulk_trust_metrics(db, as_of)
+    try:
+        trust_map = bulk_trust_metrics(db, as_of, strict_recency=True)
+    except TypeError:
+        trust_map = bulk_trust_metrics(db, as_of)
+    try:
+        inst_map = bulk_institutional_5d_net(db, as_of) if db is not None else {}
+    except Exception:
+        inst_map = {}
+    if db is None and not inst_map:
+        # Allow unit tests that patch bulk_institutional_5d_net with db=None.
+        try:
+            maybe_mock = bulk_institutional_5d_net(db, as_of)
+            if isinstance(maybe_mock, dict):
+                inst_map = maybe_mock
+        except Exception:
+            inst_map = {}
+
+    as_of_d = as_of.date() if isinstance(as_of, datetime) else as_of
     output: list[dict[str, Any]] = []
     for original in decisions:
         def _clean_factor(val: Any) -> float | None:
             if val is None or isinstance(val, bool) or (
-                type(val).__name__ == "bool" and getattr(type(val), "__module__", "") == "numpy"
+                type(val).__name__ in ("bool", "bool_")
+                and getattr(type(val), "__module__", "") == "numpy"
             ):
                 return None
             try:
@@ -2850,13 +2955,101 @@ def _apply_current_chip_confirmations(
 
         item = dict(original)
         sid = str(item.get("stock_id") or "")
-        branch_net = _clean_factor((branch_map.get(sid) or {}).get(5))
+        quality_quarantined = (item.get("market_view") or {}).get("quality_status") == "quarantined"
+
+        branch_entry = branch_map.get(sid) or {}
+        branch_net = _clean_factor(branch_entry.get(5))
+        branch_5d_vol_pct = _clean_factor(branch_entry.get("main_5d_vol_pct"))
+
+        inst_entry = inst_map.get(sid) or {}
+        inst_is_fresh = bool(inst_entry.get("is_fresh", True))
+        inst_5d_net = _clean_factor(inst_entry.get("inst_5d_net_lots")) if inst_is_fresh else None
+        inst_5d_vol_pct = _clean_factor(inst_entry.get("inst_5d_vol_pct")) if inst_is_fresh else None
+
         retail = retail_map.get(sid) or {}
-        retail_change = _clean_factor(retail.get("small_people_change")) if retail.get("available") else None
         custodian = custodian_map.get(sid) or {}
-        custodian_change = _clean_factor(custodian.get("delta"))
-        trust_net_2d = _clean_factor((trust_map.get(sid) or {}).get("net_2d_lots"))
-        states = [
+        tdcc_date_s = (
+            retail.get("tdcc_date")
+            or retail.get("as_of")
+            or custodian.get("tdcc_date")
+            or custodian.get("as_of")
+        )
+        tdcc_stale = bool(retail.get("tdcc_stale")) or bool(custodian.get("tdcc_stale"))
+        if not tdcc_stale and tdcc_date_s:
+            parsed_tdcc = _canonical_iso_date(tdcc_date_s)
+            if parsed_tdcc is not None:
+                try:
+                    if (as_of_d - date.fromisoformat(parsed_tdcc)).days > int(MAX_TDCC_STALE_DAYS):
+                        tdcc_stale = True
+                except (TypeError, ValueError, OverflowError):
+                    pass
+
+        if tdcc_stale:
+            retail_change = None
+            custodian_change = None
+        else:
+            retail_change = _clean_factor(retail.get("small_people_change")) if retail.get("available") else None
+            custodian_change = _clean_factor(custodian.get("delta"))
+
+        # 1) Deduplicated 5-day capital-flow sponsorship (broker branch OR fresh Foreign+Trust)
+        if branch_net is None and inst_5d_net is None:
+            capital_flow_state = "unknown"
+            capital_flow_source = "broker_branch"
+            capital_flow_value = None
+        else:
+            branch_ok = branch_net is not None and branch_net > 0.0
+            inst_ok = (
+                inst_5d_net is not None
+                and inst_5d_net > 0.0
+                and (inst_5d_vol_pct is None or inst_5d_vol_pct >= 0.5)
+            )
+            heavy_dump = bool(
+                (branch_5d_vol_pct is not None and branch_5d_vol_pct <= -1.5)
+                or (inst_5d_vol_pct is not None and inst_5d_vol_pct <= -1.5)
+            )
+            capital_flow_state = "pass" if ((branch_ok or inst_ok) and not heavy_dump) else "fail"
+            if inst_ok and not branch_ok:
+                capital_flow_source = "institutional_daily"
+                capital_flow_value = _finite(inst_5d_net, 2)
+            else:
+                capital_flow_source = "broker_branch"
+                capital_flow_value = _finite(branch_net if branch_net is not None else inst_5d_net, 2)
+
+        # 2) Deduplicated TDCC concentration (1 combined check; stale > 21d -> unknown)
+        if tdcc_stale or (retail_change is None and custodian_change is None):
+            tdcc_state = "unknown"
+            tdcc_value = None
+        elif retail_change is not None and custodian_change is not None:
+            tdcc_state = "pass" if (retail_change < 0.0 or custodian_change < 0.0) else "fail"
+            tdcc_value = _finite(custodian_change, 0)
+        else:
+            single_tdcc = retail_change if retail_change is not None else custodian_change
+            tdcc_state = "pass" if (single_tdcc is not None and single_tdcc < 0.0) else "fail"
+            tdcc_value = _finite(single_tdcc, 0)
+
+        factors = [
+            {
+                "id": "capital_flow_5d",
+                "state": capital_flow_state,
+                "value": capital_flow_value,
+                "branch_5d_lots": _finite(branch_net, 2),
+                "branch_5d_vol_pct": _finite(branch_5d_vol_pct, 2),
+                "inst_5d_lots": _finite(inst_5d_net, 2),
+                "inst_5d_vol_pct": _finite(inst_5d_vol_pct, 2),
+                "source": capital_flow_source,
+            },
+            {
+                "id": "tdcc_concentration",
+                "state": tdcc_state,
+                "value": tdcc_value,
+                "tdcc_stale": tdcc_stale,
+                "tdcc_date": str(tdcc_date_s)[:10] if tdcc_date_s else None,
+                "small_people_change": _finite(retail_change, 0),
+                "total_accounts_change": _finite(custodian_change, 0),
+                "source": "tdcc_stale" if tdcc_stale else "tdcc",
+            },
+        ]
+        legacy_factors = [
             {
                 "id": "main_5d_buy",
                 "state": "unknown" if branch_net is None else "pass" if branch_net > 0 else "fail",
@@ -2867,52 +3060,110 @@ def _apply_current_chip_confirmations(
                 "id": "retail_selling",
                 "state": "unknown" if retail_change is None else "pass" if retail_change < 0 else "fail",
                 "value": _finite(retail_change, 0),
-                "source": "tdcc_small_accounts_levels_1_5",
+                "source": "tdcc_stale" if tdcc_stale else "tdcc_small_accounts_levels_1_5",
             },
             {
                 "id": "custodian_accounts_decreasing",
                 "state": "unknown" if custodian_change is None else "pass" if custodian_change < 0 else "fail",
                 "value": _finite(custodian_change, 0),
-                "source": "tdcc_total_accounts",
+                "source": "tdcc_stale" if tdcc_stale else "tdcc_total_accounts",
             },
         ]
-        available = sum(1 for state in states if state["state"] != "unknown")
-        passed = sum(1 for state in states if state["state"] == "pass")
+
+        chip_confirmed = (capital_flow_state == "pass") and (tdcc_state != "fail")
+        available = sum(1 for state in factors if state["state"] != "unknown")
+        passed = sum(1 for state in factors if state["state"] == "pass")
+        required = 2 if tdcc_state != "unknown" else 1
+        chip_status = (
+            "pass"
+            if chip_confirmed
+            else "insufficient"
+            if capital_flow_state == "unknown"
+            else "fail"
+        )
         item.setdefault("technical_decision", str(item.get("decision") or ""))
         item["chip_confirmation"] = {
-            "status": "pass" if available == 3 and passed == 3 else "insufficient" if available < 3 else "fail",
+            "status": chip_status,
             "pass_count": passed,
             "available_count": available,
-            "required_count": 3,
-            "factors": states,
-            "coverage_note": "近期分點與 TDCC 疊加確認；不屬於多年技術回測樣本",
+            "required_count": required,
+            "tdcc_stale": tdcc_stale,
+            "tdcc_date": str(tdcc_date_s)[:10] if tdcc_date_s else None,
+            "factors": factors,
+            "legacy_factors": legacy_factors,
+            "coverage_note": (
+                "近 5 日資金流確認（TDCC 超過 21 日未更新，改採已驗證資金流且不以過期集保鎖死）；不屬於多年技術回測樣本"
+                if tdcc_stale
+                else "近期分點／法人資金流與新鮮集保（≤21日）疊加確認；不屬於多年技術回測樣本"
+            ),
         }
-        exit_triggered = bool(
-            branch_net is not None
-            and trust_net_2d is not None
-            and branch_net < 0
-            and trust_net_2d < 0
+
+        # 3) Hardened exit_alert: strict_recency fresh trust + volume-normalized selling
+        trust_entry = trust_map.get(sid) or {}
+        trust_is_fresh = bool(trust_entry.get("is_fresh", True))
+        trust_net_2d = _clean_factor(trust_entry.get("net_2d_lots")) if trust_is_fresh else None
+        raw_trust_vol_pct = (
+            trust_entry.get("trust_2d_vol_pct")
+            if trust_entry.get("trust_2d_vol_pct") is not None
+            else trust_entry.get("ratio_2d_pct")
+        )
+        trust_2d_vol_pct = _clean_factor(raw_trust_vol_pct) if trust_is_fresh else None
+        trust_as_of_s = trust_entry.get("trust_as_of") or trust_entry.get("as_of")
+
+        use_vol_pct_rule = branch_5d_vol_pct is not None and trust_2d_vol_pct is not None
+        if use_vol_pct_rule:
+            main_sell_state = "pass" if branch_5d_vol_pct <= -1.5 else "fail"
+            trust_sell_state = "pass" if trust_2d_vol_pct <= -1.0 else "fail"
+            exit_rule = "broker_branch_5d_vol_pct_le_-1.5_and_trust_2d_vol_pct_le_-1.0"
+        else:
+            main_sell_state = (
+                "unknown"
+                if branch_net is None
+                else "pass"
+                if branch_net <= -50.0
+                else "fail"
+            )
+            trust_sell_state = (
+                "unknown"
+                if trust_net_2d is None
+                else "pass"
+                if trust_net_2d <= -20.0
+                else "fail"
+            )
+            exit_rule = "broker_branch_5d_le_-50_and_trust_2d_le_-20_fallback"
+
+        exit_triggered = (
+            not quality_quarantined
+            and main_sell_state == "pass"
+            and trust_sell_state == "pass"
         )
         item["exit_alert"] = {
             "triggered": exit_triggered,
-            "rule": "broker_branch_5d_and_investment_trust_2d_both_sell",
+            "rule": exit_rule,
+            "trust_as_of": str(trust_as_of_s)[:10] if trust_as_of_s else None,
+            "trust_is_fresh": trust_is_fresh,
             "factors": [
                 {
                     "id": "main_5d_sell",
-                    "state": "unknown" if branch_net is None else "pass" if branch_net < 0 else "fail",
-                    "value": _finite(branch_net, 2),
+                    "state": main_sell_state,
+                    "value": _finite(branch_5d_vol_pct if use_vol_pct_rule else branch_net, 2),
+                    "lots": _finite(branch_net, 2),
+                    "vol_pct": _finite(branch_5d_vol_pct, 2),
                     "source": "broker_branch",
                 },
                 {
                     "id": "trust_2d_sell",
-                    "state": "unknown" if trust_net_2d is None else "pass" if trust_net_2d < 0 else "fail",
-                    "value": _finite(trust_net_2d, 2),
+                    "state": trust_sell_state,
+                    "value": _finite(trust_2d_vol_pct if use_vol_pct_rule else trust_net_2d, 2),
+                    "lots": _finite(trust_net_2d, 2),
+                    "vol_pct": _finite(trust_2d_vol_pct, 2),
                     "source": "institutional_daily",
                 },
             ],
             "trust_holding_over_15pct": "unavailable_no_authoritative_holding_series",
         }
-        if item.get("decision") in {"buy_on_confirmation", "wait_pullback", "wait_entry_open"} and not (available == 3 and passed == 3):
+
+        if item.get("decision") in {"buy_on_confirmation", "wait_pullback", "wait_entry_open"} and not chip_confirmed:
             item["decision"] = "wait_chip_confirmation"
             item["chase"] = "do_not_chase"
             item["entry"] = {
@@ -2929,6 +3180,26 @@ def _apply_current_chip_confirmations(
                 "policy": None,
             }
             item["risk_reward"] = None
+
+        if exit_triggered:
+            item["final_decision"] = "avoid_or_reduce"
+            item["chase"] = "do_not_chase"
+            item["entry"] = {
+                **(item.get("entry") or {}),
+                "range": [],
+                "valid_bars": 0,
+            }
+            item["exit"] = {
+                **(item.get("exit") or {}),
+                "stop": None,
+                "targets": [],
+                "time_stop_days": None,
+                "trailing_stop_pct": None,
+                "policy": None,
+            }
+            item["risk_reward"] = None
+        else:
+            item["final_decision"] = str(item.get("decision") or "")
         output.append(item)
     return output
 
@@ -3225,8 +3496,9 @@ def build_strategy_lab_payload(db: Session, as_of: date | None = None) -> dict[s
                 "raw_chart_ohlcv": "preserved_unchanged_for_audit",
             },
             "current_chip_confirmation": {
-                "rule": "all_three_required_before_long_entry",
-                "factors": ["broker_branch_5d_net_buy", "tdcc_small_accounts_decrease", "tdcc_total_accounts_decrease"],
+                "rule": "capital_flow_5d_and_fresh_tdcc_concentration_non_dispersing",
+                "factors": ["capital_flow_5d", "tdcc_concentration"],
+                "max_tdcc_stale_days": int(MAX_TDCC_STALE_DAYS),
                 "history_boundary": "recent overlay only; excluded from long-horizon technical metrics",
             },
             "market_view": {
@@ -3235,6 +3507,8 @@ def build_strategy_lab_payload(db: Session, as_of: date | None = None) -> dict[s
                 "ohlcv_weights": dict(MARKET_VIEW_CALIBRATED_OHLCV_WEIGHTS),
                 "total_weights": dict(_MARKET_VIEW_WEIGHTS),
                 "theme_overlay_max_weight": _MARKET_VIEW_WEIGHTS["theme_opportunity"],
+                "volatility_basis": "downside_semi_volatility_20d",
+                "annual_high_proximity_center": ANNUAL_HIGH_PROXIMITY_CENTER,
                 "zero_weighted_legacy_factors": [
                     "trend",
                     "industry_relative_strength",

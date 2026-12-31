@@ -130,6 +130,7 @@
                     <option value="wait_pullback">等待回檔條件</option>
                     <option value="wait_entry_open">等待隔日開盤</option>
                     <option value="wait_chip_confirmation">等待籌碼確認</option>
+                    <option value="wait_integrated_confirmation">等待綜合條件確認</option>
                     <option value="avoid_or_reduce">避開／減碼</option>
                     <option value="wait_backtest_evidence">樣本外證據不支持</option>
                   </select>
@@ -147,7 +148,7 @@
               <div class="filter-toggles">
                 <label class="inline-check">
                   <input v-model="signalChipOnly" type="checkbox" />
-                  <span>只看籌碼全過（3/3）</span>
+                  <span>只看籌碼通過</span>
                 </label>
                 <label v-if="hasTurnoverData" class="inline-check">
                   <input v-model="signalLiquidOnly" type="checkbox" />
@@ -173,7 +174,7 @@
             :class="[
               itemDateStatus(item).isHistorical || !itemDateStatus(item).isConsistent
                 ? 'decision-historical'
-                : decisionTone(item.decision),
+                : decisionTone(effectiveDecision(item)),
               { 'signal-blocked': item.evidence_gate?.actionable !== true || !itemDateStatus(item).isConsistent },
             ]"
           >
@@ -198,7 +199,7 @@
               <div class="signal-badges">
                 <span v-if="itemDateStatus(item).isHistorical" class="historical-badge">歷史訊號</span>
                 <span v-else-if="!itemDateStatus(item).isConsistent" class="historical-badge">{{ itemDateStatus(item).label || "日期未對齊" }}</span>
-                <span class="decision-badge">{{ itemDateStatus(item).isHistorical ? `原：${decisionLabel(item.decision)}` : decisionLabel(item.decision) }}</span>
+                <span class="decision-badge">{{ itemDateStatus(item).isHistorical ? `原：${decisionLabel(effectiveDecision(item))}` : decisionLabel(effectiveDecision(item)) }}</span>
                 <button
                   v-if="stockSignalMeta(item.stock_id)?.hasConflict"
                   type="button"
@@ -236,10 +237,13 @@
               </span>
             </div>
 
-            <div v-if="item.market_view" class="market-view-summary" :class="item.market_view.stance">
+            <div v-if="item.market_view" class="market-view-summary" :class="marketViewMeta(item.market_view).tone">
               <div class="market-view-title">
-                <strong>{{ marketViewLabel(item.market_view.stance) }}</strong>
-                <span class="num">分數 {{ number(item.market_view.score, 0) }} · {{ marketConfidenceLabel(item.market_view.confidence) }}</span>
+                <div class="market-view-heading">
+                  <strong>{{ marketViewMeta(item.market_view).label }}</strong>
+                  <small class="market-view-scope">{{ marketViewMeta(item.market_view).scopeLabel }}</small>
+                </div>
+                <span v-if="!marketViewMeta(item.market_view).isQuarantined" class="num">分數 {{ number(item.market_view.score, 0) }} · {{ marketConfidenceLabel(item.market_view.confidence) }}</span>
               </div>
               <div v-if="marketViewDrivers(item.market_view).length" class="market-view-drivers" aria-label="方向主要驅動">
                 <span
@@ -262,7 +266,7 @@
               <div class="plan-chase">{{ chaseLabel(item.chase) }}</div>
               <div class="trade-plan num">
                 <div>
-                  <span>{{ item.decision === "buy_on_confirmation" ? "建議區" : "條件觀察區" }}</span>
+                  <span>{{ effectiveDecision(item) === "buy_on_confirmation" ? "建議區" : "條件觀察區" }}</span>
                   <strong>{{ range(item.entry?.range) }}</strong>
                   <small>有效 {{ item.entry?.valid_bars || "-" }} 根</small>
                 </div>
@@ -290,7 +294,7 @@
               <strong>樣本外門檻狀態未知・鎖定觀察</strong>
               <small>門檻確認前不顯示交易價位。</small>
             </div>
-            <div v-else-if="item.decision === 'avoid_or_reduce'" class="card-status status-avoid">
+            <div v-else-if="effectiveDecision(item) === 'avoid_or_reduce'" class="card-status status-avoid">
               <strong>{{ strategyWatchCondition(item) }}</strong>
               <small>出貨風險警示（衡量避開跌幅，非做空建議，不顯示價位）。</small>
             </div>
@@ -303,7 +307,7 @@
 
             <div v-if="item.exit_alert?.triggered" class="exit-alert">
               <strong>{{ itemDateStatus(item).isHistorical ? `歷史出場警戒（${itemDateStatus(item).strategyDate}）：主力與投信同步轉賣` : "主力與投信同步轉賣：持股應檢查減碼／出場" }}</strong>
-              <FactorStateBadges :items="item.exit_alert.factors" />
+              <FactorStateBadges :items="item.exit_alert.factors" polarity="risk" />
             </div>
 
             <div v-if="item.chip_confirmation" class="chip-confirmation">
@@ -1191,6 +1195,8 @@ import {
   buildStockSignalMap,
   buildStrategyEvidence,
   computeCostSummary,
+  describeMarketView,
+  effectiveStrategyDecision,
   evidenceNumber,
   filterAndSortSignals,
   formatGateReason,
@@ -1203,6 +1209,7 @@ import {
   signalDirection,
   sortHorizonEntries,
   sortRegimeRows,
+  strategyDecisionLabel,
   strategyExitPolicyDescription,
   strategyExitPolicyLabel,
   strategyFamilyLabel,
@@ -1284,18 +1291,21 @@ const signalCounts = computed(() => {
   let tradePlan = 0;
   let watchOpen = 0;
   let chipWait = 0;
+  let integratedWait = 0;
   let avoid = 0;
   let researchOnly = 0;
   let exitAlert = 0;
   const ctx = signalDateContext.value;
   for (const item of allSignals.value) {
     const isAct = item?.evidence_gate?.actionable === true;
+    const effDecision = effectiveDecision(item);
     if (isAct) actionable += 1;
     else researchOnly += 1;
     if (hasExecutableTradePlan(item, ctx)) tradePlan += 1;
-    if (isAct && item.decision === "wait_entry_open") watchOpen += 1;
-    if (isAct && item.decision === "wait_chip_confirmation") chipWait += 1;
-    if (isAct && item.decision === "avoid_or_reduce") avoid += 1;
+    if (isAct && effDecision === "wait_entry_open") watchOpen += 1;
+    if (isAct && effDecision === "wait_chip_confirmation") chipWait += 1;
+    if (isAct && effDecision === "wait_integrated_confirmation") integratedWait += 1;
+    if (isAct && effDecision === "avoid_or_reduce") avoid += 1;
     if (item?.exit_alert?.triggered) exitAlert += 1;
   }
   let multiFamilyStocks = 0;
@@ -1308,6 +1318,7 @@ const signalCounts = computed(() => {
     tradePlan,
     watchOpen,
     chipWait,
+    integratedWait,
     avoid,
     researchOnly,
     multiFamilyStocks,
@@ -1338,6 +1349,9 @@ const signalBuckets = computed(() => {
   }
   if (c.chipWait > 0 || signalBucket.value === "chip_wait") {
     list.push({ id: "chip_wait", label: "待籌碼確認", count: c.chipWait, tone: "tone-warn" });
+  }
+  if (c.integratedWait > 0 || signalBucket.value === "integrated_wait") {
+    list.push({ id: "integrated_wait", label: "待綜合確認", count: c.integratedWait, tone: "tone-warn" });
   }
   if (c.multiFamilyStocks > 0 || signalBucket.value === "multi_family") {
     list.push({ id: "multi_family", label: "多家族重疊", count: c.multiFamilyStocks, tone: "tone-accent" });
@@ -1480,15 +1494,11 @@ function formatTurnover(millions) {
 function ownLookup(table, key, fallback = "") {
   return typeof key === "string" && Object.hasOwn(table, key) ? table[key] : fallback;
 }
+function effectiveDecision(item) {
+  return effectiveStrategyDecision(item);
+}
 function decisionLabel(value) {
-  return ownLookup({
-    buy_on_confirmation: "確認後買進",
-    wait_pullback: "等待回檔條件",
-    wait_chip_confirmation: "等待籌碼確認",
-    wait_backtest_evidence: "等待樣本外證據",
-    wait_entry_open: "等待隔日開盤",
-    avoid_or_reduce: "避開／減碼",
-  }, value, value || "觀察");
+  return strategyDecisionLabel(value, value || "觀察");
 }
 function chaseLabel(value) {
   return ownLookup({
@@ -1503,7 +1513,9 @@ function itemDateStatus(item) {
 function hasStrategyTradePlan(item) {
   return hasExecutableTradePlan(item, signalDateContext.value);
 }
-function marketViewLabel(value) { return value === "bullish" ? "偏多研究觀點" : value === "bearish" ? "偏空研究觀點" : "方向資料不足"; }
+function marketViewMeta(view) {
+  return describeMarketView(view);
+}
 function marketConfidenceLabel(value) { return ownLookup({ high: "高信心", medium: "中等信心", low: "低信心" }, value, "信心待補"); }
 function marketViewDrivers(view) {
   return selectMarketViewDrivers(view, 3);
@@ -1549,17 +1561,19 @@ function strategyWatchCondition(item) {
   if (trigger) return trigger;
   return ownLookup({
     wait_chip_confirmation: "等待近期分點買超與集保集中條件同時確認。",
+    wait_integrated_confirmation: "等待價格、估值與籌碼的綜合條件改善。",
     wait_backtest_evidence: "等待同策略的樣本外淨期望與獲利因子通過執行門檻。",
     wait_entry_open: "收盤後訊號已成立，等待隔日實際開盤價，再評估風險；今日沒有可執行價位。",
     avoid_or_reduce: "等待出貨警示解除，再重新檢查趨勢與籌碼。",
     wait_for_signal: "等待所選策略的價格與成交量條件成立。",
-  }, item?.decision, "等待下一個可驗證的策略條件成立。");
+  }, effectiveDecision(item), "等待下一個可驗證的策略條件成立。");
 }
 function decisionTone(value) {
   return ownLookup({
     buy_on_confirmation: "decision-buy",
     wait_pullback: "decision-wait",
     wait_chip_confirmation: "decision-wait",
+    wait_integrated_confirmation: "decision-wait",
     wait_backtest_evidence: "decision-wait",
     wait_entry_open: "decision-wait",
     avoid_or_reduce: "decision-avoid",
@@ -1684,7 +1698,6 @@ function applyRequestedFamily(requested) {
   if (target && target.actionable !== true) evidenceOnly.value = false;
   focusedFamily.value = fam;
   breakdownFamily.value = fam;
-  signalFamily.value = fam;
   const variantMatch = target?.latestTest?.selectedStrategyId
     || (payload.value?.variants || []).find((item) => item.family === fam && item.optimized)?.id
     || (payload.value?.variants || []).find((item) => item.family === fam)?.id;
@@ -1692,8 +1705,20 @@ function applyRequestedFamily(requested) {
   tab.value = "validation";
 }
 
-watch(() => route.query.family, (next) => {
-  if (ready.value && next) applyRequestedFamily(next);
+function applyRequestedStock(requested) {
+  const sid = String(requested || "").trim();
+  if (!sid) return;
+  filterByStock(sid);
+  tab.value = "signals";
+}
+
+watch(() => [route.query.stock_id, route.query.family], ([nextStock, nextFamily]) => {
+  if (!ready.value) return;
+  if (nextStock) {
+    applyRequestedStock(nextStock);
+  } else if (nextFamily) {
+    applyRequestedFamily(nextFamily);
+  }
 });
 
 async function load(force = false) {
@@ -1716,7 +1741,8 @@ async function load(force = false) {
       selectedVariantId.value = topPick
         || (payload.value.variants.find((item) => item.optimized) || payload.value.variants[0]).id;
     }
-    if (route.query.family) applyRequestedFamily(route.query.family);
+    if (route.query.stock_id) applyRequestedStock(route.query.stock_id);
+    else if (route.query.family) applyRequestedFamily(route.query.family);
   } catch (e) {
     error.value = e?.message || "策略實驗室載入失敗";
     payload.value = null;
@@ -1848,13 +1874,18 @@ onMounted(() => load(false));
 
 /* Market view summary */
 .market-view-summary { display: grid; gap: .38rem; padding: .55rem .68rem; border-radius: 0 8px 8px 0; border-left: 3px solid var(--border-strong); background: var(--panel); }
-.market-view-title { display: flex; justify-content: space-between; gap: .75rem; align-items: baseline; flex-wrap: wrap; }
+.market-view-title { display: flex; justify-content: space-between; gap: .4rem .75rem; align-items: baseline; flex-wrap: wrap; }
+.market-view-heading { display: flex; align-items: center; gap: .4rem; flex-wrap: wrap; }
 .market-view-title strong { font-size: .88rem; }
+.market-view-scope { padding: .08rem .42rem; border-radius: 999px; background: var(--card); border: 1px solid var(--border); color: var(--muted); font-size: .7rem; font-weight: 600; }
 .market-view-title span { color: var(--muted); font-size: .75rem; }
 .market-view-summary.bullish { border-left-color: var(--positive); }
 .market-view-summary.bullish .market-view-title strong { color: var(--positive); }
 .market-view-summary.bearish { border-left-color: var(--negative); }
 .market-view-summary.bearish .market-view-title strong { color: var(--negative); }
+.market-view-summary.neutral .market-view-title strong { color: var(--text-2); }
+.market-view-summary.quarantined { border-left-color: var(--warn); background: var(--warn-weak); }
+.market-view-summary.quarantined .market-view-title strong { color: var(--warn); }
 .market-view-drivers { display: flex; flex-wrap: wrap; gap: .3rem; }
 .market-view-drivers span { display: inline-flex; padding: .16rem .48rem; border-radius: 999px; background: var(--card); color: var(--muted); font-size: .74rem; font-weight: 700; }
 .market-view-drivers span.bullish { background: var(--positive-weak); color: var(--positive); }

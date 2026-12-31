@@ -11,17 +11,25 @@ from sqlalchemy import bindparam, text
 from sqlalchemy.orm import Session
 
 from backend.services.branch_classifier import key_branch_stocks
+from backend.services.screening_bulk import bulk_branch_nets
 from backend.services.sql_compat import FOUR_DIGIT_STOCK_SQL
 from backend.services.stock_theme import compose_hot_tags, infer_precise_group, normalize_industry
 
 
 _VALUATION_SCORE = {
-    "特價": 20.0,
-    "便宜": 16.0,
-    "合理": 8.0,
-    "偏高": 1.0,
-    "昂貴": -6.0,
-    "瘋狂": -12.0,
+    "特價": 6.0,
+    "便宜": 6.0,
+    "合理": 5.0,
+    "偏高": 0.0,
+    "昂貴": -8.0,
+    "瘋狂": -14.0,
+}
+
+_EPS_GRADE_SCORE = {
+    "S": 10.0,
+    "AA": 7.0,
+    "A": 5.0,
+    "B": 2.0,
 }
 
 _NON_ACTIONABLE_PRICE_DECISIONS = {
@@ -379,28 +387,25 @@ def build_entry_signals(
                    SUM(CASE WHEN typeof(buy) IN ('integer', 'real') AND ABS(buy) < 9e999 THEN buy ELSE 0 END)
                    - SUM(CASE WHEN typeof(sell) IN ('integer', 'real') AND ABS(sell) < 9e999 THEN sell ELSE 0 END) AS net
             FROM institutional_daily
-            WHERE date > :start AND date <= :as_of {id_filter}
+            WHERE name IN ('Foreign_Investor', 'Investment_Trust')
+              AND date > :start AND date <= :as_of {id_filter}
             GROUP BY stock_id, date
             ORDER BY stock_id, date
             """,
             scoped,
-            {"start": _minus(as_of, 20).isoformat(), "as_of": as_of_iso},
+            {"start": _minus(as_of, 45).isoformat(), "as_of": as_of_iso},
         )
     except Exception:
         inst_rows = []
-    # institutional_daily is stored in shares; decision payloads use board lots (last 6 trading sessions ~ 8 cal days).
-    inst_daily: dict[str, list[float]] = defaultdict(list)
+    # institutional_daily is stored in shares; convert once to board lots (shares / 1000.0).
+    inst_by_date: dict[str, dict[str, float]] = defaultdict(dict)
     for r in inst_rows:
-        if r and r[0]:
+        if r and r[0] and r[1]:
             net_v = _safe_finite_float(r[2])
             if net_v is not None:
                 lots_v = net_v / 1000.0
                 if math.isfinite(lots_v):
-                    inst_daily[str(r[0])].append(lots_v)
-    institution_map: dict[str, float] = {}
-    for sid, vals in inst_daily.items():
-        s_val = sum(vals[-6:])
-        institution_map[sid] = s_val if math.isfinite(s_val) else 0.0
+                    inst_by_date[str(r[0])][str(r[1])[:10]] = lots_v
 
     # Use each ETF's latest disclosure <= as_of (ETFs disclose on staggered dates).
     try:
@@ -460,6 +465,11 @@ def build_entry_signals(
     except Exception:
         branch_map = {}
 
+    try:
+        branch_5d_map = bulk_branch_nets(db, as_of, (5,))
+    except Exception:
+        branch_5d_map = {}
+
     out: list[dict[str, Any]] = []
     for sid in ids:
         bars = kline_map.get(sid) or []
@@ -485,52 +495,113 @@ def build_entry_signals(
         raw_vr = (int(last.get("volume") or 0) / avg_volume) if (avg_volume is not None and avg_volume > 0.0) else None
         volume_ratio = raw_vr if (raw_vr is not None and math.isfinite(raw_vr)) else None
 
+        # Trailing 20-bar downside semi-volatility (RMS of negative daily returns only).
+        downside_sq: list[float] = []
+        recent_bars = bars[-21:]
+        for idx_b in range(1, len(recent_bars)):
+            c_prev = _safe_finite_float(recent_bars[idx_b - 1].get("close"))
+            c_cur = _safe_finite_float(recent_bars[idx_b].get("close"))
+            if c_prev is not None and c_prev > 0.0 and c_cur is not None and c_cur > 0.0:
+                r_pct = (c_cur / c_prev - 1.0) * 100.0
+                if math.isfinite(r_pct):
+                    neg = min(0.0, r_pct)
+                    downside_sq.append(neg * neg)
+        downside_vol20 = (
+            math.sqrt(sum(downside_sq) / len(downside_sq))
+            if len(downside_sq) >= 10
+            else None
+        )
+
+        # Clean 5-trading-day and 20-trading-day Foreign+Trust volume-normalized flow.
+        sid_inst_dates = inst_by_date.get(sid) or {}
+        last5_bars = bars[-5:]
+        last20_bars = bars[-20:]
+        vol_5d = sum(int(x.get("volume") or 0) for x in last5_bars)
+        vol_20d = sum(int(x.get("volume") or 0) for x in last20_bars)
+        inst_5d_lots = sum(sid_inst_dates.get(str(x["date"])[:10], 0.0) for x in last5_bars)
+        inst_20d_lots = sum(sid_inst_dates.get(str(x["date"])[:10], 0.0) for x in last20_bars)
+        if not math.isfinite(inst_5d_lots):
+            inst_5d_lots = 0.0
+        if not math.isfinite(inst_20d_lots):
+            inst_20d_lots = 0.0
+        inst_5d_vol_pct = (
+            (inst_5d_lots / float(vol_5d) * 100.0)
+            if vol_5d > 0 and any(str(x["date"])[:10] in sid_inst_dates for x in last5_bars)
+            else None
+        )
+        inst_20d_vol_pct = (
+            (inst_20d_lots / float(vol_20d) * 100.0)
+            if vol_20d > 0 and any(str(x["date"])[:10] in sid_inst_dates for x in last20_bars)
+            else None
+        )
+
+        validation = (strategy_decisions or {}).get(sid)
+        exit_alert_triggered_pre = bool(
+            isinstance(validation, dict) and ((validation.get("exit_alert") or {}).get("triggered"))
+        )
+
         technical_score = 0.0
         reasons: list[str] = []
         risks: list[str] = []
+        ma20_slope = _safe_finite_float(last.get("ma20_slope_pct"))
         if ma_gap is not None:
-            if -3.0 <= ma_gap <= 4.0:
-                technical_score += 14.0
-                reasons.append(f"價格接近 MA20（{ma_gap:+.1f}%）")
-            elif -7.0 <= ma_gap < -3.0:
-                technical_score += 7.0
-            elif 4.0 < ma_gap <= 8.0:
-                technical_score += 6.0
-            elif ma_gap > 8.0:
-                technical_score -= 7.0
+            if 0.0 <= ma_gap <= 8.0:
+                technical_score += 8.0
+                reasons.append(f"站上月線結構穩健（{ma_gap:+.1f}%）")
+            elif -3.0 <= ma_gap < 0.0:
+                technical_score += 4.0
+                reasons.append(f"價格回測月線附近（{ma_gap:+.1f}%）")
+            elif 8.0 < ma_gap <= 15.0:
+                technical_score += 3.0
+            elif ma_gap > 15.0:
+                technical_score -= 4.0
                 risks.append("MA20 乖離過大")
             else:
-                technical_score -= 4.0
-                risks.append("價格仍低於 MA20，等待止跌")
+                technical_score -= 6.0
+                risks.append("價格低於 MA20，等待止跌")
         else:
             risks.append("MA20 資料不足")
-        if (last.get("ma20_slope_pct") or 0) > 0:
+
+        if ma20_slope is not None and ma20_slope > 0.0:
             technical_score += 4.0
-        elif ma20 and close < ma20:
+        elif ma20 is not None and close < ma20:
             technical_score -= 2.0
+
         if day_chg is not None:
-            if -3.0 <= day_chg <= 2.5:
-                technical_score += 5.0
-            elif day_chg >= 4.5:
-                technical_score -= 7.0
-                risks.append("當日長紅，避免追價")
+            if 1.5 <= day_chg <= 7.0 and (ma_gap is None or ma_gap >= 0.0):
+                technical_score += 3.0
+            elif -2.5 <= day_chg < 1.5:
+                technical_score += 1.5
+            elif day_chg >= 8.5 and (ma_gap is None or ma_gap > 12.0):
+                technical_score -= 4.0
+                risks.append("短線急漲乖離偏高，避免追價")
             elif day_chg <= -6.0:
-                technical_score -= 5.0
+                technical_score -= 6.0
                 risks.append("當日重挫，等待止跌確認")
+
+        if downside_vol20 is not None:
+            if downside_vol20 <= 1.2:
+                technical_score += 5.0
+            elif downside_vol20 <= 2.2:
+                technical_score += 2.0
+            elif downside_vol20 >= 3.5:
+                technical_score -= 5.0
+                risks.append("近 20 日下檔波動偏高")
+
         if volume_ratio is not None:
-            if 0.8 <= volume_ratio <= 2.5:
-                technical_score += 4.0
-            elif volume_ratio > 3.0:
-                technical_score -= 3.0
-                risks.append("量能異常放大")
-            elif volume_ratio < 0.4:
+            if 0.7 <= volume_ratio <= 3.5:
+                technical_score += 2.0
+            elif volume_ratio < 0.35:
                 technical_score -= 2.0
                 risks.append("量能偏低")
 
         valuation = resolved_valuation_map.get(sid, {})
         tier = str(valuation.get("tier") or valuation.get("valuation_tier") or "未知")
-        valuation_score = _VALUATION_SCORE.get(tier, 0.0)
-        if tier in {"特價", "便宜"}:
+        eps_grade = str(valuation.get("eps_grade") or "").strip().upper()
+        valuation_score = _VALUATION_SCORE.get(tier, 0.0) + _EPS_GRADE_SCORE.get(eps_grade, 0.0)
+        if eps_grade in {"S", "AA", "A"}:
+            reasons.append(f"獲利等級 {eps_grade}")
+        if tier in {"特價", "便宜", "合理"}:
             reasons.append(f"前瞻估值為{tier}")
         elif tier in {"昂貴", "瘋狂"}:
             risks.append(f"前瞻估值為{tier}")
@@ -538,31 +609,55 @@ def build_entry_signals(
             risks.append("估值資料尚未完整")
 
         chip_score = 0.0
-        inst_net = institution_map.get(sid, 0.0)
-        if inst_net > 0:
-            chip_score += 6.0
-            reasons.append("近 8 日法人淨買")
-        elif inst_net < 0:
-            chip_score -= 6.0
-            risks.append("近 8 日法人偏賣")
+        if inst_20d_vol_pct is not None and math.isfinite(inst_20d_vol_pct):
+            chip_score += max(-8.0, min(10.0, inst_20d_vol_pct * 2.5))
+            if inst_20d_vol_pct >= 1.0:
+                reasons.append(f"近 20 日外資投信買超佔量 {inst_20d_vol_pct:+.1f}%")
+            elif inst_20d_vol_pct <= -1.0:
+                risks.append(f"近 20 日外資投信賣壓佔量 {inst_20d_vol_pct:+.1f}%")
+        if inst_5d_vol_pct is not None and math.isfinite(inst_5d_vol_pct):
+            chip_score += max(-6.0, min(6.0, inst_5d_vol_pct * 1.5))
+            if inst_5d_vol_pct >= 1.0:
+                reasons.append("近 5 日外資投信偏買")
+            elif inst_5d_vol_pct <= -1.0:
+                risks.append("近 5 日外資投信偏賣")
+        elif inst_5d_lots > 0.0:
+            chip_score += 3.0
+            reasons.append("近 5 日法人淨買")
+        elif inst_5d_lots < 0.0:
+            chip_score -= 3.0
+            risks.append("近 5 日法人偏賣")
         etf_count = etf_map.get(sid, 0)
         if etf_count:
-            chip_score += min(3.0, float(etf_count))
+            chip_score += min(2.0, float(etf_count) * 0.5)
 
         branch = branch_map.get(sid)
         branch_score = 0.0
         coverage_days = branch_days.get(sid, 0)
         if branch:
-            branch_score += min(18.0, float(branch.get("key_score") or 0.0) * 0.20)
+            branch_score += min(12.0, float(branch.get("key_score") or 0.0) * 0.14)
             if branch.get("next_day_risk"):
-                branch_score -= 8.0
+                branch_score -= 6.0
                 risks.append("主導分點偏隔日沖")
             else:
                 reasons.append("關鍵分點未由隔日沖主導")
+        b5_entry = branch_5d_map.get(sid) or {}
+        b5_vol_pct = _safe_finite_float(b5_entry.get("main_5d_vol_pct"))
+        b5_lots = _safe_finite_float(b5_entry.get(5))
+        if (b5_vol_pct is not None and b5_vol_pct <= -1.5) or (
+            b5_vol_pct is None and b5_lots is not None and b5_lots <= -200.0
+        ):
+            branch_score -= 6.0
+            risks.append("近 5 日分點主力明顯賣超")
+        if exit_alert_triggered_pre:
+            branch_score -= 10.0
         if coverage_days < 10:
             risks.append("分點歷史仍在累積")
 
-        setup_score = round(max(0.0, min(100.0, 45.0 + technical_score + valuation_score + chip_score + branch_score)), 2)
+        setup_score = round(
+            max(0.0, min(100.0, 50.0 + technical_score + valuation_score + chip_score + branch_score)),
+            2,
+        )
         if setup_score >= 74 and tier in {"特價", "便宜", "合理"}:
             action = "分三批建倉"
         elif setup_score >= 62:
@@ -583,7 +678,6 @@ def build_entry_signals(
             tech_breakout_ok=setup_score >= 62,
         )
         plan = _entry_plan(close, ma20, setup_score, day_chg)
-        validation = (strategy_decisions or {}).get(sid)
         chase_veto = any("追價" in flag or "乖離" in flag for flag in risks)
         chase = "do_not_chase" if chase_veto else "pullback_only"
         exit_plan: dict[str, Any] = {
@@ -642,7 +736,7 @@ def build_entry_signals(
                     exit_plan,
                     "avoid_or_reduce",
                 )
-            if not exit_alert_triggered and validation_decision == "buy_on_confirmation":
+            if not exit_alert_triggered and validation_decision in {"buy_on_confirmation", "wait_pullback"}:
                 integrated_blockers = []
                 if setup_score < 62:
                     integrated_blockers.append("綜合建倉分數尚未達 62")
@@ -673,6 +767,7 @@ def build_entry_signals(
                 "day_chg_pct": round(day_chg, 2) if (day_chg is not None and math.isfinite(day_chg)) else None,
                 "volume_ratio": round(volume_ratio, 2) if (volume_ratio is not None and math.isfinite(volume_ratio)) else None,
                 "valuation_tier": tier,
+                "eps_grade": eps_grade or None,
                 "cycle_tier": valuation.get("cycle_tier"),
                 "forecast_eps": (
                     _safe_finite_float(valuation.get("forecast_eps"))
@@ -695,7 +790,19 @@ def build_entry_signals(
                 "suggest_stop_loss": plan["risk_stop"],
                 "exit_plan": exit_plan,
                 "strategy_validation": _sanitize_json_value(validation),
-                "institutional_net_8d": round(inst_net, 0) if math.isfinite(inst_net) else None,
+                "institutional_net_8d": round(inst_5d_lots, 0) if math.isfinite(inst_5d_lots) else None,
+                "institutional_net_5d": round(inst_5d_lots, 0) if math.isfinite(inst_5d_lots) else None,
+                "institutional_net_5d_vol_pct": (
+                    round(inst_5d_vol_pct, 2)
+                    if inst_5d_vol_pct is not None and math.isfinite(inst_5d_vol_pct)
+                    else None
+                ),
+                "institutional_net_20d": round(inst_20d_lots, 0) if math.isfinite(inst_20d_lots) else None,
+                "institutional_net_20d_vol_pct": (
+                    round(inst_20d_vol_pct, 2)
+                    if inst_20d_vol_pct is not None and math.isfinite(inst_20d_vol_pct)
+                    else None
+                ),
                 "etf_holders": etf_count,
                 "branch_coverage_days": coverage_days,
                 "key_branch": branch,
@@ -724,8 +831,9 @@ def integrate_strategy_decision(
     if not entry_signal:
         return merged
     raw_decision = str(merged.get("decision") or "")
+    raw_final = str(merged.get("final_decision") or "")
     action = str(entry_signal.get("action") or "")
-    if raw_decision == "avoid_or_reduce" or action == "避開／減碼":
+    if raw_decision == "avoid_or_reduce" or raw_final == "avoid_or_reduce" or action == "避開／減碼":
         final_decision = "avoid_or_reduce"
     elif raw_decision == "wait_for_signal":
         final_decision = "wait_for_signal"

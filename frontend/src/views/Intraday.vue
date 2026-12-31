@@ -343,7 +343,7 @@
                 策略日 {{ spotlightStrategyStatus.strategyDate }}（K 線 {{ spotlightStrategyStatus.latestKlineDate }}），盤後分析待重算，暫不提供買點價位。<template v-if="spotlightStrategyStatus.label.includes('出場警戒')">先前曾觸發出場警戒。</template>
               </p>
               <template v-else>
-                <p v-if="spotlightStrategyStatus.detail" class="strategy-detail">{{ spotlightStrategyStatus.detail }}</p>
+                <p v-if="spotlightStrategyDetail" class="strategy-detail">{{ spotlightStrategyDetail }}</p>
 
                 <dl v-if="spotlightStrategyStatus.buyRange" class="strategy-levels num">
                   <div>
@@ -384,11 +384,11 @@
                   <dd>{{ spotlightSignal.setup_score != null && Number.isFinite(Number(spotlightSignal.setup_score)) ? Number(spotlightSignal.setup_score).toFixed(1) : "—" }}</dd>
                 </div>
                 <div>
-                  <dt>MA20 乖離</dt>
-                  <dd>{{ formatSignedPct(spotlightSignal.ma20_gap_pct) }}</dd>
+                  <dt>量價觀點</dt>
+                  <dd>{{ spotlightMarketViewLabel }}</dd>
                 </div>
                 <div>
-                  <dt>關鍵分點度</dt>
+                  <dt>10日分點度</dt>
                   <dd>{{ spotlightSignal.key_branch?.key_score ?? "—" }}</dd>
                 </div>
               </dl>
@@ -397,6 +397,7 @@
                   <span class="fold-summary-label">
                     盤後摘要
                     <span v-if="spotlightSignal.valuation_tier" class="fold-summary-tag">{{ spotlightSignal.valuation_tier }}</span>
+                    <span v-if="spotlightMarketViewLabel !== '—'" class="fold-summary-tag">{{ spotlightMarketViewLabel }}</span>
                   </span>
                 </summary>
                 <div class="ui-disclosure__body">
@@ -414,7 +415,7 @@
                       <dd>{{ formatSignedPct(spotlightSignal.ma20_gap_pct) }}</dd>
                     </div>
                     <div>
-                      <dt>關鍵分點度</dt>
+                      <dt>10日分點度</dt>
                       <dd>{{ spotlightSignal.key_branch?.key_score ?? "—" }}</dd>
                     </div>
                   </dl>
@@ -667,10 +668,12 @@ import IntradayChart from "../components/IntradayChart.vue";
 import IntradayOrderBook from "../components/IntradayOrderBook.vue";
 import { cachedFetch, fetchJson, fetchStaticManifest, invalidate, isStaticApiMode } from "../stores/apiCache";
 import {
+  describeWatchlistBlock,
   isWatchlistPlanExecutable,
   normalizeIsoDate,
   resolveManifestKlineDate,
 } from "../models/chartModel.js";
+import { describeMarketView } from "../models/strategyEvidenceModel.js";
 import {
   computeIntradayRangePosition,
   estimateIntradayVolume,
@@ -923,6 +926,17 @@ const spotlightStrategyStatus = computed(() =>
     ? { state: "none", label: "", tone: "flat", buyRange: null, riskStop: null, targets: [], isHistorical: false, strategyDate: null, latestKlineDate: null }
     : evaluateStrategyPriceStatus(spotlightEffectivePrice.value, spotlightSignal.value, strategyDateContext.value),
 );
+const spotlightStrategyDetail = computed(() => {
+  const status = spotlightStrategyStatus.value;
+  if (status.state === "not_executable" && spotlightSignal.value && !status.isHistorical) {
+    return describeWatchlistBlock(spotlightSignal.value, strategyDateContext.value).detailReason || status.detail || "";
+  }
+  return status.detail || "";
+});
+const spotlightMarketViewLabel = computed(() => {
+  const mv = spotlightSignal.value?.strategy_validation?.market_view;
+  return mv ? describeMarketView(mv).shortLabel : "—";
+});
 const spotlightStrategyDateLabel = computed(() => {
   const status = spotlightStrategyStatus.value;
   if (!spotlightSignal.value || status.state === "none") return "";

@@ -5,6 +5,7 @@
         <div class="page-head-main">
           <div class="page-meta">
             <span v-if="asOf" class="ui-pill accent num">基準日 {{ asOf }}</span>
+            <span v-if="staleState.isStale" class="ui-pill warn num">{{ staleState.label }}</span>
             <span class="ui-pill muted num">
               {{ isFiltered ? `符合 ${filteredItems.length} / ${items.length} 檔` : `共 ${items.length} 檔` }}
             </span>
@@ -30,15 +31,15 @@
       </div>
 
       <details class="ui-disclosure">
-        <summary>七因子組成與技術時機基線</summary>
+        <summary>七因子組成與相關量價策略參考（非本籌碼篩選回測）</summary>
         <div class="ui-disclosure__body">
           <p class="criteria-line">
-            七項因子：最大主力分點、前十大主力平衡、外資連續、投信連續、外資轉向、投信轉向、KD 交叉。「—」代表該項目目前無資料。
+            七項因子：最大主力分點、前十大主力平衡、外資連續、投信連續、外資轉向、投信轉向、KD 交叉。「—」代表該項目目前無資料或中性。
           </p>
           <StrategyEvidence
             family="breakout"
-            title="七因子模型：技術時機基線"
-            note="技術回測僅驗證進場時機基線；表格依各因子實際歷史覆蓋顯示狀態。"
+            title="相關量價策略參考：量價突破（非本籌碼篩選回測）"
+            note="本頁為當期七因子籌碼與 KD 掃描；此處僅供對照獨立的量價突破歷史基線，不代表本頁七因子條件共享相同勝率。"
           />
         </div>
       </details>
@@ -50,7 +51,7 @@
           <thead>
             <tr>
               <th>股票</th>
-              <th class="align-right">多 / 空</th>
+              <th class="align-right">多 / 空（淨分）</th>
               <th>七因子總覽</th>
               <th>分點主力</th>
               <th>法人連買賣</th>
@@ -72,7 +73,10 @@
                   <span class="sep">/</span>
                   <span class="negative">{{ r.count_bear }} 空</span>
                 </div>
-                <small v-if="(r.available_count ?? 0) < 7" class="cell-sub">可用 {{ r.available_count ?? 0 }}/7</small>
+                <small class="cell-sub">
+                  淨分 <b :class="netScoreClass(r)">{{ netScoreText(r) }}</b>
+                  <template v-if="(r.available_count ?? 0) < 7"> · 可用 {{ r.available_count ?? 0 }}/7</template>
+                </small>
               </td>
               <td>
                 <FactorStateBadges :items="r.factor_states" compact />
@@ -102,7 +106,7 @@
                 </div>
               </td>
               <td :class="kdClass(r)" :title="factorAvailable(r, 6) ? '' : '缺資料'">
-                {{ factorAvailable(r, 6) ? (r.kd || "—") : "—" }}
+                {{ kdLabel(r) }}
               </td>
             </tr>
           </tbody>
@@ -117,7 +121,8 @@
 
 <script setup>
 import { computed, ref, shallowRef, onMounted } from "vue";
-import { cachedFetch, fetchJson } from "../stores/apiCache";
+import { cachedFetch, fetchJson, fetchStaticManifest, isStaticApiMode } from "../stores/apiCache";
+import { isScreenerStale } from "../models/chartModel.js";
 import FactorStateBadges from "../components/FactorStateBadges.vue";
 import StrategyEvidence from "../components/StrategyEvidence.vue";
 
@@ -125,9 +130,11 @@ const loading = ref(false);
 const error = ref("");
 const asOf = ref("");
 const items = shallowRef([]);
+const manifest = shallowRef(null);
 const query = ref("");
 const minBullFilter = ref(1);
 const url = "/api/screen/seven-factors?min_volume=1000&min_bull=1";
+const staleState = computed(() => isScreenerStale(asOf.value, manifest.value));
 
 const bullOptions = [
   { label: "全部", value: 1 },
@@ -146,6 +153,18 @@ const filteredItems = computed(() => {
   });
 });
 
+function netScoreValue(row) {
+  if (row?.net_score != null && Number.isFinite(Number(row.net_score))) return Number(row.net_score);
+  return Number(row?.count_bull || 0) - Number(row?.count_bear || 0);
+}
+function netScoreText(row) {
+  const n = netScoreValue(row);
+  return `${n > 0 ? "+" : ""}${n}`;
+}
+function netScoreClass(row) {
+  const n = netScoreValue(row);
+  return n > 0 ? "positive" : n < 0 ? "negative" : "muted";
+}
 function turnLabel(value) {
   return ({ buy: "轉買", sell: "轉賣", neutral: "—" })[value] || "—";
 }
@@ -166,9 +185,20 @@ function consecClass(row, index, value) {
   const n = Number(value ?? 0);
   return n > 0 ? "positive" : n < 0 ? "negative" : "muted";
 }
+function kdLabel(row) {
+  if (!factorAvailable(row, 6) || !row?.kd) return "—";
+  const v = String(row.kd).trim();
+  if (v === "golden" || v.includes("黃金")) return "黃金交叉";
+  if (v === "death" || v.includes("死亡")) return "死亡交叉";
+  if (v === "neutral") return "—";
+  return v;
+}
 function kdClass(row) {
-  if (!factorAvailable(row, 6) || !row.kd) return "muted";
-  return String(row.kd).includes("黃金") ? "positive" : String(row.kd).includes("死亡") ? "negative" : "";
+  if (!factorAvailable(row, 6) || !row?.kd) return "muted";
+  const v = String(row.kd).trim();
+  if (v === "golden" || v.includes("黃金")) return "positive";
+  if (v === "death" || v.includes("死亡")) return "negative";
+  return "muted";
 }
 function branchState(row) {
   if (row.top_branch_ratio == null) return "—";
@@ -180,9 +210,13 @@ async function fetchData(force = false) {
   loading.value = true;
   error.value = "";
   try {
-    const data = await cachedFetch(url, () => fetchJson(url, { force }), { force });
+    const [data, m] = await Promise.all([
+      cachedFetch(url, () => fetchJson(url, { force }), { force }),
+      isStaticApiMode ? fetchStaticManifest({ force }) : Promise.resolve(null),
+    ]);
     asOf.value = data.as_of;
-    items.value = (data.items || []).slice().sort((a, b) => (b.count_bull || 0) - (a.count_bull || 0));
+    items.value = (data.items || []).slice().sort((a, b) => (netScoreValue(b) - netScoreValue(a)) || ((b.count_bull || 0) - (a.count_bull || 0)));
+    if (m) manifest.value = m;
   } catch (e) {
     error.value = e.message || "載入失敗";
     items.value = [];
