@@ -1,6 +1,7 @@
 # backend/services/valuation_engine.py - EPS 預估與六階估值
 from __future__ import annotations
 
+from collections import Counter
 import json
 import math
 from datetime import date, datetime, timedelta
@@ -17,11 +18,13 @@ from backend.services.scheduled_refresh import taipei_today
 from backend.services.stock_theme import _INDUSTRY_CODE_MAP, normalize_industry
 from backend.services.valuation_inputs import (
     approved_catalyst_stock_ids,
+    approved_catalysts_map,
     approved_consensus,
     approved_consensus_map,
     catalyst_scenarios,
     convertible_dilution_map,
     latest_capital,
+    latest_capital_map,
     latest_daily_market_valuation,
     latest_daily_market_valuation_map,
     sync_curated_valuation_inputs,
@@ -3128,19 +3131,273 @@ def rebuild_valuation_snapshot(db: Session, as_of: date | None = None) -> dict[s
     }
 
 
-def get_valuation(db: Session, stock_id: str, as_of: date | None = None) -> dict[str, Any]:
-    row = (
-        db.execute(
-            text("SELECT * FROM valuation_snapshot WHERE stock_id=:sid"),
-            {"sid": stock_id},
-        ).fetchone()
-        if _table_columns(db, "valuation_snapshot")
+_EMPTY_EPS_FRAME = pd.DataFrame()
+
+
+def prepare_valuation_export_cache(
+    db: Session,
+    as_of: date | None = None,
+) -> dict[str, Any]:
+    """Preload compact, read-only valuation metadata and primary-date maps for static export."""
+    table_cols: dict[str, set[str]] = {
+        tbl: _table_columns(db, tbl) for tbl in _ALLOWED_INTROSPECT_TABLES
+    }
+
+    snapshots_by_sid: dict[str, dict[str, Any]] | None = {}
+    as_of_counter: Counter[str] = Counter()
+    if table_cols.get("valuation_snapshot"):
+        try:
+            for row in db.execute(text("SELECT * FROM valuation_snapshot")).fetchall():
+                mapping = row._mapping
+                sid_raw = mapping.get("stock_id")
+                if not sid_raw:
+                    continue
+                sid = str(sid_raw).strip()
+                if not sid:
+                    continue
+                snap_clean = _sanitize_row_floats({k: mapping[k] for k in mapping.keys()})
+                snapshots_by_sid[sid] = snap_clean
+                snap_as_of = snap_clean.get("as_of")
+                if snap_as_of:
+                    try:
+                        as_of_counter[_to_date(snap_as_of).isoformat()] += 1
+                    except (TypeError, ValueError):
+                        pass
+        except Exception:
+            try:
+                db.rollback()
+            except Exception:
+                pass
+            snapshots_by_sid = None
+
+    basic_by_sid: dict[str, tuple[Any, Any]] | None = {}
+    basic_cols = table_cols.get("stock_basic", set())
+    if "stock_id" in basic_cols:
+        name_expr = "name" if "name" in basic_cols else "NULL"
+        ind_expr = "industry" if "industry" in basic_cols else "NULL"
+        try:
+            for row in db.execute(
+                text(f"SELECT stock_id, {name_expr}, {ind_expr} FROM stock_basic")
+            ).fetchall():
+                if row and row[0]:
+                    basic_by_sid[str(row[0]).strip()] = (row[1], row[2])
+        except Exception:
+            try:
+                db.rollback()
+            except Exception:
+                pass
+            basic_by_sid = None
+
+    theme_by_sid: dict[str, tuple[Any, Any, Any, Any]] | None = {}
+    theme_cols = table_cols.get("stock_theme_cache", set())
+    if "stock_id" in theme_cols:
+        pg_expr = "precise_group" if "precise_group" in theme_cols else "NULL"
+        tags_expr = "hot_tags" if "hot_tags" in theme_cols else "NULL"
+        upd_expr = "updated_at" if "updated_at" in theme_cols else "NULL"
+        t_ind_expr = "industry" if "industry" in theme_cols else "NULL"
+        try:
+            for row in db.execute(
+                text(
+                    f"""
+                    SELECT stock_id, {pg_expr}, {tags_expr}, {upd_expr}, {t_ind_expr}
+                    FROM stock_theme_cache
+                    """
+                )
+            ).fetchall():
+                if row and row[0]:
+                    theme_by_sid[str(row[0]).strip()] = (row[1], row[2], row[3], row[4])
+        except Exception:
+            try:
+                db.rollback()
+            except Exception:
+                pass
+            theme_by_sid = None
+
+    primary_as_of: date | None = None
+    if as_of is not None:
+        primary_as_of = _to_date(as_of)
+    elif as_of_counter:
+        primary_as_of = date.fromisoformat(as_of_counter.most_common(1)[0][0])
+    else:
+        primary_as_of = _latest_valid_kline_date(db)
+
+    primary_as_of_iso = primary_as_of.isoformat() if primary_as_of is not None else None
+    split_cutoffs_primary: dict[str, str] | None = None
+    consensus_primary: dict[str, dict[str, Any]] | None = None
+    catalysts_primary: dict[str, list[dict[str, Any]]] | None = None
+    capital_primary: dict[str, dict[str, Any]] | None = None
+    dmv_primary: dict[str, dict[str, Any]] | None = None
+    eps_by_sid_primary: dict[str, pd.DataFrame] | None = None
+
+    if primary_as_of is not None:
+        try:
+            split_cutoffs_primary = _detect_split_quarantine_cutoff_ym(
+                db, primary_as_of, years=5
+            )
+        except Exception:
+            try:
+                db.rollback()
+            except Exception:
+                pass
+            split_cutoffs_primary = None
+        try:
+            consensus_primary = approved_consensus_map(db, primary_as_of)
+        except Exception:
+            try:
+                db.rollback()
+            except Exception:
+                pass
+            consensus_primary = None
+        try:
+            catalysts_primary = approved_catalysts_map(db, as_of=primary_as_of)
+        except Exception:
+            try:
+                db.rollback()
+            except Exception:
+                pass
+            catalysts_primary = None
+        try:
+            capital_primary = latest_capital_map(db, as_of=primary_as_of)
+        except Exception:
+            try:
+                db.rollback()
+            except Exception:
+                pass
+            capital_primary = None
+        try:
+            dmv_primary = latest_daily_market_valuation_map(db, as_of=primary_as_of)
+        except Exception:
+            try:
+                db.rollback()
+            except Exception:
+                pass
+            dmv_primary = None
+
+        eps_cols = table_cols.get("quarterly_eps", set())
+        if eps_cols:
+            diluted_expr = "eps_diluted" if "eps_diluted" in eps_cols else "NULL"
+            year_expr = "year" if "year" in eps_cols else "NULL"
+            quarter_expr = "quarter" if "quarter" in eps_cols else "NULL"
+            source_expr = "source" if "source" in eps_cols else "NULL"
+            source_filter = (
+                "AND LOWER(COALESCE(source, '')) <> 'pe_implied'"
+                if "source" in eps_cols
+                else ""
+            )
+            eps_loaded_ok = False
+            eps_all_rows: list[Any] = []
+            try:
+                eps_all_rows = db.execute(
+                    text(
+                        f"""
+                        SELECT stock_id, date, eps_basic, {diluted_expr}, {year_expr}, {quarter_expr}, {source_expr}
+                        FROM quarterly_eps
+                        WHERE date <= :d AND eps_basic IS NOT NULL {source_filter}
+                        ORDER BY stock_id, date
+                        """
+                    ),
+                    {"d": primary_as_of_iso},
+                ).fetchall()
+                eps_loaded_ok = True
+            except Exception:
+                try:
+                    db.rollback()
+                except Exception:
+                    pass
+                eps_loaded_ok = False
+            if eps_loaded_ok:
+                eps_by_sid_primary = {}
+                if eps_all_rows:
+                    eps_all_df = pd.DataFrame(
+                        eps_all_rows,
+                        columns=["stock_id", "date", "eps_basic", "eps_diluted", "year", "quarter", "source"],
+                    )
+                    eps_all_df["stock_id"] = eps_all_df["stock_id"].astype(str)
+                    eps_all_df["date"] = pd.to_datetime(eps_all_df["date"], errors="coerce")
+                    eps_all_df["eps"] = pd.to_numeric(eps_all_df["eps_basic"], errors="coerce")
+                    eps_all_df = eps_all_df.dropna(subset=["date", "eps"])
+                    eps_all_df = eps_all_df[np.isfinite(eps_all_df["eps"].to_numpy(dtype=np.float64))]
+                    eps_all_df = eps_all_df[~eps_all_df["source"].apply(_is_pe_implied_source)]
+                    if not eps_all_df.empty:
+                        dates_col = eps_all_df["date"].tolist()
+                        years_col = eps_all_df["year"].tolist()
+                        quarters_col = eps_all_df["quarter"].tolist()
+                        keep_mask_rec: list[bool] = []
+                        avail_after_rec: list[date] = []
+                        for d_ts, y_v, q_v in zip(dates_col, years_col, quarters_col):
+                            q_d = d_ts.date()
+                            key = _resolve_quarter_key(
+                                q_d,
+                                None if pd.isna(y_v) else y_v,
+                                None if pd.isna(q_v) else q_v,
+                            )
+                            if key is None:
+                                keep_mask_rec.append(False)
+                                continue
+                            try:
+                                avail_after_rec.append(max(q_d, _quarter_available_after(key[0], key[1])))
+                                keep_mask_rec.append(True)
+                            except (TypeError, ValueError, OverflowError):
+                                keep_mask_rec.append(False)
+                        if avail_after_rec:
+                            eps_all_df = eps_all_df.loc[keep_mask_rec].copy()
+                            eps_all_df["avail_after"] = avail_after_rec
+                            for sid_key, grp in eps_all_df.groupby("stock_id", sort=False):
+                                eps_by_sid_primary[str(sid_key)] = grp
+        else:
+            eps_by_sid_primary = {}
+
+    return {
+        "table_columns": table_cols,
+        "snapshots_by_sid": snapshots_by_sid,
+        "basic_by_sid": basic_by_sid,
+        "theme_by_sid": theme_by_sid,
+        "primary_as_of_iso": primary_as_of_iso,
+        "split_cutoffs_primary": split_cutoffs_primary,
+        "consensus_primary": consensus_primary,
+        "catalysts_primary": catalysts_primary,
+        "capital_primary": capital_primary,
+        "dmv_primary": dmv_primary,
+        "eps_by_sid_primary": eps_by_sid_primary,
+    }
+
+
+def get_valuation(
+    db: Session,
+    stock_id: str,
+    as_of: date | None = None,
+    *,
+    export_cache: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    cached_table_cols = (
+        export_cache.get("table_columns")
+        if isinstance(export_cache, dict) and isinstance(export_cache.get("table_columns"), dict)
         else None
     )
+
+    def _cols(table_name: str) -> set[str]:
+        if cached_table_cols is not None and table_name in cached_table_cols:
+            return cached_table_cols[table_name]
+        return _table_columns(db, table_name)
+
+    sid_key = str(stock_id).strip()
     snap: dict[str, Any] = {}
-    if row:
-        cols = row._mapping.keys()
-        snap = _sanitize_row_floats({k: row._mapping[k] for k in cols})
+    if isinstance(export_cache, dict) and isinstance(export_cache.get("snapshots_by_sid"), dict):
+        cached_snap = export_cache["snapshots_by_sid"].get(sid_key)
+        if cached_snap:
+            snap = dict(cached_snap)
+    else:
+        row = (
+            db.execute(
+                text("SELECT * FROM valuation_snapshot WHERE stock_id=:sid"),
+                {"sid": stock_id},
+            ).fetchone()
+            if _cols("valuation_snapshot")
+            else None
+        )
+        if row:
+            cols = row._mapping.keys()
+            snap = _sanitize_row_floats({k: row._mapping[k] for k in cols})
 
     if as_of is not None:
         as_of_d = _to_date(as_of)
@@ -3153,54 +3410,137 @@ def get_valuation(db: Session, stock_id: str, as_of: date | None = None) -> dict
         as_of_d = taipei_today()
     as_of_iso = as_of_d.isoformat()
     as_of_ym = as_of_d.strftime("%Y-%m")
+    use_primary_maps = bool(
+        isinstance(export_cache, dict)
+        and export_cache.get("primary_as_of_iso") == as_of_iso
+    )
 
-    basic_cols = _table_columns(db, "stock_basic")
-    name_row = None
-    if "stock_id" in basic_cols:
-        name_expr = "name" if "name" in basic_cols else "NULL"
-        ind_expr = "industry" if "industry" in basic_cols else "NULL"
-        name_row = db.execute(
-            text(f"SELECT {name_expr}, {ind_expr} FROM stock_basic WHERE stock_id=:sid"),
-            {"sid": stock_id},
-        ).fetchone()
-    theme_cols = _table_columns(db, "stock_theme_cache")
-    theme_row = None
-    if "stock_id" in theme_cols:
-        pg_expr = "precise_group" if "precise_group" in theme_cols else "NULL"
-        tags_expr = "hot_tags" if "hot_tags" in theme_cols else "NULL"
-        upd_expr = "updated_at" if "updated_at" in theme_cols else "NULL"
-        t_ind_expr = "industry" if "industry" in theme_cols else "NULL"
-        theme_row = db.execute(
-            text(
-                f"""
-                SELECT {pg_expr}, {tags_expr}, {upd_expr}, {t_ind_expr}
-                FROM stock_theme_cache
-                WHERE stock_id=:sid
-                """
-            ),
-            {"sid": stock_id},
-        ).fetchone()
+    if isinstance(export_cache, dict) and isinstance(export_cache.get("basic_by_sid"), dict):
+        name_row = export_cache["basic_by_sid"].get(sid_key)
+    else:
+        basic_cols = _cols("stock_basic")
+        name_row = None
+        if "stock_id" in basic_cols:
+            name_expr = "name" if "name" in basic_cols else "NULL"
+            ind_expr = "industry" if "industry" in basic_cols else "NULL"
+            name_row = db.execute(
+                text(f"SELECT {name_expr}, {ind_expr} FROM stock_basic WHERE stock_id=:sid"),
+                {"sid": stock_id},
+            ).fetchone()
+
+    if isinstance(export_cache, dict) and isinstance(export_cache.get("theme_by_sid"), dict):
+        theme_row = export_cache["theme_by_sid"].get(sid_key)
+    else:
+        theme_cols = _cols("stock_theme_cache")
+        theme_row = None
+        if "stock_id" in theme_cols:
+            pg_expr = "precise_group" if "precise_group" in theme_cols else "NULL"
+            tags_expr = "hot_tags" if "hot_tags" in theme_cols else "NULL"
+            upd_expr = "updated_at" if "updated_at" in theme_cols else "NULL"
+            t_ind_expr = "industry" if "industry" in theme_cols else "NULL"
+            theme_row = db.execute(
+                text(
+                    f"""
+                    SELECT {pg_expr}, {tags_expr}, {upd_expr}, {t_ind_expr}
+                    FROM stock_theme_cache
+                    WHERE stock_id=:sid
+                    """
+                ),
+                {"sid": stock_id},
+            ).fetchone()
     theme_ind = str(theme_row[3] or "").strip() if theme_row else ""
     basic_ind = str(name_row[1] or "").strip() if name_row else ""
     raw_industry = theme_ind or basic_ind
     industry_norm = normalize_industry(raw_industry)
     precise_group = str(theme_row[0] or "").strip() if theme_row else ""
 
+    # Single query on monthly_revenue feeds both estimate_eps YoY signals and revenue_history.
+    rev_hist_items: list[dict[str, Any]] = []
+    rev_yoys: list[float] = []
+    rev_cols = _cols("monthly_revenue")
+    if rev_cols:
+        rev_expr = "revenue" if "revenue" in rev_cols else "NULL"
+        ry_expr = "revenue_year" if "revenue_year" in rev_cols else "NULL"
+        rm_expr = "revenue_month" if "revenue_month" in rev_cols else "NULL"
+        yoy_expr = "yoy_pct" if "yoy_pct" in rev_cols else "NULL"
+        rev_rows = db.execute(
+            text(
+                f"""
+                SELECT date, {rev_expr}, {yoy_expr}, {ry_expr}, {rm_expr}
+                FROM monthly_revenue
+                WHERE stock_id=:sid AND date <= :d
+                ORDER BY date DESC
+                """
+            ),
+            {"sid": stock_id, "d": as_of_iso},
+        ).fetchall()
+        rev_entries: list[tuple[date, int, int, Any, Any]] = []
+        seen_ym: set[tuple[int, int]] = set()
+        for r in rev_rows:
+            if not r or r[0] is None:
+                continue
+            try:
+                d_obj = _to_date(r[0])
+            except (TypeError, ValueError):
+                continue
+            ym_resolved = _resolve_revenue_ym(d_obj, r[3], r[4])
+            if ym_resolved is None:
+                continue
+            y_i, m_i = ym_resolved
+            rev_entries.append((d_obj, y_i, m_i, r[1], r[2]))
+            if len(rev_hist_items) < 12:
+                try:
+                    avail_rev = max(d_obj, _monthly_revenue_available_after(y_i, m_i))
+                except (TypeError, ValueError, OverflowError):
+                    continue
+                if avail_rev > as_of_d:
+                    continue
+                if (y_i, m_i) in seen_ym:
+                    continue
+                seen_ym.add((y_i, m_i))
+                rev_hist_items.append(
+                    {
+                        "date": str(r[0]),
+                        "revenue": _safe_finite_float(r[1]),
+                        "yoy_pct": _safe_finite_float(r[2]),
+                    }
+                )
+        _, rev_yoys = _extract_revenue_signals(rev_entries, as_of_d)
+
+    est_kwargs: dict[str, Any] = {
+        "prefetched_rev_yoys": rev_yoys,
+        "prefetched_group": precise_group,
+        "prefetched_industry": industry_norm,
+        "pit_strict": True,
+    }
+    if use_primary_maps and export_cache is not None:
+        eps_map = export_cache.get("eps_by_sid_primary")
+        if isinstance(eps_map, dict):
+            est_kwargs["prefetched_eps"] = eps_map.get(sid_key, _EMPTY_EPS_FRAME)
+        cons_map = export_cache.get("consensus_primary")
+        if isinstance(cons_map, dict):
+            est_kwargs["prefetched_consensus"] = cons_map.get(sid_key)
+            est_kwargs["has_prefetched_consensus"] = True
+    elif not _cols("forward_eps_estimate"):
+        est_kwargs["prefetched_consensus"] = None
+        est_kwargs["has_prefetched_consensus"] = True
+
     est = estimate_eps(
         db,
         stock_id,
         as_of_d,
-        prefetched_group=precise_group,
-        prefetched_industry=industry_norm,
-        pit_strict=True,
+        **est_kwargs,
     )
 
-    split_cutoff_ym = _detect_split_quarantine_cutoff_ym(
-        db, as_of_d, years=5, stock_ids=[stock_id]
-    ).get(str(stock_id))
+    if use_primary_maps and export_cache is not None and isinstance(export_cache.get("split_cutoffs_primary"), dict):
+        split_cutoff_ym = export_cache["split_cutoffs_primary"].get(sid_key)
+    else:
+        split_cutoff_ym = _detect_split_quarantine_cutoff_ym(
+            db, as_of_d, years=5, stock_ids=[stock_id]
+        ).get(str(stock_id))
 
     pe_hist: list[Any] = []
-    if _table_columns(db, "monthly_pe"):
+    if _cols("monthly_pe"):
         pe_params: dict[str, Any] = {"sid": stock_id, "as_of_ym": as_of_ym}
         split_clause = ""
         if split_cutoff_ym is not None:
@@ -3221,59 +3561,14 @@ def get_valuation(db: Session, stock_id: str, as_of: date | None = None) -> dict
             pe_params,
         ).fetchall()
 
-    rev_hist_items: list[dict[str, Any]] = []
-    rev_cols = _table_columns(db, "monthly_revenue")
-    if rev_cols:
-        ry_expr = "revenue_year" if "revenue_year" in rev_cols else "NULL"
-        rm_expr = "revenue_month" if "revenue_month" in rev_cols else "NULL"
-        yoy_expr = "yoy_pct" if "yoy_pct" in rev_cols else "NULL"
-        rev_rows = db.execute(
-            text(
-                f"""
-                SELECT date, revenue, {yoy_expr}, {ry_expr}, {rm_expr}
-                FROM monthly_revenue
-                WHERE stock_id=:sid AND date <= :d
-                ORDER BY date DESC
-                """
-            ),
-            {"sid": stock_id, "d": as_of_iso},
-        ).fetchall()
-        seen_ym: set[tuple[int, int]] = set()
-        for r in rev_rows:
-            if not r or r[0] is None:
-                continue
-            try:
-                d_obj = _to_date(r[0])
-            except (TypeError, ValueError):
-                continue
-            ym_resolved = _resolve_revenue_ym(d_obj, r[3], r[4])
-            if ym_resolved is None:
-                continue
-            y_i, m_i = ym_resolved
-            try:
-                avail_rev = max(d_obj, _monthly_revenue_available_after(y_i, m_i))
-            except (TypeError, ValueError, OverflowError):
-                continue
-            if avail_rev > as_of_d:
-                continue
-            if (y_i, m_i) in seen_ym:
-                continue
-            seen_ym.add((y_i, m_i))
-            rev_hist_items.append(
-                {
-                    "date": str(r[0]),
-                    "revenue": _safe_finite_float(r[1]),
-                    "yoy_pct": _safe_finite_float(r[2]),
-                }
-            )
-            if len(rev_hist_items) >= 12:
-                break
-
     if snap:
         snap = _hydrate_snapshot_derived_fields(snap)
         snap["tier_rank"] = TIER_RANK.get(str(snap.get("tier") or ""), None)
         if snap.get("pb_ratio") is None and snap.get("dividend_yield") is None and snap.get("official_pe") is None:
-            dmv = latest_daily_market_valuation(db, stock_id, as_of=as_of_d)
+            if use_primary_maps and export_cache is not None and isinstance(export_cache.get("dmv_primary"), dict):
+                dmv = export_cache["dmv_primary"].get(sid_key)
+            else:
+                dmv = latest_daily_market_valuation(db, stock_id, as_of=as_of_d)
             if dmv:
                 snap["pb_ratio"] = dmv.get("pb_ratio")
                 snap["dividend_yield"] = dmv.get("dividend_yield")
@@ -3400,15 +3695,30 @@ def get_valuation(db: Session, stock_id: str, as_of: date | None = None) -> dict
     if theme_row:
         hot_tags = _parse_json_str_list(theme_row[1])
 
-    has_cat_table = bool(_table_columns(db, "catalyst_scenario"))
-    cat_list = (
-        catalyst_scenarios(db, stock_id, as_of=as_of_d)
-        if has_cat_table
-        else []
-    )
-    cap_info = latest_capital(db, stock_id, as_of=as_of_d)
+    has_cat_table = bool(_cols("catalyst_scenario"))
+    if has_cat_table and use_primary_maps and export_cache is not None and isinstance(export_cache.get("catalysts_primary"), dict):
+        cat_list = [dict(item) for item in export_cache["catalysts_primary"].get(sid_key, ())]
+    else:
+        cat_list = (
+            catalyst_scenarios(db, stock_id, as_of=as_of_d)
+            if has_cat_table
+            else []
+        )
 
-    has_cons_table = bool(_table_columns(db, "forward_eps_estimate"))
+    if use_primary_maps and export_cache is not None and isinstance(export_cache.get("capital_primary"), dict):
+        cap_cached = export_cache["capital_primary"].get(sid_key)
+        cap_info = (
+            {
+                **cap_cached,
+                "convertible_bonds": list(cap_cached.get("convertible_bonds") or []),
+            }
+            if cap_cached is not None
+            else None
+        )
+    else:
+        cap_info = latest_capital(db, stock_id, as_of=as_of_d)
+
+    has_cons_table = bool(_cols("forward_eps_estimate"))
     has_consensus = (
         bool(
             est.get("consensus") is not None

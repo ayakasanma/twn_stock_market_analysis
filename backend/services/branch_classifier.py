@@ -214,81 +214,142 @@ def classify_branch_from_history(
         if use_nature_cache and nature_cache is not None:
             nature_cache[tid] = None
         return None
-    df = pd.DataFrame(rows, columns=["date", "stock_id", "buy", "sell"])
-    df["date"] = pd.to_datetime(df["date"], errors="coerce")
-    buy_s = pd.to_numeric(df["buy"], errors="coerce")
-    sell_s = pd.to_numeric(df["sell"], errors="coerce")
-    valid = df["date"].notna().to_numpy() & np.isfinite(buy_s.to_numpy(dtype=np.float64, na_value=np.nan)) & np.isfinite(sell_s.to_numpy(dtype=np.float64, na_value=np.nan))
-    df = df.loc[valid].copy()
-    if len(df) < 10:
+
+    date_memo: dict[Any, Any] = {}
+
+    def _parse_ts(raw_d: Any) -> Any:
+        cached_d = date_memo.get(raw_d)
+        if cached_d is not None or raw_d in date_memo:
+            return cached_d
+        parsed: Any = None
+        if isinstance(raw_d, datetime):
+            parsed = raw_d
+        elif isinstance(raw_d, date):
+            parsed = datetime(raw_d.year, raw_d.month, raw_d.day)
+        elif isinstance(raw_d, str) and len(raw_d) == 10 and raw_d[4] == "-" and raw_d[7] == "-":
+            try:
+                d_iso = date.fromisoformat(raw_d)
+                parsed = datetime(d_iso.year, d_iso.month, d_iso.day)
+            except (TypeError, ValueError, OverflowError):
+                parsed = None
+        if parsed is None and raw_d is not None:
+            ts = pd.to_datetime(raw_d, errors="coerce")
+            if not pd.isna(ts):
+                parsed = ts.to_pydatetime()
+        if parsed is not None and getattr(parsed, "tzinfo", None) is not None:
+            parsed = parsed.replace(tzinfo=None)
+        date_memo[raw_d] = parsed
+        return parsed
+
+    valid_count = 0
+    vol_vals: list[float] = []
+    net_vals: list[float] = []
+    unique_dates: set[Any] = set()
+    by_stock: dict[Any, list[tuple[Any, float]]] = {}
+    vol_sum = 0.0
+    net_sum = 0.0
+
+    for raw_d, raw_sid, raw_b, raw_s in rows:
+        dt = _parse_ts(raw_d)
+        if dt is None:
+            continue
+        if type(raw_b) is int or type(raw_b) is float:
+            b_f = float(raw_b)
+        elif raw_b is None:
+            continue
+        else:
+            try:
+                b_f = float(raw_b)
+            except (TypeError, ValueError, OverflowError):
+                continue
+        if not math.isfinite(b_f):
+            continue
+        if type(raw_s) is int or type(raw_s) is float:
+            s_f = float(raw_s)
+        elif raw_s is None:
+            continue
+        else:
+            try:
+                s_f = float(raw_s)
+            except (TypeError, ValueError, OverflowError):
+                continue
+        if not math.isfinite(s_f):
+            continue
+        net_f = b_f - s_f
+        vol_f = b_f + s_f
+        if not (math.isfinite(net_f) and math.isfinite(vol_f)):
+            continue
+        valid_count += 1
+        vol_vals.append(vol_f)
+        net_vals.append(net_f)
+        vol_sum += vol_f
+        net_sum += net_f
+        unique_dates.add(dt)
+        if raw_sid is not None and not (isinstance(raw_sid, float) and math.isnan(raw_sid)):
+            by_stock.setdefault(raw_sid, []).append((dt, net_f))
+
+    if valid_count < 10:
         if use_nature_cache and nature_cache is not None:
             nature_cache[tid] = None
         return None
-    df["buy"] = buy_s.loc[df.index].astype(float)
-    df["sell"] = sell_s.loc[df.index].astype(float)
-    with np.errstate(over="ignore", invalid="ignore"):
-        df["net"] = df["buy"] - df["sell"]
-        df["volume"] = df["buy"] + df["sell"]
-    fin_nv = np.isfinite(df["net"].to_numpy(dtype=np.float64)) & np.isfinite(df["volume"].to_numpy(dtype=np.float64))
-    df = df.loc[fin_nv]
-    if len(df) < 10:
-        if use_nature_cache and nature_cache is not None:
-            nature_cache[tid] = None
-        return None
-    vol_arr_cls = df["volume"].to_numpy(dtype=np.float64)
-    with np.errstate(over="ignore", divide="ignore", invalid="ignore"):
-        avg_vol = float(vol_arr_cls.mean()) if len(vol_arr_cls) else float("nan")
-        if not math.isfinite(avg_vol) and len(vol_arr_cls):
-            avg_vol = float((vol_arr_cls / float(len(vol_arr_cls))).sum())
+
+    avg_vol = vol_sum / float(valid_count)
+    if not math.isfinite(avg_vol):
+        inv_n = float(valid_count)
+        avg_vol = sum(v / inv_n for v in vol_vals)
+
     result: str
     if not math.isfinite(avg_vol) or avg_vol < 50:
         result = NATURE_RETAIL
     else:
-        by_stock = df.groupby("stock_id")
         next_day_sell_count = 0
         buy_then_sell_count = 0
-        for _sid, g in by_stock:
-            g = g.sort_values("date")
-            if len(g) < 2:
+        for entries in by_stock.values():
+            n_ent = len(entries)
+            if n_ent < 2:
                 continue
-            dates_idx = g["date"].tolist()
-            nets = g["net"].tolist()
-            for i in range(len(nets) - 1):
+            # SQL orders by date string; verify monotonic timestamp order and sort only if needed.
+            is_sorted = True
+            prev_dt = entries[0][0]
+            for idx_e in range(1, n_ent):
+                cur_dt = entries[idx_e][0]
+                if cur_dt < prev_dt:
+                    is_sorted = False
+                    break
+                prev_dt = cur_dt
+            if not is_sorted:
+                entries.sort(key=lambda item: item[0])
+            for idx_e in range(n_ent - 1):
                 # 僅相鄰交易日（含連假最多 4 日曆日）視為隔日沖，避免把週一買週五賣算作隔日沖。
-                if (dates_idx[i + 1] - dates_idx[i]).days > 4:
+                if (entries[idx_e + 1][0] - entries[idx_e][0]).days > 4:
                     continue
-                net0 = nets[i]
-                net1 = nets[i + 1]
-                if net0 > 0 and net1 < 0:
-                    next_day_sell_count += 1
-                if net0 > 0:
+                net0 = entries[idx_e][1]
+                if net0 > 0.0:
                     buy_then_sell_count += 1
+                    if entries[idx_e + 1][1] < 0.0:
+                        next_day_sell_count += 1
         if buy_then_sell_count > 0 and next_day_sell_count / buy_then_sell_count > 0.5:
             result = NATURE_NEXT_DAY
         else:
-            net_arr_cls = df["net"].to_numpy(dtype=np.float64)
-            with np.errstate(over="ignore", divide="ignore", invalid="ignore"):
-                total_net = float(net_arr_cls.sum())
-                total_vol = float(vol_arr_cls.sum())
-                if math.isfinite(total_net) and math.isfinite(total_vol) and total_vol > 0:
-                    ratio = total_net / total_vol
-                    net_positive = total_net > 0
+            if math.isfinite(net_sum) and math.isfinite(vol_sum) and vol_sum > 0.0:
+                ratio: float | None = net_sum / vol_sum
+                net_positive = net_sum > 0.0
+            else:
+                max_net = max((abs(v) for v in net_vals), default=0.0)
+                max_vol = max((abs(v) for v in vol_vals), default=0.0)
+                scale_c = max(max_net, max_vol)
+                if scale_c > 0.0 and math.isfinite(scale_c):
+                    net_s = sum(v / scale_c for v in net_vals)
+                    vol_s = sum(v / scale_c for v in vol_vals)
+                    ratio = (net_s / vol_s) if (math.isfinite(net_s) and math.isfinite(vol_s) and vol_s > 0.0) else None
+                    net_positive = math.isfinite(net_s) and net_s > 0.0
                 else:
-                    scale_c = max(
-                        float(np.max(np.abs(net_arr_cls))) if len(net_arr_cls) else 0.0,
-                        float(np.max(np.abs(vol_arr_cls))) if len(vol_arr_cls) else 0.0,
-                    )
-                    if scale_c > 0.0 and math.isfinite(scale_c):
-                        net_s = float((net_arr_cls / scale_c).sum())
-                        vol_s = float((vol_arr_cls / scale_c).sum())
-                        ratio = (net_s / vol_s) if (math.isfinite(net_s) and math.isfinite(vol_s) and vol_s > 0.0) else None
-                        net_positive = math.isfinite(net_s) and net_s > 0.0
-                    else:
-                        ratio = None
-                        net_positive = False
-            if ratio is not None and math.isfinite(ratio) and ratio > 0.3 and df["date"].nunique() > 20:
+                    ratio = None
+                    net_positive = False
+            n_unique_dates = len(unique_dates)
+            if ratio is not None and math.isfinite(ratio) and ratio > 0.3 and n_unique_dates > 20:
                 result = NATURE_ACCUMULATE
-            elif net_positive and df["date"].nunique() >= 5:
+            elif net_positive and n_unique_dates >= 5:
                 result = NATURE_SWING
             else:
                 result = NATURE_RETAIL

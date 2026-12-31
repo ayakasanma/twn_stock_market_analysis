@@ -22,6 +22,7 @@
 # ---------------------------------------------------------------------------
 from __future__ import annotations
 
+from bisect import bisect_right
 import math
 from datetime import date, datetime, timedelta
 from typing import Any, Optional
@@ -575,6 +576,399 @@ def _compose_key_score(stats: dict[str, Any]) -> tuple[float, list[str]]:
     return round(score, 2), reasons
 
 
+def _parse_fast_dt(raw_d: Any, memo: dict[Any, datetime | None]) -> datetime | None:
+    if raw_d in memo:
+        return memo[raw_d]
+    parsed: datetime | None = None
+    if isinstance(raw_d, datetime):
+        parsed = raw_d
+    elif isinstance(raw_d, date):
+        parsed = datetime(raw_d.year, raw_d.month, raw_d.day)
+    elif isinstance(raw_d, str) and len(raw_d) == 10 and raw_d[4] == "-" and raw_d[7] == "-":
+        try:
+            d_iso = date.fromisoformat(raw_d)
+            parsed = datetime(d_iso.year, d_iso.month, d_iso.day)
+        except (TypeError, ValueError, OverflowError):
+            parsed = None
+    if parsed is None and raw_d is not None:
+        ts = pd.to_datetime(raw_d, errors="coerce")
+        if not pd.isna(ts):
+            parsed = ts.to_pydatetime()
+    if parsed is not None and getattr(parsed, "tzinfo", None) is not None:
+        parsed = parsed.replace(tzinfo=None)
+    memo[raw_d] = parsed
+    return parsed
+
+
+def _coerce_finite_float(raw: Any) -> float | None:
+    if type(raw) is int or type(raw) is float:
+        fv = float(raw)
+        return fv if math.isfinite(fv) else None
+    if raw is None:
+        return None
+    try:
+        fv = float(raw)
+    except (TypeError, ValueError, OverflowError):
+        return None
+    return fv if math.isfinite(fv) else None
+
+
+def _load_stock_branch_groups(
+    db: Session,
+    stock_id: str,
+    start: date,
+    end: date,
+) -> tuple[dict[str, list[tuple[datetime, str, Any, float, float, float]]], set[datetime], float]:
+    rows = db.execute(
+        text(
+            """
+            SELECT date, securities_trader_id, securities_trader, price, buy, sell
+            FROM daily_chip
+            WHERE stock_id = :sid AND date BETWEEN :sd AND :ed
+            ORDER BY date
+            """
+        ),
+        {"sid": stock_id, "sd": start.isoformat(), "ed": end.isoformat()},
+    ).fetchall()
+    if not rows:
+        return {}, set(), 0.0
+    date_memo: dict[Any, datetime | None] = {}
+    groups: dict[str, list[tuple[datetime, str, Any, float, float, float]]] = {}
+    all_dates: set[datetime] = set()
+    total_activity = 0.0
+    for raw_d, raw_tid, raw_trader, raw_price, raw_buy, raw_sell in rows:
+        dt = _parse_fast_dt(raw_d, date_memo)
+        if dt is None:
+            continue
+        b_f = _coerce_finite_float(raw_buy)
+        if b_f is None:
+            continue
+        s_f = _coerce_finite_float(raw_sell)
+        if s_f is None:
+            continue
+        net_f = b_f - s_f
+        if not math.isfinite(net_f):
+            continue
+        tid_s = str(raw_tid)
+        if raw_trader is None or (isinstance(raw_trader, float) and math.isnan(raw_trader)):
+            trader_s = ""
+        else:
+            trader_s = str(raw_trader)
+        groups.setdefault(tid_s, []).append((dt, trader_s, raw_price, b_f, s_f, net_f))
+        all_dates.add(dt)
+        total_activity += abs(net_f)
+    return groups, all_dates, total_activity
+
+
+def _build_kline_lookup_from_rows(
+    rows: list[tuple[Any, Any, Any, Any, Any, Any]],
+    start_dt: datetime,
+    end_dt: datetime,
+) -> tuple[list[datetime], list[float], list[float], dict[datetime, float], dict[datetime, float]]:
+    if not rows:
+        return [], [], [], {}, {}
+    date_memo: dict[Any, datetime | None] = {}
+    by_dt: dict[datetime, tuple[float, float, float, float]] = {}
+    for raw_d, raw_o, raw_h, raw_l, raw_c, raw_v in rows:
+        dt = _parse_fast_dt(raw_d, date_memo)
+        if dt is None or dt < start_dt or dt > end_dt:
+            continue
+        o_f = _coerce_finite_float(raw_o)
+        h_f = _coerce_finite_float(raw_h)
+        l_f = _coerce_finite_float(raw_l)
+        c_f = _coerce_finite_float(raw_c)
+        v_f = _coerce_finite_float(raw_v)
+        if (
+            o_f is None or o_f <= 0.0
+            or h_f is None or h_f <= 0.0
+            or l_f is None or l_f <= 0.0
+            or c_f is None or c_f <= 0.0
+            or v_f is None or v_f <= 0.0
+        ):
+            continue
+        by_dt[dt] = (h_f, l_f, c_f, v_f)
+    if not by_dt:
+        return [], [], [], {}, {}
+    kline_dates = sorted(by_dt)
+    kline_closes: list[float] = []
+    kline_vols: list[float] = []
+    kline_vol_by_dt: dict[datetime, float] = {}
+    kline_mid_by_dt: dict[datetime, float] = {}
+    for dt in kline_dates:
+        h_f, l_f, c_f, v_f = by_dt[dt]
+        kline_closes.append(c_f)
+        kline_vols.append(v_f)
+        kline_vol_by_dt[dt] = v_f
+        kline_mid_by_dt[dt] = (h_f + l_f + c_f) / 3.0
+    return kline_dates, kline_closes, kline_vols, kline_vol_by_dt, kline_mid_by_dt
+
+
+def _load_kline_lookup(
+    db: Session,
+    stock_id: str,
+    start: date,
+    end: date,
+    prefetched_bars: list[dict[str, Any]] | None = None,
+) -> tuple[list[datetime], list[float], list[float], dict[datetime, float], dict[datetime, float]]:
+    start_dt = datetime(start.year, start.month, start.day)
+    end_dt = datetime(end.year, end.month, end.day)
+    if prefetched_bars:
+        first_raw = prefetched_bars[0].get("date") if isinstance(prefetched_bars[0], dict) else None
+        first_dt = _parse_fast_dt(first_raw, {}) if first_raw is not None else None
+        if first_dt is not None and first_dt <= start_dt:
+            bar_rows = [
+                (
+                    b.get("date"),
+                    b.get("open"),
+                    b.get("high"),
+                    b.get("low"),
+                    b.get("close"),
+                    b.get("volume"),
+                )
+                for b in prefetched_bars
+                if isinstance(b, dict)
+            ]
+            return _build_kline_lookup_from_rows(bar_rows, start_dt, end_dt)
+    rows = db.execute(
+        text(
+            """
+            SELECT date, open, high, low, close, volume
+            FROM kline_technical
+            WHERE stock_id = :sid AND date BETWEEN :sd AND :ed
+              AND open IS NOT NULL AND high IS NOT NULL AND low IS NOT NULL AND close IS NOT NULL
+              AND open > 0 AND high > 0 AND low > 0 AND close > 0
+              AND volume IS NOT NULL AND volume > 0
+            ORDER BY date
+            """
+        ),
+        {"sid": stock_id, "sd": start.isoformat(), "ed": end.isoformat()},
+    ).fetchall()
+    return _build_kline_lookup_from_rows(rows, start_dt, end_dt)
+
+
+def _fast_overnight_flip_rate(
+    rows_g: list[tuple[datetime, str, Any, float, float, float]],
+) -> tuple[Optional[float], int]:
+    n = len(rows_g)
+    if n < 2:
+        return None, 0
+    max_val = 0.0
+    for row in rows_g:
+        ab = abs(row[3])
+        if ab > max_val:
+            max_val = ab
+        as_ = abs(row[4])
+        if as_ > max_val:
+            max_val = as_
+    scale = max_val if (math.isfinite(max_val) and max_val > 1e100) else 1.0
+    flip_sum = 0.0
+    buy_sum = 0.0
+    sample = 0
+    for i in range(n - 1):
+        if (rows_g[i + 1][0].date() - rows_g[i][0].date()).days > 4:
+            continue
+        bi = rows_g[i][3] / scale if scale != 1.0 else rows_g[i][3]
+        sn = rows_g[i + 1][4] / scale if scale != 1.0 else rows_g[i + 1][4]
+        if not (math.isfinite(bi) and math.isfinite(sn)) or bi <= 0.0:
+            continue
+        flip_sum += min(bi, max(0.0, sn))
+        buy_sum += bi
+        sample += 1
+    if not (math.isfinite(flip_sum) and math.isfinite(buy_sum)) or buy_sum <= 0.0 or sample == 0:
+        return None, 0
+    rate = float(flip_sum / buy_sum)
+    if not math.isfinite(rate):
+        return None, 0
+    return rate, sample
+
+
+def _fast_branch_vwap(
+    rows_g: list[tuple[datetime, str, Any, float, float, float]],
+    kline_mid_by_dt: dict[datetime, float],
+) -> Optional[float]:
+    weighted_sum = 0.0
+    total_w = 0.0
+    has_any = False
+    for dt, _trader, raw_p, buy_f, sell_f, _net_f in rows_g:
+        if buy_f <= sell_f:
+            continue
+        p: float | None = None
+        if raw_p is not None:
+            cand = _coerce_finite_float(raw_p)
+            if cand is not None and cand > 0.0:
+                p = cand
+        if p is None:
+            cand_mid = kline_mid_by_dt.get(dt)
+            if cand_mid is not None and math.isfinite(cand_mid) and cand_mid > 0.0:
+                p = cand_mid
+        if p is None or not math.isfinite(p) or p <= 0.0:
+            continue
+        net = buy_f - sell_f
+        if not math.isfinite(net) or net <= 0.0:
+            continue
+        weighted_sum += p * net
+        total_w += net
+        has_any = True
+    if not has_any or total_w <= 0.0:
+        return None
+    vwap = weighted_sum / total_w
+    return vwap if math.isfinite(vwap) and vwap > 0.0 else None
+
+
+def _fast_evaluate_branch_events(
+    rows_g: list[tuple[datetime, str, Any, float, float, float]],
+    kline_dates: list[datetime],
+    kline_closes: list[float],
+    kline_vol_by_dt: dict[datetime, float],
+    fwd_days: tuple[int, ...],
+    min_net_ratio: float = 0.003,
+) -> dict[str, Any]:
+    n_kline = len(kline_dates)
+    if not rows_g or n_kline == 0:
+        return {"events": 0}
+    returns: dict[int, list[float]] = {d: [] for d in fwd_days}
+    event_count = 0
+    for dt, _trader, _raw_p, buy_f, _sell_f, net_f in rows_g:
+        if buy_f <= 0.0 or net_f <= 0.0:
+            continue
+        vol = kline_vol_by_dt.get(dt)
+        if vol is not None and vol > 0.0 and net_f < vol * min_net_ratio:
+            continue
+        event_count += 1
+        entry = bisect_right(kline_dates, dt)
+        if entry >= n_kline:
+            continue
+        e_close = kline_closes[entry]
+        if not math.isfinite(e_close) or e_close <= 0.0:
+            continue
+        for L in fwd_days:
+            exit_ = entry + int(L)
+            if exit_ >= n_kline:
+                continue
+            x_close = kline_closes[exit_]
+            if not math.isfinite(x_close) or x_close <= 0.0:
+                continue
+            r = (x_close - e_close) / e_close
+            if math.isfinite(r):
+                returns[L].append(r)
+    out: dict[str, Any] = {"events": event_count}
+    for L in fwd_days:
+        arr = returns[L]
+        if arr:
+            n_arr = len(arr)
+            avg = sum(arr) / n_arr
+            if not math.isfinite(avg):
+                avg = sum(x / n_arr for x in arr)
+            edge = avg * 100.0 if math.isfinite(avg) else float("nan")
+            win = sum(1 for x in arr if x > 0.0) / n_arr
+            out[f"edge_t{L}"] = round(edge, 3) if math.isfinite(edge) else None
+            out[f"win_rate_t{L}"] = round(win * 100.0, 2)
+            out[f"samples_t{L}"] = n_arr
+        else:
+            out[f"edge_t{L}"] = None
+            out[f"win_rate_t{L}"] = None
+            out[f"samples_t{L}"] = 0
+    return out
+
+
+def _fast_recent_activity(
+    rows_g: list[tuple[datetime, str, Any, float, float, float]],
+    as_of: date,
+    recent_5_dates: set[datetime],
+    recent_20_dates: set[datetime],
+) -> dict[str, Any]:
+    if not rows_g:
+        return {}
+    use_r5_set = bool(recent_5_dates)
+    use_r20_set = bool(recent_20_dates)
+    r5_cut = (
+        None
+        if use_r5_set
+        else datetime.combine(
+            as_of - timedelta(days=9) if as_of.toordinal() > 9 else date.min,
+            datetime.min.time(),
+        )
+    )
+    r20_cut = (
+        None
+        if use_r20_set
+        else datetime.combine(
+            as_of - timedelta(days=32) if as_of.toordinal() > 32 else date.min,
+            datetime.min.time(),
+        )
+    )
+    r5_sum = 0.0
+    r20_sum = 0.0
+    r5_buy_days = 0
+    r5_sell_days = 0
+    for dt, _trader, _raw_p, _buy_f, _sell_f, net_f in rows_g:
+        if (dt in recent_5_dates) if use_r5_set else (dt > r5_cut):  # type: ignore[operator]
+            r5_sum += net_f
+            if net_f > 0.0:
+                r5_buy_days += 1
+            elif net_f < 0.0:
+                r5_sell_days += 1
+        if (dt in recent_20_dates) if use_r20_set else (dt > r20_cut):  # type: ignore[operator]
+            r20_sum += net_f
+    streak = 0
+    streak_side = None
+    for row in reversed(rows_g):
+        value = row[5]
+        side = "buy" if value > 0.0 else "sell" if value < 0.0 else None
+        if side is None:
+            if streak:
+                break
+            continue
+        if streak_side is None:
+            streak_side = side
+        if side != streak_side:
+            break
+        streak += 1
+    last_dt = rows_g[-1][0]
+    last_net = rows_g[-1][5]
+    return {
+        "recent_5d_net": int(round(r5_sum)) if math.isfinite(r5_sum) else 0,
+        "recent_20d_net": int(round(r20_sum)) if math.isfinite(r20_sum) else 0,
+        "recent_5d_buy_days": r5_buy_days,
+        "recent_5d_sell_days": r5_sell_days,
+        "latest_activity_date": str(last_dt.date()),
+        "latest_net": int(round(last_net)) if math.isfinite(last_net) else 0,
+        "activity_streak": streak,
+        "activity_streak_side": streak_side,
+    }
+
+
+def _fast_branch_history(
+    rows_g: list[tuple[datetime, str, Any, float, float, float]],
+    limit: int = 60,
+) -> list[dict[str, Any]]:
+    if not rows_g:
+        return []
+    daily_buy: dict[datetime, float] = {}
+    daily_sell: dict[datetime, float] = {}
+    for dt, _trader, _raw_p, buy_f, sell_f, _net_f in rows_g:
+        daily_buy[dt] = daily_buy.get(dt, 0.0) + buy_f
+        daily_sell[dt] = daily_sell.get(dt, 0.0) + sell_f
+    keep_n = max(5, int(limit))
+    sorted_dts = sorted(daily_buy)[-keep_n:]
+    out: list[dict[str, Any]] = []
+    for dt in sorted_dts:
+        b_v = daily_buy[dt]
+        s_v = daily_sell[dt]
+        n_v = b_v - s_v
+        if not (math.isfinite(b_v) and math.isfinite(s_v) and math.isfinite(n_v)):
+            continue
+        out.append(
+            {
+                "date": str(dt.date()),
+                "buy": int(round(b_v)),
+                "sell": int(round(s_v)),
+                "net": int(round(n_v)),
+            }
+        )
+    return out
+
+
 def analyze_stock_key_branches(
     db: Session,
     stock_id: str,
@@ -586,6 +980,8 @@ def analyze_stock_key_branches(
     *,
     nature_cache: dict[str, str | None] | None = None,
     use_nature_cache: bool = True,
+    prefetched_bars: list[dict[str, Any]] | None = None,
+    prefetched_name: str | None = None,
 ) -> dict[str, Any]:
     """
     核心介面：對單一股票回測歷史分點，萃取「真正關鍵的分點」。
@@ -630,24 +1026,29 @@ def analyze_stock_key_branches(
         as_of = _to_date(as_of)
 
     start = max(date.min, as_of - timedelta(days=lookback_days)) if as_of.toordinal() > lookback_days else date.min
-    df = _load_stock_branch_df(db, stock_id, start, as_of)
+    branch_groups, all_branch_dates, total_stock_activity = _load_stock_branch_groups(
+        db, stock_id, start, as_of
+    )
     # Point-in-time bound: never load K-lines after as_of (prevents lookahead bias).
-    kline = _load_kline_df(db, stock_id, start, as_of)
+    kline_dates, kline_closes, kline_vols, kline_vol_by_dt, kline_mid_by_dt = _load_kline_lookup(
+        db, stock_id, start, as_of, prefetched_bars=prefetched_bars
+    )
 
-    name_row = db.execute(
-        text("SELECT name FROM stock_basic WHERE stock_id = :sid"), {"sid": stock_id}
-    ).fetchone()
-    name = name_row[0] if name_row else ""
+    if isinstance(prefetched_name, str) and prefetched_name != "":
+        name = prefetched_name
+    else:
+        name_row = db.execute(
+            text("SELECT name FROM stock_basic WHERE stock_id = :sid"), {"sid": stock_id}
+        ).fetchone()
+        name = name_row[0] if name_row else ""
 
     current_close: Optional[float] = None
-    if not kline.empty:
-        kk = kline[kline.index <= pd.Timestamp(as_of)]
-        if not kk.empty:
-            cand = float(kk.iloc[-1]["close"])
-            if math.isfinite(cand) and cand > 0:
-                current_close = cand
+    if kline_closes:
+        cand = kline_closes[-1]
+        if math.isfinite(cand) and cand > 0.0:
+            current_close = cand
 
-    if df.empty:
+    if not branch_groups:
         return {
             "stock_id": stock_id,
             "name": name,
@@ -664,21 +1065,17 @@ def analyze_stock_key_branches(
             "note": "此股票在觀察區間內沒有分點資料；請先匯入／爬取歷史籌碼。",
         }
 
-    with np.errstate(over="ignore", divide="ignore", invalid="ignore"):
-        total_stock_activity = float(df["net"].abs().sum())
     if not math.isfinite(total_stock_activity) or total_stock_activity <= 0.0:
         total_stock_activity = 1.0
     recent_delta = int(round(RECENT_WINDOW_DAYS * 1.6))
     recent_cutoff_d = as_of - timedelta(days=recent_delta) if as_of.toordinal() > recent_delta else date.min
-    recent_cutoff = pd.Timestamp(recent_cutoff_d)
-    available_kline = kline[kline.index <= pd.Timestamp(as_of)] if not kline.empty else kline
-    recent_5_dates = set(available_kline.tail(5).index)
-    recent_20_dates = set(available_kline.tail(20).index)
-    with np.errstate(over="ignore", divide="ignore", invalid="ignore"):
-        market_volume_5d = float(available_kline.tail(5)["volume"].sum()) if not available_kline.empty else 0.0
+    recent_cutoff_dt = datetime(recent_cutoff_d.year, recent_cutoff_d.month, recent_cutoff_d.day)
+    recent_5_dates = set(kline_dates[-5:])
+    recent_20_dates = set(kline_dates[-20:])
+    market_volume_5d = float(sum(kline_vols[-5:])) if kline_vols else 0.0
     if not math.isfinite(market_volume_5d) or market_volume_5d < 0.0:
         market_volume_5d = 0.0
-    branch_coverage_5d = int(df[df["date"].isin(recent_5_dates)]["date"].nunique()) if recent_5_dates else 0
+    branch_coverage_5d = len(all_branch_dates & recent_5_dates) if recent_5_dates else 0
 
     local_nature_cache: dict[str, str | None] | None = (
         (nature_cache if nature_cache is not None else dict(load_branch_nature_cache(db)))
@@ -687,37 +1084,59 @@ def analyze_stock_key_branches(
     )
 
     results: list[dict[str, Any]] = []
-    for tid, g in df.groupby("tid", sort=False):
-        g = g.sort_values("date")
-        with np.errstate(over="ignore", divide="ignore", invalid="ignore"):
-            total_net = float(g["net"].sum())
+    rows_by_entry_idx: list[list[tuple[datetime, str, Any, float, float, float]]] = []
+    for tid, rows_g in branch_groups.items():
+        n_rows = len(rows_g)
+        if n_rows > 1:
+            is_sorted = True
+            prev_dt = rows_g[0][0]
+            for idx_r in range(1, n_rows):
+                cur_dt = rows_g[idx_r][0]
+                if cur_dt < prev_dt:
+                    is_sorted = False
+                    break
+                prev_dt = cur_dt
+            if not is_sorted:
+                rows_g.sort(key=lambda item: item[0])
+
+        total_net = 0.0
+        recent_net = 0.0
+        buy_side_net = 0.0
+        sell_side_net = 0.0
+        for dt, _trader, _raw_p, _buy_f, _sell_f, net_f in rows_g:
+            total_net += net_f
+            if dt > recent_cutoff_dt:
+                recent_net += net_f
+            if net_f > 0.0:
+                buy_side_net += net_f
+            elif net_f < 0.0:
+                sell_side_net += -net_f
         if not math.isfinite(total_net) or abs(total_net) < min_total_net_shares:
             continue
-
-        trader = g["trader"].iloc[-1] or ""
-        recent_net = _recent_net(g, recent_cutoff)
-        with np.errstate(over="ignore", divide="ignore", invalid="ignore"):
-            buy_side_net = float(g[g["net"] > 0]["net"].sum())
-            sell_side_net = abs(float(g[g["net"] < 0]["net"].sum()))
+        if not math.isfinite(recent_net):
+            recent_net = 0.0
         if not math.isfinite(buy_side_net):
             buy_side_net = 0.0
         if not math.isfinite(sell_side_net):
             sell_side_net = 0.0
-        side_activity = buy_side_net if total_net >= 0 else sell_side_net
-        with np.errstate(over="ignore", divide="ignore", invalid="ignore"):
-            share_conc = side_activity / total_stock_activity if total_stock_activity > 0 else 0.0
+
+        trader = rows_g[-1][1] or ""
+        side_activity = buy_side_net if total_net >= 0.0 else sell_side_net
+        share_conc = side_activity / total_stock_activity if total_stock_activity > 0.0 else 0.0
         if not math.isfinite(share_conc):
             share_conc = 0.0
 
-        flip_rate, flip_samples = _overnight_flip_rate(g)
-        vwap = _branch_vwap(g, available_kline)
+        flip_rate, flip_samples = _fast_overnight_flip_rate(rows_g)
+        vwap = _fast_branch_vwap(rows_g, kline_mid_by_dt)
         near_cost = None
         if vwap and current_close:
             deviation = abs(current_close - vwap) / vwap
             if math.isfinite(deviation):
                 near_cost = max(0.0, 1.0 - deviation)
 
-        stats = _evaluate_branch_events(g, available_kline, fwd_days=fwd_days)
+        stats = _fast_evaluate_branch_events(
+            rows_g, kline_dates, kline_closes, kline_vol_by_dt, fwd_days=fwd_days
+        )
 
         nature = classify_branch_from_history(
             db,
@@ -729,7 +1148,7 @@ def analyze_stock_key_branches(
             as_of=as_of,
             use_nature_cache=use_nature_cache,
         )
-        activity = _recent_activity(g, as_of, recent_5_dates, recent_20_dates)
+        activity = _fast_recent_activity(rows_g, as_of, recent_5_dates, recent_20_dates)
         behavior = nature or "retail"
         if nature != "foreign":
             if (flip_rate or 0.0) >= OVERNIGHT_FLIP_STRONG:
@@ -761,7 +1180,7 @@ def analyze_stock_key_branches(
             "branch_vwap": round(vwap, 2) if vwap else None,
             "near_cost_score": round(near_cost, 4) if near_cost is not None else None,
             "nature_tag": behavior,
-            "history": _branch_history(g, limit=60),
+            "history": [],
             **activity,
         }
 
@@ -782,7 +1201,9 @@ def analyze_stock_key_branches(
         )
 
         results.append(entry)
+        rows_by_entry_idx.append(rows_g)
 
+    rows_by_id = {id(entry): rows_g for entry, rows_g in zip(results, rows_by_entry_idx)}
     results.sort(
         key=lambda r: (
             r["key_score"],
@@ -810,6 +1231,15 @@ def analyze_stock_key_branches(
         reverse=True,
     )[:5]
 
+    top_branches = results[:limit]
+    populated_ids: set[int] = set()
+    for entry in (*top_branches, *recent_buying, *recent_selling):
+        eid = id(entry)
+        if eid in populated_ids:
+            continue
+        populated_ids.add(eid)
+        entry["history"] = _fast_branch_history(rows_by_id[eid], limit=60)
+
     return {
         "stock_id": stock_id,
         "name": name,
@@ -823,7 +1253,7 @@ def analyze_stock_key_branches(
         "recent_buying": recent_buying,
         "recent_selling": recent_selling,
         "recent_battle": recent_battle,
-        "branches": results[:limit],
+        "branches": top_branches,
         "note": (
             f"資料區間 {start.isoformat()} ~ {as_of.isoformat()}；"
             f"共 {len(results)} 家分點 / 核心 {key_count} 家 / 隔日沖 {flip_count} 家。"

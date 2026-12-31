@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from datetime import date, datetime
+import time
 from typing import Any
 
 from sqlalchemy import text
@@ -107,6 +108,33 @@ def _resolve_valuation_as_of(
     return fallback_as_of
 
 
+def _resolve_branch_nature_cache(
+    export_context: dict[str, Any] | None,
+    as_of: date,
+) -> dict[str, str | None] | None:
+    if export_context is None:
+        return None
+    by_as_of = export_context.get("branch_nature_cache_by_as_of")
+    if not isinstance(by_as_of, dict):
+        return None
+    as_of_key = as_of.isoformat()
+    bucket = by_as_of.get(as_of_key)
+    if bucket is not None:
+        return bucket
+    base_cache = export_context.get("branch_nature_base_cache")
+    lock = export_context.get("branch_nature_cache_lock")
+    if lock is not None:
+        with lock:
+            bucket = by_as_of.get(as_of_key)
+            if bucket is None:
+                bucket = dict(base_cache) if isinstance(base_cache, dict) else {}
+                by_as_of[as_of_key] = bucket
+            return bucket
+    bucket = dict(base_cache) if isinstance(base_cache, dict) else {}
+    by_as_of[as_of_key] = bucket
+    return bucket
+
+
 def stock_analysis_payload(
     db: Session,
     stock_id: str,
@@ -115,6 +143,7 @@ def stock_analysis_payload(
     bars: list[dict[str, Any]] | None = None,
     supply_chain_export_cache: SupplyChainExportCache | None = None,
     export_context: dict[str, Any] | None = None,
+    timings_out: dict[str, float] | None = None,
 ) -> dict[str, Any]:
     if bars is None:
         bars = get_kline_series(
@@ -134,9 +163,20 @@ def stock_analysis_payload(
         raise ValueError(f"no valid positive OHLCV candle for {stock_id}")
     as_of = _as_date(bars[-1].get("date"))
     latest_close = float(bars[-1]["close"]) if bars[-1].get("close") is not None else None
+
+    t0 = time.perf_counter() if timings_out is not None else 0.0
     patterns = detect_patterns(bars, tf="D", use_ai=False) if len(bars) >= 40 else {"tf": "D", "patterns": []}
+    if timings_out is not None:
+        t1 = time.perf_counter()
+        timings_out["patterns"] = timings_out.get("patterns", 0.0) + (t1 - t0)
+        t0 = t1
+
     chip = chip_strength_summary(db, stock_id, as_of)
     chip_series = chip_strength_series(db, stock_id, as_of, days=30)
+    if timings_out is not None:
+        t1 = time.perf_counter()
+        timings_out["chip"] = timings_out.get("chip", 0.0) + (t1 - t0)
+        t0 = t1
 
     if export_context is not None and "stock_names" in export_context:
         stock_name = export_context["stock_names"].get(stock_id)
@@ -155,6 +195,7 @@ def stock_analysis_payload(
         )
 
     if has_chip_rows:
+        branch_nature_cache = _resolve_branch_nature_cache(export_context, as_of)
         key_branches = analyze_stock_key_branches(
             db,
             stock_id=stock_id,
@@ -163,6 +204,11 @@ def stock_analysis_payload(
             fwd_days=(5, 10),
             limit=20,
             min_total_net_shares=1,
+            nature_cache=branch_nature_cache,
+            prefetched_bars=bars,
+            prefetched_name=(
+                stock_name if isinstance(stock_name, str) and stock_name != "" else None
+            ),
         )
         key_branches["coverage"] = history_coverage(db, stock_id, lookback_days=180)
     else:
@@ -188,7 +234,34 @@ def stock_analysis_payload(
                 "lookback_days": 180,
             },
         }
+    if timings_out is not None:
+        t1 = time.perf_counter()
+        timings_out["key_branches"] = timings_out.get("key_branches", 0.0) + (t1 - t0)
+        t0 = t1
+
     institutional = institutional_behavior_summary(db, stock_id, as_of, bars=bars)
+    if timings_out is not None:
+        t1 = time.perf_counter()
+        timings_out["institutional"] = timings_out.get("institutional", 0.0) + (t1 - t0)
+        t0 = t1
+
+    valuation_export_cache = export_context.get("valuation_export_cache") if export_context else None
+    valuation_as_of = _resolve_valuation_as_of(
+        db,
+        stock_id,
+        as_of,
+        export_context=export_context,
+    )
+    valuation_payload = get_valuation(
+        db,
+        stock_id,
+        as_of=valuation_as_of,
+        export_cache=valuation_export_cache,
+    )
+    if timings_out is not None:
+        t1 = time.perf_counter()
+        timings_out["valuation"] = timings_out.get("valuation", 0.0) + (t1 - t0)
+        t0 = t1
 
     etf_preload = export_context.get("etf_exposure_by_stock") if export_context else None
     if etf_preload is not None:
@@ -200,18 +273,12 @@ def stock_analysis_payload(
 
     derivatives_preload = export_context.get("derivatives_cache") if export_context else None
     warrant_preload = export_context.get("warrant_cache") if export_context else None
-    valuation_as_of = _resolve_valuation_as_of(
-        db,
-        stock_id,
-        as_of,
-        export_context=export_context,
-    )
 
-    return {
+    payload = {
         "stock_id": stock_id,
         "name": stock_name,
         "as_of": str(as_of),
-        "valuation": get_valuation(db, stock_id, as_of=valuation_as_of),
+        "valuation": valuation_payload,
         "chip": chip,
         "chip_series": chip_series,
         "patterns": patterns,
@@ -233,3 +300,6 @@ def stock_analysis_payload(
             export_cache=supply_chain_export_cache,
         ),
     }
+    if timings_out is not None:
+        timings_out["other"] = timings_out.get("other", 0.0) + (time.perf_counter() - t0)
+    return payload
