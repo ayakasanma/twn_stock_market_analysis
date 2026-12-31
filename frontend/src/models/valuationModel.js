@@ -38,6 +38,8 @@ export const FORECAST_METHOD_LABELS = Object.freeze({
   deteriorating_run_rate: "獲利轉弱下修",
   cycle_high: "景氣高檔推估",
   peer_ps: "同業 P/S",
+  own_pb: "自身 P/B",
+  peer_pb: "同業 P/B",
 });
 
 export const FORECAST_CONFIDENCE_LABELS = Object.freeze({
@@ -52,6 +54,8 @@ export const VALUATION_STATUS_LABELS = Object.freeze({
   ok_own_pe: "自身 PE",
   ok_peer_pe: "同業 PE",
   ok_peer_ps: "同業 P/S",
+  ok_own_pb: "自身 P/B",
+  ok_peer_pb: "同業 P/B",
   insufficient_peers: "同業不足",
   no_eps: "缺 EPS",
   no_shares: "缺股本",
@@ -62,10 +66,12 @@ export const VALUATION_METHOD_LABELS = Object.freeze({
   own_pe: "自身歷史 PE",
   peer_pe: "同業前瞻 PE",
   peer_ps: "同業 P/S 替代估值",
+  own_pb: "自身歷史 P/B",
+  peer_pb: "同業 P/B 估值",
 });
 
 export const BAND_SOURCE_LABELS = Object.freeze({
-  own_history: "自身歷史月本益比",
+  own_history: "自身歷史倍數",
   precise_group: "精準可比族群同業",
   industry: "同產業同業",
   spot_only: "即時同業樣本",
@@ -96,6 +102,24 @@ export const QUALITY_FLAG_META = Object.freeze({
     shortLabel: "獲利減速下修",
     tone: "neg",
     detail: "近期營收與單季獲利出現轉弱訊號，前瞻 EPS 已套用下行修正保護。",
+  }),
+  aggressive_run_rate_extrapolation: Object.freeze({
+    label: "前瞻 EPS 推估高於近四季逾 30%",
+    shortLabel: "推估偏樂觀",
+    tone: "warn",
+    detail: "年化或營收動能推估大幅高於過去四季實際 EPS，若景氣轉折合理價將明顯回落，建議搭配 TTM 與 5Y PE 百分位判讀。",
+  }),
+  official_pe_eps_calibrated: Object.freeze({
+    label: "分割／面額變更已依官方 PE 校正 EPS",
+    shortLabel: "官方PE校正EPS",
+    tone: "info",
+    detail: "偵測到財報 EPS 與證交所官方 PE 存在明顯面額／分割單位落差，已改採官方反推 TTM EPS 避免合理價虛高。",
+  }),
+  cyclical_pb_primary: Object.freeze({
+    label: "淨值／循環股改採 P/B 主估值",
+    shortLabel: "P/B 主估值",
+    tone: "info",
+    detail: "屬淨值型產業或景氣循環極端盈餘區間，已改採股價淨值比（P/B）建立主估值帶，避免景氣高點低 PE 陷阱。",
   }),
   split_discontinuity_quarantined: Object.freeze({
     label: "已排除分割／減資前失真倍數",
@@ -300,6 +324,19 @@ export function isPsValuation(row) {
   );
 }
 
+export function isPbValuation(row) {
+  if (!isPlainObject(row)) return false;
+  return (
+    row.band_metric === "pb"
+    || row.status === "ok_own_pb"
+    || row.status === "ok_peer_pb"
+    || row.valuation_method === "own_pb"
+    || row.valuation_method === "peer_pb"
+    || row.method === "own_pb"
+    || row.method === "peer_pb"
+  );
+}
+
 export function parseNumberList(value) {
   let list = value;
   if (!Array.isArray(list)) {
@@ -314,7 +351,7 @@ export function parseNumberList(value) {
 }
 
 export function computeRowPe(row) {
-  if (!isPlainObject(row) || isPsValuation(row)) return null;
+  if (!isPlainObject(row) || isPsValuation(row) || isPbValuation(row)) return null;
   const direct = valuationFinite(row.current_pe);
   if (direct !== null && direct > 0) return direct;
   const eps = valuationFinite(row.annual_eps_est) ?? valuationFinite(row.forecast_eps);
@@ -367,6 +404,25 @@ export function buildFallbackScenarios(detail) {
       price_bounds: validBounds,
       future_quarters: [],
       band_metric: "ps",
+      metric_anchors: anchors,
+    }];
+  }
+
+  if (isPbValuation(snapshot) || isPbValuation(detail?.primary_valuation) || isPbValuation(detail)) {
+    if (validBounds.length !== 5) return [];
+    const pbMethod = (snapshot.valuation_method === "own_pb" || snapshot.status === "ok_own_pb") ? "own_pb" : "peer_pb";
+    return [{
+      id: "base",
+      label: pbMethod === "own_pb" ? "自動推薦：自身P/B" : "自動推薦：同業P/B",
+      eps: null,
+      method: pbMethod,
+      confidence: pbMethod === "own_pb" ? "medium" : "low_medium",
+      target_period: snapshot.target_period || "BVPS",
+      current_pe: null,
+      tier: snapshot.tier,
+      price_bounds: validBounds,
+      future_quarters: [],
+      band_metric: "pb",
       metric_anchors: anchors,
     }];
   }
@@ -567,6 +623,10 @@ export function formatRowMultiple(row) {
   if (isPsValuation(row)) {
     const ps = computeRowPs(row);
     return ps !== null ? formatPs(ps, 1) : "同業 P/S";
+  }
+  if (isPbValuation(row)) {
+    const pb = positiveFinite(row.pb_ratio);
+    return pb !== null ? `${formatPb(pb, 2)} P/B` : "P/B 估值";
   }
   return formatPe(computeRowPe(row), 1);
 }
@@ -837,8 +897,25 @@ export function buildPeRiverChartModel(detail, options = {}) {
       ...baseEmpty,
       status: "ps_mode",
       isPs: true,
+      isPb: false,
       emptyTitle: "此標的採同業 P/S 替代估值",
       emptyReason: "因目前缺乏正 EPS，改以同業股價營收比（P/S）建立估值帶，不適用歷史本益比河流圖。",
+    };
+  }
+
+  if (
+    isPbValuation(detail)
+    || isPbValuation(detail?.snapshot)
+    || isPbValuation(detail?.primary_valuation)
+    || isPbValuation(activeScenario)
+  ) {
+    return {
+      ...baseEmpty,
+      status: "pb_mode",
+      isPs: false,
+      isPb: true,
+      emptyTitle: "此標的採 P/B 淨值主估值",
+      emptyReason: "屬淨值循環產業或景氣循環極端盈餘區間，已改採股價淨值比（P/B）建立主估值帶，不適用歷史本益比河流圖。",
     };
   }
 
@@ -1452,8 +1529,8 @@ const VALUATION_SORT_ACCESSORS = Object.freeze({
   current_ps: (r) => computeRowPs(r),
   annual_eps_est: (r) => valuationFinite(r?.annual_eps_est) ?? valuationFinite(r?.forecast_eps),
   ttm_eps: (r) => valuationFinite(r?.ttm_eps),
-  pe_percentile: (r) => (isPsValuation(r) ? null : valuationFinite(r?.pe_percentile)),
-  peer_pe_percentile: (r) => (isPsValuation(r) ? null : valuationFinite(r?.peer_pe_percentile)),
+  pe_percentile: (r) => (isPsValuation(r) || isPbValuation(r) ? null : valuationFinite(r?.pe_percentile)),
+  peer_pe_percentile: (r) => (isPsValuation(r) || isPbValuation(r) ? null : valuationFinite(r?.peer_pe_percentile)),
   pb_ratio: (r) => valuationFinite(r?.pb_ratio),
   dividend_yield: (r) => valuationFinite(r?.dividend_yield),
   official_pe: (r) => valuationFinite(r?.official_pe),
@@ -1942,7 +2019,7 @@ const PRIMARY_VALUATION_SNAP_KEYS = Object.freeze([
   "peer_count",
 ]);
 
-function buildPrimaryValuationFromSnapshot(snap, effectiveIsPs, defaultOnMissing = false) {
+function buildPrimaryValuationFromSnapshot(snap, effectiveMetric, defaultOnMissing = false) {
   const s = isPlainObject(snap) ? snap : {};
   const rawStatus = typeof s.status === "string" ? s.status.trim() : "";
   const isNonOk = isNonOkStatus(rawStatus);
@@ -1950,6 +2027,9 @@ function buildPrimaryValuationFromSnapshot(snap, effectiveIsPs, defaultOnMissing
     ? s.valuation_method.trim()
     : (typeof s.method === "string" && s.method.trim() ? s.method.trim() : "");
   const rawBandMetric = typeof s.band_metric === "string" ? s.band_metric.trim() : "";
+  const effectiveIsPs = effectiveMetric === true || effectiveMetric === "ps";
+  const effectiveIsPb = effectiveMetric === "pb";
+  const effectiveIsNonPe = effectiveIsPs || effectiveIsPb;
 
   if (isNonOk) {
     return {
@@ -1969,7 +2049,7 @@ function buildPrimaryValuationFromSnapshot(snap, effectiveIsPs, defaultOnMissing
   }
 
   let metricAnchors = parseNumberList(s.anchor_values_json);
-  if (!effectiveIsPs && metricAnchors.length !== 6) {
+  if (!effectiveIsNonPe && metricAnchors.length !== 6) {
     const synthesized = synthesizeSixPeAnchorsFromQuantiles(extractSnapshotPeQuantiles(s));
     if (synthesized.length === 6) {
       metricAnchors = synthesized;
@@ -1987,26 +2067,38 @@ function buildPrimaryValuationFromSnapshot(snap, effectiveIsPs, defaultOnMissing
     ? priceAnchors.slice(1, 6)
     : explicitBounds;
 
-  const isPeIndicated = defaultOnMissing
+  const isPeIndicated = !effectiveIsNonPe && (
+    defaultOnMissing
     || rawStatus === "ok_own_pe"
     || rawStatus === "ok_peer_pe"
     || rawBandMetric === "pe"
     || rawMethod === "own_pe"
     || rawMethod === "peer_pe"
-    || metricAnchors.length === 6;
+    || metricAnchors.length === 6
+  );
 
   const bandMetric = effectiveIsPs
     ? "ps"
-    : (rawBandMetric && rawBandMetric !== "ps"
-        ? rawBandMetric
-        : (isPeIndicated ? "pe" : null));
+    : (effectiveIsPb
+        ? "pb"
+        : (rawBandMetric && rawBandMetric !== "ps" && rawBandMetric !== "pb"
+            ? rawBandMetric
+            : (isPeIndicated ? "pe" : null)));
 
   let method;
   if (effectiveIsPs) {
-    method = rawMethod && rawMethod !== "own_pe" && rawMethod !== "peer_pe"
+    method = rawMethod && !["own_pe", "peer_pe", "own_pb", "peer_pb"].includes(rawMethod)
       ? rawMethod
       : "peer_ps";
-  } else if (rawMethod && rawMethod !== "peer_ps") {
+  } else if (effectiveIsPb) {
+    if (rawMethod === "own_pb" || rawMethod === "peer_pb") {
+      method = rawMethod;
+    } else if (rawStatus === "ok_own_pb") {
+      method = "own_pb";
+    } else {
+      method = "peer_pb";
+    }
+  } else if (rawMethod && !["peer_ps", "own_pb", "peer_pb"].includes(rawMethod)) {
     method = rawMethod;
   } else if (rawStatus === "ok_peer_pe") {
     method = "peer_pe";
@@ -2016,11 +2108,22 @@ function buildPrimaryValuationFromSnapshot(snap, effectiveIsPs, defaultOnMissing
     method = null;
   }
 
-  const status = effectiveIsPs
-    ? (rawStatus && rawStatus !== "ok_own_pe" && rawStatus !== "ok_peer_pe" ? rawStatus : "ok_peer_ps")
-    : (rawStatus && rawStatus !== "ok_peer_ps"
-        ? rawStatus
-        : (defaultOnMissing ? "ok_own_pe" : s.status));
+  let status;
+  if (effectiveIsPs) {
+    status = rawStatus && !["ok_own_pe", "ok_peer_pe", "ok_own_pb", "ok_peer_pb"].includes(rawStatus)
+      ? rawStatus
+      : "ok_peer_ps";
+  } else if (effectiveIsPb) {
+    if (rawStatus === "ok_own_pb" || rawStatus === "ok_peer_pb") {
+      status = rawStatus;
+    } else {
+      status = method === "own_pb" ? "ok_own_pb" : "ok_peer_pb";
+    }
+  } else {
+    status = rawStatus && !["ok_peer_ps", "ok_own_pb", "ok_peer_pb"].includes(rawStatus)
+      ? rawStatus
+      : (defaultOnMissing ? "ok_own_pe" : s.status);
+  }
 
   return {
     status,
@@ -2038,11 +2141,13 @@ function buildPrimaryValuationFromSnapshot(snap, effectiveIsPs, defaultOnMissing
   };
 }
 
-function buildPeerBasisFromSnapshot(snap, effectiveIsPs, opts = {}) {
+function buildPeerBasisFromSnapshot(snap, effectiveMetric, opts = {}) {
   const s = isPlainObject(snap) ? snap : {};
   const o = isPlainObject(opts) ? opts : {};
   const isNonOk = isNonOkStatus(s.status);
   const rawBandMetric = typeof s.band_metric === "string" ? s.band_metric.trim() : "";
+  const effectiveIsPs = effectiveMetric === true || effectiveMetric === "ps";
+  const effectiveIsPb = effectiveMetric === "pb";
   if (isNonOk) {
     return {
       source: s.band_source || null,
@@ -2055,14 +2160,16 @@ function buildPeerBasisFromSnapshot(snap, effectiveIsPs, opts = {}) {
   return {
     source: s.band_source || o.fallbackSource || "",
     sample_count: valuationFinite(s.peer_count) ?? (valuationFinite(o.fallbackSampleCount) ?? 0),
-    metric: effectiveIsPs ? "ps" : (rawBandMetric && rawBandMetric !== "ps" ? rawBandMetric : "pe"),
+    metric: effectiveIsPs
+      ? "ps"
+      : (effectiveIsPb ? "pb" : (rawBandMetric && rawBandMetric !== "ps" && rawBandMetric !== "pb" ? rawBandMetric : "pe")),
     precise_group: o.precise_group ?? (s.precise_group || ""),
     industry: o.industry ?? (s.industry || ""),
   };
 }
 
-function withQuantileFallbackAnchors(primary, isPs, isNonOk, quantiles) {
-  if (!isPlainObject(primary) || isPs || isNonOk) return primary;
+function withQuantileFallbackAnchors(primary, isNonPe, isNonOk, quantiles) {
+  if (!isPlainObject(primary) || isNonPe || isNonOk) return primary;
   if (parseMetricAnchors(primary.metric_anchors, null).length === 6) return primary;
   const synthesized = synthesizeSixPeAnchorsFromQuantiles(quantiles);
   if (synthesized.length !== 6) return primary;
@@ -2102,16 +2209,18 @@ export function buildDetailFromRow(row, detailIndexEntry = null) {
     : null;
   const isNonOk = isNonOkStatus(row.status);
   const isPs = !isNonOk && isPsValuation(row);
+  const isPb = !isNonOk && !isPs && isPbValuation(row);
+  const isNonPe = isPs || isPb;
   const priceAnchors = isNonOk ? [] : parseNumberList(row.price_anchors_json);
   let metricAnchors = isNonOk ? [] : parseNumberList(row.anchor_values_json);
-  const rowPeQuantiles = (isPs || isNonOk) ? [] : extractSnapshotPeQuantiles(row);
-  if (!isNonOk && !isPs && metricAnchors.length !== 6 && rowPeQuantiles.length === 5) {
+  const rowPeQuantiles = (isNonPe || isNonOk) ? [] : extractSnapshotPeQuantiles(row);
+  if (!isNonOk && !isNonPe && metricAnchors.length !== 6 && rowPeQuantiles.length === 5) {
     const synthesized = synthesizeSixPeAnchorsFromQuantiles(rowPeQuantiles);
     if (synthesized.length === 6) metricAnchors = synthesized;
   }
   const fairPrice = isNonOk ? null : computeFairPrice(row);
   const upsidePct = isNonOk ? null : computeUpsidePct(row);
-  const currentPe = (isPs || isNonOk) ? null : computeRowPe(row);
+  const currentPe = (isNonPe || isNonOk) ? null : computeRowPe(row);
   const currentPs = computeRowPs(row);
   const qualityFlags = Array.isArray(row.quality_flags) ? row.quality_flags : [];
 
@@ -2123,7 +2232,7 @@ export function buildDetailFromRow(row, detailIndexEntry = null) {
     upside_to_fair_pct: upsidePct,
     quality_flags: qualityFlags,
   };
-  if (isPs || isNonOk) scrubPsPeFields(snapshot);
+  if (isNonPe || isNonOk) scrubPsPeFields(snapshot);
 
   return {
     stock_id: row.stock_id,
@@ -2140,7 +2249,7 @@ export function buildDetailFromRow(row, detailIndexEntry = null) {
     dividend_yield: valuationFinite(row.dividend_yield),
     official_pe: valuationFinite(row.official_pe),
     market_cap_billion: valuationFinite(row.market_cap_billion),
-    peer_pe_percentile: (isPs || isNonOk) ? null : valuationFinite(row.peer_pe_percentile),
+    peer_pe_percentile: (isNonPe || isNonOk) ? null : valuationFinite(row.peer_pe_percentile),
     revenue_avg_yoy: valuationFinite(row.revenue_avg_yoy),
     latest_eps_quarter: row.latest_eps_quarter || null,
     eps_quarters_count: valuationFinite(row.eps_quarters_count) ?? 0,
@@ -2220,14 +2329,22 @@ export function mergeValuationDetail(rowDetail, payload, detailIndexEntry = null
       || (!Object.hasOwn(snap, "status") && isNonOkStatus(payloadPrimary?.status))
       || (!hasPayloadSnapshot && !payloadPrimary && isNonOkStatus(safePayload.status));
     const snapOrPrimaryPs = !snapDeclaresNonOk && (isPsValuation(snap) || isPsValuation(payloadPrimary));
-    const snapOrPrimaryPe = !snapDeclaresNonOk && !snapOrPrimaryPs && (
+    const snapOrPrimaryPb = !snapDeclaresNonOk && !snapOrPrimaryPs && (
+      isPbValuation(snap) || isPbValuation(payloadPrimary)
+    );
+    const snapOrPrimaryPe = !snapDeclaresNonOk && !snapOrPrimaryPs && !snapOrPrimaryPb && (
       isExplicitPeIndicator(snap) || isExplicitPeIndicator(payloadPrimary)
     );
     const isPs = snapDeclaresNonOk
       ? false
-      : (snapOrPrimaryPs ? true : (snapOrPrimaryPe ? false : isPsValuation(safePayload)));
+      : (snapOrPrimaryPs ? true : ((snapOrPrimaryPb || snapOrPrimaryPe) ? false : isPsValuation(safePayload)));
+    const isPb = (snapDeclaresNonOk || isPs)
+      ? false
+      : (snapOrPrimaryPb ? true : (snapOrPrimaryPe ? false : isPbValuation(safePayload)));
+    const isNonPe = isPs || isPb;
+    const effectiveMetric = isPs ? "ps" : (isPb ? "pb" : "pe");
 
-    if (isPs || snapDeclaresNonOk) {
+    if (isNonPe || snapDeclaresNonOk) {
       scrubPsPeFields(snap);
     } else {
       snap.current_pe = computeRowPe(snap);
@@ -2253,22 +2370,22 @@ export function mergeValuationDetail(rowDetail, payload, detailIndexEntry = null
     snap.upside_to_fair_pct = resolvedUpside;
 
     let resolvedPeQuantiles = [];
-    if (!isPs && !snapDeclaresNonOk) {
+    if (!isNonPe && !snapDeclaresNonOk) {
       const fromPayload = extractValidPeQuantiles(safePayload.pe_quantiles);
       resolvedPeQuantiles = fromPayload.length === 5 ? fromPayload : extractSnapshotPeQuantiles(snap);
     }
 
     const basePrimary = payloadPrimary
-      || (hasPayloadSnapshot ? buildPrimaryValuationFromSnapshot(snap, isPs) : null);
+      || (hasPayloadSnapshot ? buildPrimaryValuationFromSnapshot(snap, effectiveMetric) : null);
     const resolvedPrimary = withQuantileFallbackAnchors(
       basePrimary,
-      isPs,
+      isNonPe,
       snapDeclaresNonOk,
       resolvedPeQuantiles,
     );
     const resolvedPeerBasis = payloadPeerBasis
       || (hasPayloadSnapshot
-        ? buildPeerBasisFromSnapshot(snap, isPs, {
+        ? buildPeerBasisFromSnapshot(snap, effectiveMetric, {
             precise_group: safeString(safePayload.precise_group).trim() || safeString(snap.precise_group).trim(),
             industry: safeString(safePayload.industry).trim() || safeString(snap.industry).trim(),
           })
@@ -2286,7 +2403,7 @@ export function mergeValuationDetail(rowDetail, payload, detailIndexEntry = null
       fair_price: resolvedFair,
       upside_to_fair_pct: resolvedUpside,
       current_ps: resolvedCurrentPs,
-      peer_pe_percentile: (isPs || snapDeclaresNonOk)
+      peer_pe_percentile: (isNonPe || snapDeclaresNonOk)
         ? null
         : (valuationFinite(safePayload.peer_pe_percentile) ?? valuationFinite(snap.peer_pe_percentile)),
       has_consensus: resolveHasConsensus(safePayload, payloadSnap, false),
@@ -2303,16 +2420,22 @@ export function mergeValuationDetail(rowDetail, payload, detailIndexEntry = null
       quality_flags: resolvedQualityFlags,
     };
 
-    if (isPs || snapDeclaresNonOk) {
+    if (isNonPe || snapDeclaresNonOk) {
       for (const k of TOP_LEVEL_PE_KEYS) {
         if (Object.hasOwn(result, k)) result[k] = null;
       }
     }
     if (!isPs) {
-      if (result.band_metric === "ps") result.band_metric = snapDeclaresNonOk ? (snap.band_metric ?? null) : (snap.band_metric || "pe");
+      if (result.band_metric === "ps") result.band_metric = snapDeclaresNonOk ? (snap.band_metric ?? null) : (snap.band_metric || effectiveMetric);
       if (result.status === "ok_peer_ps") result.status = snap.status ?? null;
       if (result.valuation_method === "peer_ps") result.valuation_method = snap.valuation_method ?? null;
       if (result.method === "peer_ps") result.method = snap.valuation_method ?? null;
+    }
+    if (!isPb) {
+      if (result.band_metric === "pb") result.band_metric = snapDeclaresNonOk ? (snap.band_metric ?? null) : (snap.band_metric || effectiveMetric);
+      if (result.status === "ok_own_pb" || result.status === "ok_peer_pb") result.status = snap.status ?? null;
+      if (result.valuation_method === "own_pb" || result.valuation_method === "peer_pb") result.valuation_method = snap.valuation_method ?? null;
+      if (result.method === "own_pb" || result.method === "peer_pb") result.method = snap.valuation_method ?? null;
     }
     if (snapDeclaresNonOk) {
       for (const k of TOP_LEVEL_MODE_KEYS) {
@@ -2375,28 +2498,45 @@ export function mergeValuationDetail(rowDetail, payload, detailIndexEntry = null
     || isPsValuation(safeRowDetail.primary_valuation)
     || isPsValuation(safeRowDetail)
   );
+  const wasPb = !wasNonOk && !wasPs && (
+    isPbValuation(baseSnap)
+    || isPbValuation(safeRowDetail.primary_valuation)
+    || isPbValuation(safeRowDetail)
+  );
   const payloadDeclaresNonOk = isNonOkStatus(payloadSnap.status)
     || (!Object.hasOwn(payloadSnap, "status") && isNonOkStatus(payloadPrimary?.status));
   const snapOrPrimaryDeclaresPs = !payloadDeclaresNonOk && (
     isPsValuation(payloadSnap) || isPsValuation(payloadPrimary)
   );
-  const snapOrPrimaryDeclaresPe = !payloadDeclaresNonOk && !snapOrPrimaryDeclaresPs && (
+  const snapOrPrimaryDeclaresPb = !payloadDeclaresNonOk && !snapOrPrimaryDeclaresPs && (
+    isPbValuation(payloadSnap) || isPbValuation(payloadPrimary)
+  );
+  const snapOrPrimaryDeclaresPe = !payloadDeclaresNonOk && !snapOrPrimaryDeclaresPs && !snapOrPrimaryDeclaresPb && (
     isExplicitPeIndicator(payloadSnap) || isExplicitPeIndicator(payloadPrimary)
   );
   const payloadDeclaresPs = !payloadDeclaresNonOk && (
-    snapOrPrimaryDeclaresPs || (!snapOrPrimaryDeclaresPe && isPsValuation(safePayload))
+    snapOrPrimaryDeclaresPs || (!(snapOrPrimaryDeclaresPb || snapOrPrimaryDeclaresPe) && isPsValuation(safePayload))
   );
-  const payloadDeclaresPe = !payloadDeclaresNonOk && !payloadDeclaresPs && (
+  const payloadDeclaresPb = !payloadDeclaresNonOk && !payloadDeclaresPs && (
+    snapOrPrimaryDeclaresPb || (!snapOrPrimaryDeclaresPe && isPbValuation(safePayload))
+  );
+  const payloadDeclaresPe = !payloadDeclaresNonOk && !payloadDeclaresPs && !payloadDeclaresPb && (
     snapOrPrimaryDeclaresPe || isExplicitPeIndicator(safePayload)
   );
   const effectiveIsPs = payloadDeclaresNonOk
     ? false
-    : (payloadDeclaresPs ? true : (payloadDeclaresPe ? false : wasPs));
+    : (payloadDeclaresPs ? true : ((payloadDeclaresPb || payloadDeclaresPe) ? false : wasPs));
+  const effectiveIsPb = (payloadDeclaresNonOk || effectiveIsPs)
+    ? false
+    : (payloadDeclaresPb ? true : (payloadDeclaresPe ? false : wasPb));
+  const effectiveIsNonPe = effectiveIsPs || effectiveIsPb;
+  const effectiveMetric = effectiveIsPs ? "ps" : (effectiveIsPb ? "pb" : "pe");
   const effectiveIsNonOk = payloadDeclaresNonOk
-    || (!payloadDeclaresPs && !payloadDeclaresPe && !Object.hasOwn(payloadSnap, "status") && wasNonOk);
+    || (!payloadDeclaresPs && !payloadDeclaresPb && !payloadDeclaresPe && !Object.hasOwn(payloadSnap, "status") && wasNonOk);
   const modeTransitioned = (wasPs !== effectiveIsPs)
+    || (wasPb !== effectiveIsPb)
     || (payloadDeclaresNonOk && !wasNonOk)
-    || (wasNonOk && (payloadDeclaresPs || payloadDeclaresPe));
+    || (wasNonOk && (payloadDeclaresPs || payloadDeclaresPb || payloadDeclaresPe));
 
   if (modeTransitioned) {
     const staleModeKeys = [
@@ -2460,8 +2600,16 @@ export function mergeValuationDetail(rowDetail, payload, detailIndexEntry = null
       mergedSnap.band_metric = "ps";
       if (!mergedSnap.valuation_method) mergedSnap.valuation_method = "peer_ps";
       if (!mergedSnap.status) mergedSnap.status = "ok_peer_ps";
+    } else if (effectiveIsPb) {
+      mergedSnap.band_metric = "pb";
+      if (!mergedSnap.valuation_method) {
+        mergedSnap.valuation_method = mergedSnap.status === "ok_own_pb" ? "own_pb" : "peer_pb";
+      }
+      if (!mergedSnap.status) {
+        mergedSnap.status = mergedSnap.valuation_method === "own_pb" ? "ok_own_pb" : "ok_peer_pb";
+      }
     } else {
-      mergedSnap.band_metric = mergedSnap.band_metric && mergedSnap.band_metric !== "ps"
+      mergedSnap.band_metric = mergedSnap.band_metric && mergedSnap.band_metric !== "ps" && mergedSnap.band_metric !== "pb"
         ? mergedSnap.band_metric
         : "pe";
       if (!mergedSnap.valuation_method) {
@@ -2505,7 +2653,7 @@ export function mergeValuationDetail(rowDetail, payload, detailIndexEntry = null
     scrubPsPeFields(mergedSnap);
     mergedSnap.fair_price = null;
     mergedSnap.upside_to_fair_pct = null;
-  } else if (effectiveIsPs) {
+  } else if (effectiveIsNonPe) {
     scrubPsPeFields(mergedSnap);
   } else {
     const payloadUpdatedPeInputs = Object.hasOwn(payloadSnap, "current_close")
@@ -2566,7 +2714,7 @@ export function mergeValuationDetail(rowDetail, payload, detailIndexEntry = null
     .some((k) => Object.hasOwn(payloadSnap, k))
     || payloadExplicitNullQuantiles;
   let resolvedPeQuantiles = [];
-  if (!effectiveIsPs && !effectiveIsNonOk) {
+  if (!effectiveIsNonPe && !effectiveIsNonOk) {
     const fromPayload = extractValidPeQuantiles(safePayload.pe_quantiles);
     if (fromPayload.length === 5) {
       resolvedPeQuantiles = fromPayload;
@@ -2591,14 +2739,14 @@ export function mergeValuationDetail(rowDetail, payload, detailIndexEntry = null
   if (payloadPrimary) {
     resolvedPrimaryValuation = withQuantileFallbackAnchors(
       payloadPrimary,
-      effectiveIsPs,
+      effectiveIsNonPe,
       effectiveIsNonOk,
       resolvedPeQuantiles,
     );
   } else if (modeTransitioned || payloadUpdatedPrimaryFields || !isPlainObject(safeRowDetail.primary_valuation)) {
     const rebuilt = buildPrimaryValuationFromSnapshot(
       mergedSnap,
-      effectiveIsPs,
+      effectiveMetric,
       modeTransitioned && !effectiveIsNonOk,
     );
     if (!modeTransitioned && !effectiveIsNonOk && isPlainObject(safeRowDetail.primary_valuation)) {
@@ -2628,14 +2776,14 @@ export function mergeValuationDetail(rowDetail, payload, detailIndexEntry = null
     }
     resolvedPrimaryValuation = withQuantileFallbackAnchors(
       rebuilt,
-      effectiveIsPs,
+      effectiveIsNonPe,
       effectiveIsNonOk,
       resolvedPeQuantiles,
     );
   } else {
     resolvedPrimaryValuation = withQuantileFallbackAnchors(
       safeRowDetail.primary_valuation,
-      effectiveIsPs,
+      effectiveIsNonPe,
       effectiveIsNonOk,
       resolvedPeQuantiles,
     );
@@ -2648,7 +2796,7 @@ export function mergeValuationDetail(rowDetail, payload, detailIndexEntry = null
     || safeString(mergedSnap.industry).trim()
     || safeString(safeRowDetail.industry).trim();
 
-  const resolvedPeerBasis = payloadPeerBasis || buildPeerBasisFromSnapshot(mergedSnap, effectiveIsPs, {
+  const resolvedPeerBasis = payloadPeerBasis || buildPeerBasisFromSnapshot(mergedSnap, effectiveMetric, {
     precise_group: resolvedPreciseGroup,
     industry: resolvedIndustry,
     fallbackSource: (modeTransitioned || effectiveIsNonOk) ? "" : safeString(safeRowDetail.peer_basis?.source),
@@ -2668,7 +2816,7 @@ export function mergeValuationDetail(rowDetail, payload, detailIndexEntry = null
 
   const payloadDeclaresPeerPePct = Object.hasOwn(safePayload, "peer_pe_percentile")
     || Object.hasOwn(payloadSnap, "peer_pe_percentile");
-  const resolvedPeerPePercentile = (effectiveIsPs || effectiveIsNonOk)
+  const resolvedPeerPePercentile = (effectiveIsNonPe || effectiveIsNonOk)
     ? null
     : (payloadDeclaresPeerPePct
       ? (valuationFinite(safePayload.peer_pe_percentile) ?? valuationFinite(payloadSnap.peer_pe_percentile))
@@ -2720,16 +2868,22 @@ export function mergeValuationDetail(rowDetail, payload, detailIndexEntry = null
     catalyst_scenarios: filterPlainObjectList(safePayload.catalyst_scenarios),
   };
 
-  if (effectiveIsPs || effectiveIsNonOk) {
+  if (effectiveIsNonPe || effectiveIsNonOk) {
     for (const k of TOP_LEVEL_PE_KEYS) {
       if (Object.hasOwn(merged, k)) merged[k] = null;
     }
   }
   if (!effectiveIsPs) {
-    if (merged.band_metric === "ps") merged.band_metric = effectiveIsNonOk ? (mergedSnap.band_metric ?? null) : (mergedSnap.band_metric || "pe");
+    if (merged.band_metric === "ps") merged.band_metric = effectiveIsNonOk ? (mergedSnap.band_metric ?? null) : (mergedSnap.band_metric || effectiveMetric);
     if (merged.status === "ok_peer_ps") merged.status = mergedSnap.status ?? null;
     if (merged.valuation_method === "peer_ps") merged.valuation_method = mergedSnap.valuation_method ?? null;
     if (merged.method === "peer_ps") merged.method = mergedSnap.valuation_method ?? null;
+  }
+  if (!effectiveIsPb) {
+    if (merged.band_metric === "pb") merged.band_metric = effectiveIsNonOk ? (mergedSnap.band_metric ?? null) : (mergedSnap.band_metric || effectiveMetric);
+    if (merged.status === "ok_own_pb" || merged.status === "ok_peer_pb") merged.status = mergedSnap.status ?? null;
+    if (merged.valuation_method === "own_pb" || merged.valuation_method === "peer_pb") merged.valuation_method = mergedSnap.valuation_method ?? null;
+    if (merged.method === "own_pb" || merged.method === "peer_pb") merged.method = mergedSnap.valuation_method ?? null;
   }
   if (effectiveIsNonOk) {
     for (const k of TOP_LEVEL_MODE_KEYS) {
@@ -2806,25 +2960,28 @@ export function buildValuationCompareItems(rows, compareIds) {
     seen.add(sid);
     const r = byId.get(sid);
     const isPs = isPsValuation(r);
+    const isPb = !isPs && isPbValuation(r);
+    const isNonPe = isPs || isPb;
     items.push({
       stock_id: sid,
       name: safeString(r.name) || EM_DASH,
       industry: safeString(r.industry),
       precise_group: safeString(r.precise_group),
       isPs,
+      isPb,
       current_close: valuationFinite(r.current_close),
       tier: safeString(r.tier) || "未知",
       fair_price: computeFairPrice(r),
       fair_range: formatRowFairRange(r),
       upside_to_fair_pct: computeUpsidePct(r),
-      current_pe: isPs ? null : computeRowPe(r),
+      current_pe: isNonPe ? null : computeRowPe(r),
       current_ps: computeRowPs(r),
       multiple_label: formatRowMultiple(r),
       pb_ratio: valuationFinite(r.pb_ratio),
       dividend_yield: valuationFinite(r.dividend_yield),
       forecast_eps: valuationFinite(r.annual_eps_est) ?? valuationFinite(r.forecast_eps),
       ttm_eps: valuationFinite(r.ttm_eps),
-      pe_percentile: isPs ? null : valuationFinite(r.pe_percentile),
+      pe_percentile: isNonPe ? null : valuationFinite(r.pe_percentile),
       revenue_avg_yoy: valuationFinite(r.revenue_avg_yoy),
       market_cap_billion: valuationFinite(r.market_cap_billion),
       status: safeString(r.status),
@@ -2849,7 +3006,7 @@ export function buildValuationCompareItems(rows, compareIds) {
         bestUpside = item.upside_to_fair_pct;
         highlights.bestUpsideId = item.stock_id;
       }
-      if (!item.isPs && item.current_pe !== null && item.current_pe > 0 && item.current_pe < lowestPe) {
+      if (!item.isPs && !item.isPb && item.current_pe !== null && item.current_pe > 0 && item.current_pe < lowestPe) {
         lowestPe = item.current_pe;
         highlights.lowestPeId = item.stock_id;
       }
@@ -2932,10 +3089,12 @@ export function buildValuationCsv(rows) {
   for (const r of Array.isArray(rows) ? rows : []) {
     if (!isPlainObject(r)) continue;
     const isPs = isPsValuation(r);
+    const isPb = !isPs && isPbValuation(r);
+    const isNonPe = isPs || isPb;
     const fairPrice = computeFairPrice(r);
     const upsidePct = computeUpsidePct(r);
     const fairRange = formatRowFairRange(r);
-    const pe = isPs ? null : computeRowPe(r);
+    const pe = isNonPe ? null : computeRowPe(r);
     const ps = computeRowPs(r);
     const flags = describeQualityFlags(r.quality_flags).map((f) => f.shortLabel).join(";");
 
@@ -2957,7 +3116,7 @@ export function buildValuationCsv(rows) {
       csvNumeric(r.ttm_eps, 2),
       safeString(r.eps_grade),
       csvNumeric(r.revenue_avg_yoy, 2),
-      isPs ? "" : csvNumeric(r.pe_percentile, 1),
+      isNonPe ? "" : csvNumeric(r.pe_percentile, 1),
       csvNumeric(r.market_cap_billion, 2),
       valuationStatusLabel(r.status),
       r.forecast_method ? forecastMethodLabel(r.forecast_method) : "",

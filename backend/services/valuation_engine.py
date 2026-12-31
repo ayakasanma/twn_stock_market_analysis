@@ -42,6 +42,8 @@ MIN_PE_MONTHS = 20
 DEFAULT_FORECAST_METHOD = "ttm"
 MIN_PRECISE_PEERS = 8
 MIN_INDUSTRY_PEERS = 12
+MIN_PB_PRECISE_PEERS = 6
+MIN_PB_INDUSTRY_PEERS = 6
 MAX_TTM_STALE_QUARTERS = 2
 MAX_REV_STALE_MONTHS = 3
 SPLIT_JUMP_THRESHOLD = 0.35
@@ -49,6 +51,10 @@ LUMPY_INDUSTRY_MARKERS = ("建材營造", "生技醫療")
 PB_PREFERRED_INDUSTRIES = frozenset(
     {"金融保險", "建材營造", "航運業", "鋼鐵工業", "水泥工業", "造紙工業", "玻璃陶瓷", "橡膠工業"}
 )
+CYCLICAL_INDUSTRIES = frozenset(
+    {"航運業", "鋼鐵工業", "水泥工業", "塑膠工業", "造紙工業", "玻璃陶瓷", "橡膠工業"}
+)
+FINANCIAL_GROUP_MARKERS = ("金融保險", "金控", "銀行", "壽險", "產險", "證券")
 MODEL_GUIDANCE = {
     "analyst_consensus": {
         "applicability": "大型法人覆蓋股與次年度估值",
@@ -94,15 +100,40 @@ MODEL_GUIDANCE = {
         "applicability": "EPS非正但營收與股本可用的轉折或成長股",
         "limitations": "未反映毛利率與費用結構差異，不可冒充PE",
     },
+    "own_pb": {
+        "applicability": "金融、景氣循環或資產密集型產業之淨值估值",
+        "limitations": "需搭配 ROE 變化判讀，淨值品質惡化時 P/B 折價可能持續",
+    },
+    "peer_pb": {
+        "applicability": "金融、循環極端高低谷或虧損正淨值股之同業 P/B 估值",
+        "limitations": "未逐一調整同業間 ROE 差異，高 ROE 龍頭可合理享有溢價",
+    },
 }
 CYCLICAL_GROUP_MARKERS = (
     "記憶體",
-    "被動元件-MLCC",
-    "被動元件-晶片電阻",
+    "DRAM",
+    "NAND",
+    "Flash",
+    "記憶體模組",
+    "矽晶圓",
+    "被動元件",
     "面板",
     "鋼鐵",
     "航運",
+    "貨櫃",
+    "散裝",
+    "水泥",
+    "塑化",
+    "造紙",
+    "玻璃",
+    "橡膠",
 )
+
+
+def _is_equity_valuation_stock_id(sid: Any) -> bool:
+    """Only 4-digit common equities belong in corporate valuation (exclude 00xx ETFs and 91xx TDRs)."""
+    s = str(sid or "").strip()
+    return s.isascii() and s.isdigit() and len(s) == 4 and not s.startswith(("00", "91"))
 
 
 def _ensure_theme_cache_table(db: Session) -> None:
@@ -349,30 +380,46 @@ def _extract_revenue_signals(
     return ttm_rev, yoys_3m
 
 
+_ANCHOR_QUANTILES = (0.05, 0.15, 0.35, 0.65, 0.80, 0.90)
+
+
+def _quantile_from_sorted(sorted_vals: list[float], q: float) -> float:
+    n = len(sorted_vals)
+    pos = (n - 1) * q
+    lo = int(math.floor(pos))
+    hi = min(n - 1, lo + 1)
+    frac = pos - lo
+    return sorted_vals[lo] + (sorted_vals[hi] - sorted_vals[lo]) * frac
+
+
 def _robust_six_anchors_from_sorted(
     sorted_vals: list[float],
     min_samples: int = MIN_PE_MONTHS,
 ) -> list[float] | None:
-    """Fast O(1) pure-Python anchor builder on pre-sorted finite (0, 200) values (tail_limit=None semantics)."""
+    """Order-statistic empirical quantile anchor builder on pre-sorted finite (0, 200) values.
+
+    Emits [p05, p15, p35, p65, p80, p90] so the 5 tier boundaries anchors[1:] = [p15..p90]
+    keep 特價 (<=p15), 便宜 (p15..p35), 合理 (p35..p65, centered on median p50),
+    偏高 (p65..p80), 昂貴 (p80..p90), and 瘋狂 (>p90) immune to right-skewed trough P/E spikes.
+    """
     n = len(sorted_vals)
     if n < min_samples:
         return None
-    trim = int(n * 0.10)
-    trimmed = sorted_vals[trim : n - trim] if trim and (n - trim * 2) >= 4 else sorted_vals
-    t_len = len(trimmed)
-    if t_len < 4:
+    raw = [_quantile_from_sorted(sorted_vals, q) for q in _ANCHOR_QUANTILES]
+    if not all(math.isfinite(v) and v > 0.0 for v in raw):
         return None
-    sample_n = min(10, max(4, int(t_len * 0.20)))
-    sample_n = min(sample_n, t_len // 2)
-    if sample_n <= 0:
-        return None
-    low = sum(trimmed[:sample_n]) / sample_n
-    high = sum(trimmed[-sample_n:]) / sample_n
-    if not math.isfinite(low) or not math.isfinite(high) or low <= 0.0 or high <= low:
+    anchors = [round(v, 6) for v in raw]
+    if all(anchors[idx] < anchors[idx + 1] for idx in range(5)):
+        return anchors
+    # Fallback only when tied/quantized values collide at adjacent percentiles:
+    # preserve the robust [p05, p90] envelope instead of falling back to extreme tails.
+    low = raw[0]
+    high = raw[-1]
+    if high <= low:
         return None
     step = (high - low) / 5.0
-    anchors = [round(low + step * idx, 6) for idx in range(6)]
-    return anchors if all(anchors[idx] < anchors[idx + 1] for idx in range(5)) else None
+    spaced = [round(low + step * idx, 6) for idx in range(6)]
+    return spaced if all(spaced[idx] < spaced[idx + 1] for idx in range(5)) else None
 
 
 def _sanitize_json_finite(obj: Any) -> Any:
@@ -425,7 +472,7 @@ def robust_six_anchors(
     *,
     tail_limit: int | None = 60,
 ) -> list[float] | None:
-    """Build six stable valuation anchors from a bounded, trimmed sample."""
+    """Build six empirical-quantile valuation anchors [p05, p15, p35, p65, p80, p90]."""
     clean = [
         float(v)
         for v in values
@@ -434,21 +481,7 @@ def robust_six_anchors(
     if tail_limit is not None and tail_limit > 0:
         clean = clean[-tail_limit:]
     clean.sort()
-    if len(clean) < min_samples:
-        return None
-    trim = int(len(clean) * 0.10)
-    trimmed = clean[trim : len(clean) - trim] if trim and len(clean) - trim * 2 >= 4 else clean
-    if len(trimmed) < 4:
-        return None
-    sample_n = min(10, max(4, int(len(trimmed) * 0.20)))
-    sample_n = min(sample_n, len(trimmed) // 2)
-    low = float(np.mean(trimmed[:sample_n]))
-    high = float(np.mean(trimmed[-sample_n:]))
-    if not np.isfinite(low) or not np.isfinite(high) or low <= 0 or high <= low:
-        return None
-    step = (high - low) / 5.0
-    anchors = [round(low + step * idx, 6) for idx in range(6)]
-    return anchors if all(anchors[idx] < anchors[idx + 1] for idx in range(5)) else None
+    return _robust_six_anchors_from_sorted(clean, min_samples=min_samples)
 
 
 def _scenario_guidance(method: str) -> dict[str, str]:
@@ -1154,6 +1187,11 @@ def estimate_eps(
                 if math.isfinite(ytd_sum):
                     ytd_annualized = ytd_sum
             else:
+                share_lo, share_hi = {
+                    1: (0.18, 0.45),
+                    2: (0.35, 0.68),
+                    3: (0.58, 0.88),
+                }.get(k, (0.18, 0.88))
                 hist_shares: list[float] = []
                 prior_years = sorted((yr for yr in by_year_q if yr < as_of.year), reverse=True)
                 for py in prior_years:
@@ -1163,12 +1201,12 @@ def estimate_eps(
                         if math.isfinite(ann_eps) and ann_eps > 0.0:
                             prefix_eps = sum(py_map[q_i] for q_i in range(1, k + 1))
                             share = prefix_eps / ann_eps
-                            if math.isfinite(share) and 0.10 <= share <= 0.90:
+                            if math.isfinite(share) and share_lo <= share <= share_hi:
                                 hist_shares.append(share)
                                 if len(hist_shares) >= 3:
                                     break
                 if len(hist_shares) >= 2 and math.isfinite(ytd_sum) and ytd_sum > 0.0:
-                    med_share = _cap(float(np.median(hist_shares)), 0.15, 0.90)
+                    med_share = _cap(float(np.median(hist_shares)), share_lo, share_hi)
                     ytd_cand = ytd_sum / med_share
                     if math.isfinite(ytd_cand):
                         ytd_annualized = ytd_cand
@@ -1257,16 +1295,29 @@ def estimate_eps(
 
     precise_group = prefetched_group if prefetched_group is not None else _forecast_group(db, stock_id)
     industry_norm = normalize_industry(prefetched_industry) if prefetched_industry else ""
-    is_cyclical = any(marker in precise_group for marker in CYCLICAL_GROUP_MARKERS)
+    is_cyclical = (
+        any(marker in precise_group for marker in CYCLICAL_GROUP_MARKERS)
+        or industry_norm in CYCLICAL_INDUSTRIES
+    )
     is_lumpy = any(
         marker in precise_group or marker in industry_norm
         for marker in LUMPY_INDUSTRY_MARKERS
     )
+    is_financial = (
+        "金融保險" in industry_norm
+        or any(marker in precise_group for marker in FINANCIAL_GROUP_MARKERS)
+    )
+    max_upward_factor = 1.45 if is_cyclical else (1.50 if is_lumpy else 1.80)
 
     revenue_adjusted: float | None = None
-    if ttm is not None and math.isfinite(ttm) and ttm > 0 and revenue_avg_yoy is not None:
-        max_factor = 2.0 if is_lumpy else 3.0
-        factor = _cap(1.0 + (revenue_avg_yoy / 100.0) * 0.5, 0.45, max_factor)
+    if (
+        not is_financial
+        and ttm is not None
+        and math.isfinite(ttm)
+        and ttm > 0
+        and revenue_avg_yoy is not None
+    ):
+        factor = _cap(1.0 + (revenue_avg_yoy / 100.0) * 0.5, 0.45, max_upward_factor)
         rev_adj_cand = ttm * factor
         if math.isfinite(rev_adj_cand):
             revenue_adjusted = rev_adj_cand
@@ -1291,7 +1342,7 @@ def estimate_eps(
             and latest_eps > 0
         ) or (yoy_growth_pct is not None and yoy_growth_pct >= 25):
             signal_count += 1
-        if revenue_avg_yoy is not None and revenue_avg_yoy >= 30:
+        if not is_financial and revenue_avg_yoy is not None and revenue_avg_yoy >= 30:
             signal_count += 1
         if is_cyclical and signal_count >= 2:
             signal_count += 1
@@ -1312,7 +1363,7 @@ def estimate_eps(
             and latest_eps <= 0.0
         ):
             downside_signal_count += 1
-        if revenue_avg_yoy is not None and revenue_avg_yoy <= -15.0:
+        if not is_financial and revenue_avg_yoy is not None and revenue_avg_yoy <= -15.0:
             downside_signal_count += 1
 
     forecast_eps = ttm
@@ -1326,13 +1377,19 @@ def estimate_eps(
 
     upward_fired = False
     if forecast_eps is not None and ytd_annualized is not None and signal_count >= 2:
-        if ytd_annualized > forecast_eps:
-            forecast_eps = ytd_annualized
+        capped_ytd = (
+            min(ytd_annualized, float(ttm) * max_upward_factor)
+            if (ttm is not None and math.isfinite(ttm) and ttm > 0.0)
+            else ytd_annualized
+        )
+        if capped_ytd > forecast_eps:
+            forecast_eps = capped_ytd
             forecast_method = "reported_run_rate"
             upward_fired = True
 
     if (
-        forecast_eps is not None
+        not is_financial
+        and forecast_eps is not None
         and revenue_adjusted is not None
         and is_cyclical
         and is_profitable_latest
@@ -1345,7 +1402,8 @@ def estimate_eps(
         forecast_method = "cyclical_revenue_run_rate"
         upward_fired = True
     elif (
-        forecast_eps is not None
+        not is_financial
+        and forecast_eps is not None
         and revenue_adjusted is not None
         and is_profitable_latest
         and revenue_avg_yoy is not None
@@ -1403,6 +1461,16 @@ def estimate_eps(
         or downside_signal_count >= 2
     ):
         risk_flags.append("earnings_deceleration")
+    if (
+        forecast_method in {"reported_run_rate", "revenue_run_rate", "cyclical_revenue_run_rate"}
+        and ttm is not None
+        and math.isfinite(ttm)
+        and ttm > 0.0
+        and forecast_eps is not None
+        and math.isfinite(float(forecast_eps))
+        and float(forecast_eps) >= float(ttm) * 1.30
+    ):
+        risk_flags.append("aggressive_run_rate_extrapolation")
 
     forecast_low_eps: float | None = None
     forecast_high_eps: float | None = None
@@ -1606,6 +1674,124 @@ def _loo_peer_anchors(
     return anchors, all_vals, len(all_vals)
 
 
+def _calibrate_eps_against_official_pe(
+    *,
+    sid: str,
+    name: str,
+    est: dict[str, Any],
+    current_close: float | None,
+    official_pe: float | None,
+    has_split_cutoff: bool,
+    as_of_year: int | None = None,
+) -> bool:
+    """Calibrate unadjusted pre-split / par-value-change TTM & forecast EPS using exchange official P/E.
+
+    Taiwan stocks changing par value (marked with `*` / `＊`) or undergoing large splits can temporarily
+    have post-split share prices paired with unadjusted pre-split quarterly EPS from MOPS/FinMind, causing
+    artificial 2x-10x overstatements of EPS and fair value. Cross-checking against official TWSE/TPEx P/E
+    corrects the unit scale before peer pools and price bands are computed.
+    """
+    _ = sid
+    if current_close is None or not math.isfinite(float(current_close)) or float(current_close) <= 0.0:
+        return False
+    if official_pe is None or not math.isfinite(float(official_pe)):
+        return False
+    off_pe = float(official_pe)
+    if off_pe < 0.5 or off_pe > 150.0:
+        return False
+    ttm = _safe_finite_float(est.get("ttm"))
+    if ttm is None or ttm <= 0.0:
+        return False
+    raw_ttm_pe = float(current_close) / float(ttm)
+    if not math.isfinite(raw_ttm_pe) or raw_ttm_pe <= 0.0:
+        return False
+    ratio = off_pe / raw_ttm_pe
+    if not math.isfinite(ratio) or ratio <= 0.0:
+        return False
+    diverg = max(ratio, 1.0 / ratio)
+    is_par_change = ("*" in str(name or "")) or ("＊" in str(name or ""))
+    should_calibrate = (
+        ((is_par_change or has_split_cutoff) and diverg >= 1.55)
+        or (off_pe <= 120.0 and diverg >= 2.2)
+    )
+    if not should_calibrate:
+        return False
+    implied_ttm = float(current_close) / off_pe
+    if not math.isfinite(implied_ttm) or implied_ttm <= 0.0:
+        return False
+
+    est["ttm"] = implied_ttm
+    est["official_pe_eps_calibrated"] = True
+    risk_flags = list(est.get("risk_flags") or [])
+    if "official_pe_eps_calibrated" not in risk_flags:
+        risk_flags.append("official_pe_eps_calibrated")
+
+    if est.get("forecast_method") != "analyst_consensus":
+        is_cyc = bool(est.get("is_cyclical"))
+        down = 0.25 if is_cyc else 0.15
+        up = 0.20 if is_cyc else 0.12
+        low_eps = implied_ttm * (1.0 - down)
+        high_eps = implied_ttm * (1.0 + up)
+        est["forecast_eps"] = implied_ttm
+        est["forecast_low_eps"] = low_eps
+        est["forecast_high_eps"] = high_eps
+        est["forecast_method"] = DEFAULT_FORECAST_METHOD
+        est["forecast_confidence"] = "low"
+        est["ytd_annualized"] = None
+        est["revenue_adjusted"] = None
+        risk_flags = [f for f in risk_flags if f != "aggressive_run_rate_extrapolation"]
+
+        recent_eps = est.get("recent_quarters") or []
+        consensus = est.get("consensus")
+        target_period = str(est.get("target_period") or "")
+        rebuilt_scenarios = []
+        scenario_defs = [
+            ("base", "自動推薦", implied_ttm, DEFAULT_FORECAST_METHOD, "low", target_period, True),
+            (
+                "consensus",
+                "法人共識",
+                consensus.get("median_eps") if isinstance(consensus, dict) else None,
+                "analyst_consensus",
+                consensus.get("confidence") if isinstance(consensus, dict) else "reference_only",
+                str(consensus.get("target_period")) if isinstance(consensus, dict) else "",
+                False,
+            ),
+            ("high", "景氣上緣", high_eps, "cycle_high", "low", target_period, False),
+        ]
+        seen_sc: set[tuple[str, float]] = set()
+        for sc_id, sc_label, ev_raw, sc_method, sc_conf, sc_period, sc_rec in scenario_defs:
+            ev = _finite_float(ev_raw)
+            if ev is None or ev <= 0.0:
+                continue
+            key = (str(sc_method), round(ev, 4))
+            if key in seen_sc and sc_id != "base":
+                continue
+            seen_sc.add(key)
+            rebuilt_scenarios.append(
+                {
+                    "id": sc_id,
+                    "label": sc_label,
+                    "eps": round(ev, 4),
+                    "method": sc_method,
+                    "confidence": sc_conf,
+                    "target_period": sc_period,
+                    "source_count": (
+                        int(consensus.get("source_count") or 0)
+                        if sc_method == "analyst_consensus" and isinstance(consensus, dict)
+                        else 0
+                    ),
+                    "recommended": sc_rec,
+                    **_scenario_guidance(sc_method),
+                    "future_quarters": _next_quarters(recent_eps, ev, fallback_year=as_of_year),
+                }
+            )
+        est["forecast_scenarios"] = rebuilt_scenarios
+        est["future_quarters"] = _next_quarters(recent_eps, implied_ttm, fallback_year=as_of_year)
+
+    est["risk_flags"] = risk_flags
+    return True
+
+
 def _compute_valuation_records(
     *,
     all_sids: set[str],
@@ -1675,6 +1861,16 @@ def _compute_valuation_records(
         off_pe_val = _safe_finite_float(mv_info.get("official_pe"))
         if off_pe_val is not None and off_pe_val <= 0.0:
             off_pe_val = None
+
+        _calibrate_eps_against_official_pe(
+            sid=sid,
+            name=meta["name"],
+            est=est,
+            current_close=current_close,
+            official_pe=off_pe_val,
+            has_split_cutoff=(sid in split_map),
+            as_of_year=as_of.year,
+        )
 
         revenue = revenue_map.get(sid)
         shares = capital_map.get(sid)
@@ -1772,10 +1968,150 @@ def _compute_valuation_records(
         peer_count = 0
         target_period = str(est.get("target_period") or "")
 
+        # Pre-compute P/B band (own history -> precise_group LOO -> industry LOO) so asset-heavy,
+        # cyclical-extreme, and loss-making fallback stocks can promote P/B to primary valuation.
+        pb_reference: dict[str, Any] | None = None
+        pb_src = "spot_only"
+        pb_anchors: list[float] | None = None
+        pb_pa: list[float] | None = None
+        pb_price_bounds: list[float] = []
+        pb_peer_count = 0
+        pb_tier: str | None = None
+        pb_fair_price: float | None = None
+        pb_implied_bps: float | None = None
+        if pb_ratio is not None and pb_ratio > 0.0 and current_close is not None and float(current_close) > 0.0:
+            implied_bps_raw = float(current_close) / float(pb_ratio)
+            if math.isfinite(implied_bps_raw) and implied_bps_raw > 0.0:
+                pb_implied_bps = round(implied_bps_raw, 2)
+                own_pb_hist = pb_hist_map.get(sid, [])
+                own_pb_anchors = robust_six_anchors(own_pb_hist)
+                if own_pb_anchors:
+                    pb_anchors = own_pb_anchors
+                    pb_src = "own_history"
+                    pb_peer_count = len(own_pb_hist)
+                else:
+                    pb_prec_res = _loo_peer_anchors(
+                        precise_pb, pb_prec_cache, meta["precise_group"], sid, MIN_PB_PRECISE_PEERS
+                    )
+                    if pb_prec_res is not None:
+                        pb_anchors, _, pb_peer_count = pb_prec_res
+                        pb_src = "precise_group"
+                    else:
+                        pb_ind_res = _loo_peer_anchors(
+                            industry_pb, pb_ind_cache, meta["industry"], sid, MIN_PB_INDUSTRY_PEERS
+                        )
+                        if pb_ind_res is not None:
+                            pb_anchors, _, pb_peer_count = pb_ind_res
+                            pb_src = "industry"
+
+                if pb_anchors:
+                    raw_pb_pa = [float(a) * implied_bps_raw for a in pb_anchors]
+                    if all(math.isfinite(x) for x in raw_pb_pa):
+                        cand_pb_pa = [round(x, 2) for x in raw_pb_pa]
+                        if valid_price_anchors(cand_pb_pa):
+                            pb_pa = cand_pb_pa
+                            pb_price_bounds = pb_pa[1:]
+                            pb_tier = _tier_from_price(float(current_close), pb_price_bounds)
+                            pb_fp = (pb_pa[2] + pb_pa[3]) / 2.0
+                            pb_fair_price = round(pb_fp, 2) if math.isfinite(pb_fp) else None
+                        else:
+                            pb_anchors = None
+                            pb_src = "spot_only"
+                            pb_peer_count = 0
+                    else:
+                        pb_anchors = None
+                        pb_src = "spot_only"
+                        pb_peer_count = 0
+
+        pb_has_valid_band = bool(pb_anchors and pb_pa and len(pb_price_bounds) == 5)
+        has_positive_eps = forecast_eps is not None and float(forecast_eps) > 0.0
+        is_pb_preferred_industry = meta["industry"] in PB_PREFERRED_INDUSTRIES
+        fwd_pe_chk: float | None = None
+        ttm_pe_chk: float | None = None
+        if current_close is not None and float(current_close) > 0.0 and has_positive_eps:
+            cand_fwd = float(current_close) / float(forecast_eps)
+            if math.isfinite(cand_fwd) and cand_fwd > 0.0:
+                fwd_pe_chk = cand_fwd
+            if ttm is not None and math.isfinite(float(ttm)) and float(ttm) > 0.0:
+                cand_ttm = float(current_close) / float(ttm)
+                if math.isfinite(cand_ttm) and cand_ttm > 0.0:
+                    ttm_pe_chk = cand_ttm
+
+        has_healthy_own_pe = bool(
+            has_positive_eps
+            and months_covered >= MIN_PE_MONTHS
+            and fwd_pe_chk is not None
+            and 6.0 <= fwd_pe_chk <= 30.0
+            and (ttm_pe_chk is None or 6.0 <= ttm_pe_chk <= 30.0)
+        )
+        should_promote_industry_pb = is_pb_preferred_industry and (
+            pb_src == "own_history" or not has_healthy_own_pe
+        )
+        is_cyclical_extreme = False
+        if est.get("is_cyclical") and current_close is not None and float(current_close) > 0.0:
+            if not has_positive_eps:
+                is_cyclical_extreme = True
+            elif (
+                (fwd_pe_chk is not None and (fwd_pe_chk < 6.0 or fwd_pe_chk > 40.0))
+                or (ttm_pe_chk is not None and (ttm_pe_chk < 6.0 or ttm_pe_chk > 40.0))
+            ):
+                is_cyclical_extreme = True
+        is_windfall_pe_trap = bool(
+            has_positive_eps
+            and (
+                (fwd_pe_chk is not None and fwd_pe_chk < 4.5)
+                or (ttm_pe_chk is not None and ttm_pe_chk < 4.5)
+            )
+        )
+
+        pb_replaced_positive_pe = False
+
+        def _promote_pb_primary(reason_mode: str) -> None:
+            nonlocal status, status_reason, valuation_method, band_metric, band_source
+            nonlocal peer_count, anchors, price_anchors, pe_q, price_b, target_period
+            nonlocal pb_replaced_positive_pe
+            assert pb_anchors is not None and pb_pa is not None
+            anchors = list(pb_anchors)
+            price_anchors = list(pb_pa)
+            pe_q = [None] * 5
+            price_b = list(pb_price_bounds)
+            band_metric = "pb"
+            band_source = pb_src
+            target_period = "BVPS"
+            if pb_src == "own_history":
+                status = "ok_own_pb"
+                valuation_method = "own_pb"
+                peer_count = 0
+                if reason_mode == "industry":
+                    status_reason = f"{meta['industry']}屬淨值循環產業，採用自身近五年P/B估值"
+                elif reason_mode == "cyclical":
+                    status_reason = "景氣循環股盈餘處極端區間，改採自身近五年P/B估值"
+                else:
+                    status_reason = "EPS非正，改採自身近五年P/B估值"
+            else:
+                status = "ok_peer_pb"
+                valuation_method = "peer_pb"
+                peer_count = int(pb_peer_count)
+                peer_label = (
+                    meta["precise_group"]
+                    if pb_src == "precise_group"
+                    else (meta["industry"] or "同業")
+                )
+                if reason_mode == "industry":
+                    status_reason = f"{meta['industry']}屬淨值循環產業，採用{peer_label}同業P/B估值"
+                elif reason_mode == "cyclical":
+                    status_reason = f"景氣循環或極低PE異常區間，改採{peer_label}同業P/B估值"
+                else:
+                    status_reason = f"EPS非正，改採{peer_label}同業P/B估值"
+            if has_positive_eps and reason_mode in {"industry", "cyclical"}:
+                pb_replaced_positive_pe = True
+
         if current_close is None:
             status = "no_price"
             status_reason = "缺少最新收盤價"
-        elif forecast_eps is not None and float(forecast_eps) > 0:
+        elif pb_has_valid_band and (should_promote_industry_pb or is_cyclical_extreme or is_windfall_pe_trap):
+            _promote_pb_primary("industry" if should_promote_industry_pb else "cyclical")
+        elif has_positive_eps:
             anchors = robust_six_anchors(valid_pe)
             if anchors:
                 status = "ok_own_pe"
@@ -1865,6 +2201,10 @@ def _compute_valuation_records(
                 else:
                     status = "insufficient_peers"
                     status_reason = "EPS非正且同業P/S樣本不足"
+
+            # Rescue loss-making stocks with positive book value via P/B when P/S is unavailable.
+            if not (anchors and price_anchors and valid_price_anchors(price_anchors)) and pb_has_valid_band:
+                _promote_pb_primary("loss")
 
         if price_anchors and not valid_price_anchors(price_anchors):
             status = "no_eps" if band_metric == "ps" else "insufficient_peers"
@@ -1966,11 +2306,18 @@ def _compute_valuation_records(
         has_consensus = bool(consensus is not None and int(consensus.get("source_count") or 0) > 0)
         has_catalyst = sid in cat_set
 
+        est_risk_flags = set(est.get("risk_flags") or [])
         quality_flags: list[str] = []
         if valuation_method == "peer_pe":
             quality_flags.append("short_history_peer_fallback")
-        if "earnings_deceleration" in (est.get("risk_flags") or []):
+        if "earnings_deceleration" in est_risk_flags:
             quality_flags.append("earnings_deceleration")
+        if band_metric == "pe" and "aggressive_run_rate_extrapolation" in est_risk_flags:
+            quality_flags.append("aggressive_run_rate_extrapolation")
+        if est.get("official_pe_eps_calibrated"):
+            quality_flags.append("official_pe_eps_calibrated")
+        if band_metric == "pb" and pb_replaced_positive_pe:
+            quality_flags.append("cyclical_pb_primary")
         if sid in split_map:
             quality_flags.append("split_discontinuity_quarantined")
         if forecast_method == "analyst_consensus" and band_metric == "pe":
@@ -1984,74 +2331,25 @@ def _compute_valuation_records(
         if sid in cb_set:
             quality_flags.append("convertible_dilution_possible")
 
-        # Additive P/B reference (NEVER mutates status, tier, price_b1..b5, or pe_q1..pe_q5).
-        pb_reference: dict[str, Any] | None = None
-        if pb_ratio is not None and pb_ratio > 0.0 and current_close is not None and float(current_close) > 0.0:
-            implied_bps_raw = float(current_close) / float(pb_ratio)
-            if math.isfinite(implied_bps_raw) and implied_bps_raw > 0.0:
-                implied_bps = round(implied_bps_raw, 2)
-                pb_src = "spot_only"
-                pb_anchors: list[float] | None = None
-                pb_peer_count = 0
-                own_pb_hist = pb_hist_map.get(sid, [])
-                own_pb_anchors = robust_six_anchors(own_pb_hist)
-                if own_pb_anchors:
-                    pb_anchors = own_pb_anchors
-                    pb_src = "own_history"
-                    pb_peer_count = len(own_pb_hist)
-                else:
-                    pb_prec_res = _loo_peer_anchors(
-                        precise_pb, pb_prec_cache, meta["precise_group"], sid, MIN_PRECISE_PEERS
-                    )
-                    if pb_prec_res is not None:
-                        pb_anchors, _, pb_peer_count = pb_prec_res
-                        pb_src = "precise_group"
-                    else:
-                        pb_ind_res = _loo_peer_anchors(
-                            industry_pb, pb_ind_cache, meta["industry"], sid, MIN_INDUSTRY_PEERS
-                        )
-                        if pb_ind_res is not None:
-                            pb_anchors, _, pb_peer_count = pb_ind_res
-                            pb_src = "industry"
-
-                pb_price_bounds: list[float] = []
-                pb_tier: str | None = None
-                pb_fair_price: float | None = None
-                if pb_anchors:
-                    raw_pb_pa = [float(a) * implied_bps_raw for a in pb_anchors]
-                    if all(math.isfinite(x) for x in raw_pb_pa):
-                        pb_pa = [round(x, 2) for x in raw_pb_pa]
-                        if valid_price_anchors(pb_pa):
-                            pb_price_bounds = pb_pa[1:]
-                            pb_tier = _tier_from_price(float(current_close), pb_price_bounds)
-                            pb_fp = (pb_pa[2] + pb_pa[3]) / 2.0
-                            pb_fair_price = round(pb_fp, 2) if math.isfinite(pb_fp) else None
-                        else:
-                            pb_anchors = None
-                            pb_src = "spot_only"
-                            pb_peer_count = 0
-                    else:
-                        pb_anchors = None
-                        pb_src = "spot_only"
-                        pb_peer_count = 0
-
-                pb_reference = _sanitize_json_finite(
-                    {
-                        "pb_ratio": round(float(pb_ratio), 4),
-                        "implied_bps": implied_bps,
-                        "source": pb_src,
-                        "peer_count": pb_peer_count,
-                        "pb_anchors": pb_anchors or [],
-                        "price_bounds": pb_price_bounds,
-                        "pb_tier": pb_tier,
-                        "fair_price": pb_fair_price,
-                        "is_pb_preferred": bool(
-                            meta["industry"] in PB_PREFERRED_INDUSTRIES
-                            or est.get("is_cyclical")
-                            or band_metric == "ps"
-                        ),
-                    }
-                )
+        if pb_implied_bps is not None and pb_ratio is not None:
+            pb_reference = _sanitize_json_finite(
+                {
+                    "pb_ratio": round(float(pb_ratio), 4),
+                    "implied_bps": pb_implied_bps,
+                    "source": pb_src,
+                    "peer_count": pb_peer_count,
+                    "pb_anchors": pb_anchors or [],
+                    "price_bounds": pb_price_bounds,
+                    "pb_tier": pb_tier,
+                    "fair_price": pb_fair_price,
+                    "cross_sectional_only": bool(pb_src != "own_history"),
+                    "is_pb_preferred": bool(
+                        is_pb_preferred_industry
+                        or est.get("is_cyclical")
+                        or band_metric in {"ps", "pb"}
+                    ),
+                }
+            )
 
         snap_rows.append(
             {
@@ -2310,13 +2608,13 @@ def _parse_json_dict(raw: Any) -> dict[str, Any] | None:
 
 
 def _hydrate_snapshot_derived_fields(snap: dict[str, Any]) -> dict[str, Any]:
-    """Ensure all 16 V-ACC-08 additive fields and PS current_pe guard are normalized on a snapshot dict."""
+    """Ensure all 16 V-ACC-08 additive fields and non-PE (PS/PB) current_pe guard are normalized on a snapshot dict."""
     band_metric = str(snap.get("band_metric") or "")
     status = str(snap.get("status") or "")
-    is_ps = band_metric == "ps" or status == "ok_peer_ps"
+    is_non_pe = band_metric in {"ps", "pb"} or status in {"ok_peer_ps", "ok_own_pb", "ok_peer_pb"}
 
     close_f = _safe_finite_float(snap.get("current_close"))
-    if is_ps:
+    if is_non_pe:
         snap["current_pe"] = None
     else:
         eps = _safe_finite_float(snap.get("annual_eps_est"))
@@ -2704,7 +3002,11 @@ def evaluate_valuation_pit(
         if stock_ids is not None
         else None
     )
-    all_sids = set(pe_by_sid) | set(close_map) | set(stock_meta)
+    all_sids = {
+        sid
+        for sid in (set(pe_by_sid) | set(close_map) | set(stock_meta))
+        if _is_equity_valuation_stock_id(sid)
+    }
     if requested_set is not None:
         all_sids |= requested_set
     for sid in all_sids:
@@ -2742,8 +3044,11 @@ def evaluate_valuation_pit(
         hydrated = _hydrate_snapshot_derived_fields(dict(row))
         close = _safe_finite_float(hydrated.get("current_close"))
         feps = _safe_finite_float(hydrated.get("forecast_eps"))
-        is_ps = hydrated.get("band_metric") == "ps" or hydrated.get("status") == "ok_peer_ps"
-        if is_ps:
+        is_non_pe = (
+            hydrated.get("band_metric") in {"ps", "pb"}
+            or hydrated.get("status") in {"ok_peer_ps", "ok_own_pb", "ok_peer_pb"}
+        )
+        if is_non_pe:
             forward_pe = None
         else:
             raw_fpe = (
@@ -3013,7 +3318,11 @@ def rebuild_valuation_snapshot(db: Session, as_of: date | None = None) -> dict[s
     catalyst_sids = approved_catalyst_stock_ids(db, as_of=as_of_d)
     cb_dilution_sids = set(convertible_dilution_map(db, as_of=as_of_d).keys())
 
-    all_sids = set(pe_by_sid) | set(close_map) | set(stock_meta)
+    all_sids = {
+        sid
+        for sid in (set(pe_by_sid) | set(close_map) | set(stock_meta))
+        if _is_equity_valuation_stock_id(sid)
+    }
     snap_rows = _compute_valuation_records(
         all_sids=all_sids,
         as_of=as_of_d,
@@ -3573,6 +3882,15 @@ def get_valuation(
                 snap["pb_ratio"] = dmv.get("pb_ratio")
                 snap["dividend_yield"] = dmv.get("dividend_yield")
                 snap["official_pe"] = dmv.get("official_pe")
+        _calibrate_eps_against_official_pe(
+            sid=stock_id,
+            name=str(name_row[0] or "") if name_row else "",
+            est=est,
+            current_close=_safe_finite_float(snap.get("current_close")),
+            official_pe=_safe_finite_float(snap.get("official_pe")),
+            has_split_cutoff=(split_cutoff_ym is not None),
+            as_of_year=as_of_d.year,
+        )
 
     band_anchors = _parse_json_float_list(snap.get("anchor_values_json"))
     price_anchors = _parse_json_float_list(snap.get("price_anchors_json"))
@@ -3665,6 +3983,37 @@ def get_valuation(
                 "recommended": True,
                 **_scenario_guidance("peer_ps"),
                 "band_metric": "ps",
+                "metric_anchors": band_anchors,
+                "metric_boundaries": band_anchors[1:],
+                "price_anchors": price_anchors,
+                "price_bounds": price_anchors[1:],
+                "tier": (snap.get("tier") or "未知") if (close is not None and close > 0.0) else "未知",
+                "current_pe": None,
+                "future_quarters": [],
+            }
+        )
+    elif (
+        snap.get("band_metric") == "pb"
+        and len(band_anchors) == 6
+        and valid_price_anchors(price_anchors)
+    ):
+        pb_method = (
+            "own_pb"
+            if (snap.get("valuation_method") == "own_pb" or snap.get("status") == "ok_own_pb")
+            else "peer_pb"
+        )
+        scenario_valuations.append(
+            {
+                "id": "base",
+                "label": "自動推薦：自身P/B" if pb_method == "own_pb" else "自動推薦：同業P/B",
+                "eps": None,
+                "method": pb_method,
+                "confidence": "medium" if pb_method == "own_pb" else "low_medium",
+                "target_period": "BVPS",
+                "source_count": int(snap.get("peer_count") or 0),
+                "recommended": True,
+                **_scenario_guidance(pb_method),
+                "band_metric": "pb",
                 "metric_anchors": band_anchors,
                 "metric_boundaries": band_anchors[1:],
                 "price_anchors": price_anchors,
@@ -3957,7 +4306,7 @@ def list_valuations(
     order_expr = order_exprs.get(sort, "v.annual_eps_est")
     direction_sql = "ASC" if str(direction).lower() == "asc" else "DESC"
     band_metric_guard = (
-        "AND COALESCE(v.band_metric, '') != 'ps'"
+        "AND COALESCE(v.band_metric, '') NOT IN ('ps', 'pb')"
         if "band_metric" in snap_cols
         else ""
     )
@@ -3974,7 +4323,7 @@ def list_valuations(
          AND typeof(v.annual_eps_est) IN ('integer', 'real')
          AND v.current_close > 0 AND v.current_close < 9e999
          AND v.annual_eps_est > 0 AND v.annual_eps_est < 9e999
-         AND COALESCE(v.status, '') != 'ok_peer_ps'
+         AND COALESCE(v.status, '') NOT IN ('ok_peer_ps', 'ok_own_pb', 'ok_peer_pb')
          {band_metric_guard}
          AND (CAST(v.current_close AS REAL) / CAST(v.annual_eps_est AS REAL)) < 9e999
          AND (CAST(v.current_close AS REAL) / CAST(v.annual_eps_est AS REAL)) > -9e999

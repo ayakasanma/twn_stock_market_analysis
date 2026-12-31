@@ -233,7 +233,7 @@
                 </th>
                 <th class="num-col" :aria-sort="ariaSort('current_pe')">
                   <button type="button" class="th-sort" @click="setSort('current_pe')">
-                    PE / P/S <i>{{ sortArrow('current_pe') }}</i>
+                    PE / P/B / P/S <i>{{ sortArrow('current_pe') }}</i>
                   </button>
                 </th>
                 <th class="num-col" :aria-sort="ariaSort('annual_eps_est')">
@@ -309,7 +309,16 @@
                 </td>
                 <td class="num-col num strong-cell">{{ formatFixed(r.current_close, 2) }}</td>
                 <td class="tier-cell">
-                  <span class="tier-pill" :class="tierClass(r.tier)">{{ r.tier || "—" }}</span>
+                  <div class="tier-cell-top">
+                    <span class="tier-pill" :class="tierClass(r.tier)">{{ r.tier || "—" }}</span>
+                    <span
+                      v-if="columnMode === 'compact' && r.quality_flags?.length"
+                      class="flag-inline-pill num"
+                      :title="r._flagSummary"
+                    >
+                      提醒 {{ r.quality_flags.length }}
+                    </span>
+                  </div>
                   <div
                     v-if="r._markerPos.valid"
                     class="mini-tier-bar"
@@ -319,6 +328,12 @@
                     <span v-for="seg in 6" :key="seg" :class="'mseg-' + (seg - 1)"></span>
                     <i class="mini-tier-dot" :style="{ left: r._markerPos.percent + '%' }"></i>
                   </div>
+                  <small
+                    v-if="columnMode === 'compact' && !r._isNonPe && valuationFinite(r.pe_percentile) !== null"
+                    class="cell-sub num"
+                  >
+                    5Y PE {{ formatPercent(r.pe_percentile, 0) }}
+                  </small>
                 </td>
                 <td class="num-col num">
                   <strong :class="toneClass(r._upsidePct)">{{ formatSignedPercent(r._upsidePct, 1) }}</strong>
@@ -326,14 +341,15 @@
                 </td>
                 <td class="num-col num">
                   <span v-if="r._isPs" class="ps-tag">{{ r._multipleLabel }}</span>
+                  <span v-else-if="r._isPb" class="pb-tag">{{ r._multipleLabel }}</span>
                   <template v-else>{{ r._multipleLabel }}</template>
                 </td>
                 <td class="num-col num">
                   <strong>{{ formatFixed(r.annual_eps_est ?? r.forecast_eps, 2) }}</strong>
                   <small class="cell-sub">
-                    {{ forecastMethodLabel(r.forecast_method) }}
-                    <template v-if="r.forecast_confidence"> · {{ forecastConfidenceLabel(r.forecast_confidence) }}</template>
-                    <template v-if="r._ttmDelta !== null && !r._isPs">
+                    {{ r._isPb ? valuationStatusLabel(r.status) : forecastMethodLabel(r.forecast_method) }}
+                    <template v-if="!r._isPb && r.forecast_confidence"> · {{ forecastConfidenceLabel(r.forecast_confidence) }}</template>
+                    <template v-if="r._ttmDelta !== null && !r._isNonPe">
                       · <em :class="toneClass(r._ttmDelta)">{{ formatSignedPercent(r._ttmDelta, 0) }}</em>
                     </template>
                   </small>
@@ -342,7 +358,7 @@
                 <td class="num-col num">{{ formatPercent(r.dividend_yield, 2) }}</td>
                 <template v-if="columnMode === 'full'">
                   <td class="num-col num">{{ r._fairRange }}</td>
-                  <td class="num-col num">{{ r._isPs ? "—" : formatPercent(r.pe_percentile, 1) }}</td>
+                  <td class="num-col num">{{ r._isNonPe ? "—" : formatPercent(r.pe_percentile, 1) }}</td>
                   <td class="num-col num" :class="toneClass(r.revenue_avg_yoy)">
                     {{ formatSignedPercent(r.revenue_avg_yoy, 1) }}
                   </td>
@@ -508,6 +524,7 @@ import {
   formatRowFairRange,
   formatRowMultiple,
   formatSignedPercent,
+  isPbValuation,
   isPsValuation,
   mergeValuationDetail,
   normalizeReviewQueuePayload,
@@ -1005,6 +1022,8 @@ async function loadValuations(force = false) {
     allItems.value = (payload.items || []).map((x) => {
       const hotTags = Array.isArray(x.hot_tags) ? x.hot_tags : [];
       const isPs = isPsValuation(x);
+      const isPb = !isPs && isPbValuation(x);
+      const isNonPe = isPs || isPb;
       const bounds = extractValidPriceBounds([x.price_b1, x.price_b2, x.price_b3, x.price_b4, x.price_b5]);
       const priceAnchors = parseNumberList(x.price_anchors_json);
       const upsidePct = computeUpsidePct(x);
@@ -1016,9 +1035,11 @@ async function loadValuations(force = false) {
       return {
         ...x,
         hot_tags: hotTags,
-        current_pe: isPs ? null : computeRowPe(x),
+        current_pe: isNonPe ? null : computeRowPe(x),
         tier_rank: Object.hasOwn(VALUATION_TIER_RANK, x.tier) ? VALUATION_TIER_RANK[x.tier] : (x.tier_rank === 99 ? null : (x.tier_rank ?? null)),
         _isPs: isPs,
+        _isPb: isPb,
+        _isNonPe: isNonPe,
         _upsidePct: upsidePct,
         _fairRange: formatRowFairRange(x),
         _multipleLabel: formatRowMultiple(x),
@@ -1887,10 +1908,19 @@ th[aria-sort="descending"] .th-sort i { opacity: 1; color: var(--accent); }
   font-weight: 700;
 }
 
+.tier-cell-top {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.28rem;
+  flex-wrap: wrap;
+}
+
 .tier-pill,
 .status-pill,
 .ps-tag,
-.flag-count-pill {
+.pb-tag,
+.flag-count-pill,
+.flag-inline-pill {
   display: inline-flex;
   align-items: center;
   border-radius: 6px;
@@ -1901,11 +1931,18 @@ th[aria-sort="descending"] .th-sort i { opacity: 1; color: var(--accent); }
 }
 
 .ps-tag { color: var(--warn); background: var(--warn-weak); }
+.pb-tag { color: var(--accent); background: var(--accent-weak); }
 .flag-count-pill {
   margin-left: 0.25rem;
   color: var(--warn);
   background: var(--warn-weak);
   font-size: 0.69rem;
+}
+.flag-inline-pill {
+  padding: 0.1rem 0.34rem;
+  color: var(--warn);
+  background: var(--warn-weak);
+  font-size: 0.66rem;
 }
 
 .tier-special { color: #0b6e3b; background: rgba(31, 138, 76, 0.12); }
@@ -1916,7 +1953,7 @@ th[aria-sort="descending"] .th-sort i { opacity: 1; color: var(--accent); }
 .tier-crazy { color: #7a2f68; background: rgba(143, 58, 120, 0.14); }
 .tier-unknown { color: var(--muted); background: var(--panel); }
 
-.status-ok_own_pe, .status-ok_peer_pe, .status-ok_peer_ps { color: var(--positive); background: var(--positive-weak); }
+.status-ok_own_pe, .status-ok_peer_pe, .status-ok_peer_ps, .status-ok_own_pb, .status-ok_peer_pb { color: var(--positive); background: var(--positive-weak); }
 .status-insufficient_peers { color: var(--warn); background: var(--warn-weak); }
 .status-no_eps, .status-no_shares, .status-no_price, .status-unknown { color: var(--muted); background: var(--panel); }
 

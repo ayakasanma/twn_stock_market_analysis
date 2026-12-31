@@ -5694,7 +5694,7 @@ def _calibrate_screeners_phase1(
         _record_screener("valuation_engine", _unavailable_screener_entry("valuation_engine", 20, "no_eligible_valuation_inputs"), np.empty(0), [])
     else:
         ev_d, st = _apply_date_budget(val_elig, window_universe_size, _VALUATION_ENTRY_STOCK_DATE_BUDGET, None, hard_max_dates=_VALUATION_ENTRY_HARD_MAX_DATES, stride_trigger_dates=_SCREENER_STRIDE_TRIGGER_DATES, work_trigger=_SCREENER_WORK_TRIGGER, anchor_pos=anchor_pos, anchor_len=anchor_len)
-        valid_statuses = {"ok_own_pe", "ok_peer_pe", "ok_peer_ps"}
+        valid_statuses = {"ok_own_pe", "ok_peer_pe", "ok_peer_ps", "ok_own_pb", "ok_peer_pb"}
         valid_tiers = set(VALUATION_TIERS)
         pool_val: dict[str, list[dict[str, Any]]] = {}
         for d in ev_d:

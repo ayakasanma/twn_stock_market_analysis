@@ -92,7 +92,9 @@
         @click="$emit('update:activeScenarioId', scenario.id)"
       >
         <span>{{ scenario.label }}</span>
-        <strong class="num">{{ scenario.band_metric === "ps" ? "P/S" : formatFixed(scenario.eps, 2) }}</strong>
+        <strong class="num">
+          {{ scenario.band_metric === "ps" ? "P/S" : (scenario.band_metric === "pb" ? "P/B" : formatFixed(scenario.eps, 2)) }}
+        </strong>
         <small>{{ scenario.target_period || "—" }} · {{ forecastConfidenceLabel(scenario.confidence) }}</small>
       </button>
     </div>
@@ -100,6 +102,10 @@
     <div v-if="activeBandMetric === 'ps' && scenarioBounds.length === 5" class="valuation-reason is-ps-notice">
       <strong>同業 P/S 替代估值（不適用 PE）</strong>
       <span>{{ detail.primary_valuation?.reason || "因目前缺乏正 EPS，改採同業股價營收比建立估值帶。" }}</span>
+    </div>
+    <div v-else-if="activeBandMetric === 'pb' && scenarioBounds.length === 5" class="valuation-reason is-pb-notice">
+      <strong>P/B 淨值主估值（不適用 PE）</strong>
+      <span>{{ detail.primary_valuation?.reason || "屬淨值循環產業或景氣極端區間，改採股價淨值比建立主估值帶。" }}</span>
     </div>
 
     <div v-if="scenarioBounds.length === 5" class="tier-bar-section">
@@ -144,10 +150,15 @@
         <small class="metric-sub num">估值帶 {{ activeTier || "—" }}</small>
       </div>
       <div>
-        <span>{{ activeBandMetric === "ps" ? "目前股價營收比 (P/S)" : "目前本益比 (PE)" }}</span>
-        <strong class="num" :class="{ 'ps-accent': activeBandMetric === 'ps' }">{{ multipleDisplay }}</strong>
+        <span>
+          {{ activeBandMetric === "ps" ? "目前股價營收比 (P/S)" : (activeBandMetric === "pb" ? "目前股價淨值比 (P/B)" : "目前本益比 (PE)") }}
+        </span>
+        <strong class="num" :class="{ 'ps-accent': activeBandMetric === 'ps', 'pb-accent': activeBandMetric === 'pb' }">{{ multipleDisplay }}</strong>
         <small class="metric-sub num">
           <template v-if="activeBandMetric === 'ps'">同業樣本 {{ peerCount }} 檔</template>
+          <template v-else-if="activeBandMetric === 'pb'">
+            {{ detail.primary_valuation?.band_source === "own_history" ? "自身歷史 P/B 口徑" : `同業樣本 ${peerCount} 檔` }}
+          </template>
           <template v-else-if="officialPe !== null">官方 PE {{ formatPe(officialPe, 1) }}</template>
           <template v-else>{{ activeMethod === "ttm" ? "TTM PE 口徑" : "前瞻 PE 口徑" }}</template>
         </small>
@@ -158,13 +169,19 @@
         <small class="metric-sub num">市值 {{ formatMarketCapBillion(marketCapBillion, 1) }}</small>
       </div>
       <div>
-        <span>{{ activeBandMetric === "ps" ? "估值倍數基準" : "選用前瞻 EPS" }}</span>
+        <span>{{ activeBandMetric === "ps" ? "估值倍數基準" : (activeBandMetric === "pb" ? "淨值基準 (BVPS)" : "選用前瞻 EPS") }}</span>
         <strong class="accent-number num">
-          {{ activeBandMetric === "ps" ? "同業 P/S" : formatFixed(activeValuation?.eps ?? detail.estimates?.forecast_eps, 2) }}
+          {{
+            activeBandMetric === "ps"
+              ? "同業 P/S"
+              : (activeBandMetric === "pb"
+                  ? (pbReference?.implied_bps != null ? formatFixed(pbReference.implied_bps, 2) : "P/B 估值")
+                  : formatFixed(activeValuation?.eps ?? detail.estimates?.forecast_eps, 2))
+          }}
         </strong>
         <small class="metric-sub num">
           {{ forecastMethodLabel(activeMethod) }} · {{ forecastConfidenceLabel(activeConfidence) }}
-          <template v-if="ttmDeltaPct !== null && activeBandMetric !== 'ps'">
+          <template v-if="ttmDeltaPct !== null && activeBandMetric === 'pe'">
             · 較TTM {{ formatSignedPercent(ttmDeltaPct, 1) }}
           </template>
         </small>
@@ -183,8 +200,10 @@
         <small v-else class="metric-sub">歷史月數或樣本不足</small>
       </div>
       <div v-else>
-        <span>同業樣本數</span>
-        <strong class="num">{{ peerCount }} 檔</strong>
+        <span>{{ activeBandMetric === "pb" && detail.primary_valuation?.band_source === "own_history" ? "自身 P/B 歷史" : "同業樣本數" }}</span>
+        <strong class="num">
+          {{ activeBandMetric === "pb" && detail.primary_valuation?.band_source === "own_history" ? `${pbReference?.peer_count ?? 0} 月` : `${peerCount} 檔` }}
+        </strong>
         <small class="metric-sub">{{ bandSourceLabel(detail.primary_valuation?.band_source || detail.snapshot?.band_source) }}</small>
       </div>
       <div>
@@ -214,7 +233,13 @@
           <tr class="selected-row">
             <th>
               {{ activeValuation?.label || "選用模型" }}
-              <small>{{ activeBandMetric === "ps" ? "TTM 營收基準" : `EPS ${formatFixed(activeValuation?.eps, 2)}` }}</small>
+              <small>
+                {{
+                  activeBandMetric === "ps"
+                    ? "TTM 營收基準"
+                    : (activeBandMetric === "pb" ? "每股淨值 BVPS 基準" : `EPS ${formatFixed(activeValuation?.eps, 2)}`)
+                }}
+              </small>
             </th>
             <td v-for="(_, i) in VALUATION_TIERS" :key="'active-' + i" class="num">
               {{ formatTierRange(i, scenarioBounds) }}
@@ -237,6 +262,9 @@
           <h4>估值公式拆解</h4>
           <p v-if="activeBandMetric === 'pe'" class="num">
             目前 PE = 目前價 {{ formatFixed(currentClose, 2) }} ÷ {{ activeMethod === "ttm" ? "TTM EPS" : "前瞻 EPS" }} {{ formatFixed(activeValuation?.eps ?? detail.estimates?.forecast_eps, 2) }} = <strong>{{ formatPe(activePe, 2) }}</strong>
+          </p>
+          <p v-else-if="activeBandMetric === 'pb'" class="num">
+            目前 P/B = 收盤價 {{ formatFixed(currentClose, 2) }} ÷ 隱含每股淨值 {{ formatFixed(pbReference?.implied_bps, 2) }} = <strong>{{ multipleDisplay }}</strong>（採股價淨值比估值，不計算 PE）
           </p>
           <p v-else class="num">
             目前 P/S = 收盤價 × 總股數 ÷ 近 12 月營收 = <strong>{{ multipleDisplay }}</strong>（負或零 EPS 標的改採同業 P/S，不計算 PE）
@@ -477,6 +505,7 @@ import {
   formatSignedPercent,
   formatTierRange,
   hasMeaningfulConsensus,
+  isPbValuation,
   isPsValuation,
   isSafeHttpUrl,
   parseMetricAnchors,
@@ -519,6 +548,7 @@ const scenarioBounds = computed(() => extractValidPriceBounds(activeValuation.va
 const activeBandMetric = computed(() => {
   if (activeValuation.value?.band_metric) return activeValuation.value.band_metric;
   if (isPsValuation(props.detail?.primary_valuation) || isPsValuation(props.detail?.snapshot)) return "ps";
+  if (isPbValuation(props.detail?.primary_valuation) || isPbValuation(props.detail?.snapshot)) return "pb";
   return props.detail?.primary_valuation?.band_metric || "pe";
 });
 
@@ -574,7 +604,7 @@ const markerPosition = computed(() =>
 );
 
 const activePe = computed(() => {
-  if (activeBandMetric.value === "ps") return null;
+  if (activeBandMetric.value === "ps" || activeBandMetric.value === "pb") return null;
   const scenPe = valuationFinite(activeValuation.value?.current_pe);
   if (scenPe !== null && scenPe > 0) return scenPe;
   return computeRowPe(props.detail?.snapshot);
@@ -586,6 +616,13 @@ const multipleDisplay = computed(() => {
       ...(props.detail?.snapshot || {}),
       current_ps: props.detail?.current_ps ?? props.detail?.snapshot?.current_ps,
       band_metric: "ps",
+    });
+  }
+  if (activeBandMetric.value === "pb") {
+    return formatRowMultiple({
+      ...(props.detail?.snapshot || {}),
+      pb_ratio: pbRatio.value,
+      band_metric: "pb",
     });
   }
   return formatPe(activePe.value, 1);
@@ -621,13 +658,13 @@ const ttmDeltaPct = computed(() =>
 );
 
 const peerPePercentile = computed(() =>
-  activeBandMetric.value === "ps"
+  activeBandMetric.value === "ps" || activeBandMetric.value === "pb"
     ? null
     : valuationFinite(props.detail?.peer_pe_percentile ?? props.detail?.snapshot?.peer_pe_percentile),
 );
 
 const ownPePercentile = computed(() =>
-  activeBandMetric.value === "ps"
+  activeBandMetric.value === "ps" || activeBandMetric.value === "pb"
     ? null
     : valuationFinite(props.detail?.snapshot?.pe_percentile),
 );
@@ -1081,6 +1118,10 @@ function tierClass(tier) {
 }
 
 .valuation-reason span { color: var(--text-2); }
+.valuation-reason.is-pb-notice {
+  background: var(--accent-weak);
+  border-left-color: var(--accent);
+}
 
 .tier-bar-section {
   margin-top: 0.75rem;
@@ -1226,6 +1267,7 @@ function tierClass(tier) {
 
 .headline-metrics .accent-number { color: var(--accent); }
 .headline-metrics .ps-accent { color: var(--warn); }
+.headline-metrics .pb-accent { color: var(--accent); }
 
 .metric-sub {
   display: block;

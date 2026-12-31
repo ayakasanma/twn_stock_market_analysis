@@ -104,7 +104,7 @@
               </td>
             </tr>
             <tr>
-              <th>PE / P/S</th>
+              <th>PE / P/B / P/S</th>
               <td
                 v-for="item in items"
                 :key="`mult-${item.stock_id}`"
@@ -112,6 +112,7 @@
                 :class="{ 'is-best': highlights.lowestPeId === item.stock_id }"
               >
                 <span v-if="item.isPs" class="ps-tag">{{ item.multiple_label }}</span>
+                <span v-else-if="item.isPb" class="pb-tag">{{ item.multiple_label }}</span>
                 <template v-else>{{ item.multiple_label }}</template>
               </td>
             </tr>
@@ -447,6 +448,7 @@ function tierClass(tier) {
 
 .tier-pill,
 .ps-tag,
+.pb-tag,
 .status-pill {
   display: inline-flex;
   align-items: center;
@@ -458,6 +460,7 @@ function tierClass(tier) {
 }
 
 .ps-tag { color: var(--warn); background: var(--warn-weak); }
+.pb-tag { color: var(--accent); background: var(--accent-weak); }
 .status-pill { color: var(--text-2); background: var(--panel); }
 .tier-special { color: #0b6e3b; background: rgba(31, 138, 76, 0.12); }
 .tier-cheap { color: #2f7d32; background: rgba(85, 169, 94, 0.14); }

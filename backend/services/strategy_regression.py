@@ -6325,7 +6325,7 @@ def _evaluate_all_screeners(
             )
             recs = []
             used_theme_cache = False
-            valid_statuses = {"ok_own_pe", "ok_peer_pe", "ok_peer_ps"}
+            valid_statuses = {"ok_own_pe", "ok_peer_pe", "ok_peer_ps", "ok_own_pb", "ok_peer_pb"}
             valid_tiers = set(VALUATION_TIERS)
             for d in eval_dates:
                 d_iso = d.isoformat()

@@ -105,12 +105,13 @@
                 {{ r.valuation_tier || EM_DASH }}
               </router-link>
               <small v-if="r.val_is_ps" class="num"><span class="ps-tag">{{ r.val_multiple_label }}</span></small>
+              <small v-else-if="r.val_is_pb" class="num"><span class="pb-tag">{{ r.val_multiple_label }}</span></small>
               <small v-else-if="r.val_multiple_label && r.val_multiple_label !== EM_DASH" class="num">PE {{ r.val_multiple_label }}</small>
               <small v-if="r.val_upside_pct != null" class="num">
                 空間 <b :class="metricClass(r.val_upside_pct)">{{ formatSignedPercent(r.val_upside_pct, 1) }}</b>
               </small>
               <small v-if="r.cycle_tier && r.cycle_tier !== r.valuation_tier">上緣 {{ r.cycle_tier }}</small>
-              <small v-if="!r.val_is_ps && r.val_status !== 'no_eps' && valuationFinite(r.forecast_eps) !== null" class="num">EPS {{ formatFixed(r.forecast_eps, 2) }}</small>
+              <small v-if="!r.val_is_ps && !r.val_is_pb && r.val_status !== 'no_eps' && valuationFinite(r.forecast_eps) !== null" class="num">EPS {{ formatFixed(r.forecast_eps, 2) }}</small>
             </td>
             <td class="plan-cell" :title="hasExecutablePlan(r) ? '' : executionBlockReason(r)">
               <template v-if="hasExecutablePlan(r)">
@@ -160,7 +161,7 @@
           <tr>
             <th>標的</th>
             <th>估值帶</th>
-            <th>PE / P/S</th>
+            <th>PE / P/B / P/S</th>
             <th>合理價空間</th>
             <th v-if="!isStaticApiMode">加入時間</th>
             <th>操作</th>
@@ -180,6 +181,7 @@
             </td>
             <td class="num val-multiple-cell">
               <span v-if="item.is_ps" class="ps-tag">{{ item.multiple_label }}</span>
+              <span v-else-if="item.is_pb" class="pb-tag">{{ item.multiple_label }}</span>
               <template v-else>{{ item.multiple_label }}</template>
             </td>
             <td class="num val-upside-cell">
@@ -224,6 +226,7 @@ import {
   formatFixed,
   formatRowMultiple,
   formatSignedPercent,
+  isPbValuation,
   isPsValuation,
   normalizeWatchlistStockId,
   parseWatchlistStorage,
@@ -286,6 +289,7 @@ function extractValuationSummary(valRow) {
       valuation_status: null,
       band_metric: null,
       is_ps: false,
+      is_pb: false,
       current_pe: null,
       current_ps: null,
       multiple_label: EM_DASH,
@@ -298,12 +302,15 @@ function extractValuationSummary(valRow) {
   const status = typeof valRow.status === "string" ? valRow.status : null;
   const isNonOk = Boolean(status && !status.startsWith("ok_"));
   const isPs = !isNonOk && isPsValuation(valRow);
+  const isPb = !isNonOk && !isPs && isPbValuation(valRow);
+  const isNonPe = isPs || isPb;
   return {
     tier: valRow.tier || null,
     valuation_status: status,
     band_metric: valRow.band_metric || null,
     is_ps: isPs,
-    current_pe: (!isPs && !isNonOk) ? computeRowPe(valRow) : null,
+    is_pb: isPb,
+    current_pe: (!isNonPe && !isNonOk) ? computeRowPe(valRow) : null,
     current_ps: isPs ? valuationFinite(valRow.current_ps) : null,
     multiple_label: isNonOk ? EM_DASH : formatRowMultiple(valRow),
     fair_price: isNonOk ? null : computeFairPrice(valRow),
@@ -323,6 +330,7 @@ function attachScanValuation(row, valRow) {
     valuation_tier: resolvedTier,
     val_status: val.valuation_status,
     val_is_ps: val.is_ps,
+    val_is_pb: val.is_pb,
     val_multiple_label: val.multiple_label,
     val_fair_price: val.fair_price,
     val_upside_pct: val.upside_to_fair_pct,
@@ -394,6 +402,7 @@ async function loadWatchlistFromApi(force = false) {
         valuation_status: val.valuation_status,
         band_metric: val.band_metric,
         is_ps: val.is_ps,
+        is_pb: val.is_pb,
         current_pe: val.current_pe,
         current_ps: val.current_ps,
         multiple_label: val.multiple_label,
@@ -434,6 +443,7 @@ async function loadWatchlistFromApi(force = false) {
         valuation_status: summary.valuation_status,
         band_metric: summary.band_metric,
         is_ps: summary.is_ps,
+        is_pb: summary.is_pb,
         current_pe: summary.current_pe,
         current_ps: summary.current_ps,
         multiple_label: summary.multiple_label,
@@ -879,7 +889,8 @@ onMounted(initPage);
   font-size: 0.78rem;
   margin-top: 0.15rem;
 }
-.ps-tag {
+.ps-tag,
+.pb-tag {
   display: inline-flex;
   align-items: center;
   border-radius: 6px;
@@ -887,8 +898,14 @@ onMounted(initPage);
   font-weight: 700;
   font-size: 0.74rem;
   white-space: nowrap;
+}
+.ps-tag {
   color: var(--warn);
   background: var(--warn-weak);
+}
+.pb-tag {
+  color: var(--accent);
+  background: var(--accent-weak);
 }
 .val-multiple-cell { white-space: nowrap; }
 .val-upside-cell strong,

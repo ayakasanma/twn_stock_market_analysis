@@ -534,7 +534,7 @@ def build_entry_signals(
             reasons.append(f"前瞻估值為{tier}")
         elif tier in {"昂貴", "瘋狂"}:
             risks.append(f"前瞻估值為{tier}")
-        if valuation.get("status") not in {"ok_own_pe", "ok_peer_pe", "ok_peer_ps"}:
+        if valuation.get("status") not in {"ok_own_pe", "ok_peer_pe", "ok_peer_ps", "ok_own_pb", "ok_peer_pb"}:
             risks.append("估值資料尚未完整")
 
         chip_score = 0.0
