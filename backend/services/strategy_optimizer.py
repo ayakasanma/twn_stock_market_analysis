@@ -430,18 +430,60 @@ def bonferroni_t_threshold(total_trials: int, *, alpha: float = BONFERRONI_ALPHA
     return math.sqrt(max(0.0, 2.0 * log_inv_q))
 
 
+def _newey_west_ic_stats(
+    series: Sequence[float] | np.ndarray,
+    *,
+    max_lag: int = 5,
+) -> tuple[float | None, float | None, float]:
+    """Return (nw_t_stat, nw_ic_ir, effective_n) with Bartlett Newey-West lag adjustment.
+
+    Clamps long-run variance >= gamma0 so negative autocorrelation never inflates
+    effective sample size or t-statistics on overlapping multi-day IC series.
+    """
+    arr = np.asarray(series, dtype=np.float64).ravel()
+    s = arr[np.isfinite(arr)]
+    n = int(s.size)
+    if n < 2:
+        return None, None, float(n)
+    with np.errstate(over="ignore", divide="ignore", invalid="ignore"):
+        mu = float(s.mean())
+        e = s - mu
+        gamma0 = float(np.dot(e, e)) / float(n)
+        if not math.isfinite(gamma0) or gamma0 <= 1e-18:
+            return None, None, float(n)
+        lag_cap = min(max(0, int(max_lag)), max(0, n - 2))
+        omega_sq = gamma0
+        for lag in range(1, lag_cap + 1):
+            w = 1.0 - float(lag) / float(lag_cap + 1)
+            cov = float(np.dot(e[lag:], e[:-lag])) / float(n)
+            if math.isfinite(cov):
+                omega_sq += 2.0 * w * cov
+        if not math.isfinite(omega_sq) or omega_sq < gamma0:
+            omega_sq = gamma0
+        inflation = max(1.0, omega_sq / gamma0)
+        eff_n = float(n) / inflation
+        nw_sd = math.sqrt(omega_sq)
+        nw_ir = (mu / nw_sd) if (math.isfinite(nw_sd) and nw_sd > 1e-12) else None
+        se = math.sqrt(omega_sq / float(n))
+        nw_t = (mu / se) if (math.isfinite(se) and se > 1e-15) else None
+    return nw_t, nw_ir, eff_n
+
+
 def deflated_sharpe_probability(
     daily_returns: Sequence[float] | np.ndarray,
     *,
     total_trials: int,
     sr_var_trials: float | None = None,
+    effective_sample_size: float | None = None,
 ) -> float:
     """Bailey & Lopez de Prado (2014) Deflated Sharpe Ratio probability in [0, 1].
 
     Operates strictly in non-annualized per-active-exit-day units (matching daily
     sleeve length T and cross-trial daily Sharpe variance V_emp). Uses ddof=0 central
     moments so Pearson's inequality (k_raw - 1 >= skew^2) always guarantees a valid
-    non-negative Mertens variance term.
+    non-negative Mertens variance term. When ``effective_sample_size`` is supplied
+    (e.g. Newey-West lag-adjusted effective N for overlapping multi-day IC series),
+    it caps the effective observation count at ``min(T, effective_sample_size)``.
     """
     if (
         isinstance(total_trials, _BOOL_TYPES)
@@ -476,6 +518,12 @@ def deflated_sharpe_probability(
     t_len = int(s.size)
     if t_len <= 2:
         return 0.0
+    t_eff = float(t_len)
+    eff_arg = _strict_finite_float(effective_sample_size)
+    if eff_arg is not None and eff_arg > 0.0:
+        if eff_arg <= 2.0:
+            return 0.0
+        t_eff = min(t_eff, eff_arg)
     with np.errstate(over="ignore", divide="ignore", invalid="ignore"):
         scale = float(np.max(np.abs(s)))
         if not math.isfinite(scale) or scale <= 0.0:
@@ -494,7 +542,7 @@ def deflated_sharpe_probability(
         gamma_3 = float(np.mean(z * z * z))
         gamma_4_excess = float(np.mean(z * z * z * z)) - 3.0
 
-    null_var = 1.0 / float(t_len - 1)
+    null_var = 1.0 / float(t_eff - 1.0)
     v_trial = _strict_finite_float(sr_var_trials)
     if v_trial is not None and v_trial > 0.0:
         v_use = max(v_trial, null_var)
@@ -524,7 +572,7 @@ def deflated_sharpe_probability(
     denom_num = 1.0 - gamma_3 * sr_hat + ((gamma_4_excess + 2.0) / 4.0) * (sr_hat * sr_hat)
     if not math.isfinite(denom_num) or denom_num <= 1e-12:
         return 0.0
-    se = math.sqrt(denom_num / float(t_len - 1))
+    se = math.sqrt(denom_num / float(t_eff - 1.0))
     if not math.isfinite(se) or se <= 1e-15:
         return 0.0
     prob = norm_cdf((sr_hat - sr_star) / se)
@@ -3516,6 +3564,7 @@ _MARKET_VIEW_WEIGHT_GRID: tuple[tuple[str, tuple[float, float, float, float, flo
     ("mv_vol_heavy", (0.10, 0.15, 0.15, 0.10, 0.50)),
     ("mv_ahp_vol_defensive", (0.00, 0.10, 0.10, 0.40, 0.40)),
     ("mv_ahp_vol_pure", (0.00, 0.00, 0.00, 0.50, 0.50)),
+    ("mv_ahp_dvol_60_40", (0.00, 0.00, 0.00, 0.60, 0.40)),
     ("mv_irs_ahp_vol", (0.00, 0.30, 0.00, 0.35, 0.35)),
     ("mv_sv_ahp_vol", (0.00, 0.00, 0.30, 0.35, 0.35)),
     ("mv_irs_sv_ahp", (0.00, 0.35, 0.30, 0.35, 0.00)),
@@ -3550,7 +3599,13 @@ def _calibrate_market_view(
     *,
     use_adjusted: bool,
 ) -> tuple[dict[str, Any], np.ndarray]:
-    """Expanding yearly walk-forward weight calibration for market_view (strict max_exit_ord_5d < Y-01-01)."""
+    """Expanding yearly walk-forward weight calibration for market_view (strict max_exit_ord < Y-01-01).
+
+    Uses downside semi-volatility20 + 0.75-centered annual_high_proximity, selects
+    candidates by composite economic return spread (5d & 20d Q5-Q1) plus Newey-West
+    lag-adjusted RankIC IR, and records cross-trial IC-IR variance and effective N
+    for unbiased Deflated Sharpe evaluation.
+    """
     n = ctx.n_rows
     n_dates = len(ctx.unique_dates_iso)
     if n == 0 or n_dates < 20 or not mv_hist:
@@ -3565,6 +3620,8 @@ def _calibrate_market_view(
             "calibrated": None,
             "delta": None,
             "selections_by_year": [],
+            "nw_effective_n": None,
+            "trial_ic_ir_variance": None,
             "two_sided_p_value": None,
             "fdr_q_value": None,
             "deflated_sharpe_prob": None,
@@ -3584,14 +3641,29 @@ def _calibrate_market_view(
     f_sv = np.asarray(mv_hist.get("signed_volume_score", np.full(n, np.nan)), dtype=np.float64).copy()
     f_irs = irs_score.copy()
 
-    # annual_high_proximity (float64)
+    # annual_high_proximity (float64, centered at strategy_lab.ANNUAL_HIGH_PROXIMITY_CENTER)
     ah252 = features["annual_high252"].to_numpy(dtype=np.float64, copy=False) if "annual_high252" in features.columns else np.full(n, np.nan)
     with np.errstate(over="ignore", divide="ignore", invalid="ignore"):
         ratio_ah = np.where((ah252 > 0.0) & (~e_disc), ctx.raw_close / ah252, np.nan)
-        f_ahp = np.where(np.isfinite(ratio_ah), np.clip((ratio_ah - 0.85) / 0.15 * 100.0, -100.0, 100.0), np.nan)
+        f_ahp = np.where(
+            np.isfinite(ratio_ah),
+            np.clip(
+                (ratio_ah - strategy_lab.ANNUAL_HIGH_PROXIMITY_CENTER)
+                / strategy_lab.ANNUAL_HIGH_PROXIMITY_HALF_WIDTH
+                * 100.0,
+                -100.0,
+                100.0,
+            ),
+            np.nan,
+        )
 
-    # volatility (defensive low-volatility centered cross-sectional rank per date)
-    vol20 = features["volatility20"].to_numpy(dtype=np.float64, copy=False) if "volatility20" in features.columns else np.full(n, np.nan)
+    # volatility (defensive low downside semi-volatility centered cross-sectional rank per date)
+    if "downside_volatility20" in features.columns:
+        vol20 = features["downside_volatility20"].to_numpy(dtype=np.float64, copy=False)
+    elif "volatility20" in features.columns:
+        vol20 = features["volatility20"].to_numpy(dtype=np.float64, copy=False)
+    else:
+        vol20 = np.full(n, np.nan)
     f_vol = np.full(n, np.nan, dtype=np.float64)
 
     # Sort row indices by date_code ONCE for fast O(N) per-date cross-sections
@@ -3599,7 +3671,7 @@ def _calibrate_market_view(
     d_sorted = ctx.date_codes[date_order]
     d_bounds = np.searchsorted(d_sorted, np.arange(n_dates + 1, dtype=np.int32))
 
-    # Populate low-volatility centered rank per date
+    # Populate low-downside-volatility centered rank per date
     for dc in range(n_dates):
         s_i, e_i = int(d_bounds[dc]), int(d_bounds[dc + 1])
         if e_i - s_i < 2:
@@ -3614,7 +3686,6 @@ def _calibrate_market_view(
         vals = v_d[ok_v]
         ord_v = vals.argsort(kind="mergesort")
         sa = vals[ord_v]
-        # Average-tie 1-based ranks
         ranks = np.empty(m_v, dtype=np.float64)
         eq_adj = sa[1:] == sa[:-1]
         if not eq_adj.any():
@@ -3672,10 +3743,8 @@ def _calibrate_market_view(
                     ret_h[ok_vp] = np.where(np.isfinite(raw_r), raw_r, np.nan)
         fwd_ret_by_h[h] = ret_h
 
-    # Strict calendar-gap-only anti-leakage boundary per date: max_exit_ord_5d[dc]
-    # Breaks ONLY on stock_changed or calendar gap > RESEARCH_MAX_CONSECUTIVE_GAP_DAYS
-    # (completely independent of price discontinuities, volume, limit-ups, or post-cutoff
-    # delisting/permanent halt). Never drops -1 sentinels.
+    # Strict calendar-gap-only anti-leakage boundaries per date: max_exit_ord_5d & max_exit_ord_20d.
+    # Breaks ONLY on stock_changed or calendar gap > RESEARCH_MAX_CONSECUTIVE_GAP_DAYS.
     max_gap_days = int(strategy_lab.RESEARCH_MAX_CONSECUTIVE_GAP_DAYS)
     gap_break = np.empty(n, dtype=bool)
     gap_break[0] = True
@@ -3692,37 +3761,43 @@ def _calibrate_market_view(
     seg_ends[-1] = n - 1
     seg_end_ord_by_seg = ctx.date_ordinals[seg_ends]
 
-    worst_exit_ord = (seg_end_ord_by_seg[gap_seg] + max_gap_days).astype(np.int32, copy=False)
-    if n > 5:
-        same_gap5 = gap_seg[:-5] == gap_seg[5:]
-        idx_same5 = np.flatnonzero(same_gap5)
-        if idx_same5.size > 0:
-            worst_exit_ord[idx_same5] = ctx.date_ordinals[idx_same5 + 5]
-        del same_gap5, idx_same5
-    del gap_break, gap_seg, seg_starts, seg_ends, seg_end_ord_by_seg
+    def _build_max_exit_ord(horizon_bars: int) -> np.ndarray:
+        worst_ord = (seg_end_ord_by_seg[gap_seg] + max_gap_days).astype(np.int32, copy=True)
+        if n > horizon_bars:
+            same_gap = gap_seg[:-horizon_bars] == gap_seg[horizon_bars:]
+            idx_same = np.flatnonzero(same_gap)
+            if idx_same.size > 0:
+                worst_ord[idx_same] = ctx.date_ordinals[idx_same + horizon_bars]
+        out_ord = np.full(n_dates, np.iinfo(np.int32).max, dtype=np.int32)
+        for dc in range(n_dates):
+            s_i, e_i = int(d_bounds[dc]), int(d_bounds[dc + 1])
+            if e_i > s_i:
+                out_ord[dc] = int(worst_ord[date_order[s_i:e_i]].max())
+        return out_ord
 
-    max_exit_ord_5d = np.full(n_dates, np.iinfo(np.int32).max, dtype=np.int32)
+    max_exit_ord_5d = _build_max_exit_ord(5)
+    max_exit_ord_20d = _build_max_exit_ord(20)
+    del gap_break, gap_seg, seg_starts, seg_ends, seg_end_ord_by_seg
     date_years = np.fromiter((int(d_s[:4]) for d_s in ctx.unique_dates_iso), dtype=np.int32, count=n_dates)
-    for dc in range(n_dates):
-        s_i, e_i = int(d_bounds[dc]), int(d_bounds[dc + 1])
-        if e_i > s_i:
-            max_exit_ord_5d[dc] = int(worst_exit_ord[date_order[s_i:e_i]].max())
-    del worst_exit_ord
+
+    # Pre-zero NaN entries once so _composite_score avoids per-config np.where allocations.
+    clean_factors = tuple(np.where(fin_f, f_arr, 0.0) for f_arr, fin_f in zip(factors, fin_flags))
+    fin_floats = tuple(fin_f.astype(np.float64) for fin_f in fin_flags)
 
     # Helper: compute composite renormalized score for a weight vector (never zero-filling missing factors)
     def _composite_score(weights: tuple[float, float, float, float, float]) -> np.ndarray:
         num = np.zeros(n, dtype=np.float64)
         den = np.zeros(n, dtype=np.float64)
-        for w, f_arr, fin_f in zip(weights, factors, fin_flags):
+        for w, cf, ff in zip(weights, clean_factors, fin_floats):
             if w <= 0.0:
                 continue
-            num += np.where(fin_f, w * f_arr, 0.0)
-            den += np.where(fin_f, w, 0.0)
+            num += w * cf
+            den += w * ff
         with np.errstate(divide="ignore", invalid="ignore"):
             return np.where(den > 1e-12, num / den, np.nan)
 
-    # Precompute daily 5d (pearson, spearman, top_q, bot_q, spread, dir_hits, dir_cnt) for every weight config
     ret5 = fwd_ret_by_h[5]
+    ret20 = fwd_ret_by_h[20]
 
     def _build_date_ret_slices(ret_arr: np.ndarray) -> list[tuple[int, np.ndarray, np.ndarray]]:
         r_fin = np.isfinite(ret_arr)
@@ -3740,25 +3815,35 @@ def _calibrate_market_view(
         return slices
 
     ret5_slices = _build_date_ret_slices(ret5)
+    ret5_y20_slices = [ret20[rd] for _, rd, _ in ret5_slices]
+    ret5_y20_fin = [np.isfinite(y20) for y20 in ret5_y20_slices]
+    ret5_y20_all_fin = [bool(m20.all()) for m20 in ret5_y20_fin]
 
     def _daily_stats_for_score(
         score_arr: np.ndarray,
         ret_arr: np.ndarray,
         pre_slices: list[tuple[int, np.ndarray, np.ndarray]] | None = None,
+        *,
+        compute_sp20: bool = False,
     ) -> dict[str, np.ndarray]:
         p_ic = np.full(n_dates, np.nan, dtype=np.float64)
         s_ic = np.full(n_dates, np.nan, dtype=np.float64)
         top_q = np.full(n_dates, np.nan, dtype=np.float64)
         bot_q = np.full(n_dates, np.nan, dtype=np.float64)
         spd = np.full(n_dates, np.nan, dtype=np.float64)
+        sp20 = np.full(n_dates, np.nan, dtype=np.float64) if compute_sp20 else None
+        bull_r = np.full(n_dates, np.nan, dtype=np.float64)
+        bear_r = np.full(n_dates, np.nan, dtype=np.float64)
+        bb_spd = np.full(n_dates, np.nan, dtype=np.float64)
         dir_hits = np.zeros(n_dates, dtype=np.int64)
         dir_cnt = np.zeros(n_dates, dtype=np.int64)
 
         slices = pre_slices if pre_slices is not None else _build_date_ret_slices(ret_arr)
-        for dc, rd, y_all in slices:
+        for s_idx, (dc, rd, y_all) in enumerate(slices):
             x_all = score_arr[rd]
             m_s = np.isfinite(x_all)
-            if not m_s.all():
+            all_x_fin = bool(m_s.all())
+            if not all_x_fin:
                 if int(m_s.sum()) < 5:
                     continue
                 x = x_all[m_s]
@@ -3773,28 +3858,61 @@ def _calibrate_market_view(
                 s_ic[dc] = sv
             if qt is not None:
                 top_q[dc], bot_q[dc], spd[dc] = qt
-            nz = x != 0.0
-            if nz.any():
-                xnz = x[nz]
-                ynz = y[nz]
-                dir_cnt[dc] = int(xnz.size)
-                dir_hits[dc] = int(((xnz > 0.0) & (ynz > 0.0)).sum() + ((xnz < 0.0) & (ynz < 0.0)).sum())
-        return {
+            if sp20 is not None:
+                y20_all = ret5_y20_slices[s_idx]
+                if all_x_fin and ret5_y20_all_fin[s_idx]:
+                    x20, y20 = x, y20_all
+                else:
+                    m20 = (m_s & ret5_y20_fin[s_idx]) if not all_x_fin else ret5_y20_fin[s_idx]
+                    if int(m20.sum()) >= 5:
+                        x20, y20 = x_all[m20], y20_all[m20]
+                    else:
+                        x20 = None
+                        y20 = None
+                if x20 is not None:
+                    m_cnt = int(x20.size)
+                    k_q = max(1, m_cnt // 5)
+                    idx_hi = np.argpartition(x20, m_cnt - k_q)[m_cnt - k_q :]
+                    idx_lo = np.argpartition(x20, k_q - 1)[:k_q]
+                    sp20[dc] = float(y20[idx_hi].mean()) - float(y20[idx_lo].mean())
+            bm = x > 0.0
+            sm = x < 0.0
+            n_b = int(bm.sum())
+            n_s = int(sm.sum())
+            if n_b > 0:
+                bull_r[dc] = float(np.dot(bm, y)) / float(n_b)
+            if n_s > 0:
+                bear_r[dc] = float(np.dot(sm, y)) / float(n_s)
+            if n_b > 0 and n_s > 0:
+                bb_spd[dc] = bull_r[dc] - bear_r[dc]
+            nz_cnt = n_b + n_s
+            if nz_cnt > 0:
+                dir_cnt[dc] = nz_cnt
+                dir_hits[dc] = int(((bm & (y > 0.0)) | (sm & (y < 0.0))).sum())
+        res_d: dict[str, np.ndarray] = {
             "pearson": p_ic,
             "spearman": s_ic,
             "top_q": top_q,
             "bot_q": bot_q,
             "spread": spd,
+            "bull_r": bull_r,
+            "bear_r": bear_r,
+            "bb_spread": bb_spd,
             "dir_hits": dir_hits,
             "dir_cnt": dir_cnt,
         }
+        if sp20 is not None:
+            res_d["spread_20d"] = sp20
+        return res_d
 
     daily_by_cid: dict[str, dict[str, np.ndarray]] = {}
+    daily20_spread_by_cid: dict[str, np.ndarray] = {}
     score_by_cid: dict[str, np.ndarray] = {}
     for cid, w_vec in _MARKET_VIEW_WEIGHT_GRID:
         sc_arr = _composite_score(w_vec)
-        daily_by_cid[cid] = _daily_stats_for_score(sc_arr, ret5, pre_slices=ret5_slices)
-        # Keep only baseline + re-compute winner later to save RAM
+        st_cid = _daily_stats_for_score(sc_arr, ret5, pre_slices=ret5_slices, compute_sp20=True)
+        daily_by_cid[cid] = st_cid
+        daily20_spread_by_cid[cid] = st_cid["spread_20d"]
         if cid == "mv_baseline":
             score_by_cid[cid] = sc_arr
 
@@ -3813,6 +3931,8 @@ def _calibrate_market_view(
             "calibrated": None,
             "delta": None,
             "selections_by_year": [],
+            "nw_effective_n": None,
+            "trial_ic_ir_variance": None,
             "two_sided_p_value": None,
             "fdr_q_value": None,
             "deflated_sharpe_prob": None,
@@ -3833,6 +3953,7 @@ def _calibrate_market_view(
     cal_daily_tq = np.full(n_dates, np.nan, dtype=np.float64)
     cal_daily_bq = np.full(n_dates, np.nan, dtype=np.float64)
     cal_daily_sp = np.full(n_dates, np.nan, dtype=np.float64)
+    cal_daily_bb = np.full(n_dates, np.nan, dtype=np.float64)
     cal_dir_hits = np.zeros(n_dates, dtype=np.int64)
     cal_dir_cnt = np.zeros(n_dates, dtype=np.int64)
 
@@ -3841,32 +3962,51 @@ def _calibrate_market_view(
     for test_year in uniq_years[1:]:
         cutoff_iso = f"{test_year:04d}-01-01"
         cutoff_ord = date(test_year, 1, 1).toordinal()
-        # STRICT anti-leakage: every stock's worst-case 5d calendar exit on training date d must be < Y-01-01
-        tr_dates = max_exit_ord_5d < cutoff_ord
+        # STRICT anti-leakage: every stock's worst-case calendar exit on training date d must be < Y-01-01
+        tr_dates_5d = max_exit_ord_5d < cutoff_ord
+        tr_dates_20d = max_exit_ord_20d < cutoff_ord
 
-        best_key: tuple[float, float, str] | None = None
+        best_key: tuple[int, float, float, str] | None = None
         best_cid: str | None = None
         best_tr_days = 0
         best_tr_ir = 0.0
         best_tr_ic = 0.0
 
         for cid, _ in _MARKET_VIEW_WEIGHT_GRID:
-            s_arr = daily_by_cid[cid]["spearman"]
-            tr_vals = s_arr[tr_dates & np.isfinite(s_arr)]
+            d_cid = daily_by_cid[cid]
+            s_arr = d_cid["spearman"]
+            tr_vals = s_arr[tr_dates_5d & np.isfinite(s_arr)]
             n_tr = int(tr_vals.size)
             if n_tr < 20:
                 continue
             ic_mean = float(tr_vals.mean())
-            ic_std = float(np.std(tr_vals, ddof=1))
-            ic_ir = (ic_mean / ic_std) if ic_std > 1e-12 else 0.0
-            key = (ic_ir, ic_mean, cid)
-            if best_key is None or (key[0], key[1]) > (best_key[0], best_key[1]) or (
-                key[0] == best_key[0] and key[1] == best_key[1] and cid < best_key[2]
+            _, nw_ir, _ = _newey_west_ic_stats(tr_vals, max_lag=5)
+            ir_eff = float(nw_ir) if (nw_ir is not None and math.isfinite(nw_ir)) else 0.0
+
+            sp5_arr = d_cid["spread"]
+            sp5_vals = sp5_arr[tr_dates_5d & np.isfinite(sp5_arr)]
+            sp5_mean = float(sp5_vals.mean()) if sp5_vals.size >= 10 else 0.0
+
+            bb_arr = d_cid["bb_spread"]
+            bb_vals = bb_arr[tr_dates_5d & np.isfinite(bb_arr)]
+            bb_mean = float(bb_vals.mean()) if bb_vals.size >= 10 else 0.0
+
+            sp20_arr = daily20_spread_by_cid[cid]
+            sp20_vals = sp20_arr[tr_dates_20d & np.isfinite(sp20_arr)]
+            sp20_mean = float(sp20_vals.mean()) if sp20_vals.size >= 20 else 0.0
+
+            # Economic composite: NW-adjusted 5d RankIC-IR + 5d & 20d Q5-Q1 return spread.
+            # Prefer candidates that are positive on all three directional axes (IC, Q5-Q1, Bull-Bear).
+            econ_tier = 1 if (ic_mean > 0.0 and sp5_mean > 0.0 and bb_mean > 0.0) else 0
+            composite = ir_eff + 0.50 * sp5_mean + 0.35 * sp20_mean
+            key = (econ_tier, composite, ic_mean, cid)
+            if best_key is None or (key[0], key[1], key[2]) > (best_key[0], best_key[1], best_key[2]) or (
+                key[0] == best_key[0] and key[1] == best_key[1] and key[2] == best_key[2] and cid < best_key[3]
             ):
                 best_key = key
                 best_cid = cid
                 best_tr_days = n_tr
-                best_tr_ir = ic_ir
+                best_tr_ir = ir_eff
                 best_tr_ic = ic_mean
 
         if best_cid is None:
@@ -3882,6 +4022,7 @@ def _calibrate_market_view(
         cal_daily_tq[te_dates] = wd["top_q"][te_dates]
         cal_daily_bq[te_dates] = wd["bot_q"][te_dates]
         cal_daily_sp[te_dates] = wd["spread"][te_dates]
+        cal_daily_bb[te_dates] = wd["bb_spread"][te_dates]
         cal_dir_hits[te_dates] = wd["dir_hits"][te_dates]
         cal_dir_cnt[te_dates] = wd["dir_cnt"][te_dates]
 
@@ -3906,28 +4047,38 @@ def _calibrate_market_view(
         tq_arr: np.ndarray,
         bq_arr: np.ndarray,
         sp_arr: np.ndarray,
+        bb_arr: np.ndarray,
         dh_arr: np.ndarray,
         dc_arr: np.ndarray,
         mask_d: np.ndarray,
+        *,
+        nw_lag: int = 5,
     ) -> dict[str, Any]:
         ms = mask_d & np.isfinite(s_arr)
         mp = mask_d & np.isfinite(p_arr)
         mq = mask_d & np.isfinite(sp_arr)
+        mb = mask_d & np.isfinite(bb_arr)
         s_v = s_arr[ms]
         p_v = p_arr[mp]
         tq_v = tq_arr[mq]
         bq_v = bq_arr[mq]
         sp_v = sp_arr[mq]
+        bb_v = bb_arr[mb]
         ic_days = int(s_v.size)
         spearman = float(s_v.mean()) if ic_days > 0 else None
         pearson = float(p_v.mean()) if p_v.size > 0 else None
         ic_ir: float | None = None
-        ic_t: float | None = None
+        naive_ic_t: float | None = None
+        nw_ic_t: float | None = None
+        nw_eff_n: float | None = None
         if ic_days >= 2:
             sd = float(np.std(s_v, ddof=1))
             if sd > 1e-12:
                 ic_ir = float(s_v.mean()) / sd
-                ic_t = ic_ir * math.sqrt(float(ic_days))
+                naive_ic_t = ic_ir * math.sqrt(float(ic_days))
+            nw_t, _, eff_n = _newey_west_ic_stats(s_v, max_lag=nw_lag)
+            nw_ic_t = nw_t if nw_t is not None else naive_ic_t
+            nw_eff_n = eff_n
         tot_dc = int(dc_arr[mask_d].sum())
         tot_dh = int(dh_arr[mask_d].sum())
         hit_rate = (tot_dh / float(tot_dc) * 100.0) if tot_dc > 0 else None
@@ -3947,10 +4098,13 @@ def _calibrate_market_view(
             "pearson_ic": _clean_float(pearson, 4),
             "spearman_rank_ic": _clean_float(spearman, 4),
             "ic_ir": _clean_float(ic_ir, 4),
-            "ic_t_stat": _clean_float(ic_t, 3),
+            "ic_t_stat": _clean_float(nw_ic_t, 3),
+            "naive_ic_t_stat": _clean_float(naive_ic_t, 3),
+            "nw_effective_n": _clean_float(nw_eff_n, 2),
             "top_quintile_return_pct": _clean_float(float(tq_v.mean()), 3) if tq_v.size > 0 else None,
             "bottom_quintile_return_pct": _clean_float(float(bq_v.mean()), 3) if bq_v.size > 0 else None,
             "top_bottom_spread_pct": _clean_float(float(sp_v.mean()), 3) if sp_v.size > 0 else None,
+            "bull_bear_spread_pct": _clean_float(float(bb_v.mean()), 3) if bb_v.size > 0 else None,
             "hit_rate_pct": _clean_float(hit_rate, 2),
             "spread_hit_rate_pct": _clean_float(spread_hit, 2),
             "positive_years": pos_y,
@@ -3960,12 +4114,31 @@ def _calibrate_market_view(
     base_d = daily_by_cid["mv_baseline"]
     base_summary = _summarize_mv_panel(
         base_d["pearson"], base_d["spearman"], base_d["top_q"], base_d["bot_q"],
-        base_d["spread"], base_d["dir_hits"], base_d["dir_cnt"], oos_date_mask,
+        base_d["spread"], base_d["bb_spread"], base_d["dir_hits"], base_d["dir_cnt"], oos_date_mask,
+        nw_lag=5,
     )
     cal_summary = _summarize_mv_panel(
         cal_daily_p, cal_daily_s, cal_daily_tq, cal_daily_bq,
-        cal_daily_sp, cal_dir_hits, cal_dir_cnt, oos_date_mask,
+        cal_daily_sp, cal_daily_bb, cal_dir_hits, cal_dir_cnt, oos_date_mask,
+        nw_lag=5,
     )
+
+    # Cross-trial empirical IC-IR variance across all market_view weight-grid trials on OOS dates
+    mv_trial_irs: list[float] = []
+    for cid, _ in _MARKET_VIEW_WEIGHT_GRID:
+        s_cid = daily_by_cid[cid]["spearman"]
+        vals = s_cid[oos_date_mask & np.isfinite(s_cid)]
+        if vals.size >= 20:
+            sd_c = float(np.std(vals, ddof=1))
+            if math.isfinite(sd_c) and sd_c > 1e-12:
+                ir_c = float(vals.mean()) / sd_c
+                if math.isfinite(ir_c):
+                    mv_trial_irs.append(ir_c)
+    trial_ic_ir_var: float | None = None
+    if len(mv_trial_irs) >= 2:
+        v_mv = float(np.var(np.asarray(mv_trial_irs, dtype=np.float64), ddof=1))
+        if math.isfinite(v_mv) and v_mv > 0.0:
+            trial_ic_ir_var = v_mv
 
     # Multi-horizon breakdown (1d, 5d, 10d, 20d) for baseline and stitched calibrated OOS score
     cal_oos_score = np.full(n, np.nan, dtype=np.float64)
@@ -3981,18 +4154,27 @@ def _calibrate_market_view(
     base_by_h: dict[str, dict[str, Any]] = {}
     cal_by_h: dict[str, dict[str, Any]] = {}
     base_sc = score_by_cid["mv_baseline"]
+    h_keys = ("ic_day_count", "pearson_ic", "spearman_rank_ic", "ic_ir", "top_bottom_spread_pct", "bull_bear_spread_pct", "hit_rate_pct")
     for h in mv_horizons:
         hk = f"{h}d"
         if h == 5:
-            base_by_h[hk] = {k: base_summary[k] for k in ("ic_day_count", "pearson_ic", "spearman_rank_ic", "ic_ir", "top_bottom_spread_pct", "hit_rate_pct")}
-            cal_by_h[hk] = {k: cal_summary[k] for k in ("ic_day_count", "pearson_ic", "spearman_rank_ic", "ic_ir", "top_bottom_spread_pct", "hit_rate_pct")}
+            base_by_h[hk] = {k: base_summary[k] for k in h_keys}
+            cal_by_h[hk] = {k: cal_summary[k] for k in h_keys}
         else:
             bd_h = _daily_stats_for_score(base_sc, fwd_ret_by_h[h])
             cd_h = _daily_stats_for_score(cal_oos_score, fwd_ret_by_h[h])
-            bs_h = _summarize_mv_panel(bd_h["pearson"], bd_h["spearman"], bd_h["top_q"], bd_h["bot_q"], bd_h["spread"], bd_h["dir_hits"], bd_h["dir_cnt"], oos_date_mask)
-            cs_h = _summarize_mv_panel(cd_h["pearson"], cd_h["spearman"], cd_h["top_q"], cd_h["bot_q"], cd_h["spread"], cd_h["dir_hits"], cd_h["dir_cnt"], oos_date_mask)
-            base_by_h[hk] = {k: bs_h[k] for k in ("ic_day_count", "pearson_ic", "spearman_rank_ic", "ic_ir", "top_bottom_spread_pct", "hit_rate_pct")}
-            cal_by_h[hk] = {k: cs_h[k] for k in ("ic_day_count", "pearson_ic", "spearman_rank_ic", "ic_ir", "top_bottom_spread_pct", "hit_rate_pct")}
+            bs_h = _summarize_mv_panel(
+                bd_h["pearson"], bd_h["spearman"], bd_h["top_q"], bd_h["bot_q"],
+                bd_h["spread"], bd_h["bb_spread"], bd_h["dir_hits"], bd_h["dir_cnt"],
+                oos_date_mask, nw_lag=h,
+            )
+            cs_h = _summarize_mv_panel(
+                cd_h["pearson"], cd_h["spearman"], cd_h["top_q"], cd_h["bot_q"],
+                cd_h["spread"], cd_h["bb_spread"], cd_h["dir_hits"], cd_h["dir_cnt"],
+                oos_date_mask, nw_lag=h,
+            )
+            base_by_h[hk] = {k: bs_h[k] for k in h_keys}
+            cal_by_h[hk] = {k: cs_h[k] for k in h_keys}
 
     base_summary["by_horizon"] = base_by_h
     cal_summary["by_horizon"] = cal_by_h
@@ -4001,7 +4183,11 @@ def _calibrate_market_view(
     factor_diag: dict[str, Any] = {}
     for fname, f_arr in zip(_MV_FACTOR_NAMES, factors):
         fd = _daily_stats_for_score(f_arr, ret5, pre_slices=ret5_slices)
-        fs = _summarize_mv_panel(fd["pearson"], fd["spearman"], fd["top_q"], fd["bot_q"], fd["spread"], fd["dir_hits"], fd["dir_cnt"], oos_date_mask)
+        fs = _summarize_mv_panel(
+            fd["pearson"], fd["spearman"], fd["top_q"], fd["bot_q"],
+            fd["spread"], fd["bb_spread"], fd["dir_hits"], fd["dir_cnt"],
+            oos_date_mask, nw_lag=5,
+        )
         cov_pct = _clean_float(float(np.isfinite(f_arr).mean()) * 100.0, 2) if n > 0 else 0.0
         entry: dict[str, Any] = {
             "coverage_pct": cov_pct,
@@ -4009,6 +4195,7 @@ def _calibrate_market_view(
             "spearman_rank_ic": fs["spearman_rank_ic"],
             "ic_ir": fs["ic_ir"],
             "top_bottom_spread_pct": fs["top_bottom_spread_pct"],
+            "bull_bear_spread_pct": fs["bull_bear_spread_pct"],
             "hit_rate_pct": fs["hit_rate_pct"],
         }
         if fname == "industry_relative_strength":
@@ -4026,6 +4213,9 @@ def _calibrate_market_view(
         else None,
         "top_bottom_spread_pct": _clean_float(cal_summary["top_bottom_spread_pct"] - base_summary["top_bottom_spread_pct"], 3)
         if cal_summary["top_bottom_spread_pct"] is not None and base_summary["top_bottom_spread_pct"] is not None
+        else None,
+        "bull_bear_spread_pct": _clean_float(cal_summary["bull_bear_spread_pct"] - base_summary["bull_bear_spread_pct"], 3)
+        if cal_summary["bull_bear_spread_pct"] is not None and base_summary["bull_bear_spread_pct"] is not None
         else None,
         "hit_rate_pct": _clean_float(cal_summary["hit_rate_pct"] - base_summary["hit_rate_pct"], 2)
         if cal_summary["hit_rate_pct"] is not None and base_summary["hit_rate_pct"] is not None
@@ -4051,6 +4241,8 @@ def _calibrate_market_view(
         "calibrated": cal_summary,
         "delta": delta,
         "selections_by_year": selections_by_year,
+        "nw_effective_n": cal_summary.get("nw_effective_n"),
+        "trial_ic_ir_variance": _clean_float(trial_ic_ir_var, 6),
         "two_sided_p_value": None,
         "fdr_q_value": None,
         "deflated_sharpe_prob": None,
@@ -7231,7 +7423,16 @@ def run_walk_forward_calibration(
                 all_trial_daily_sharpes.extend(sc_sharpes)
                 all_trial_daily_sharpes.extend(fam_sharpes)
                 all_trial_daily_sharpes.extend(cand_sharpes_all)
+                long_horizon_trial_sharpes: list[float] = [*fam_sharpes, *cand_sharpes_all]
+                has_only_long_screeners = bool(screener_cal) and all(
+                    int(entry.get("evaluated_trading_days") or 0) >= MIN_SCREENER_PROMOTION_DAYS
+                    for entry in screener_cal.values()
+                    if entry.get("status") != "unavailable"
+                )
+                if has_only_long_screeners:
+                    long_horizon_trial_sharpes.extend(sc_sharpes)
             else:
+                long_horizon_trial_sharpes = []
                 # Empty database graceful degradation
                 for fam in requested_families:
                     base_defn = FAMILY_BASE_DEFINITION[fam]
@@ -7308,6 +7509,13 @@ def run_walk_forward_calibration(
                 v_emp = float(np.var(np.asarray(all_trial_daily_sharpes, dtype=np.float64), ddof=1))
                 if math.isfinite(v_emp) and v_emp > 0.0:
                     sr_var_trials = v_emp
+            # Keep same-tier (>=250d) trial Sharpe variance separate from short-window (<250d)
+            # screener outliers so 6-11d screener extremes cannot distort 10-year strategy DSR.
+            sr_var_long_horizon: float | None = sr_var_trials
+            if len(long_horizon_trial_sharpes) >= 2:
+                v_lh = float(np.var(np.asarray(long_horizon_trial_sharpes, dtype=np.float64), ddof=1))
+                if math.isfinite(v_lh) and v_lh > 0.0:
+                    sr_var_long_horizon = v_lh
 
             # Collect all positive-edge p-values into ONE global BH-FDR vector across M = total_trials
             fdr_slots: list[tuple[str, Any, float | None, float]] = []
@@ -7319,7 +7527,8 @@ def run_walk_forward_calibration(
 
             if include_market_view and market_view_cal.get("status") == "ready" and market_view_cal.get("calibrated"):
                 mv_cal = market_view_cal["calibrated"]
-                raw_p, p_fdr = _positive_edge_p_for_fdr(mv_cal.get("ic_t_stat"), int(mv_cal.get("ic_day_count") or 0))
+                mv_df_n = int(round(float(mv_cal.get("nw_effective_n") or mv_cal.get("ic_day_count") or 0)))
+                raw_p, p_fdr = _positive_edge_p_for_fdr(mv_cal.get("ic_t_stat"), max(2, mv_df_n))
                 fdr_slots.append(("market_view", None, raw_p, p_fdr))
 
             for s_id, entry in screener_cal.items():
@@ -7347,7 +7556,7 @@ def run_walk_forward_calibration(
                     dsr = deflated_sharpe_probability(
                         family_sleeves[key],
                         total_trials=eff_trials,
-                        sr_var_trials=sr_var_trials,
+                        sr_var_trials=sr_var_long_horizon,
                     )
                     t_val = cal.get("daily_t_stat")
                     passes_bonf = bool(t_val is not None and math.isfinite(float(t_val)) and float(t_val) >= bonf_t)
@@ -7375,7 +7584,14 @@ def run_walk_forward_calibration(
                 elif kind == "market_view":
                     mv_cal = market_view_cal["calibrated"]
                     mv_base = market_view_cal["baseline"]
-                    dsr = deflated_sharpe_probability(mv_ic_vec, total_trials=eff_trials)
+                    mv_sr_var = market_view_cal.get("trial_ic_ir_variance")
+                    mv_eff_n = market_view_cal.get("nw_effective_n")
+                    dsr = deflated_sharpe_probability(
+                        mv_ic_vec,
+                        total_trials=eff_trials,
+                        sr_var_trials=mv_sr_var,
+                        effective_sample_size=mv_eff_n,
+                    )
                     t_val = mv_cal.get("ic_t_stat")
                     passes_bonf = bool(t_val is not None and math.isfinite(float(t_val)) and float(t_val) >= bonf_t)
                     mv_reasons: list[str] = []
@@ -7391,12 +7607,15 @@ def run_walk_forward_calibration(
                         c_ir = mv_cal.get("ic_ir")
                         b_ir = mv_base.get("ic_ir") if mv_base else None
                         c_sp = mv_cal.get("top_bottom_spread_pct")
+                        c_bb = mv_cal.get("bull_bear_spread_pct")
                         if c_ic is None or c_ic <= 0.0:
                             mv_reasons.append("oos_rank_ic_not_positive")
                         if c_ir is None or c_ir <= 0.0:
                             mv_reasons.append("oos_ic_ir_not_positive")
                         if c_sp is None or c_sp <= 0.0:
                             mv_reasons.append("oos_quintile_spread_not_positive")
+                        if c_bb is None or c_bb <= 0.0:
+                            mv_reasons.append("oos_bull_bear_spread_not_positive")
                         if b_ic is not None and (c_ic is None or c_ic <= b_ic):
                             mv_reasons.append("does_not_beat_baseline_rank_ic")
                         if b_ir is not None and (c_ir is None or c_ir <= b_ir):
@@ -7420,10 +7639,16 @@ def run_walk_forward_calibration(
                 elif kind == "screener":
                     entry = screener_cal[key]
                     cal = entry["calibrated"]
+                    sc_eval_days = int(entry.get("evaluated_trading_days") or 0)
+                    sc_sr_var = (
+                        sr_var_long_horizon
+                        if sc_eval_days >= MIN_SCREENER_PROMOTION_DAYS
+                        else sr_var_trials
+                    )
                     dsr = deflated_sharpe_probability(
                         screener_sleeves.get(key, np.empty(0, dtype=np.float64)),
                         total_trials=eff_trials,
-                        sr_var_trials=sr_var_trials,
+                        sr_var_trials=sc_sr_var,
                     )
                     t_val = cal.get("daily_t_stat")
                     passes_bonf = bool(t_val is not None and math.isfinite(float(t_val)) and float(t_val) >= bonf_t)
@@ -7434,7 +7659,7 @@ def run_walk_forward_calibration(
                         fdr_q_value=q_val,
                         deflated_sharpe_prob=dsr,
                         plateau_stability=entry["plateau_stability"],
-                        evaluated_trading_days=int(entry.get("evaluated_trading_days") or 0),
+                        evaluated_trading_days=sc_eval_days,
                         require_250_days=True,
                         require_two_years=True,
                         fdr_alpha=FDR_ALPHA,
@@ -7455,7 +7680,7 @@ def run_walk_forward_calibration(
                     dsr = deflated_sharpe_probability(
                         cand_sleeves[key],
                         total_trials=eff_trials,
-                        sr_var_trials=sr_var_trials,
+                        sr_var_trials=sr_var_long_horizon,
                     )
                     t_val = oos.get("daily_t_stat")
                     passes_bonf = bool(t_val is not None and math.isfinite(float(t_val)) and float(t_val) >= bonf_t)

@@ -5,6 +5,7 @@
         <div class="page-head-main">
           <div class="page-meta">
             <span v-if="asOf" class="ui-pill accent num">基準日 {{ asOf }}</span>
+            <span v-if="staleState.isStale" class="ui-pill warn num">{{ staleState.label }}</span>
             <span class="ui-pill muted num">
               {{ query ? `符合 ${filteredItems.length} / ${items.length} 檔` : `共 ${items.length} 檔` }}
             </span>
@@ -35,15 +36,15 @@
       </div>
 
       <details class="ui-disclosure">
-        <summary>三重驗證條件與技術回測基線</summary>
+        <summary>三重驗證條件與相關量價策略參考（非本籌碼篩選回測）</summary>
         <div class="ui-disclosure__body">
           <p class="criteria-line">
-            同時檢視三項條件：技術面突破壓力價、投信近期初介入、同族群熱度達共識門檻。
+            同時符合三層條件：技術面突破壓力或均線放量轉強、投信近期初介入、同族群熱度達共識門檻且基本面營收 YoY &gt; 0、EPS &gt; 0。
           </p>
           <StrategyEvidence
             family="breakout"
-            title="三重驗證：突破技術基線"
-            note="技術回測驗證突破時機；投信初介入與族群熱度為當期疊加確認條件。"
+            title="相關量價策略參考：量價突破（非本籌碼篩選回測）"
+            note="本頁為當期技術＋投信＋族群與營收／EPS 交集篩選；此處僅供對照獨立的 60 日量價突破歷史基線，不代表本頁條件共享相同勝率。"
           />
         </div>
       </details>
@@ -88,7 +89,7 @@
               <td class="num align-right">{{ r.volume_ratio != null ? `${Number(r.volume_ratio).toFixed(2)}×` : "—" }}</td>
               <td class="num align-right">
                 <div class="positive">{{ r.trust_recent3_net != null ? Number(r.trust_recent3_net).toLocaleString() : "—" }}</div>
-                <small :class="['cell-sub', r.trust_prior7_net > 0 ? 'negative' : '']">
+                <small class="cell-sub">
                   前7日 {{ r.trust_prior7_net != null ? Number(r.trust_prior7_net).toLocaleString() : "—" }}
                 </small>
               </td>
@@ -117,7 +118,8 @@
 
 <script setup>
 import { computed, ref, shallowRef } from "vue";
-import { cachedFetch, fetchJson, isStaticApiMode } from "../stores/apiCache";
+import { cachedFetch, fetchJson, fetchStaticManifest, isStaticApiMode } from "../stores/apiCache";
+import { isScreenerStale } from "../models/chartModel.js";
 import FactorStateBadges from "../components/FactorStateBadges.vue";
 import StrategyEvidence from "../components/StrategyEvidence.vue";
 
@@ -125,11 +127,13 @@ const loading = ref(false);
 const error = ref("");
 const asOf = ref("");
 const items = shallowRef([]);
+const manifest = shallowRef(null);
 const query = ref("");
 
 const minVolume = ref(1500);
 const breakoutLookback = ref(100);
 const minIndustryBreadth = ref(0.35);
+const staleState = computed(() => isScreenerStale(asOf.value, manifest.value));
 
 const filteredItems = computed(() => {
   const q = query.value.toLowerCase();
@@ -155,13 +159,24 @@ function pct(v) {
   return Number.isFinite(n) ? `${(n * 100).toFixed(1)}%` : "—";
 }
 function tripleStates(row) {
+  if (Array.isArray(row?.factor_states) && row.factor_states.length) {
+    return row.factor_states;
+  }
+  const allThreeQualified = Number(row?.pillar_ok_count || 0) >= 3;
   const breakoutAvailable = row.pressure_break_price != null && row.close != null;
   const trustAvailable = row.trust_recent3_net != null && row.trust_prior7_net != null;
   const breadthAvailable = row.industry_breadth != null;
+  const techPass = allThreeQualified
+    || Number(row.close) >= Number(row.pressure_break_price) * 0.98
+    || (row.ma20 != null && Number(row.close) >= Number(row.ma20) * 0.98 && Number(row.volume_ratio || 0) >= 1.2);
+  const trustPass = allThreeQualified
+    || (Number(row.trust_recent3_net) > 0 && Number(row.trust_prior7_net) <= 0);
+  const breadthPass = allThreeQualified
+    || Number(row.industry_breadth) >= Number(minIndustryBreadth.value);
   return [
-    { id: "technical_breakout", state: !breakoutAvailable ? "unknown" : Number(row.close) >= Number(row.pressure_break_price) ? "pass" : "fail" },
-    { id: "trust_new_entry", state: !trustAvailable ? "unknown" : Number(row.trust_recent3_net) > 0 && Number(row.trust_prior7_net) <= 0 ? "pass" : "fail" },
-    { id: "industry_consensus", state: !breadthAvailable ? "unknown" : Number(row.industry_breadth) >= Number(minIndustryBreadth.value) ? "pass" : "fail" },
+    { id: "technical_breakout", state: !breakoutAvailable ? "unknown" : techPass ? "pass" : "fail" },
+    { id: "trust_new_entry", state: !trustAvailable ? "unknown" : trustPass ? "pass" : "fail" },
+    { id: "industry_consensus", state: !breadthAvailable ? "unknown" : breadthPass ? "pass" : "fail" },
   ];
 }
 function apiUrl() {
@@ -181,9 +196,13 @@ async function fetchData(force = false) {
   error.value = "";
   try {
     const url = apiUrl();
-    const data = await cachedFetch(`triple-confirm:${url}`, () => fetchJson(url, { force }), { force });
+    const [data, m] = await Promise.all([
+      cachedFetch(`triple-confirm:${url}`, () => fetchJson(url, { force }), { force }),
+      isStaticApiMode ? fetchStaticManifest({ force }) : Promise.resolve(null),
+    ]);
     asOf.value = data.as_of;
     items.value = data.items || [];
+    if (m) manifest.value = m;
   } catch (e) {
     error.value = e.message || "載入失敗";
     items.value = [];

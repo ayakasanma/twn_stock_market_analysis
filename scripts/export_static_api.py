@@ -57,7 +57,7 @@ from backend.services.screening_engine import (
 from backend.services.stock_theme import get_stock_theme, list_stock_themes
 from backend.services.entry_signal import build_entry_signals, integrate_strategy_decision
 from backend.services.strategy_lab import get_strategy_lab_snapshot
-from backend.services.stock_analysis import stock_analysis_payload
+from backend.services.stock_analysis import build_signal_alignment, stock_analysis_payload
 from backend.services.supply_chain_intelligence import prepare_supply_chain_export_cache
 from backend.services.industry_taxonomy import listed_global_leader_symbols, stock_search_index, supply_chain_map_payload
 from backend.services.sql_compat import FOUR_DIGIT_STOCK_SQL
@@ -1401,6 +1401,21 @@ def stock_analysis_fallback_payload(
         )
     except Exception:
         strategy_decision = None
+    try:
+        signal_alignment = build_signal_alignment(
+            {},
+            {"branches": []},
+            strategy_decision,
+            valuation={},
+        )
+    except Exception:
+        signal_alignment = {
+            "status": "neutral",
+            "severity": "none",
+            "conflict_code": "none",
+            "summary": "策略量價觀點與籌碼資金流未見明顯衝突。",
+            "axes": [],
+        }
     return {
         "stock_id": stock_id,
         "name": name,
@@ -1436,6 +1451,7 @@ def stock_analysis_fallback_payload(
         "institutional": {"institutions": [], "signals": []},
         "chip_conclusion": {},
         "strategy_decision": strategy_decision,
+        "signal_alignment": signal_alignment,
         "etf": empty_etf_exposure_payload(stock_id),
         "derivatives": {"convertible_bonds": [], "stock_futures": [], "interpretation": {}},
         "warrants": {"signal": "no_data"},

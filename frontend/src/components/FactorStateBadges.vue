@@ -9,7 +9,7 @@
       <span
         v-for="item in normalized"
         :key="item.id"
-        :class="['factor-badge', `state-${item.state || 'unknown'}`]"
+        :class="['factor-badge', badgeClass(item.state)]"
         :title="tooltip(item)"
       >
         <i>{{ stateIcon(item.state) }}</i>{{ factorLabel(item.id) }}
@@ -20,7 +20,7 @@
     <span
       v-for="item in normalized"
       :key="item.id"
-      :class="['factor-badge', `state-${item.state || 'unknown'}`]"
+      :class="['factor-badge', badgeClass(item.state)]"
       :title="tooltip(item)"
     >
       <i>{{ stateIcon(item.state) }}</i>{{ factorLabel(item.id) }}
@@ -35,6 +35,7 @@ const props = defineProps({
   items: { type: Array, default: () => [] },
   compact: { type: Boolean, default: false },
   summaryLabel: { type: String, default: "" },
+  polarity: { type: String, default: "bullish" },
 });
 
 const labels = {
@@ -42,6 +43,9 @@ const labels = {
   main_5d_buy: "主力5日",
   main_5d_sell: "主力5日轉賣",
   main_10d_buy: "主力10日",
+  capital_flow_5d: "近5日資金流",
+  tdcc_concentration: "集保集中",
+  tdcc_dispersion: "集保分散",
   top_branch_20pct: "最大分點20%",
   top10_buy_balance: "前十大買優",
   trust_volume_ratio_10pct: "投信量比10%",
@@ -64,6 +68,7 @@ const labels = {
   technical_breakout: "技術突破",
   trust_new_entry: "投信初介入",
   industry_consensus: "族群共識",
+  fundamental_growth: "營收獲利成長",
   pattern_match: "型態分數",
   trade_plan: "進出計畫",
   volume_confirmation: "量能確認",
@@ -72,8 +77,14 @@ const labels = {
 const sourceLabels = {
   broker_branch: "分點",
   institutional_proxy: "法人代理",
+  institutional_daily: "法人",
+  tdcc_small_accounts_levels_1_5: "集保小額",
+  tdcc_total_accounts: "集保總戶數",
+  tdcc: "集保",
+  tdcc_stale: "集保過期",
 };
 
+const isRiskMode = computed(() => props.polarity === "risk");
 const normalized = computed(() => (props.items || []).filter((item) => item && item.id));
 const passCount = computed(() => normalized.value.filter((item) => item.state === "pass").length);
 const failCount = computed(() => normalized.value.filter((item) => item.state === "fail" || item.state === "bear").length);
@@ -83,18 +94,44 @@ const summary = computed(() => normalized.value.map((item) => `${factorLabel(ite
 const compactLabel = computed(() => {
   if (props.summaryLabel) return props.summaryLabel;
   if (!availableCount.value) return "無可用因子";
+  if (isRiskMode.value) return `! 命中 ${passCount.value} / ${availableCount.value}`;
   return `✓ ${passCount.value} / ${availableCount.value}`;
 });
 const summaryTone = computed(() => {
   if (!availableCount.value) return "state-unknown";
+  if (isRiskMode.value) {
+    return passCount.value > 0 ? "state-risk-hit" : "state-neutral";
+  }
   if (passCount.value > 0 && passCount.value >= failCount.value) return "state-pass";
   if (failCount.value > passCount.value) return "state-fail";
   return "state-neutral";
 });
 
-function factorLabel(id) { return labels[id] || id; }
-function stateText(state) { return ({ pass: "通過", fail: "未通過", bear: "偏空", neutral: "中性", unknown: "缺資料" })[state] || "缺資料"; }
-function stateIcon(state) { return ({ pass: "✓", fail: "×", bear: "↓", neutral: "–", unknown: "?" })[state] || "?"; }
+function own(map, key) {
+  return typeof key === "string" && Object.hasOwn(map, key) ? map[key] : undefined;
+}
+function factorLabel(id) { return own(labels, id) || id; }
+function badgeClass(state) {
+  const s = state || "unknown";
+  if (isRiskMode.value) {
+    if (s === "pass" || s === "bear") return "state-risk-hit";
+    if (s === "fail" || s === "neutral") return "state-neutral";
+    return "state-unknown";
+  }
+  return `state-${s}`;
+}
+function stateText(state) {
+  if (isRiskMode.value) {
+    return own({ pass: "命中", fail: "未命中", bear: "命中", neutral: "未命中", unknown: "缺資料" }, state) || "缺資料";
+  }
+  return own({ pass: "通過", fail: "未通過", bear: "偏空", neutral: "中性", unknown: "缺資料" }, state) || "缺資料";
+}
+function stateIcon(state) {
+  if (isRiskMode.value) {
+    return own({ pass: "!", fail: "–", bear: "!", neutral: "–", unknown: "?" }, state) || "?";
+  }
+  return own({ pass: "✓", fail: "×", bear: "↓", neutral: "–", unknown: "?" }, state) || "?";
+}
 function valueText(value) {
   if (value == null || value === "") return "";
   const n = Number(value);
@@ -103,7 +140,7 @@ function valueText(value) {
 function tooltip(item) {
   const chunks = [`${factorLabel(item.id)}：${stateText(item.state)}`];
   if (item.value != null) chunks.push(`數值 ${valueText(item.value)}`);
-  if (item.source) chunks.push(`來源 ${sourceLabels[item.source] || item.source}`);
+  if (item.source) chunks.push(`來源 ${own(sourceLabels, item.source) || item.source}`);
   return chunks.join("；");
 }
 </script>
@@ -127,7 +164,7 @@ function tooltip(item) {
 }
 .factor-badge i { width: 0.78rem; font-style: normal; text-align: center; font-weight: 800; }
 .state-pass { background: var(--positive-weak); color: var(--positive); }
-.state-fail, .state-bear { background: var(--negative-weak); color: var(--negative); }
+.state-fail, .state-bear, .state-risk-hit { background: var(--negative-weak); color: var(--negative); }
 .state-neutral { background: var(--panel); color: var(--text-2); }
 .state-unknown { background: var(--panel); color: var(--muted); border: 1px solid var(--border); font-weight: 500; }
 

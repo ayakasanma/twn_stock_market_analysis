@@ -5,6 +5,7 @@
         <div class="page-head-main">
           <div class="page-meta">
             <span v-if="asOf" class="ui-pill accent num">基準日 {{ asOf }}</span>
+            <span v-if="staleState.isStale" class="ui-pill warn num">{{ staleState.label }}</span>
             <span class="ui-pill muted num">
               {{ query ? `符合 ${filteredItems.length} / ${items.length} 檔` : `共 ${items.length} 檔` }}
             </span>
@@ -19,15 +20,15 @@
       </div>
 
       <details class="ui-disclosure">
-        <summary>篩選條件與技術回測基線</summary>
+        <summary>篩選條件與相關量價策略參考（非本籌碼篩選回測）</summary>
         <div class="ui-disclosure__body">
           <p class="criteria-line">
-            主力 1 / 5 / 10 日皆買超且成交量 &gt; {{ minVolume.toLocaleString() }} 張，並檢視最大分點、前十大、投信量比／連買與集保集中（缺資料不計為通過）。
+            主力 1 / 5 / 10 日皆買超且成交量 &gt; {{ minVolume.toLocaleString() }} 張，並檢視最大分點、前十大、投信量比／連買與集保集中（缺資料或過期不計為通過）。
           </p>
           <StrategyEvidence
             family="breakout"
-            title="飆風向上股：技術回測基線"
-            note="驗證量價突破的歷史技術基線；主力、投信、分點與集保確認依各自實際覆蓋期判讀。"
+            title="相關量價策略參考：量價突破（非本籌碼篩選回測）"
+            note="本頁為當期主力與籌碼條件篩選；此處僅供對照獨立的 60 日量價突破歷史基線，不代表本頁籌碼條件已失敗或共享相同勝率。"
           />
         </div>
       </details>
@@ -95,7 +96,8 @@
 
 <script setup>
 import { computed, ref, shallowRef, onMounted } from "vue";
-import { cachedFetch, fetchJson } from "../stores/apiCache";
+import { cachedFetch, fetchJson, fetchStaticManifest, isStaticApiMode } from "../stores/apiCache";
+import { isScreenerStale } from "../models/chartModel.js";
 import FactorStateBadges from "../components/FactorStateBadges.vue";
 import StrategyEvidence from "../components/StrategyEvidence.vue";
 
@@ -103,9 +105,11 @@ const loading = ref(false);
 const error = ref("");
 const asOf = ref("");
 const items = shallowRef([]);
+const manifest = shallowRef(null);
 const query = ref("");
 const minVolume = 1000;
 const cacheKey = `rising?min_volume=${minVolume}`;
+const staleState = computed(() => isScreenerStale(asOf.value, manifest.value));
 
 const filteredItems = computed(() => {
   const q = query.value.toLowerCase();
@@ -140,13 +144,17 @@ async function fetchData(force = false) {
   loading.value = true;
   error.value = "";
   try {
-    const data = await cachedFetch(
-      cacheKey,
-      () => fetchJson("/api/screen/rising?min_volume=" + minVolume, { force }),
-      { force }
-    );
+    const [data, m] = await Promise.all([
+      cachedFetch(
+        cacheKey,
+        () => fetchJson("/api/screen/rising?min_volume=" + minVolume, { force }),
+        { force }
+      ),
+      isStaticApiMode ? fetchStaticManifest({ force }) : Promise.resolve(null),
+    ]);
     asOf.value = data.as_of;
     items.value = data.items || [];
+    if (m) manifest.value = m;
   } catch (e) {
     error.value = e.message || "載入失敗";
     items.value = [];

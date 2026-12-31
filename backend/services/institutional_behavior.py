@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from datetime import date
+import math
 from typing import Any
 
 from sqlalchemy import text
@@ -90,6 +91,7 @@ def institutional_behavior_summary(
     last20 = ordered_dates[-20:]
     prior20 = ordered_dates[-25:-5]
     volume_5d = sum(volume_by_date.get(d, 0.0) for d in last5)
+    volume_20d = sum(volume_by_date.get(d, 0.0) for d in last20)
     institutions: list[dict[str, Any]] = []
 
     for key in INSTITUTION_LABELS:
@@ -101,6 +103,7 @@ def institutional_behavior_summary(
         buy_days_5d = sum(1 for d in last5 if values.get(d, 0.0) > 0)
         sell_days_5d = sum(1 for d in last5 if values.get(d, 0.0) < 0)
         ratio_5d = net_5d / volume_5d * 100.0 if volume_5d > 0 else None
+        ratio_20d = net_20d / volume_20d * 100.0 if volume_20d > 0 else None
 
         weighted_cost_n = 0.0
         weighted_cost_d = 0.0
@@ -117,15 +120,15 @@ def institutional_behavior_summary(
             else None
         )
 
+        # Streak must be anchored to the latest trading session: a zero-net latest day
+        # ends any prior streak instead of skipping back weeks to an old streak.
         streak_side = None
         streak = 0
         for d in reversed(ordered_dates):
             net = values.get(d, 0.0)
             side = "buy" if net > 0 else "sell" if net < 0 else None
             if side is None:
-                if streak:
-                    break
-                continue
+                break
             if streak_side is None:
                 streak_side = side
             if side != streak_side:
@@ -141,6 +144,7 @@ def institutional_behavior_summary(
                 "net_20d_lots": _round(net_20d, 0),
                 "prior_20d_lots": _round(prior_20d, 0),
                 "net_5d_volume_pct": _round(ratio_5d),
+                "net_20d_volume_pct": _round(ratio_20d),
                 "buy_days_5d": buy_days_5d,
                 "sell_days_5d": sell_days_5d,
                 "streak_side": streak_side,
@@ -208,53 +212,134 @@ def institutional_behavior_summary(
     }
 
 
+def _finite_float(value: Any) -> float | None:
+    if value is None or isinstance(value, bool):
+        return None
+    try:
+        fv = float(value)
+    except (TypeError, ValueError, OverflowError):
+        return None
+    return fv if math.isfinite(fv) else None
+
+
+def _clip_pct(value: Any, bound: float = 15.0) -> float | None:
+    fv = _finite_float(value)
+    if fv is None:
+        return None
+    return max(-bound, min(bound, fv))
+
+
 def chip_conclusion(
     chip: dict[str, Any],
     institutional: dict[str, Any],
     key_branches: dict[str, Any],
 ) -> dict[str, Any]:
+    """Synthesize a calibrated 5–20d capital-flow chip conclusion.
+
+    - Uses ±15% clamped Foreign + Investment Trust 5d/20d volume-normalized flow
+      (eliminating the old ±2% saturation and removing signal double-counting).
+    - Assigns 0.0 weight to Dealer_Self (empirically negative forward IC).
+    - Guards against stale TDCC snapshots (``tdcc_stale=True`` contributes 0.0)
+      and uses symmetric TDCC concentration thresholds (±0.75%).
+    - Integrates de-biased 5d ``recent_battle`` score gap (or volume-scaled top-key
+      net fallback) instead of a binary sign step.
+    """
     score = 0.0
     reasons: list[str] = []
     by_id = {row.get("id"): row for row in institutional.get("institutions") or []}
-    for institution_id, weight in (("Foreign_Investor", 0.7), ("Investment_Trust", 1.0), ("Dealer_Self", 0.3)):
-        row = by_id.get(institution_id) or {}
-        ratio = row.get("net_5d_volume_pct")
-        if ratio is None:
-            continue
-        contribution = max(-2.0, min(2.0, float(ratio))) * weight
-        score += contribution
-    trust = by_id.get("Investment_Trust") or {}
-    if float(trust.get("net_5d_volume_pct") or 0.0) >= 1.0:
-        reasons.append("投信近 5 日加碼")
-    elif float(trust.get("net_5d_volume_pct") or 0.0) <= -1.0:
-        reasons.append("投信近 5 日調節")
 
-    custodian_change = chip.get("custodian_change_rate_pct")
-    if custodian_change is not None:
-        if float(custodian_change) <= -0.5:
+    # Foreign & Trust 5d + 20d blend (Dealer_Self weight intentionally 0.0).
+    for institution_id, weight, w5, w20 in (
+        ("Foreign_Investor", 0.7, 0.40, 0.60),
+        ("Investment_Trust", 1.0, 0.35, 0.65),
+        ("Dealer_Self", 0.0, 0.50, 0.50),
+    ):
+        if weight <= 0.0:
+            continue
+        row = by_id.get(institution_id) or {}
+        r5 = _clip_pct(row.get("net_5d_volume_pct"), 15.0)
+        r20 = _clip_pct(row.get("net_20d_volume_pct"), 15.0)
+        if r5 is not None and r20 is not None:
+            blended_pct = w5 * r5 + w20 * r20
+        elif r20 is not None:
+            blended_pct = r20
+        elif r5 is not None:
+            blended_pct = r5
+        else:
+            continue
+        # Scale ±15% linearly to ±3.0 raw units before weighting (5% -> 1.0).
+        score += (blended_pct / 5.0) * weight
+
+    foreign = by_id.get("Foreign_Investor") or {}
+    f_r5 = _clip_pct(foreign.get("net_5d_volume_pct"), 15.0)
+    f_r20 = _clip_pct(foreign.get("net_20d_volume_pct"), 15.0)
+    f_eff = (0.40 * f_r5 + 0.60 * f_r20) if (f_r5 is not None and f_r20 is not None) else (f_r20 if f_r20 is not None else f_r5)
+    if f_eff is not None:
+        if f_eff >= 3.0:
+            reasons.append("外資 5/20 日買盤偏強")
+        elif f_eff <= -3.0:
+            reasons.append("外資 5/20 日賣壓偏重")
+
+    trust = by_id.get("Investment_Trust") or {}
+    t_r5 = _clip_pct(trust.get("net_5d_volume_pct"), 15.0)
+    t_r20 = _clip_pct(trust.get("net_20d_volume_pct"), 15.0)
+    t_eff = (0.35 * t_r5 + 0.65 * t_r20) if (t_r5 is not None and t_r20 is not None) else (t_r20 if t_r20 is not None else t_r5)
+    if t_eff is not None:
+        if t_eff >= 1.5:
+            reasons.append("投信 5/20 日持續加碼")
+        elif t_eff <= -1.5:
+            reasons.append("投信 5/20 日持續調節")
+
+    cust_meta = chip.get("custodian") if isinstance(chip.get("custodian"), dict) else {}
+    tdcc_stale = bool(chip.get("custodian_stale") or cust_meta.get("tdcc_stale"))
+    cval = None if tdcc_stale else _finite_float(chip.get("custodian_change_rate_pct"))
+    if cval is not None:
+        if cval <= -0.75:
             score += 0.8
             reasons.append("集保戶數下降偏集中")
-        elif float(custodian_change) >= 1.0:
+        elif cval >= 0.75:
             score -= 0.8
             reasons.append("集保戶數增加偏分散")
 
-    recent_key = [row for row in key_branches.get("branches") or [] if row.get("is_key")]
-    key_net = sum(float(row.get("recent_5d_net") or 0.0) for row in recent_key[:5])
-    if key_net > 0:
-        score += 0.8
-        reasons.append("高可靠分點近 5 日偏買")
-    elif key_net < 0:
-        score -= 0.8
-        reasons.append("高可靠分點近 5 日偏賣")
+    battle = key_branches.get("recent_battle") if isinstance(key_branches, dict) else None
+    used_battle = False
+    if isinstance(battle, dict) and int(battle.get("coverage_days") or 0) >= 3:
+        winner = battle.get("winner")
+        buyers_raw = (battle.get("buyers") or {}).get("score") if isinstance(battle.get("buyers"), dict) else None
+        sellers_raw = (battle.get("sellers") or {}).get("score") if isinstance(battle.get("sellers"), dict) else None
+        buyers_s = _finite_float(buyers_raw)
+        sellers_s = _finite_float(sellers_raw)
+        if winner in {"buyers", "sellers", "balanced"} and buyers_s is not None and sellers_s is not None:
+            battle_diff = buyers_s - sellers_s
+            if math.isfinite(battle_diff):
+                score += max(-1.2, min(1.2, battle_diff / 15.0))
+                used_battle = True
+                if winner == "buyers":
+                    reasons.append("近 5 日分點買方占優")
+                elif winner == "sellers":
+                    reasons.append("近 5 日分點賣方占優")
 
-    negative_signals = [row for row in institutional.get("signals") or [] if row.get("tone") == "negative"]
-    positive_signals = [row for row in institutional.get("signals") or [] if row.get("tone") == "positive"]
-    score += min(1.0, len(positive_signals) * 0.5)
-    score -= min(1.0, len(negative_signals) * 0.5)
+    if not used_battle:
+        recent_key = [row for row in (key_branches.get("branches") or []) if isinstance(row, dict) and row.get("is_key")]
+        if recent_key:
+            key_vals = [
+                v for row in recent_key[:5]
+                if (v := _finite_float(row.get("recent_5d_net"))) is not None
+            ]
+            key_net = sum(key_vals) if key_vals else 0.0
+            if math.isfinite(key_net) and key_net != 0.0:
+                scaled = max(-0.8, min(0.8, key_net / 250.0 * 0.8))
+                score += scaled
+                if scaled >= 0.2:
+                    reasons.append("高可靠分點近 5 日偏買")
+                elif scaled <= -0.2:
+                    reasons.append("高可靠分點近 5 日偏賣")
 
-    if score >= 2.0:
+    if not math.isfinite(score):
+        score = 0.0
+    if score >= 1.5:
         label, level = "偏多籌碼", "good"
-    elif score <= -2.0:
+    elif score <= -1.5:
         label, level = "偏空籌碼", "bad"
     else:
         label, level = "中性籌碼", "neutral"
@@ -262,6 +347,8 @@ def chip_conclusion(
         "score": round(score, 2),
         "level": level,
         "label": label,
-        "reason": "、".join(reasons[:4]) or "法人、集保與高可靠分點尚未形成一致方向",
-        "method": "5 日法人強度 + 集保集中度 + 高可靠分點近期動向",
+        "reason": "、".join(reasons[:4]) or "法人、集保與分點攻防尚未形成一致方向",
+        "method": "5/20 日外資投信強度（±15% 去極值）+ 有效集保集中度 + 近 5 日分點攻防",
+        "horizon_label": "5–20日籌碼資金流",
+        "tdcc_stale": tdcc_stale,
     }

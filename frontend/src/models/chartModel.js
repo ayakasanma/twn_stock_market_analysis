@@ -347,6 +347,7 @@ export function assessWatchlistRowDate(row, context = null) {
 export function isStrategyDecisionExecutable(decision, context = null) {
   if (!decision || decision.is_active_signal === false) return false;
   if (decision.evidence_gate?.actionable !== true) return false;
+  if (decision.exit_alert?.triggered === true) return false;
   const finalDecision = decision.final_decision || decision.decision;
   if (!["buy_on_confirmation", "wait_pullback"].includes(finalDecision)) return false;
   if (!hasValidPriceRange(decision.entry?.range)) return false;
@@ -357,10 +358,142 @@ export function isWatchlistPlanExecutable(row, context = null) {
   const validation = row?.strategy_validation;
   if (!validation || validation.is_active_signal === false) return false;
   if (validation.evidence_gate?.actionable !== true) return false;
+  if (validation.exit_alert?.triggered === true) return false;
   const decision = validation.final_decision || validation.decision;
   if (!["buy_on_confirmation", "wait_pullback"].includes(decision)) return false;
   if (!hasValidPriceRange(row?.suggest_buy_range)) return false;
   return assessWatchlistRowDate(row, context).isConsistent;
+}
+
+export function isScreenerStale(asOf, manifest) {
+  const screenDate = normalizeIsoDate(asOf);
+  const manifestKlineDate = resolveManifestKlineDate(manifest);
+  const isStale = Boolean(screenDate && manifestKlineDate && manifestKlineDate > screenDate);
+  return {
+    isStale,
+    screenDate,
+    manifestKlineDate,
+    label: isStale ? `K 線已更新至 ${manifestKlineDate}（篩選待盤後重算）` : "",
+  };
+}
+
+export function describeWatchlistBlock(row, context = null) {
+  const validation = row?.strategy_validation;
+  if (!validation || typeof validation !== "object") {
+    return {
+      code: "no_signal",
+      badgeLabel: "無策略訊號",
+      badgeTone: "muted",
+      shortReason: "今日無策略訊號",
+      detailReason: "今日沒有經回測且已觸發的策略訊號",
+    };
+  }
+  const dateStatus = assessWatchlistRowDate(row, context);
+  if (dateStatus.isHistorical) {
+    const inactive = validation.is_active_signal === false;
+    return {
+      code: "historical",
+      badgeLabel: inactive ? "歷史・待更新" : "歷史訊號",
+      badgeTone: "warn",
+      shortReason: inactive ? "待盤後更新（原日未觸發）" : "待盤後完整重算",
+      detailReason: inactive
+        ? `盤後策略基準日 ${dateStatus.strategyDate}（K 線已更新至 ${dateStatus.latestKlineDate}），當日未觸發訊號`
+        : (dateStatus.detail || "歷史訊號，待完整盤後分析更新"),
+    };
+  }
+  if (!dateStatus.isConsistent) {
+    return {
+      code: "date_mismatch",
+      badgeLabel: dateStatus.label || "日期未對齊",
+      badgeTone: "muted",
+      shortReason: "日期未對齊",
+      detailReason: dateStatus.detail || "策略與 K 線日期未對齊，暫不提供進場價",
+    };
+  }
+  if (validation.exit_alert?.triggered === true) {
+    return {
+      code: "exit_alert",
+      badgeLabel: "出場警戒",
+      badgeTone: "neg",
+      shortReason: "主力投信同賣",
+      detailReason: "近 5 日分點主力與近 2 日投信同步轉賣，已觸發出場警戒",
+    };
+  }
+  const effDecision = String(validation.final_decision || validation.decision || "").trim();
+  const actionText = String(row?.action || "").trim();
+  if (effDecision === "avoid_or_reduce" || actionText === "避開／減碼") {
+    return {
+      code: "avoid_or_reduce",
+      badgeLabel: "避開／減碼",
+      badgeTone: "neg",
+      shortReason: "出貨警示",
+      detailReason: "觸發出貨避開警示，暫不提供可執行進場價",
+    };
+  }
+  if (validation.evidence_gate?.actionable !== true || effDecision === "wait_backtest_evidence") {
+    return {
+      code: "wait_backtest_evidence",
+      badgeLabel: "門檻未過",
+      badgeTone: "muted",
+      shortReason: "樣本外門檻未過",
+      detailReason: "樣本外淨期望／PF 門檻尚未通過或未知，不顯示進場價",
+    };
+  }
+  if (effDecision === "wait_chip_confirmation") {
+    const pass = finite(validation.chip_confirmation?.pass_count);
+    const req = finite(validation.chip_confirmation?.required_count);
+    const ratio = pass !== null && req !== null && req > 0 ? `（${pass}/${req}）` : "";
+    return {
+      code: "wait_chip_confirmation",
+      badgeLabel: "待籌碼確認",
+      badgeTone: "warn",
+      shortReason: `待籌碼確認${ratio}`,
+      detailReason: `技術訊號已觸發，但近期主力／集保籌碼尚未全數通過${ratio}`,
+    };
+  }
+  if (effDecision === "wait_entry_open") {
+    return {
+      code: "wait_entry_open",
+      badgeLabel: "待隔日開盤",
+      badgeTone: "accent",
+      shortReason: "待隔日開盤",
+      detailReason: "收盤後訊號成立，隔日開盤成交價尚未知，不預先臆造掛單價",
+    };
+  }
+  if (effDecision === "wait_integrated_confirmation" || actionText === "等待綜合條件確認") {
+    const tier = String(row?.valuation_tier || "").trim();
+    const score = finite(row?.setup_score);
+    const expensive = tier === "昂貴" || tier === "瘋狂";
+    const lowScore = score !== null && score < 62;
+    const parts = [];
+    if (expensive) parts.push(`估值為${tier}`);
+    if (lowScore) parts.push(`建倉評分 ${score.toFixed(1)} 低於 62`);
+    return {
+      code: "wait_integrated_confirmation",
+      badgeLabel: "待綜合確認",
+      badgeTone: "warn",
+      shortReason: expensive ? "估值偏貴" : lowScore ? "建倉分偏低" : "待綜合確認",
+      detailReason: parts.length
+        ? `技術訊號已觸發，但${parts.join("且")}，暫不提供進場價`
+        : "等待價格、估值與籌碼綜合條件改善",
+    };
+  }
+  if (validation.is_active_signal === false || effDecision === "wait_for_signal") {
+    return {
+      code: "wait_for_signal",
+      badgeLabel: "今日未觸發",
+      badgeTone: "muted",
+      shortReason: "今日未觸發",
+      detailReason: "所選策略今日尚未觸發進場條件",
+    };
+  }
+  return {
+    code: "pending",
+    badgeLabel: "觀察中",
+    badgeTone: "muted",
+    shortReason: "條件尚未成立",
+    detailReason: "訊號或確認條件尚未成立",
+  };
 }
 
 export function selectAnalysisPatternsForTimeframe(payloadPatterns, tf) {

@@ -5,6 +5,7 @@
         <div class="page-head-main">
           <div class="page-meta">
             <span v-if="asOf" class="ui-pill neg num">基準日 {{ asOf }}</span>
+            <span v-if="staleState.isStale" class="ui-pill warn num">{{ staleState.label }}</span>
             <span class="ui-pill muted num">
               {{ query ? `符合 ${filteredItems.length} / ${items.length} 檔` : `共 ${items.length} 檔` }}
             </span>
@@ -19,15 +20,15 @@
       </div>
 
       <details class="ui-disclosure">
-        <summary>警示條件與技術回測基線</summary>
+        <summary>警示條件與相關量價策略參考（非本籌碼篩選回測）</summary>
         <div class="ui-disclosure__body">
           <p class="criteria-line">
-            四項出貨警訊至少命中三項：短線漲多、主力持續賣超、散戶持續買超、集保戶數大增。
+            四項出貨警訊至少命中三項：短線漲多、主力持續賣超、散戶持續買超、集保戶數大增（缺資料或過期集保不計為命中）。
           </p>
           <StrategyEvidence
             family="distribution_warning"
-            title="出貨警示：技術回測基線"
-            note="回測以避開或減碼評估，不將空手計為放空獲利；主力、散戶與集保因子依實際歷史覆蓋判讀。"
+            title="相關量價策略參考：出貨警示（非本籌碼篩選回測）"
+            note="本頁為當期籌碼與價格出貨條件篩選；此處僅供對照獨立的量價爆量轉弱避跌基線（衡量避開跌幅，非做空獲利）。"
           />
         </div>
       </details>
@@ -65,7 +66,7 @@
               </td>
               <td class="num align-right score">{{ r.ranking_score != null ? Number(r.ranking_score).toLocaleString() : "—" }}</td>
               <td>
-                <FactorStateBadges :items="r.factor_states" />
+                <FactorStateBadges :items="r.factor_states" polarity="risk" />
                 <small class="cell-sub num">
                   命中 {{ r.score ?? "—" }}/{{ r.required ?? 3 }} 門檻
                   <template v-if="r.available_factor_count != null && r.available_factor_count < 4">
@@ -111,7 +112,8 @@
 
 <script setup>
 import { computed, ref, shallowRef, onMounted } from "vue";
-import { cachedFetch, fetchJson } from "../stores/apiCache";
+import { cachedFetch, fetchJson, fetchStaticManifest, isStaticApiMode } from "../stores/apiCache";
+import { isScreenerStale } from "../models/chartModel.js";
 import FactorStateBadges from "../components/FactorStateBadges.vue";
 import StrategyEvidence from "../components/StrategyEvidence.vue";
 
@@ -119,10 +121,12 @@ const loading = ref(false);
 const error = ref("");
 const asOf = ref("");
 const items = shallowRef([]);
+const manifest = shallowRef(null);
 const query = ref("");
 const lookback = 5;
 const riseThreshold = 10;
 const url = `/api/screen/high-risk?lookback=${lookback}&rise_threshold=${riseThreshold}&min_volume=1000`;
+const staleState = computed(() => isScreenerStale(asOf.value, manifest.value));
 
 const filteredItems = computed(() => {
   const q = query.value.toLowerCase();
@@ -163,9 +167,13 @@ async function fetchData(force = false) {
   loading.value = true;
   error.value = "";
   try {
-    const data = await cachedFetch(url, () => fetchJson(url, { force }), { force });
+    const [data, m] = await Promise.all([
+      cachedFetch(url, () => fetchJson(url, { force }), { force }),
+      isStaticApiMode ? fetchStaticManifest({ force }) : Promise.resolve(null),
+    ]);
     asOf.value = data.as_of;
     items.value = data.items || [];
+    if (m) manifest.value = m;
   } catch (e) {
     error.value = e.message || "載入失敗";
     items.value = [];

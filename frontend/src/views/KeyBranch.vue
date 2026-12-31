@@ -1,21 +1,22 @@
 <template>
   <div class="key-branch">
     <div class="tabs card" role="tablist" aria-label="關鍵分點模式">
-      <button type="button" role="tab" :aria-selected="tab === 'screen'" :class="{ active: tab === 'screen' }" @click="tab = 'screen'">每日掃描</button>
-      <button type="button" role="tab" :aria-selected="tab === 'deep'" :class="{ active: tab === 'deep' }" @click="tab = 'deep'">個股分點回測</button>
+      <button type="button" role="tab" :aria-selected="tab === 'screen'" :class="{ active: tab === 'screen' }" @click="tab = 'screen'">近10日分點掃描</button>
+      <button type="button" role="tab" :aria-selected="tab === 'deep'" :class="{ active: tab === 'deep' }" @click="tab = 'deep'">近180日歷史回測</button>
     </div>
 
     <!-- ============== TAB 1 : 每日掃描 ============== -->
     <div v-if="tab === 'screen'" class="card">
       <div class="page-head">
         <div>
-          <h2>關鍵分點每日掃描</h2>
+          <h2>關鍵分點每日掃描（近 {{ lookback }} 日）</h2>
           <p class="muted subtitle">
             篩選連續買超、Top3 分點高集中與累積淨買標的，並扣分過濾隔日沖主導。
           </p>
         </div>
         <div class="page-actions">
           <span v-if="asOf" class="ui-pill muted num">基準日 {{ asOf }} · {{ items.length }} 檔</span>
+          <span v-if="staleState.isStale" class="ui-pill warn num">{{ staleState.label }}</span>
           <button class="secondary" :disabled="loading" @click="fetchData(true)">{{ loading ? "載入中…" : "重新載入" }}</button>
         </div>
       </div>
@@ -42,7 +43,7 @@
           <thead>
             <tr>
               <th>標的</th>
-              <th>機會分數</th>
+              <th>{{ lookback }}日機會分</th>
               <th>累積淨買</th>
               <th>買超日</th>
               <th>Top3 集中度</th>
@@ -100,9 +101,9 @@
     <div v-else class="card">
       <div class="page-head">
         <div>
-          <h2>個股分點回測</h2>
+          <h2>個股分點回測（近 {{ deep.result?.lookback_days || deep.lookbackDays }} 日）</h2>
           <p class="muted subtitle">
-            回看歷史分點進出，計算隔日沖率、前瞻報酬、勝率與成本位置，找出真正具影響力的關鍵分點。
+            回看歷史分點進出，計算隔日沖率、前瞻超額報酬、勝率與成本位置，找出真正具影響力的關鍵分點。
           </p>
         </div>
         <span v-if="isStaticApiMode" class="ui-pill muted num">近 {{ deep.lookbackDays }} 日 · T+5 / T+10</span>
@@ -165,7 +166,7 @@
 
         <div v-if="deep.result.recent_battle" class="recent-battle-card">
           <div class="battle-title">
-            <strong>近 5 日買賣方攻防</strong>
+            <strong>近 5 日分點攻防（獨立於 {{ deep.result.lookback_days || 180 }} 日關鍵度）</strong>
             <span :class="['ui-pill', deep.result.recent_battle.winner === 'buyers' ? 'pos' : deep.result.recent_battle.winner === 'sellers' ? 'neg' : 'muted']">
               {{ winnerLabel(deep.result.recent_battle.winner) }}
             </span>
@@ -371,7 +372,8 @@
 import { ref, shallowRef, onMounted, onUnmounted, computed, reactive, nextTick, watch } from "vue";
 import { useRoute } from "vue-router";
 import { createChart, ColorType } from "lightweight-charts";
-import { cachedFetch, fetchJson, invalidatePrefix, isStaticApiMode } from "../stores/apiCache";
+import { cachedFetch, fetchJson, fetchStaticManifest, invalidatePrefix, isStaticApiMode } from "../stores/apiCache";
+import { isScreenerStale } from "../models/chartModel.js";
 import StockSearch from "../components/StockSearch.vue";
 
 const route = useRoute();
@@ -381,11 +383,13 @@ const loading = ref(false);
 const error = ref("");
 const asOf = ref("");
 const items = shallowRef([]);
+const manifest = shallowRef(null);
 const deepSearch = ref(null);
 
 const lookback = ref(10);
 const minTotalNet = ref(50);
 const minConcentration = ref(0.25);
+const staleState = computed(() => isScreenerStale(asOf.value, manifest.value));
 
 const apiUrl = computed(
   () =>
@@ -456,9 +460,13 @@ async function fetchData(force = false) {
   error.value = "";
   try {
     const url = apiUrl.value;
-    const data = await cachedFetch(`key-branch:${url}`, () => fetchJson(url, { force }), { force });
+    const [data, m] = await Promise.all([
+      cachedFetch(`key-branch:${url}`, () => fetchJson(url, { force }), { force }),
+      isStaticApiMode ? fetchStaticManifest({ force }) : Promise.resolve(null),
+    ]);
     asOf.value = data.as_of;
     items.value = data.items || [];
+    if (m) manifest.value = m;
   } catch (e) {
     error.value = e.message || "載入失敗";
     items.value = [];
@@ -506,11 +514,11 @@ let overlaySeq = 0;
 let deepSeq = 0;
 let unmounted = false;
 
-// 異常配色（K 線 markers 與清單 badge 共用）
+// 異常配色（與台股紅買／綠賣 K 線與圖表標記一致）
 const SEV_STRENGTH = { strong: 2, moderate: 1, normal: 0 };
 const COLOR = {
-  buy: { strong: "#34c759", moderate: "#2fae56", normal: "#248a3d" },
-  sell: { strong: "#ff3b30", moderate: "#e0271c", normal: "#b3261e" },
+  buy: { strong: "#ff3b30", moderate: "#e0271c", normal: "#b3261e" },
+  sell: { strong: "#34c759", moderate: "#2fae56", normal: "#1d9a44" },
   highlight: "#ffd43b",
 };
 function shortTypeText(type) {
@@ -670,7 +678,7 @@ function buildOverlayCharts() {
     .map((x) => ({
       time: x.date,
       value: Number(x.net || 0),
-      color: Number(x.net || 0) >= 0 ? "#34c759" : "#ff3b30",
+      color: Number(x.net || 0) >= 0 ? "#e0271c" : "#1d9a44",
     }))
     .sort((a, b) => (a.time < b.time ? -1 : a.time > b.time ? 1 : 0));
   const netUniq = [];
@@ -1035,8 +1043,8 @@ tr.flipRow { background: var(--negative-weak); }
   background: var(--warn-weak);
   border-color: var(--warn);
 }
-.ev-row.buy .ev-type { color: var(--positive); }
-.ev-row.sell .ev-type { color: var(--negative); }
+.ev-row.buy .ev-type { color: #e0271c; }
+.ev-row.sell .ev-type { color: #1d9a44; }
 .ev-date { color: var(--text-2); font-variant-numeric: tabular-nums; }
 .ev-sev {
   display: inline-block;
@@ -1090,8 +1098,8 @@ tr.flipRow { background: var(--negative-weak); }
   width: 8px; height: 8px; border-radius: 50%;
   display: inline-block; background: var(--muted);
 }
-.ov-filters label.chip .chip-dot.buy { background: var(--positive); }
-.ov-filters label.chip .chip-dot.sell { background: var(--negative); }
+.ov-filters label.chip .chip-dot.buy { background: #e0271c; }
+.ov-filters label.chip .chip-dot.sell { background: #1d9a44; }
 .ov-filters label.chip .chip-dot.sev-strong { background: var(--negative); }
 .ov-filters label.chip .chip-dot.sev-moderate { background: #e08700; }
 .ov-filters label.chip .chip-dot.sev-normal { background: var(--muted); }

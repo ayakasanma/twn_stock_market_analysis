@@ -198,7 +198,7 @@ const asOfLabel = computed(() => {
 });
 const signals = computed(() => {
   const rising = (dashboard.value?.rising_storm || []).slice(0, 2).map((item) => ({ ...item, kind: "rising", label: "量價轉強", tone: "hot", note: "飆風向上" }));
-  const swing = (dashboard.value?.swing_main || []).slice(0, 2).map((item) => ({ ...item, kind: "swing", label: "主力波段", tone: "focus", note: "近 20 日籌碼集中" }));
+  const swing = (dashboard.value?.swing_main || []).slice(0, 2).map((item) => ({ ...item, kind: "swing", label: "主力波段", tone: "focus", note: "近 20 日法人買超與均線結構" }));
   const risk = (dashboard.value?.high_risk || []).slice(0, 1).map((item) => ({ ...item, kind: "risk", label: "風險警示", tone: "risk", note: "留意出貨壓力" }));
   return [...rising, ...swing, ...risk];
 });

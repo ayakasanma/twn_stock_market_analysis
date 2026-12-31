@@ -9,7 +9,8 @@
         <div class="page-actions">
           <template v-if="meta">
             <span class="ui-pill muted num">基準日 {{ meta.as_of || "-" }}</span>
-            <span v-if="displayDataIsToday" class="ui-pill pos">今日最新</span>
+            <span v-if="staleState.isStale" class="ui-pill warn num">{{ staleState.label }}</span>
+            <span v-else-if="displayDataIsToday" class="ui-pill pos">今日最新</span>
             <span v-else-if="isStaticApiMode || meta.is_trading_day" class="ui-pill warn" :title="`台北今日 ${displayToday}，尚未更新至今日盤後`">盤後待更新</span>
             <span v-if="!isStaticApiMode && meta.rebuilt" class="ui-pill accent">已重算</span>
           </template>
@@ -63,12 +64,12 @@
     </div>
 
     <details class="ui-disclosure evidence-fold">
-      <summary>布林收斂突破十年回測證據（供參考，非各型態通用勝率）</summary>
+      <summary>相關量價策略參考：布林收斂突破十年回測（非各型態通用勝率）</summary>
       <div class="ui-disclosure__body">
         <StrategyEvidence
           family="boll_squeeze"
-          title="技術型態：布林收斂突破證據"
-          note="下方型態排行屬當日掃描，回測證據僅代表布林收斂突破家族，不代表所有型態共享相同勝率。"
+          title="相關量價策略參考：布林收斂突破（非本型態排行回測）"
+          note="下方型態排行屬當日幾何型態掃描；此處回測證據僅代表獨立的布林收斂突破家族，不代表各型態共享相同勝率。"
         />
       </div>
     </details>
@@ -263,7 +264,8 @@
 
 <script setup>
 import { computed, ref, shallowRef, watch } from "vue";
-import { cachedFetch, fetchJson, invalidatePrefix, isStaticApiMode } from "../stores/apiCache";
+import { cachedFetch, fetchJson, fetchStaticManifest, invalidatePrefix, isStaticApiMode } from "../stores/apiCache";
+import { isScreenerStale } from "../models/chartModel.js";
 import { taipeiDate } from "../utils/intradayBoard";
 import StrategyEvidence from "../components/StrategyEvidence.vue";
 
@@ -271,6 +273,7 @@ const FILTER_KEY = "patternRankings:filters";
 const loading = ref(false);
 const error = ref("");
 const meta = ref(null);
+const manifest = shallowRef(null);
 const sections = shallowRef([]);
 const weightedRankings = shallowRef([]);
 const rankMode = ref("pattern");
@@ -291,6 +294,7 @@ const displayDataIsToday = computed(() => {
   if (!meta.value?.as_of) return false;
   return isStaticApiMode ? String(meta.value.as_of) === displayToday.value : Boolean(meta.value.data_is_today);
 });
+const staleState = computed(() => isScreenerStale(meta.value?.as_of, manifest.value));
 
 function tfLabel(tf) {
   return tf === "D" ? "日線" : tf === "W" ? "週線" : tf;
@@ -429,7 +433,10 @@ async function load(options = {}) {
     });
     const url = `/api/screen/pattern-rankings?${q.toString()}`;
     const cacheKey = isStaticApiMode ? url : `/api/screen/pattern-rankings?top_n=20&min_volume=${minVolume.value || 0}`;
-    const json = await cachedFetch(cacheKey, () => fetchJson(url, { force: refreshCache }), { force: refreshCache });
+    const [json, m] = await Promise.all([
+      cachedFetch(cacheKey, () => fetchJson(url, { force: refreshCache }), { force: refreshCache }),
+      isStaticApiMode ? fetchStaticManifest({ force: refreshCache }) : Promise.resolve(null),
+    ]);
     meta.value = {
       as_of: json.as_of,
       today: json.today,
@@ -439,6 +446,7 @@ async function load(options = {}) {
     };
     sections.value = json.sections || [];
     weightedRankings.value = json.weighted_rankings || [];
+    if (m) manifest.value = m;
   } catch (e) {
     error.value = e.message || "載入失敗";
     sections.value = [];

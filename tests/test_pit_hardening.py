@@ -625,7 +625,7 @@ class ScreeningAndBacktestPitTests(unittest.TestCase):
             c_leg = bulk_custodian_change(db, friday, strict_pit=False)["2330"]
             c_pit = bulk_custodian_change(db, friday, strict_pit=True)["2330"]
             self.assertEqual(c_leg["people"], 6000)
-            self.assertEqual(c_leg["delta"], 1000.0)
+            self.assertEqual(c_leg["delta"], 1200.0)
             self.assertEqual(c_pit["people"], 4800)
             self.assertEqual(c_pit["delta"], -200.0)
 
@@ -2206,7 +2206,7 @@ class ValuationEtfEntryPitTests(unittest.TestCase):
 
             item_clean = clean_res["items"][0]
             self.assertEqual(item_clean["valuation_tier"], "特價")
-            self.assertEqual(item_clean["score_breakdown"]["valuation"], 20.0)
+            self.assertEqual(item_clean["score_breakdown"]["valuation"], 6.0)
             self.assertEqual(item_clean["forecast_eps"], 25.0)
             self.assertIsNotNone(item_clean["key_branch"])
             self.assertFalse(item_clean["key_branch"]["next_day_risk"])
@@ -2217,10 +2217,10 @@ class ValuationEtfEntryPitTests(unittest.TestCase):
             self.assertEqual(item_empty["valuation_tier"], "未知")
             self.assertEqual(item_empty["score_breakdown"]["valuation"], 0.0)
 
-            # Default legacy call reads valuation_snapshot ('瘋狂', -12) and branch_point_nature ('next_day').
+            # Default legacy call reads valuation_snapshot ('瘋狂', -14) and branch_point_nature ('next_day').
             item_leg = legacy_res["items"][0]
             self.assertEqual(item_leg["valuation_tier"], "瘋狂")
-            self.assertEqual(item_leg["score_breakdown"]["valuation"], -12.0)
+            self.assertEqual(item_leg["score_breakdown"]["valuation"], -14.0)
             self.assertTrue(item_leg["key_branch"]["next_day_risk"])
 
             # Now append future rows across ALL tables and verify total look-ahead invariance on read-only immutable DB!

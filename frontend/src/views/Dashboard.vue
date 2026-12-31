@@ -4,6 +4,7 @@
       <div class="page-head-main">
         <div class="page-meta">
           <span v-if="asOf" class="ui-pill accent num">基準日 {{ asOf }}</span>
+          <span v-if="staleState.isStale" class="ui-pill warn num">{{ staleState.label }}</span>
           <span v-if="catchUpMsg">{{ catchUpMsg }}</span>
         </div>
       </div>
@@ -70,6 +71,7 @@
                     <div class="stock-cell-head">
                       <span class="stock-cell-code">{{ r.stock_id }}</span>
                       <router-link :to="`/chart?stock_id=${r.stock_id}&auto=1`" class="stock-link">{{ r.name || r.stock_id }}</router-link>
+                      <span v-if="riskOverlapTag(r.stock_id)" :class="['ui-pill', riskOverlapTag(r.stock_id).tone]">{{ riskOverlapTag(r.stock_id).label }}</span>
                     </div>
                   </td>
                   <td class="num align-right">{{ fmtInt(r.volume) }}</td>
@@ -154,6 +156,7 @@
                     <div class="stock-cell-head">
                       <span class="stock-cell-code">{{ r.stock_id }}</span>
                       <router-link :to="`/chart?stock_id=${r.stock_id}&auto=1`" class="stock-link">{{ r.name || r.stock_id }}</router-link>
+                      <span v-if="riskOverlapTag(r.stock_id)" :class="['ui-pill', riskOverlapTag(r.stock_id).tone]">{{ riskOverlapTag(r.stock_id).label }}</span>
                     </div>
                   </td>
                   <td class="num align-right positive"><strong>{{ r.count_bull }}</strong></td>
@@ -198,9 +201,10 @@
                     <div class="stock-cell-head">
                       <span class="stock-cell-code">{{ r.stock_id }}</span>
                       <router-link :to="`/chart?stock_id=${r.stock_id}&auto=1`" class="stock-link">{{ r.name || r.stock_id }}</router-link>
+                      <span v-if="riskOverlapTag(r.stock_id)" :class="['ui-pill', riskOverlapTag(r.stock_id).tone]">{{ riskOverlapTag(r.stock_id).label }}</span>
                     </div>
                   </td>
-                  <td class="num align-right positive">{{ fmtInt(r.net_10d) }}</td>
+                  <td class="num align-right positive">{{ fmtInt(r.net_20d ?? r.net_10d) }}</td>
                   <td class="num align-right">{{ fmtSignedPct(r.price_above_ma20_pct, 2) }}</td>
                   <td class="num align-right" title="數值越低代表成交量越穩定">{{ r.volume_stability != null ? r.volume_stability.toFixed(2) : "—" }}</td>
                   <td :class="['num align-right', r.custodian_change != null && r.custodian_change < 0 ? 'positive' : (r.custodian_change > 0 ? 'negative' : 'muted')]">
@@ -277,13 +281,15 @@
 
 <script setup>
 import { computed, reactive, ref, shallowRef, onMounted } from "vue";
-import { cachedFetch, fetchJson, invalidatePrefix, isStaticApiMode } from "../stores/apiCache";
+import { cachedFetch, fetchJson, fetchStaticManifest, invalidatePrefix, isStaticApiMode } from "../stores/apiCache";
+import { isScreenerStale } from "../models/chartModel.js";
 
 const DEFAULT_PREVIEW = 6;
 const loading = ref(false);
 const error = ref("");
 const asOf = ref("");
 const data = shallowRef(null);
+const manifest = shallowRef(null);
 const url = "/api/dashboard";
 
 const catchingUp = ref(false);
@@ -297,6 +303,17 @@ const sevenList = computed(() => data.value?.seven_factors_top || []);
 const pressureList = computed(() => data.value?.next_day_pressure || []);
 const swingList = computed(() => data.value?.swing_main || []);
 const swingLookback = computed(() => swingList.value[0]?.lookback || 20);
+const staleState = computed(() => isScreenerStale(asOf.value, manifest.value));
+const riskIds = computed(() => new Set(riskList.value.map((r) => String(r?.stock_id || "").trim()).filter(Boolean)));
+const pressureIds = computed(() => new Set(pressureList.value.map((r) => String(r?.stock_id || "").trim()).filter(Boolean)));
+
+function riskOverlapTag(stockId) {
+  const sid = String(stockId || "").trim();
+  if (!sid) return null;
+  if (riskIds.value.has(sid)) return { label: "同列高風險", tone: "neg" };
+  if (pressureIds.value.has(sid)) return { label: "同列賣壓", tone: "warn" };
+  return null;
+}
 
 const summaryCards = computed(() => [
   { key: "rising", label: "飆風向上", count: risingList.value.length, tone: "pos", hint: "點擊聚焦" },
@@ -370,9 +387,13 @@ async function fetchData(force = false) {
   loading.value = true;
   error.value = "";
   try {
-    const json = await cachedFetch(url, () => fetchJson(url, { force }), { force });
+    const [json, m] = await Promise.all([
+      cachedFetch(url, () => fetchJson(url, { force }), { force }),
+      isStaticApiMode ? fetchStaticManifest({ force }) : Promise.resolve(null),
+    ]);
     asOf.value = json.as_of;
     data.value = json;
+    if (m) manifest.value = m;
   } catch (e) {
     error.value = e.message || "載入失敗";
     data.value = null;

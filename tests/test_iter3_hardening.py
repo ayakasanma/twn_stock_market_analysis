@@ -121,7 +121,18 @@ class TestIter3WhiteBoxHardening(unittest.TestCase):
         with Session(engine) as db:
             with patch(
                 "backend.services.strategy_lab.bulk_branch_nets",
-                return_value={"2330": {5: float("-inf")}, "2317": {5: 100.0}, "2454": {5: -10.0}},
+                return_value={
+                    "2330": {5: float("-inf"), "main_5d_vol_pct": float("nan")},
+                    "2317": {5: 100.0, "main_5d_vol_pct": 2.0},
+                    "2454": {5: -100.0, "main_5d_vol_pct": -2.5},
+                },
+            ), patch(
+                "backend.services.strategy_lab.bulk_institutional_5d_net",
+                return_value={
+                    "2330": {"inst_5d_net_lots": float("inf"), "inst_5d_vol_pct": float("-inf"), "is_fresh": True},
+                    "2317": {"inst_5d_net_lots": 50.0, "inst_5d_vol_pct": 1.2, "is_fresh": True},
+                    "2454": {"inst_5d_net_lots": -60.0, "inst_5d_vol_pct": -1.8, "is_fresh": True},
+                },
             ), patch(
                 "backend.services.strategy_lab.bulk_custodian_structure",
                 return_value={
@@ -138,7 +149,11 @@ class TestIter3WhiteBoxHardening(unittest.TestCase):
                 },
             ), patch(
                 "backend.services.strategy_lab.bulk_trust_metrics",
-                return_value={"2330": {"net_2d_lots": float("-inf")}, "2317": {"net_2d_lots": 30.0}, "2454": {"net_2d_lots": -5.0}},
+                return_value={
+                    "2330": {"net_2d_lots": float("-inf"), "trust_2d_vol_pct": float("-inf"), "is_fresh": True},
+                    "2317": {"net_2d_lots": 30.0, "trust_2d_vol_pct": 1.0, "is_fresh": True},
+                    "2454": {"net_2d_lots": -30.0, "trust_2d_vol_pct": -1.5, "is_fresh": True},
+                },
             ):
                 res = strategy_lab._apply_current_chip_confirmations(
                     db,
@@ -155,25 +170,32 @@ class TestIter3WhiteBoxHardening(unittest.TestCase):
         # 2330: poisoned non-finite factors -> unknown/None, downgraded to wait_chip_confirmation, no exit alert
         r_bad = by_sid["2330"]
         self.assertEqual(r_bad["decision"], "wait_chip_confirmation")
+        self.assertEqual(r_bad["final_decision"], "wait_chip_confirmation")
         self.assertEqual(r_bad["chip_confirmation"]["status"], "insufficient")
         factors = {f["id"]: f for f in r_bad["chip_confirmation"]["factors"]}
-        for fid in ("main_5d_buy", "retail_selling", "custodian_accounts_decreasing"):
+        for fid in ("capital_flow_5d", "tdcc_concentration"):
             self.assertEqual(factors[fid]["state"], "unknown")
             self.assertIsNone(factors[fid]["value"])
+        legacy_factors = {f["id"]: f for f in r_bad["chip_confirmation"]["legacy_factors"]}
+        for fid in ("main_5d_buy", "retail_selling", "custodian_accounts_decreasing"):
+            self.assertEqual(legacy_factors[fid]["state"], "unknown")
+            self.assertIsNone(legacy_factors[fid]["value"])
         self.assertFalse(r_bad["exit_alert"]["triggered"])
         for ef in r_bad["exit_alert"]["factors"]:
             self.assertEqual(ef["state"], "unknown")
             self.assertIsNone(ef["value"])
 
-        # 2317: healthy positive control -> passes all 3 factors, retains buy_on_confirmation, no exit alert
+        # 2317: healthy positive control -> passes capital flow & TDCC concentration, retains buy_on_confirmation
         r_ok = by_sid["2317"]
         self.assertEqual(r_ok["chip_confirmation"]["status"], "pass")
         self.assertEqual(r_ok["decision"], "buy_on_confirmation")
+        self.assertEqual(r_ok["final_decision"], "buy_on_confirmation")
         self.assertFalse(r_ok["exit_alert"]["triggered"])
 
-        # 2454: negative branch + negative trust positive control -> triggers exit alert
+        # 2454: meaningful negative branch + negative trust selling -> triggers exit alert & avoid_or_reduce
         r_exit = by_sid["2454"]
         self.assertTrue(r_exit["exit_alert"]["triggered"])
+        self.assertEqual(r_exit["final_decision"], "avoid_or_reduce")
 
     def test_gap_c3_a06_reconcile_tranches_extreme_stop_no_inf(self) -> None:
         plan = {

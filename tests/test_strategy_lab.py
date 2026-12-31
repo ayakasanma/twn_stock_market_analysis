@@ -157,7 +157,11 @@ class StrategyPointInTimeTests(unittest.TestCase):
         self.assertIn(short_view["stance"], {"bullish", "bearish"})
         self.assertGreaterEqual(short_view["score"], -100.0)
         self.assertLessEqual(short_view["score"], 100.0)
-        self.assertEqual(short_view["coverage_ratio"], 0.63)
+        self.assertEqual(short_view["coverage_ratio"], 0.36)
+        self.assertNotEqual(short_view["confidence"], "high")
+        self.assertEqual(short_view["factor_scope"], "ohlcv_trend_defense")
+        self.assertEqual(short_view["horizon_label"], "5–20日量價防禦")
+        self.assertIn(short_view["conviction"], {"low", "medium", "high"})
         self.assertEqual({driver["id"] for driver in short_view["drivers"]}, {"volatility"})
         self.assertEqual(
             set(short_view["missing_factors"]),
@@ -167,7 +171,7 @@ class StrategyPointInTimeTests(unittest.TestCase):
         self.assertEqual(short_view["score"], vol_driver["score"])
         self.assertIn("not_probability", short_view["note"])
 
-        # >=252 bars: both annual_high_proximity (0.27) and volatility (0.63) are active -> exact 0.30/0.70 ratio.
+        # >=252 bars: both annual_high_proximity (0.54) and volatility (0.36) are active -> exact 0.60/0.40 ratio.
         long_features, _ = build_kline_features(_raw_kline(days=260))
         long_stock = long_features[long_features["stock_id"] == "2317"]
         long_view = _market_view(long_stock)
@@ -176,7 +180,7 @@ class StrategyPointInTimeTests(unittest.TestCase):
         self.assertEqual(long_view["coverage_ratio"], 0.9)
         self.assertEqual(long_view["missing_factors"], ["theme_opportunity"])
         expected_score = round(
-            0.30 * by_id["annual_high_proximity"]["score"] + 0.70 * by_id["volatility"]["score"],
+            0.60 * by_id["annual_high_proximity"]["score"] + 0.40 * by_id["volatility"]["score"],
             2,
         )
         self.assertAlmostEqual(long_view["score"], expected_score, places=2)
@@ -189,14 +193,15 @@ class StrategyPointInTimeTests(unittest.TestCase):
                 "confidence": 0.8,
             }
         ]
-        # <252 bars: coverage advances from 0.63 -> 0.73
+        # <252 bars: coverage advances from 0.36 -> 0.46 (confidence still capped below high)
         short_features, _ = build_kline_features(_raw_kline(days=80))
         short_base = _market_view(short_features[short_features["stock_id"] == "2330"])
         short_view = _with_theme_opportunity(short_base, theme_payload)
 
         driver = next(item for item in short_view["drivers"] if item["id"] == "theme_opportunity")
         self.assertGreater(driver["score"], 0)
-        self.assertEqual(short_view["coverage_ratio"], 0.73)
+        self.assertEqual(short_view["coverage_ratio"], 0.46)
+        self.assertNotEqual(short_view["confidence"], "high")
         self.assertLessEqual(short_view["coverage_ratio"], 1.0)
         self.assertIn("not realized revenue", short_view["theme_policy"])
 
@@ -296,9 +301,15 @@ class StrategyPointInTimeTests(unittest.TestCase):
         )[0]
 
         self.assertTrue(row["evidence_gate"]["actionable"])
+        self.assertEqual(row["decision"], "wait_entry_open")
+        self.assertEqual(row["entry"]["range"], [])
         self.assertEqual(row["exit"]["policy"], "time_or_emergency_stop")
         self.assertEqual(row["exit"]["time_stop_days"], 20)
-        self.assertIsNotNone(row["exit"]["stop"])
+        self.assertIsNone(row["exit"]["stop"])
+        self.assertTrue(row["exit"]["backtest_rule_aligned"])
+        self.assertIsNotNone(row["research_execution"])
+        self.assertEqual(row["research_execution"]["stop_pct"], 20.0)
+        self.assertIsNotNone(row["research_execution"]["reference_close_stop"])
         self.assertEqual(row["exit"]["targets"], [])
         self.assertIsNone(row["exit"]["trailing_stop_pct"])
         self.assertIsNone(row["risk_reward"])
@@ -551,7 +562,8 @@ class StrategyPointInTimeTests(unittest.TestCase):
             waiting = _apply_current_chip_confirmations(None, date(2026, 7, 10), [base])[0]
         self.assertEqual(waiting["decision"], "wait_chip_confirmation")
         self.assertEqual(waiting["chase"], "do_not_chase")
-        self.assertEqual(waiting["chip_confirmation"]["available_count"], 2)
+        self.assertEqual(waiting["chip_confirmation"]["available_count"], 1)
+        self.assertEqual(waiting["chip_confirmation"]["required_count"], 2)
         self.assertEqual(waiting["entry"]["range"], [])
         self.assertEqual(waiting["exit"]["targets"], [])
         self.assertIsNone(waiting["exit"]["stop"])
@@ -569,6 +581,7 @@ class StrategyPointInTimeTests(unittest.TestCase):
                 [{"stock_id": "2330", "decision": "wait_for_signal", "chase": "do_not_chase"}],
             )[0]
         self.assertTrue(result["exit_alert"]["triggered"])
+        self.assertEqual(result["final_decision"], "avoid_or_reduce")
 
     def test_every_covered_stock_gets_one_explicit_wait_decision_when_no_signal_is_active(self):
         features, _ = build_kline_features(_raw_kline())
@@ -615,7 +628,10 @@ class StrategyPointInTimeTests(unittest.TestCase):
         )[0]
 
         self.assertEqual(decision["market_view"]["stance"], "bullish")
-        self.assertIn(decision["family"], {"breakout", "ma20_pullback", "persistent_momentum"})
+        self.assertIn(
+            decision["family"],
+            {"annual_high_proximity", "breakout", "ma20_pullback", "persistent_momentum"},
+        )
         self.assertEqual(decision["decision"], "wait_for_signal")
         self.assertEqual(decision["entry"]["range"], [])
         self.assertIsNone(decision["exit"]["stop"])
@@ -1205,46 +1221,46 @@ class StrategySnapshotTests(unittest.TestCase):
 
 class MarketViewCalibrationM3Tests(unittest.TestCase):
     def test_exact_calibrated_weights_and_composite_score_on_252_bar_multi_stock_fixture(self):
-        self.assertEqual(MARKET_VIEW_CALIBRATION_ID, "mv_low_vol_only_v1")
+        self.assertEqual(MARKET_VIEW_CALIBRATION_ID, "mv_ahp_downside_vol_v2")
         self.assertEqual(
             MARKET_VIEW_CALIBRATED_OHLCV_WEIGHTS,
-            {"annual_high_proximity": 0.30, "volatility": 0.70},
+            {"annual_high_proximity": 0.60, "volatility": 0.40},
         )
         self.assertEqual(
             _MARKET_VIEW_WEIGHTS,
-            {"annual_high_proximity": 0.27, "volatility": 0.63, "theme_opportunity": 0.10},
+            {"annual_high_proximity": 0.54, "volatility": 0.36, "theme_opportunity": 0.10},
         )
         self.assertAlmostEqual(sum(_MARKET_VIEW_WEIGHTS.values()), 1.0, places=12)
 
         dates = pd.bdate_range("2024-01-02", periods=260)
         rows = []
-        # 3 stocks with distinct volatilities and distinct distances from 252d high:
-        # 1101: ultra-low volatility, at 52w high (ratio=1.0 -> ahp=+100, vol=+100 -> composite=+100)
-        # 2201: medium volatility, 15% below 52w high (ratio=0.85 -> ahp=0, vol=0 -> composite=0)
-        # 3301: high volatility, 30%+ below 52w high (ratio<=0.70 -> ahp=-100, vol=-100 -> composite=-100)
+        # 3 stocks with distinct downside semi-volatilities and distances from 252d high:
+        # 1101: zero downside volatility, at 52w high (ratio=1.00 -> ahp=+100, dvol=+100 -> composite=+100)
+        # 2201: medium downside volatility, 25% below 52w high (ratio=0.75 -> ahp=0, dvol=0 -> composite=0)
+        # 3301: high downside volatility, 50% below 52w high (ratio=0.50 -> ahp=-100, dvol=-100 -> composite=-100)
         for idx, d in enumerate(dates):
-            # 1101: smooth tiny oscillation rising into high at end
+            # 1101: smooth monotonic rise into high at end (zero negative daily returns -> lowest downside vol)
             c1 = 100.0 + idx * 0.05
             h1 = c1 if idx == len(dates) - 1 else c1 + 0.01
             rows.append({"stock_id": "1101", "date": d, "open": c1, "high": h1, "low": c1 - 0.01, "close": c1, "volume": 1000})
 
-            # 2201: peak of 200.0 on bar 100, then settles around 170.0 (ratio = 170/200 = 0.85) with medium swings
+            # 2201: peak of 200.0 on bar 100, settles around 150.0 (ratio = 150/200 = 0.75) with medium swings
             if idx == 100:
-                c2, h2 = 170.0, 200.0
+                c2, h2 = 150.0, 200.0
             else:
-                c2 = 170.0 + (1.5 if idx % 2 == 0 else -1.5)
+                c2 = 150.0 + (1.5 if idx % 2 == 0 else -1.5)
                 if idx == len(dates) - 1:
-                    c2 = 170.0
+                    c2 = 150.0
                 h2 = c2 + 0.2
             rows.append({"stock_id": "2201", "date": d, "open": c2, "high": h2, "low": c2 - 0.2, "close": c2, "volume": 1000})
 
-            # 3301: peak of 200.0 on bar 100, ends at 120.0 (ratio = 0.60 -> clipped -100) with high swings
+            # 3301: peak of 200.0 on bar 100, ends at 100.0 (ratio = 0.50 -> -100) with high swings
             if idx == 100:
-                c3, h3 = 120.0, 200.0
+                c3, h3 = 100.0, 200.0
             else:
-                c3 = 120.0 + (5.0 if idx % 2 == 0 else -5.0)
+                c3 = 100.0 + (5.0 if idx % 2 == 0 else -5.0)
                 if idx == len(dates) - 1:
-                    c3 = 120.0
+                    c3 = 100.0
                 h3 = c3 + 0.5
             rows.append({"stock_id": "3301", "date": d, "open": c3, "high": h3, "low": c3 - 0.5, "close": c3, "volume": 1000})
 

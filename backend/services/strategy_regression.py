@@ -2759,14 +2759,26 @@ def compute_market_view_history(features: pd.DataFrame) -> dict[str, np.ndarray]
         )
         ahp_raw = np.where(
             np.isfinite(ahp_ratio),
-            np.clip((ahp_ratio - 0.85) / 0.15 * 100.0, -100.0, 100.0),
+            np.clip(
+                (ahp_ratio - strategy_lab.ANNUAL_HIGH_PROXIMITY_CENTER)
+                / strategy_lab.ANNUAL_HIGH_PROXIMITY_HALF_WIDTH
+                * 100.0,
+                -100.0,
+                100.0,
+            ),
             np.nan,
         )
     ahp_score = _py_round_array(ahp_raw, 2)
 
-    # Factor 4: defensive low-volatility cross-sectional rank score
+    # Factor 4: defensive downside semi-volatility cross-sectional rank score
     if "volatility20_market_score" in features.columns:
         vol_raw = pd.to_numeric(features["volatility20_market_score"], errors="coerce").to_numpy(dtype=np.float64)
+    elif "downside_volatility20" in features.columns and "date" in features.columns:
+        vol_raw = strategy_lab._compute_volatility_market_score(
+            features["date"],
+            features["downside_volatility20"],
+            disc_arr,
+        )
     elif "volatility20" in features.columns and "date" in features.columns:
         vol_raw = strategy_lab._compute_volatility_market_score(
             features["date"],
@@ -2839,13 +2851,14 @@ def compute_market_view_history(features: pd.DataFrame) -> dict[str, np.ndarray]
     cov_ratio = np.where(cov_ratio == 0.0, 0.0, cov_ratio)
 
     abs_w = np.abs(raw_weighted)
+    has_ahp = w_a > 0.0
     confidence = np.where(
         quarantined,
         "low",
         np.where(
-            (cov_ratio_raw >= 0.50 - 1e-12) & (abs_w >= 45.0),
+            has_ahp & (cov_ratio_raw >= 0.50 - 1e-12) & (abs_w >= 45.0),
             "high",
-            np.where((cov_ratio_raw >= 0.40 - 1e-12) & (abs_w >= 20.0), "medium", "low"),
+            np.where((cov_ratio_raw >= 0.30 - 1e-12) & (abs_w >= 20.0), "medium", "low"),
         ),
     )
 
@@ -2975,9 +2988,16 @@ def _evaluate_market_view_strategy(
 ) -> dict[str, Any]:
     strategy_id = STRATEGY_LAB_MARKET_VIEW_ID
     display_name, category, direction = STRATEGY_METADATA[strategy_id]
+    ahp_w = float(strategy_lab._MARKET_VIEW_WEIGHTS.get("annual_high_proximity", 0.0))
+    vol_w = float(strategy_lab._MARKET_VIEW_WEIGHTS.get("volatility", 0.0))
+    ohlcv_cov = ahp_w + vol_w
     caveats = [
         "theme_opportunity_overlay_excluded_current_context_only_no_historical_pit_series",
-        "calibrated_ohlcv_factors_only:annual_high_proximity=0.27,volatility=0.63(max_ohlcv_coverage=0.90;calibration_id=mv_low_vol_only_v1)",
+        (
+            f"calibrated_ohlcv_factors_only:annual_high_proximity={ahp_w:.2f},"
+            f"volatility={vol_w:.2f}(downside_semi_vol;max_ohlcv_coverage={ohlcv_cov:.2f};"
+            f"calibration_id={strategy_lab.MARKET_VIEW_CALIBRATION_ID})"
+        ),
     ]
     if use_adjusted:
         caveats.append("adjusted_prices_used_for_forward_returns_raw_ohlc_used_for_signals")
@@ -5663,23 +5683,30 @@ def _evaluate_all_screeners(
                     sid = str(s_item["stock_id"])
                     if sid not in equity_sids:
                         continue
+                    count_bull = int(s_item.get("count_bull") or 0)
+                    count_bear = int(s_item.get("count_bear") or 0)
+                    net_score = int(s_item.get("net_score") if s_item.get("net_score") is not None else (count_bull - count_bear))
                     if sid in hr_set:
                         label = "strong_sell"
-                    elif int(s_item.get("count_bear") or 0) >= 5:
+                    elif count_bear >= 4 and net_score <= -3:
                         label = "strong_sell"
-                    elif int(s_item.get("count_bull") or 0) >= 5:
+                    elif count_bull >= 4 and count_bear == 0:
                         label = "strong_buy"
                     else:
                         nets = inst_nets.get(sid, {})
                         m1, m5, m10 = nets.get(1), nets.get(5), nets.get(10)
                         # Exact parity with screening_engine._kd_cross & bulk_kd_cross (>= 2 valid KD bars in (as_of - 42d, as_of])
                         kd_val = s_item.get("kd")
-                        if m1 and m5 and m10 and m1 > 0 and m5 > 0 and m10 > 0 and kd_val == "golden":
-                            label = "normal_buy"
-                        elif int(s_item.get("count_bull") or 0) >= 1 or (m1 and m1 > 0):
-                            label = "observe_buy"
-                        elif m1 is not None and m5 is not None and m1 < 0 and m5 < 0 and kd_val == "death":
+                        if (count_bear > count_bull and count_bear >= 2) or (
+                            m1 is not None and m5 is not None and m1 < 0 and m5 < 0 and kd_val == "death" and net_score <= 0
+                        ):
                             label = "normal_sell"
+                        elif (
+                            m1 and m5 and m10 and m1 > 0 and m5 > 0 and m10 > 0 and kd_val == "golden" and net_score >= 0
+                        ) or (count_bull >= 3 and net_score >= 2):
+                            label = "normal_buy"
+                        elif net_score > 0:
+                            label = "observe_buy"
                         else:
                             label = "neutral"
 

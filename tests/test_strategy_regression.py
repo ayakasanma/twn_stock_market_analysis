@@ -2360,8 +2360,13 @@ class TestParityPITAndEndToEndRegression(unittest.TestCase):
                     "VALUES (?,'1011',100,101,99,100,2000,?,?)",
                     (d_obj.isoformat(), kd_k, kd_d),
                 )
-            # 5 sell rows: 2025-04-10 is 35d before 2025-05-15 (outside 27d window for lb=5, inside 42d for lb=10!)
-            for inst_d in ("2025-04-10", "2025-05-12", "2025-05-13", "2025-05-14", "2025-05-15"):
+            # 5 sell rows + 1 neutral (0-net) streak breaker: 3 rows are 35-37d before 2025-05-15
+            # (outside 27d window for lb=5, inside 42d for lb=10). Breaking the 3-day streak keeps
+            # count_bear=1 (KD death only), isolating the 27d vs 42d main_5 parity test.
+            conn.execute(
+                "INSERT INTO institutional_daily (date,stock_id,name,buy,sell) VALUES ('2025-05-13','1011','Foreign_Investor',1000,1000)"
+            )
+            for inst_d in ("2025-04-08", "2025-04-09", "2025-04-10", "2025-05-14", "2025-05-15"):
                 conn.execute(
                     "INSERT INTO institutional_daily (date,stock_id,name,buy,sell) "
                     "VALUES (?,'1011','Foreign_Investor',0,300000)",
