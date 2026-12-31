@@ -19,9 +19,10 @@ from backend.database import Base
 from backend.services.ai_availability import _check_gemini
 from backend.services.chart_ai import _gemini_once, rule_based_analysis
 from backend.services.data_loader import load_daily_chip_from_tpex_csv, load_kline
-from backend.services.data_status import database_status
+import math
+from backend.services.data_status import database_status, stock_data_coverage
 from backend.services.db_migrations import register_sqlite_pragmas, run_migrations
-from backend.services.etf_holdings_loader import stock_etf_exposure
+from backend.services.etf_holdings_loader import empty_etf_exposure_payload, stock_etf_exposure
 from backend.services.eps_loader import _cumulative_to_single, _parse_openapi_quarter
 from backend.services.financial_loader import (
     _load_eps_by_per_quarter,
@@ -49,8 +50,9 @@ from backend.services.supply_chain_intelligence import (
     prepare_supply_chain_export_cache,
     supply_chain_snapshot,
 )
+from backend.services.stock_analysis import stock_analysis_payload
 from backend.services.watchlist_store import import_watchlist
-from scripts.export_static_api import preload_etf_exposure_by_stock
+from scripts.export_static_api import empty_etf_exposure, preload_etf_exposure_by_stock
 
 
 def _make_memory_session() -> tuple[object, Session]:
@@ -219,18 +221,18 @@ class BackendCoreRegressionTests(unittest.TestCase):
                 "backend.services.financial_loader._fetch_tpex_per_map",
                 return_value={},
             ):
-                _load_eps_by_per_quarter(db, date(2026, 3, 1), date(2026, 4, 1))
+                written = _load_eps_by_per_quarter(db, date(2026, 3, 1), date(2026, 4, 1))
 
+            self.assertEqual(written, 0)
             rows = {
                 str(r[0]): (float(r[1]), str(r[2]), int(r[3]), int(r[4]))
                 for r in db.execute(
                     text("SELECT stock_id, eps_basic, source, year, quarter FROM quarterly_eps")
                 ).fetchall()
             }
-            # Real sinotrade EPS must remain untouched.
+            # Real sinotrade EPS must remain untouched and pe_implied must never be written (V-ACC-02).
             self.assertEqual(rows["2330"], (12.34, "sinotrade", 2026, 1))
-            # Missing stock receives pe_implied with year/quarter populated.
-            self.assertEqual(rows["8358"], (10.0, "pe_implied", 2026, 1))
+            self.assertNotIn("8358", rows)
         finally:
             db.close()
             engine.dispose()
@@ -504,10 +506,510 @@ class BackendCoreRegressionTests(unittest.TestCase):
             preloaded = preload_etf_exposure_by_stock(db)
             self.assertIsNotNone(preloaded)
             self.assertEqual(preloaded["2330"], stock_etf_exposure(db, "2330"))
-            self.assertNotIn("8358", preloaded)
+            # 8358 was held by 00981A on 2026-07-09 and absent on 2026-07-10 -> full recent exit (ETF-F4).
+            self.assertIn("8358", preloaded)
+            self.assertEqual(preloaded["8358"], stock_etf_exposure(db, "8358"))
+            self.assertEqual(preloaded["8358"]["holder_count"], 0)
+            self.assertEqual(preloaded["8358"]["exited_etf_count"], 1)
+            self.assertEqual(preloaded["8358"]["selling_etf_count"], 1)
+            self.assertEqual(preloaded["8358"]["net_change_shares"], -50000)
+            self.assertEqual(preloaded["8358"]["signal"], "net_outflow")
+            self.assertEqual(len(preloaded["8358"]["recent_exits"]), 1)
+            # Unheld & non-exited stock falls back identically to empty_etf_exposure_payload.
+            self.assertNotIn("9999", preloaded)
+            self.assertEqual(empty_etf_exposure("9999"), stock_etf_exposure(db, "9999"))
+            self.assertEqual(empty_etf_exposure("9999"), empty_etf_exposure_payload("9999"))
+            self.assertEqual(empty_etf_exposure("9999")["signal"], "none")
+            self.assertEqual(empty_etf_exposure("9999")["net_change_shares"], 0)
         finally:
             db.close()
             engine.dispose()
+
+    def test_preload_etf_exposure_corrupt_exits_single_snapshot_and_analysis_parity(self):
+        engine, db = _make_memory_session()
+        try:
+            db.execute(
+                text(
+                    """
+                    INSERT INTO stock_basic(stock_id, name, industry, type)
+                    VALUES ('2317', '鴻海', '其他電子業', 'twse'),
+                           ('2454', '聯發科', '半導體業', 'twse'),
+                           ('2882', '國泰金', '金融保險業', 'twse'),
+                           ('9999', '未持有股', '其他', 'twse')
+                    """
+                )
+            )
+            db.execute(
+                text(
+                    """
+                    INSERT INTO kline_technical(date, stock_id, open, high, low, close, volume)
+                    VALUES ('2026-07-10', '2317', 200, 205, 198, 202, 10000),
+                           ('2026-07-10', '2454', 1200, 1210, 1190, 1205, 5000),
+                           ('2026-07-10', '2882', 60, 61, 59, 60.5, 8000),
+                           ('2026-07-10', '9999', 20, 21, 19, 20.5, 1000)
+                    """
+                )
+            )
+            db.execute(
+                text(
+                    """
+                    INSERT INTO etf_basic(etf_id, name, is_active, updated_at)
+                    VALUES ('00981A', '主動統一', 1, '2026-07-10'),
+                           ('0056',   '元大高股息', 0, '2026-07-10')
+                    """
+                )
+            )
+            # Note: '00999X' is intentionally absent from etf_basic and must be excluded from both items & exits.
+            db.execute(
+                text(
+                    """
+                    INSERT INTO etf_holdings(date, etf_id, stock_id, stock_name, weight_pct, shares)
+                    VALUES
+                      ('2026-07-09', '00981A', '2317', '鴻海', -1.5, -500),
+                      ('2026-07-09', '00981A', '2454', '聯發科', 0.0, 0.0),
+                      ('2026-07-10', '00981A', '2330', '台積電', 10.0, 100000),
+                      ('2026-07-10', '0056',   '2882', '國泰金', 4.5, 200000),
+                      ('2026-07-09', '00999X', '9999', '未持有股', 3.0, 30000),
+                      ('2026-07-10', '00999X', '2330', '台積電', 5.0, 10000)
+                    """
+                )
+            )
+            db.commit()
+
+            preloaded = preload_etf_exposure_by_stock(db)
+            self.assertIsNotNone(preloaded)
+            json.dumps(preloaded, allow_nan=False)
+
+            # Corrupt negative exit row must NOT invert into positive change_shares.
+            self.assertEqual(preloaded["2317"], stock_etf_exposure(db, "2317"))
+            self.assertEqual(preloaded["2317"]["exited_etf_count"], 1)
+            self.assertIsNone(preloaded["2317"]["recent_exits"][0]["prev_shares"])
+            self.assertIsNone(preloaded["2317"]["recent_exits"][0]["prev_weight_pct"])
+            self.assertIsNone(preloaded["2317"]["recent_exits"][0]["change_shares"])
+            self.assertEqual(preloaded["2317"]["signal"], "insufficient_history")
+            self.assertIsNone(preloaded["2317"]["net_change_shares"])
+
+            # Zero-share exit must normalize to +0.0 (never -0.0).
+            self.assertEqual(preloaded["2454"], stock_etf_exposure(db, "2454"))
+            zero_exit = preloaded["2454"]["recent_exits"][0]
+            self.assertEqual(zero_exit["change_shares"], 0.0)
+            self.assertEqual(math.copysign(1.0, zero_exit["change_shares"]), 1.0)
+            self.assertEqual(math.copysign(1.0, zero_exit["change_weight_pct"]), 1.0)
+
+            # Single-snapshot holding -> insufficient_history with net_change_shares=None.
+            self.assertEqual(preloaded["2882"], stock_etf_exposure(db, "2882"))
+            self.assertEqual(preloaded["2882"]["signal"], "insufficient_history")
+            self.assertIsNone(preloaded["2882"]["net_change_shares"])
+
+            # Unheld stock whose only ETF is missing from etf_basic -> absent from preloaded, signal="none".
+            self.assertNotIn("9999", preloaded)
+            for sid in ("2317", "2454", "2882", "9999"):
+                live = stock_etf_exposure(db, sid)
+                ana = stock_analysis_payload(db, sid, export_context={"etf_exposure_by_stock": preloaded})
+                self.assertEqual(ana["etf"], live, msg=f"analysis ETF mismatch for {sid}")
+        finally:
+            db.close()
+            engine.dispose()
+
+    def test_data_status_valuation_coverage_audit_readonly_fail_closed_and_per_etf_max_date(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            db_path = Path(tmp) / "status_test.db"
+            engine = create_engine(
+                f"sqlite:///{db_path}",
+                connect_args={"check_same_thread": False},
+            )
+            register_sqlite_pragmas(engine)
+            import backend.models  # noqa: F401
+            Base.metadata.create_all(bind=engine)
+            run_migrations(engine)
+            SessionCls = sessionmaker(bind=engine)
+            db = SessionCls()
+            try:
+                db.execute(
+                    text(
+                        """
+                        INSERT INTO stock_basic(stock_id, name, industry, type)
+                        VALUES ('2330', '台積電', '半導體業', 'twse'),
+                               ('8358', '金居', '電子零組件業', 'tpex')
+                        """
+                    )
+                )
+                db.execute(
+                    text(
+                        """
+                        INSERT INTO kline_technical(date, stock_id, open, high, low, close, volume)
+                        VALUES ('2026-06-30', '2330', 1000, 1010, 995, 1005, 30000),
+                               ('2026-06-30', '8358', 80, 82, 79, 81, 5000)
+                        """
+                    )
+                )
+                # Staggered ETF disclosures + malformed date string that would beat '2026-06-30' in ASCII sort.
+                db.execute(
+                    text(
+                        """
+                        INSERT INTO etf_holdings(date, etf_id, stock_id, stock_name, weight_pct, shares)
+                        VALUES ('2026-06-30', '00981A', '2330', '台積電', 10.0, 100000),
+                               ('2026-06-29', '0050',   '2330', '台積電', 55.0, 500000),
+                               ('not-a-date', '0050',   '8358', '金居',    1.0,  10000)
+                        """
+                    )
+                )
+                # 16 real quarters for 2330, 4 real quarters + 1 pe_implied row for 8358.
+                eps_rows = []
+                for idx in range(16):
+                    yr = 2022 + idx // 4
+                    q = (idx % 4) + 1
+                    mo = q * 3
+                    day = 31 if mo in (3, 12) else 30
+                    eps_rows.append(
+                        {"d": f"{yr}-{mo:02d}-{day:02d}", "sid": "2330", "eps": 8.0 + idx * 0.2, "src": "mops", "y": yr, "q": q}
+                    )
+                for q in range(1, 5):
+                    mo = q * 3
+                    day = 31 if mo in (3, 12) else 30
+                    eps_rows.append(
+                        {"d": f"2025-{mo:02d}-{day:02d}", "sid": "8358", "eps": 1.5, "src": "sinotrade", "y": 2025, "q": q}
+                    )
+                eps_rows.append({"d": "2026-03-31", "sid": "8358", "eps": 6.0, "src": "pe_implied", "y": 2026, "q": 1})
+                db.execute(
+                    text(
+                        """
+                        INSERT INTO quarterly_eps(date, stock_id, eps_basic, source, year, quarter, updated_at)
+                        VALUES (:d, :sid, :eps, :src, :y, :q, '2026-06-30')
+                        """
+                    ),
+                    eps_rows,
+                )
+                # 12 months of revenue for 2330.
+                db.execute(
+                    text(
+                        """
+                        INSERT INTO monthly_revenue(date, stock_id, revenue_year, revenue_month, revenue, yoy_pct)
+                        VALUES (:d, '2330', :y, :m, 200000000000, 15.0)
+                        """
+                    ),
+                    [{"d": f"2025-{m:02d}-10", "y": 2025, "m": m} for m in range(1, 13)],
+                )
+                # 20 valid monthly_pe rows for 2330 + 2 outlier rows for 8358.
+                pe_rows = []
+                for idx in range(20):
+                    yr = 2024 + (idx + 6) // 12
+                    mo = ((idx + 6) % 12) + 1
+                    pe_rows.append({"ym": f"{yr}-{mo:02d}", "sid": "2330", "pe": 20.0 + idx * 0.2})
+                pe_rows.append({"ym": "2026-01", "sid": "8358", "pe": 250.0})
+                pe_rows.append({"ym": "2026-02", "sid": "8358", "pe": -5.0})
+                db.execute(
+                    text("INSERT INTO monthly_pe(ym, stock_id, close_avg, ttm_eps, pe, updated_at) VALUES (:ym, :sid, 100, 5, :pe, '2026-06-30')"),
+                    pe_rows,
+                )
+                db.execute(
+                    text(
+                        """
+                        INSERT INTO daily_market_valuation(date, stock_id, official_pe, pb_ratio, dividend_yield, source, updated_at)
+                        VALUES ('2026-06-30', '2330', 22.0, 6.1, 1.8, 'twse', '2026-06-30'),
+                               ('2026-06-30', '8358', NULL, 2.4, 0.0, 'tpex', '2026-06-30')
+                        """
+                    )
+                )
+                db.execute(
+                    text(
+                        """
+                        INSERT INTO stock_capital_snapshot(stock_id, date, issued_common_shares, diluted_shares, source_name, source_url, updated_at)
+                        VALUES ('2330', '2026-06-30', 25932733242, 25932733242, 'mops', 'https://example.test', '2026-06-30'),
+                               ('9103', '2026-06-30', 500000000, 500000000, 'mops', 'https://example.test', '2026-06-30')
+                        """
+                    )
+                )
+                db.execute(
+                    text(
+                        """
+                        INSERT INTO forward_eps_estimate(estimate_id, stock_id, target_year, eps, institution, source_url, published_at, discovered_at, review_status, updated_at)
+                        VALUES ('e1', '2330', 2026, 55.0, 'InstA', 'https://example.test/1', '2026-06-20', '2026-06-20', 'approved', '2026-06-20'),
+                               ('e2', '8358', 2026, 4.5,  'InstB', 'https://example.test/2', '2026-06-25', '2026-06-25', 'pending',  '2026-06-25'),
+                               ('e3', '8358', 2026, 9.9,  'InstC', 'https://example.test/3', '2026-06-26', '2026-06-26', 'rejected', '2026-06-26')
+                        """
+                    )
+                )
+                db.execute(
+                    text(
+                        """
+                        INSERT INTO valuation_snapshot(stock_id, as_of, status, updated_at)
+                        VALUES ('2330', '2026-06-30', 'ok_own_pe', '2026-06-30'),
+                               ('8358', '2026-06-30', 'no_eps',    '2026-06-30')
+                        """
+                    )
+                )
+                db.execute(
+                    text(
+                        """
+                        INSERT INTO data_quality_audit(audit_id, run_at, check_type, rows_checked, affected_count, fixed_count, details_json)
+                        VALUES ('val-audit-1', '2026-06-30T18:00:00', 'valuation', 40, 1, 0, '{"status":"degraded"}')
+                        """
+                    )
+                )
+                db.commit()
+            finally:
+                db.close()
+                engine.dispose()
+
+            # Read-only verification under PRAGMA query_only=ON.
+            ro_engine = create_engine(
+                f"sqlite:///file:{db_path}?mode=ro&uri=true",
+                connect_args={"check_same_thread": False, "uri": True},
+            )
+            ro_db = sessionmaker(bind=ro_engine)()
+            try:
+                ro_db.execute(text("PRAGMA query_only = ON"))
+                cov_2330 = next(
+                    item for item in stock_data_coverage(ro_db, q="2330")["items"] if item["stock_id"] == "2330"
+                )
+                self.assertEqual(cov_2330["etf_holder_count"], 2)
+                cov_8358 = next(
+                    item for item in stock_data_coverage(ro_db, q="8358")["items"] if item["stock_id"] == "8358"
+                )
+                self.assertEqual(cov_8358["etf_holder_count"], 0)
+
+                status = database_status(ro_db)
+                json.dumps(status, allow_nan=False)
+                cov = status["coverage"]
+                self.assertEqual(cov["quarterly_eps"]["rows"], 21)
+                self.assertEqual(cov["quarterly_eps"]["real_rows"], 20)
+                self.assertEqual(cov["quarterly_eps"]["pe_implied_rows"], 1)
+                self.assertEqual(cov["quarterly_eps"]["pe_implied_stocks"], 1)
+                self.assertEqual(cov["quarterly_eps"]["stocks_ge_4q"], 2)
+                self.assertEqual(cov["quarterly_eps"]["stocks_ge_16q"], 1)
+                self.assertAlmostEqual(cov["quarterly_eps"]["avg_quarters_per_stock"], 10.0)
+                self.assertEqual(cov["quarterly_eps"]["source_counts"]["mops"], 16)
+                self.assertEqual(cov["quarterly_eps"]["source_counts"]["pe_implied"], 1)
+
+                self.assertEqual(cov["monthly_revenue"]["stocks_ge_12m"], 1)
+                self.assertEqual(cov["monthly_pe"]["valid_stocks"], 1)
+                self.assertEqual(cov["monthly_pe"]["ready_20m_stocks"], 1)
+                self.assertEqual(cov["monthly_pe"]["outlier_rows"], 2)
+                self.assertEqual(cov["daily_market_valuation"]["pb_covered_stocks"], 2)
+                self.assertEqual(cov["daily_market_valuation"]["yield_covered_stocks"], 2)
+                self.assertEqual(cov["daily_market_valuation"]["official_pe_covered_stocks"], 1)
+                self.assertEqual(cov["stock_capital_snapshot"]["tdr_rows"], 1)
+                self.assertEqual(cov["forward_eps_estimate"]["approved_rows"], 1)
+                self.assertEqual(cov["forward_eps_estimate"]["pending_rows"], 1)
+                self.assertEqual(cov["forward_eps_estimate"]["rejected_rows"], 1)
+                self.assertEqual(cov["valuation_snapshot"]["ok_stocks"], 1)
+                self.assertEqual(cov["valuation_snapshot"]["latest_date"], "2026-06-30")
+                self.assertEqual(cov["valuation_snapshot"]["status_counts"], {"no_eps": 1, "ok_own_pe": 1})
+                self.assertIsInstance(cov["valuation_audit"], dict)
+                self.assertEqual(cov["valuation_quality_audit"]["run_at"], "2026-06-30T18:00:00")
+
+                cat_keys = {c["key"] for c in status["categories"]}
+                self.assertTrue(
+                    {
+                        "quarterly_eps",
+                        "monthly_revenue",
+                        "monthly_pe",
+                        "daily_market_valuation",
+                        "stock_capital_snapshot",
+                        "forward_eps_estimate",
+                        "valuation_snapshot",
+                        "valuation_quality_audit",
+                    }
+                    <= cat_keys
+                )
+
+                # Fail-closed when audit_valuation_data raises an exception.
+                with patch("backend.services.data_status.audit_valuation_data", side_effect=RuntimeError("audit boom")):
+                    degraded = database_status(ro_db)
+                json.dumps(degraded, allow_nan=False)
+                self.assertEqual(degraded["coverage"]["valuation_audit"]["status"], "unavailable")
+                self.assertFalse(degraded["coverage"]["valuation_audit"]["ok"])
+            finally:
+                ro_db.close()
+                ro_engine.dispose()
+
+        # Minimal schema DB (missing valuation/etf tables) must return strictly finite JSON without raising.
+        min_engine = create_engine("sqlite:///:memory:", connect_args={"check_same_thread": False}, poolclass=StaticPool)
+        min_db = sessionmaker(bind=min_engine)()
+        try:
+            min_db.execute(text("CREATE TABLE stock_basic (stock_id TEXT PRIMARY KEY)"))
+            min_db.commit()
+            min_status = database_status(min_db)
+            json.dumps(min_status, allow_nan=False)
+            self.assertEqual(min_status["coverage"]["quarterly_eps"]["rows"], 0)
+            self.assertEqual(min_status["coverage"]["monthly_pe"]["rows"], 0)
+        finally:
+            min_db.close()
+            min_engine.dispose()
+
+    def test_data_status_rejects_impossible_etf_dates_corrupt_eps_revenue_tdr_and_non_dict_audit(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            db_path = Path(tmp) / "adversarial_status.db"
+            engine = create_engine(
+                f"sqlite:///{db_path}",
+                connect_args={"check_same_thread": False},
+            )
+            register_sqlite_pragmas(engine)
+            import backend.models  # noqa: F401
+            Base.metadata.create_all(bind=engine)
+            run_migrations(engine)
+            db = sessionmaker(bind=engine)()
+            try:
+                db.execute(
+                    text(
+                        """
+                        INSERT INTO stock_basic(stock_id, name, industry, type)
+                        VALUES ('2330', '台積電', '半導體業', 'twse'),
+                               ('2317', '鴻海', '其他電子業', 'twse'),
+                               ('9999', '測試股', '其他', 'twse')
+                        """
+                    )
+                )
+                db.execute(
+                    text(
+                        """
+                        INSERT INTO kline_technical(date, stock_id, open, high, low, close, volume)
+                        VALUES ('2026-06-30', '2330', 1000, 1010, 995, 1005, 30000),
+                               ('2026-06-30', '2317', 200, 205, 198, 202, 15000),
+                               ('2026-06-30', '9999', 20, 21, 19, 20.5, 1000)
+                        """
+                    )
+                )
+                # DEF-C2-01: impossible calendar dates & trailing garbage must never hijack MAX(date),
+                # while valid leap day 2024-02-29 must be preserved.
+                db.execute(
+                    text(
+                        """
+                        INSERT INTO etf_holdings(date, etf_id, stock_id, stock_name, weight_pct, shares)
+                        VALUES
+                          ('2026-02-27',    '0050', '2330', '台積電', 55.0, 500000),
+                          ('2026-02-27',    '0050', '2317', '鴻海',    5.0, 100000),
+                          ('2026-02-30',    '0050', '9999', '測試股',  1.0,  10000),
+                          ('2026-04-31',    '0050', '9999', '測試股',  1.0,  10000),
+                          ('2026-02-25',    '0056', '2330', '台積電', 10.0, 100000),
+                          ('2026-02-25zzz', '0056', '9999', '測試股',  1.0,  10000),
+                          ('2024-02-29',    '00878', '2330', '台積電', 8.0,  80000),
+                          ('2025-02-29',    '00878', '9999', '測試股', 1.0,  10000)
+                        """
+                    )
+                )
+                # DEF-C2-02: non-finite/NULL eps_basic and whitespace-padded ' pe_implied '.
+                db.execute(
+                    text(
+                        """
+                        INSERT INTO quarterly_eps(date, stock_id, eps_basic, source, year, quarter, updated_at)
+                        VALUES
+                          ('2025-03-31', '2330', 10.0,       'mops',         2025, 1, '2026-06-30'),
+                          ('2025-06-30', '2330', 'Infinity', 'mops',         2025, 2, '2026-06-30'),
+                          ('2025-09-30', '2330', 9e999,      'mops',         2025, 3, '2026-06-30'),
+                          ('2025-12-31', '2330', NULL,       'mops',         2025, 4, '2026-06-30'),
+                          ('2025-03-31', '2317', 2.0,        'pe_implied',   2025, 1, '2026-06-30'),
+                          ('2025-06-30', '2317', 2.0,        'pe_implied',   2025, 2, '2026-06-30'),
+                          ('2025-09-30', '2317', 2.0,        'pe_implied',   2025, 3, '2026-06-30'),
+                          ('2025-12-31', '2317', 2.0,        ' pe_implied ', 2025, 4, '2026-06-30')
+                        """
+                    )
+                )
+                # DEF-C2-02 monthly_revenue: zero-pad month deduplication + finite revenue guard.
+                rev_rows = [
+                    {"d": "2025-01-10", "sid": "2330", "y": 2025, "m": 1, "rev": 100.0},
+                    {"d": "2025-01-15", "sid": "2330", "y": None, "m": None, "rev": 100.0},
+                ]
+                for m in range(2, 13):
+                    rev_rows.append({"d": f"2025-{m:02d}-10", "sid": "2330", "y": 2025, "m": m, "rev": 100.0})
+                for m in range(1, 12):
+                    rev_rows.append({"d": f"2025-{m:02d}-10", "sid": "2317", "y": 2025, "m": m, "rev": 50.0})
+                db.execute(
+                    text(
+                        """
+                        INSERT INTO monthly_revenue(date, stock_id, revenue_year, revenue_month, revenue, yoy_pct)
+                        VALUES (:d, :sid, :y, :m, :rev, 10.0)
+                        """
+                    ),
+                    rev_rows,
+                )
+                db.execute(
+                    text(
+                        """
+                        INSERT INTO monthly_revenue(date, stock_id, revenue_year, revenue_month, revenue, yoy_pct)
+                        VALUES
+                          ('2025-12-10', '2317', 2025, 12, 'Infinity', 10.0),
+                          ('2024-12-10', '2317', 2024, 12, 9e999,      10.0),
+                          ('2024-11-10', '2317', 2024, 11, NULL,       10.0)
+                        """
+                    )
+                )
+                # DEF-C2-02 stock_capital_snapshot: 4-digit & 6-digit TDRs aligned with audit_valuation_data.
+                db.execute(
+                    text(
+                        """
+                        INSERT INTO stock_capital_snapshot(stock_id, date, issued_common_shares, diluted_shares, source_name, source_url, updated_at)
+                        VALUES
+                          ('2330',   '2026-06-30', 25932733242, 25932733242, 'mops', 'https://example.test', '2026-06-30'),
+                          ('9103',   '2026-06-30', 500000000,   500000000,   'mops', 'https://example.test', '2026-06-30'),
+                          ('910322', '2026-06-30', 300000000,   300000000,   'mops', 'https://example.test', '2026-06-30')
+                        """
+                    )
+                )
+                # valuation_snapshot corrupt as_of must not poison latest_date.
+                db.execute(
+                    text(
+                        """
+                        INSERT INTO valuation_snapshot(stock_id, as_of, status, updated_at)
+                        VALUES
+                          ('2330', '2026-06-30', 'ok_own_pe', '2026-06-30'),
+                          ('2317', 'not-a-date', 'no_eps',    '2026-06-30'),
+                          ('9999', '2026-02-30', 'no_eps',    '2026-06-30')
+                        """
+                    )
+                )
+                # DEF-C2-03: non-dict JSON details_json ('[]') for BOTH kline and valuation audits.
+                db.execute(
+                    text(
+                        """
+                        INSERT INTO data_quality_audit(audit_id, run_at, check_type, rows_checked, affected_count, fixed_count, details_json)
+                        VALUES
+                          ('kline-bad-json', '2026-06-30T16:00:00', 'kline',     10, 0, 0, '[]'),
+                          ('val-bad-json',   '2026-06-30T18:00:00', 'valuation', 10, 0, 0, '[]')
+                        """
+                    )
+                )
+                db.commit()
+            finally:
+                db.close()
+                engine.dispose()
+
+            ro_engine = create_engine(
+                f"sqlite:///file:{db_path}?mode=ro&uri=true",
+                connect_args={"check_same_thread": False, "uri": True},
+            )
+            ro_db = sessionmaker(bind=ro_engine)()
+            try:
+                ro_db.execute(text("PRAGMA query_only = ON"))
+                cov_by_sid = {
+                    item["stock_id"]: item["etf_holder_count"]
+                    for item in stock_data_coverage(ro_db)["items"]
+                }
+                self.assertEqual(cov_by_sid, {"2330": 3, "2317": 1, "9999": 0})
+
+                status = database_status(ro_db)
+                json.dumps(status, allow_nan=False)
+                cov = status["coverage"]
+                self.assertIsNone(cov["data_quality"])
+                self.assertIsNone(cov["valuation_quality_audit"])
+                self.assertEqual(cov["quarterly_eps"]["real_rows"], 1)
+                self.assertEqual(cov["quarterly_eps"]["pe_implied_rows"], 4)
+                self.assertEqual(cov["quarterly_eps"]["pe_implied_stocks"], 1)
+                self.assertEqual(cov["quarterly_eps"]["source_counts"]["pe_implied"], 4)
+                self.assertEqual(cov["valuation_audit"]["pe_implied_row_count"], 4)
+                self.assertEqual(cov["quarterly_eps"]["stocks_ge_4q"], 0)
+                self.assertEqual(cov["quarterly_eps"]["under_4q_stocks"], 3)
+                self.assertEqual(cov["monthly_revenue"]["stocks_ge_12m"], 1)
+                self.assertEqual(cov["stock_capital_snapshot"]["tdr_rows"], 2)
+                self.assertEqual(
+                    cov["stock_capital_snapshot"]["tdr_rows"],
+                    cov["valuation_audit"]["tdr_in_capital_snapshot_count"],
+                )
+                self.assertEqual(cov["valuation_snapshot"]["latest_date"], "2026-06-30")
+            finally:
+                ro_db.close()
+                ro_engine.dispose()
 
     def test_catch_up_market_data_uses_short_overlap_when_today_audited(self):
         engine, db = _make_memory_session()

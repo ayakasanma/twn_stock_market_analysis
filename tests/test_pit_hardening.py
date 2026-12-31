@@ -60,8 +60,16 @@ from backend.services.screening_engine import (
 )
 from backend.services.strategy_lab import ROUND_TRIP_COST_PCT, SLIPPAGE_BPS_PER_SIDE
 from backend.services.valuation_engine import (
+    _detect_split_quarantine_cutoff_ym,
+    _resolve_quarter_key,
+    _resolve_revenue_ym,
+    _tier_from_price,
+    build_monthly_pe,
     estimate_eps,
     evaluate_valuation_pit,
+    get_valuation,
+    list_valuations,
+    rebuild_valuation_snapshot,
 )
 
 
@@ -1859,6 +1867,7 @@ class ValuationEtfEntryPitTests(unittest.TestCase):
                     {"d": d_str},
                 )
             for qd, y, q, eps in [
+                ("2024-12-31", 2024, 4, 1.0),
                 ("2025-03-31", 2025, 1, 2.0),
                 ("2025-06-30", 2025, 2, 2.0),
                 ("2025-09-30", 2025, 3, 2.0),
@@ -1873,7 +1882,7 @@ class ValuationEtfEntryPitTests(unittest.TestCase):
             # 2025Q4 boundary (Mar 30 vs Mar 31):
             v_mar30 = evaluate_valuation_pit(db, date(2026, 3, 30))["2330"]
             v_mar31 = evaluate_valuation_pit(db, date(2026, 3, 31))["2330"]
-            self.assertAlmostEqual(v_mar30["ttm_eps"], 6.0)
+            self.assertAlmostEqual(v_mar30["ttm_eps"], 7.0)
             self.assertAlmostEqual(v_mar31["ttm_eps"], 8.0)
 
             # 2026Q1 boundary (May 14 vs May 15):
@@ -2390,6 +2399,662 @@ class ValuationEtfEntryPitTests(unittest.TestCase):
             self.assertGreaterEqual(full_res["2330"]["months_covered"], 24)
             self.assertEqual(full_res["2317"]["status"], "ok_own_pe")
             self.assertEqual(full_res["2317"]["months_covered"], 22)
+
+    def test_evaluate_valuation_pit_four_quarter_contiguity_gap_and_pe_implied_readonly(self):
+        as_of = date(2026, 3, 30)
+        with tempfile.TemporaryDirectory() as tmpdir:
+            db_path = Path(tmpdir) / "pit_4q.db"
+            engine = self._create_valuation_fixture(db_path)
+            with engine.begin() as conn:
+                conn.execute(
+                    text(
+                        """
+                        INSERT INTO stock_basic(stock_id, name, industry) VALUES
+                          ('2330', '三季缺口股', '半導體業'),
+                          ('2317', '跳季缺口股', '其他電子業'),
+                          ('8358', '推估污染股', '電子零組件業')
+                        """
+                    )
+                )
+                for sid in ("2330", "2317", "8358"):
+                    conn.execute(
+                        text("INSERT INTO kline_technical(date, stock_id, open, high, low, close, volume) VALUES ('2026-03-30', :s, 100, 101, 99, 100.0, 2000)"),
+                        {"s": sid},
+                    )
+                # 2330: only 3 filed quarters on 2026-03-30 (2025Q1..Q3); 2025Q4 files on 2026-03-31!
+                for qd, y, q in [("2025-03-31", 2025, 1), ("2025-06-30", 2025, 2), ("2025-09-30", 2025, 3)]:
+                    conn.execute(
+                        text("INSERT INTO quarterly_eps(date, stock_id, eps_basic, year, quarter, source) VALUES (:d, '2330', 2.0, :y, :q, 'mops')"),
+                        {"d": qd, "y": y, "q": q},
+                    )
+                # 2317: 4 filed rows, but missing 2025Q1 (gap between 2024Q4 and 2025Q2)
+                for qd, y, q in [("2024-09-30", 2024, 3), ("2024-12-31", 2024, 4), ("2025-06-30", 2025, 2), ("2025-09-30", 2025, 3)]:
+                    conn.execute(
+                        text("INSERT INTO quarterly_eps(date, stock_id, eps_basic, year, quarter, source) VALUES (:d, '2317', 2.0, :y, :q, 'mops')"),
+                        {"d": qd, "y": y, "q": q},
+                    )
+                # 8358: 4 contiguous quarters, all tainted as pe_implied -> MUST be ignored!
+                for qd, y, q in [("2024-12-31", 2024, 4), ("2025-03-31", 2025, 1), ("2025-06-30", 2025, 2), ("2025-09-30", 2025, 3)]:
+                    conn.execute(
+                        text("INSERT INTO quarterly_eps(date, stock_id, eps_basic, year, quarter, source) VALUES (:d, '8358', 5.0, :y, :q, 'pe_implied')"),
+                        {"d": qd, "y": y, "q": q},
+                    )
+            engine.dispose()
+
+            sha_before = _sha256(db_path)
+            with _open_readonly_session(db_path) as ro_db:
+                clean = evaluate_valuation_pit(ro_db, as_of)
+            self.assertEqual(sha_before, _sha256(db_path))
+            self.assertIsNone(clean["2330"]["ttm_eps"])
+            self.assertIsNone(clean["2317"]["ttm_eps"])
+            self.assertIsNone(clean["8358"]["ttm_eps"])
+
+            # Poison future unfiled 2025Q4 (avail_after=2026-03-31 > 2026-03-30) -> output must remain byte-identical!
+            engine2 = create_engine(f"sqlite+pysqlite:///{db_path}")
+            with engine2.begin() as conn:
+                conn.execute(
+                    text("INSERT INTO quarterly_eps(date, stock_id, eps_basic, year, quarter, source) VALUES ('2025-12-31', '2330', 99.0, 2025, 4, 'mops')")
+                )
+            engine2.dispose()
+
+            sha_after_poison = _sha256(db_path)
+            with _open_readonly_session(db_path) as ro_db:
+                poisoned = evaluate_valuation_pit(ro_db, as_of)
+            self.assertEqual(sha_after_poison, _sha256(db_path))
+            self.assertEqual(poisoned["2330"], clean["2330"])
+
+    def test_evaluate_valuation_pit_leave_one_out_peer_pool_and_industry_normalization_readonly(self):
+        as_of = date(2026, 7, 15)
+        with tempfile.TemporaryDirectory() as tmpdir:
+            db_path = Path(tmpdir) / "pit_loo.db"
+            engine = self._create_valuation_fixture(db_path)
+            with engine.begin() as conn:
+                for i in range(13):
+                    sid = f"61{i:02d}"
+                    raw_ind = "24" if i % 2 == 0 else "半導體業"
+                    conn.execute(text("INSERT INTO stock_basic(stock_id, name, industry) VALUES (:s, :s, :ind)"), {"s": sid, "ind": raw_ind})
+                    px = 120.0 if i == 0 else (100.0 + i * 15.0)
+                    conn.execute(
+                        text("INSERT INTO kline_technical(date, stock_id, open, high, low, close, volume) VALUES ('2026-07-15', :s, :p, :p, :p, :p, 2000)"),
+                        {"s": sid, "p": px},
+                    )
+                    for qd, y, q in [("2025-06-30", 2025, 2), ("2025-09-30", 2025, 3), ("2025-12-31", 2025, 4), ("2026-03-31", 2026, 1)]:
+                        conn.execute(
+                            text("INSERT INTO quarterly_eps(date, stock_id, eps_basic, year, quarter, source) VALUES (:d, :s, 2.5, :y, :q, 'mops')"),
+                            {"d": qd, "s": sid, "y": y, "q": q},
+                        )
+            engine.dispose()
+
+            sha_before = _sha256(db_path)
+            with _open_readonly_session(db_path) as ro_db:
+                full_a = evaluate_valuation_pit(ro_db, as_of)
+                sub_a = evaluate_valuation_pit(ro_db, as_of, stock_ids=["6100"])
+            self.assertEqual(sha_before, _sha256(db_path))
+            self.assertEqual(full_a["6100"]["status"], "ok_peer_pe")
+            self.assertEqual(full_a["6100"]["peer_count"], 12)
+            self.assertEqual(sub_a["6100"], full_a["6100"])
+
+            # Mutate subject 6100 close so its own PE jumps to 190x (in pool) and 250x (>=200, outside pool):
+            # subject's LOO peer_count & anchor_values MUST remain 100% identical!
+            for close_px in (1900.0, 2500.0):
+                engine2 = create_engine(f"sqlite+pysqlite:///{db_path}")
+                with engine2.begin() as conn:
+                    conn.execute(
+                        text("UPDATE kline_technical SET open=:p, high=:p, low=:p, close=:p WHERE stock_id='6100'"),
+                        {"p": close_px},
+                    )
+                engine2.dispose()
+                with _open_readonly_session(db_path) as ro_db:
+                    full_mut = evaluate_valuation_pit(ro_db, as_of)
+                self.assertEqual(full_mut["6100"]["status"], "ok_peer_pe")
+                self.assertEqual(full_mut["6100"]["peer_count"], 12)
+                self.assertEqual(full_mut["6100"]["anchor_values"], full_a["6100"]["anchor_values"])
+
+            # Deleting 1 peer leaves 11 OTHER peers (< MIN_INDUSTRY_PEERS=12) -> insufficient_peers
+            engine3 = create_engine(f"sqlite+pysqlite:///{db_path}")
+            with engine3.begin() as conn:
+                conn.execute(text("DELETE FROM stock_basic WHERE stock_id='6112'"))
+                conn.execute(text("DELETE FROM kline_technical WHERE stock_id='6112'"))
+                conn.execute(text("DELETE FROM quarterly_eps WHERE stock_id='6112'"))
+            engine3.dispose()
+            with _open_readonly_session(db_path) as ro_db:
+                full_11 = evaluate_valuation_pit(ro_db, as_of)
+            self.assertEqual(full_11["6100"]["status"], "insufficient_peers")
+
+    def test_evaluate_valuation_pit_daily_market_valuation_pit_cutoff_and_minimal_schema_readonly(self):
+        as_of = date(2026, 7, 15)
+        with tempfile.TemporaryDirectory() as tmpdir:
+            db_path = Path(tmpdir) / "pit_dmv.db"
+            engine = self._create_valuation_fixture(db_path)
+            with engine.begin() as conn:
+                conn.execute(text("INSERT INTO stock_basic(stock_id, name, industry) VALUES ('2330', '台積電', '半導體業')"))
+                conn.execute(text("INSERT INTO kline_technical(date, stock_id, open, high, low, close, volume) VALUES ('2026-07-15', '2330', 1000, 1010, 990, 1000, 3000)"))
+                for qd, y, q in [("2025-06-30", 2025, 2), ("2025-09-30", 2025, 3), ("2025-12-31", 2025, 4), ("2026-03-31", 2026, 1)]:
+                    conn.execute(text("INSERT INTO quarterly_eps(date, stock_id, eps_basic, year, quarter, source) VALUES (:d, '2330', 15.0, :y, :q, 'mops')"), {"d": qd, "y": y, "q": q})
+                for idx in range(22):
+                    yr = 2024 + ((8 + idx) // 12)
+                    mo = ((8 + idx) % 12) + 1
+                    conn.execute(text("INSERT INTO monthly_pe(ym, stock_id, close_avg, ttm_eps, pe) VALUES (:ym, '2330', 900, 50, :pe)"), {"ym": f"{yr:04d}-{mo:02d}", "pe": 12.0 + idx * 0.5})
+                conn.execute(
+                    text("INSERT INTO daily_market_valuation(date, stock_id, official_pe, pb_ratio, dividend_yield, source, updated_at) VALUES ('2026-07-15', '2330', 17.5, 5.2, 1.9, 'twse_openapi', '2026-07-15')")
+                )
+            engine.dispose()
+
+            sha_clean = _sha256(db_path)
+            with _open_readonly_session(db_path) as ro_db:
+                clean = evaluate_valuation_pit(ro_db, as_of)["2330"]
+            self.assertEqual(sha_clean, _sha256(db_path))
+            self.assertAlmostEqual(clean["pb_ratio"], 5.2, places=4)
+            self.assertAlmostEqual(clean["dividend_yield"], 1.9, places=4)
+            self.assertAlmostEqual(clean["official_pe"], 17.5, places=4)
+
+            # Append future as_of + 1d poison row
+            engine2 = create_engine(f"sqlite+pysqlite:///{db_path}")
+            with engine2.begin() as conn:
+                conn.execute(
+                    text("INSERT INTO daily_market_valuation(date, stock_id, official_pe, pb_ratio, dividend_yield, source, updated_at) VALUES ('2026-07-16', '2330', 99.0, 99.0, 50.0, 'twse_openapi', '2026-07-16')")
+                )
+            engine2.dispose()
+
+            sha_poison = _sha256(db_path)
+            with _open_readonly_session(db_path) as ro_db:
+                poisoned = evaluate_valuation_pit(ro_db, as_of)["2330"]
+            self.assertEqual(sha_poison, _sha256(db_path))
+            self.assertEqual(poisoned, clean)
+
+        # Minimal schema without daily_market_valuation / convertible_bond_snapshot / catalyst_scenario
+        min_engine = create_engine("sqlite+pysqlite:///:memory:")
+        with min_engine.begin() as conn:
+            conn.execute(text("CREATE TABLE stock_basic (stock_id TEXT PRIMARY KEY, name TEXT, industry TEXT)"))
+            conn.execute(text("CREATE TABLE kline_technical (date TEXT, stock_id TEXT, close REAL, PRIMARY KEY (date, stock_id))"))
+            conn.execute(text("INSERT INTO stock_basic VALUES ('2330', '台積電', '24')"))
+            conn.execute(text("INSERT INTO kline_technical VALUES ('2026-07-15', '2330', 1000.0)"))
+        with Session(min_engine) as db:
+            res_min = evaluate_valuation_pit(db, as_of)["2330"]
+        self.assertIsNone(res_min["pb_ratio"])
+        self.assertIsNone(res_min["pb_reference"])
+        self.assertEqual(res_min["quality_flags"], [])
+        min_engine.dispose()
+
+    def test_evaluate_valuation_pit_split_quarantine_ignores_future_splits_readonly(self):
+        as_of = date(2026, 7, 15)
+        with tempfile.TemporaryDirectory() as tmpdir:
+            db_path = Path(tmpdir) / "pit_split.db"
+            engine = self._create_valuation_fixture(db_path)
+            with engine.begin() as conn:
+                conn.execute(text("INSERT INTO stock_basic(stock_id, name, industry) VALUES ('2330', '台積電', '半導體業')"))
+                for qd, y, q in [
+                    ("2023-06-30", 2023, 2), ("2023-09-30", 2023, 3), ("2023-12-31", 2023, 4), ("2024-03-31", 2024, 1),
+                    ("2024-06-30", 2024, 2), ("2024-09-30", 2024, 3), ("2024-12-31", 2024, 4), ("2025-03-31", 2025, 1),
+                    ("2025-06-30", 2025, 2), ("2025-09-30", 2025, 3), ("2025-12-31", 2025, 4), ("2026-03-31", 2026, 1),
+                ]:
+                    conn.execute(text("INSERT INTO quarterly_eps(date, stock_id, eps_basic, year, quarter, source) VALUES (:d, '2330', 2.5, :y, :q, 'mops')"), {"d": qd, "y": y, "q": q})
+                for m_idx in range(26):
+                    yr = 2024 + ((5 + m_idx) // 12)
+                    mo = ((5 + m_idx) % 12) + 1
+                    px = 100.0 + m_idx * 4.0
+                    conn.execute(
+                        text("INSERT INTO kline_technical(date, stock_id, open, high, low, close, volume) VALUES (:d, '2330', :p, :p, :p, :p, 2000)"),
+                        {"d": f"{yr:04d}-{mo:02d}-15", "p": px},
+                    )
+            engine.dispose()
+
+            sha_clean = _sha256(db_path)
+            with _open_readonly_session(db_path) as ro_db:
+                clean = evaluate_valuation_pit(ro_db, as_of)["2330"]
+            self.assertEqual(sha_clean, _sha256(db_path))
+            self.assertEqual(clean["status"], "ok_own_pe")
+            self.assertGreaterEqual(clean["months_covered"], 24)
+            self.assertNotIn("split_discontinuity_quarantined", clean["quality_flags"])
+
+            # Append a -50% split AFTER as_of (2026-07-20) -> historical as_of MUST remain 100% invariant!
+            engine2 = create_engine(f"sqlite+pysqlite:///{db_path}")
+            with engine2.begin() as conn:
+                conn.execute(
+                    text("INSERT INTO kline_technical(date, stock_id, open, high, low, close, volume) VALUES ('2026-07-20', '2330', 100, 100, 100, 100.0, 2000)")
+                )
+            engine2.dispose()
+
+            sha_future_split = _sha256(db_path)
+            with _open_readonly_session(db_path) as ro_db:
+                after_future_split = evaluate_valuation_pit(ro_db, as_of)["2330"]
+                # Evaluate on 2026-07-25 (AFTER the split): NOW pre-split months ARE quarantined!
+                on_post_split = evaluate_valuation_pit(ro_db, date(2026, 7, 25))["2330"]
+            self.assertEqual(sha_future_split, _sha256(db_path))
+            self.assertEqual(after_future_split, clean)
+            self.assertIn("split_discontinuity_quarantined", on_post_split["quality_flags"])
+            self.assertEqual(on_post_split["months_covered"], 0)
+
+    def test_evaluate_valuation_pit_downside_eps_and_contiguous_revenue_pit_readonly(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            db_path = Path(tmpdir) / "pit_downside.db"
+            engine = self._create_valuation_fixture(db_path)
+            with engine.begin() as conn:
+                conn.execute(text("INSERT INTO stock_basic(stock_id, name, industry) VALUES ('2330', '台積電', '半導體業')"))
+                for d_s in ("2026-06-09", "2026-06-10"):
+                    conn.execute(
+                        text("INSERT INTO kline_technical(date, stock_id, open, high, low, close, volume) VALUES (:d, '2330', 100, 102, 99, 100.0, 2000)"),
+                        {"d": d_s},
+                    )
+                for qd, y, q, ev in [
+                    ("2025-03-31", 2025, 1, 2.5),
+                    ("2025-06-30", 2025, 2, 2.5),
+                    ("2025-09-30", 2025, 3, 2.5),
+                    ("2025-12-31", 2025, 4, 2.5),
+                    ("2026-03-31", 2026, 1, 1.0),  # sharp QoQ/YoY drop (-60%)
+                ]:
+                    conn.execute(
+                        text("INSERT INTO quarterly_eps(date, stock_id, eps_basic, year, quarter, source) VALUES (:d, '2330', :e, :y, :q, 'mops')"),
+                        {"d": qd, "e": ev, "y": y, "q": q},
+                    )
+                # 2026-02..04 positive/mild rev; 2026-05 severe -60% rev filed on 2026-06-10!
+                for d_s, ry, rm, yoy in [
+                    ("2026-02-01", 2026, 2, 5.0),
+                    ("2026-03-01", 2026, 3, -5.0),
+                    ("2026-04-01", 2026, 4, -5.0),
+                    ("2026-05-01", 2026, 5, -60.0),
+                ]:
+                    conn.execute(
+                        text("INSERT INTO monthly_revenue(date, stock_id, revenue, yoy_pct, revenue_year, revenue_month) VALUES (:d, '2330', 1000, :yoy, :ry, :rm)"),
+                        {"d": d_s, "yoy": yoy, "ry": ry, "rm": rm},
+                    )
+            engine.dispose()
+
+            sha_before = _sha256(db_path)
+            with _open_readonly_session(db_path) as ro_db:
+                pit_jun9 = evaluate_valuation_pit(ro_db, date(2026, 6, 9))["2330"]
+                pit_jun10 = evaluate_valuation_pit(ro_db, date(2026, 6, 10))["2330"]
+            self.assertEqual(sha_before, _sha256(db_path))
+
+            # On June 9, May revenue (-60%) is NOT yet filed -> revenue_avg_yoy uses Feb/Mar/Apr (-1.67%)
+            self.assertAlmostEqual(pit_jun9["revenue_avg_yoy"], -1.67, places=2)
+            # On June 10, May revenue (-60%) IS filed -> revenue_avg_yoy drops to (-5 - 5 - 60)/3 = -23.33%
+            self.assertAlmostEqual(pit_jun10["revenue_avg_yoy"], -23.33, places=2)
+            self.assertLess(pit_jun10["forecast_eps"], pit_jun10["ttm_eps"])
+            self.assertIn("earnings_deceleration", pit_jun10["quality_flags"])
+
+            # Appending future 2026-06 (-90%) revenue must leave June 9 & June 10 outputs byte-identical!
+            engine2 = create_engine(f"sqlite+pysqlite:///{db_path}")
+            with engine2.begin() as conn:
+                conn.execute(
+                    text("INSERT INTO monthly_revenue(date, stock_id, revenue, yoy_pct, revenue_year, revenue_month) VALUES ('2026-06-01', '2330', 500, -90.0, 2026, 6)")
+                )
+            engine2.dispose()
+
+            with _open_readonly_session(db_path) as ro_db:
+                pit_jun9_after = evaluate_valuation_pit(ro_db, date(2026, 6, 9))["2330"]
+                pit_jun10_after = evaluate_valuation_pit(ro_db, date(2026, 6, 10))["2330"]
+            self.assertEqual(pit_jun9_after, pit_jun9)
+            self.assertEqual(pit_jun10_after, pit_jun10)
+
+    def test_resolve_revenue_ym_and_quarter_key_honor_explicit_reject_corrupt_and_fallback_null(self):
+        # Explicit valid (year, month) honored even when different from row date
+        self.assertEqual(_resolve_revenue_ym(date(2026, 6, 10), 2026, 5), (2026, 5))
+        self.assertEqual(_resolve_revenue_ym(date(2026, 5, 1), 2026, 6), (2026, 6))
+        # Missing values fall back cleanly to row date
+        self.assertEqual(_resolve_revenue_ym(date(2026, 5, 1), None, None), (2026, 5))
+        self.assertEqual(_resolve_revenue_ym(date(2026, 5, 1), "", "  "), (2026, 5))
+        self.assertEqual(_resolve_revenue_ym(date(2026, 5, 1), float("nan"), float("nan")), (2026, 5))
+        # Explicit corrupt/out-of-range values rejected (None)
+        for bad_y, bad_m in [
+            (9999, 12),
+            (2026, 13),
+            (2026, 0),
+            ("bad", 5),
+            (float("inf"), 5),
+            (True, 5),
+        ]:
+            self.assertIsNone(_resolve_revenue_ym(date(2026, 5, 1), bad_y, bad_m))
+
+        # _resolve_quarter_key: explicit valid honored, missing falls back, corrupt rejected
+        self.assertEqual(_resolve_quarter_key(date(2026, 5, 15), 2026, 1), (2026, 1))
+        self.assertEqual(_resolve_quarter_key(date(2026, 3, 31), None, None), (2026, 1))
+        self.assertEqual(_resolve_quarter_key(date(2026, 3, 31), float("nan"), ""), (2026, 1))
+        for bad_y, bad_q in [
+            (9999, 4),
+            (2026, 5),
+            (2026, 0),
+            ("bad", 1),
+            (float("inf"), 1),
+            (False, 1),
+        ]:
+            self.assertIsNone(_resolve_quarter_key(date(2026, 3, 31), bad_y, bad_q))
+
+        # End-to-end PIT: future-period revenue_month=6 with date='2026-05-01' & overflow 9999 rows are blocked!
+        with tempfile.TemporaryDirectory() as tmpdir:
+            db_path = Path(tmpdir) / "pit_corrupt_rev_eps.db"
+            engine = self._create_valuation_fixture(db_path)
+            with engine.begin() as conn:
+                conn.execute(text("INSERT INTO stock_basic(stock_id, name, industry) VALUES ('2330', '台積電', '半導體業')"))
+                conn.execute(text("INSERT INTO kline_technical(date, stock_id, open, high, low, close, volume) VALUES ('2026-06-15', '2330', 100, 100, 100, 100, 2000)"))
+                for qd, y, q in [("2025-06-30", 2025, 2), ("2025-09-30", 2025, 3), ("2025-12-31", 2025, 4), ("2026-03-31", 2026, 1)]:
+                    conn.execute(
+                        text("INSERT INTO quarterly_eps(date, stock_id, eps_basic, year, quarter, source) VALUES (:d, '2330', 2.5, :y, :q, 'mops')"),
+                        {"d": qd, "y": y, "q": q},
+                    )
+                # Corrupt overflow year=9999 EPS row MUST be ignored (NOT converted to 2025Q1/2025Q4!)
+                conn.execute(
+                    text("INSERT INTO quarterly_eps(date, stock_id, eps_basic, year, quarter, source) VALUES ('2026-01-15', '2330', 500.0, 9999, 4, 'mops')")
+                )
+                for d_s, ry, rm, yoy in [
+                    ("2026-03-01", 2026, 3, 10.0),
+                    ("2026-04-01", 2026, 4, 10.0),
+                    ("2026-05-01", 2026, 5, 10.0),
+                ]:
+                    conn.execute(
+                        text("INSERT INTO monthly_revenue(date, stock_id, revenue, yoy_pct, revenue_year, revenue_month) VALUES (:d, '2330', 1000, :yoy, :ry, :rm)"),
+                        {"d": d_s, "yoy": yoy, "ry": ry, "rm": rm},
+                    )
+                # Poison future-period (2026-06, filed 2026-07-10 > 2026-06-15) stored under date='2026-05-02'
+                # AND corrupt overflow revenue_year=9999 stored under date='2026-05-03'
+                conn.execute(
+                    text(
+                        "INSERT INTO monthly_revenue(date, stock_id, revenue, yoy_pct, revenue_year, revenue_month) VALUES "
+                        "('2026-05-02', '2330', 999999, 999.0, 2026, 6), "
+                        "('2026-05-03', '2330', 999999, 888.0, 9999, 12)"
+                    )
+                )
+            engine.dispose()
+
+            with _open_readonly_session(db_path) as ro_db:
+                res = evaluate_valuation_pit(ro_db, date(2026, 6, 15))["2330"]
+            self.assertAlmostEqual(res["ttm_eps"], 10.0, places=4)
+            self.assertAlmostEqual(res["revenue_avg_yoy"], 10.0, places=4)
+
+    def test_build_monthly_pe_clamps_partial_month_as_of_blocking_lookahead_and_false_staleness(self):
+        engine = self._create_valuation_fixture()
+        with engine.begin() as conn:
+            conn.execute(
+                text(
+                    "INSERT INTO stock_basic(stock_id, name, industry) VALUES "
+                    "('2330', '台積電', '半導體業'), ('2317', '鴻海', '其他電子業')"
+                )
+            )
+            conn.execute(
+                text(
+                    "INSERT INTO kline_technical(date, stock_id, open, high, low, close, volume) VALUES "
+                    "('2026-05-08', '2330', 80, 80, 80, 80, 2000), "
+                    "('2026-05-08', '2317', 80, 80, 80, 80, 2000)"
+                )
+            )
+            # 2330: 2025Q1..Q4 = 2.0 each (TTM=8.0) + unfiled 2026Q1 = 10.0 (avail_after=2026-05-15)
+            for qd, y, q, ev in [
+                ("2025-03-31", 2025, 1, 2.0),
+                ("2025-06-30", 2025, 2, 2.0),
+                ("2025-09-30", 2025, 3, 2.0),
+                ("2025-12-31", 2025, 4, 2.0),
+                ("2026-03-31", 2026, 1, 10.0),
+            ]:
+                conn.execute(
+                    text("INSERT INTO quarterly_eps(date, stock_id, eps_basic, year, quarter, source) VALUES (:d, '2330', :e, :y, :q, 'mops')"),
+                    {"d": qd, "e": ev, "y": y, "q": q},
+                )
+            # 2317: 2024Q3..2025Q2 = 2.0 each (TTM=8.0; 2Q behind 2025Q4 -> valid on 2026-05-10, stale on 2026-05-15)
+            for qd, y, q in [
+                ("2024-09-30", 2024, 3),
+                ("2024-12-31", 2024, 4),
+                ("2025-03-31", 2025, 1),
+                ("2025-06-30", 2025, 2),
+            ]:
+                conn.execute(
+                    text("INSERT INTO quarterly_eps(date, stock_id, eps_basic, year, quarter, source) VALUES (:d, '2317', 2.0, :y, :q, 'mops')"),
+                    {"d": qd, "y": y, "q": q},
+                )
+
+        with Session(engine) as db:
+            build_monthly_pe(db, years=5, as_of=date(2026, 5, 10))
+            may10_rows = {
+                r[0]: (r[1], r[2])
+                for r in db.execute(
+                    text("SELECT stock_id, ttm_eps, pe FROM monthly_pe WHERE ym='2026-05'")
+                ).fetchall()
+            }
+            self.assertAlmostEqual(may10_rows["2330"][0], 8.0, places=4)
+            self.assertAlmostEqual(may10_rows["2330"][1], 10.0, places=4)
+            self.assertAlmostEqual(may10_rows["2317"][0], 8.0, places=4)
+            self.assertAlmostEqual(may10_rows["2317"][1], 10.0, places=4)
+
+            build_monthly_pe(db, years=5, as_of=date(2026, 5, 15))
+            may15_rows = {
+                r[0]: (r[1], r[2])
+                for r in db.execute(
+                    text("SELECT stock_id, ttm_eps, pe FROM monthly_pe WHERE ym='2026-05'")
+                ).fetchall()
+            }
+            self.assertAlmostEqual(may15_rows["2330"][0], 16.0, places=4)
+            self.assertAlmostEqual(may15_rows["2330"][1], 5.0, places=4)
+            self.assertIsNone(may15_rows["2317"][0])
+            self.assertIsNone(may15_rows["2317"][1])
+        engine.dispose()
+
+    def test_split_quarantine_integer_close_list_valuations_readonly_no_theme_and_nonpositive_close_pe(self):
+        # 1. Integer close column -50% split caught in _detect_split_quarantine_cutoff_ym
+        int_eng = create_engine("sqlite+pysqlite:///:memory:")
+        with int_eng.begin() as conn:
+            conn.execute(
+                text(
+                    "CREATE TABLE kline_technical (date TEXT NOT NULL, stock_id TEXT NOT NULL, close INTEGER, PRIMARY KEY (date, stock_id))"
+                )
+            )
+            conn.execute(
+                text(
+                    "INSERT INTO kline_technical VALUES ('2025-06-10', '2454', 100), ('2025-07-10', '2454', 50)"
+                )
+            )
+        with Session(int_eng) as db:
+            cutoffs = _detect_split_quarantine_cutoff_ym(
+                db, date(2026, 7, 15), years=5, has_kline_volume=False
+            )
+        self.assertEqual(cutoffs, {"2454": "2025-07"})
+        int_eng.dispose()
+
+        # 2. list_valuations runs strictly read-only without stock_theme_cache & rejects current_close <= 0 for current_pe
+        with tempfile.TemporaryDirectory() as tmpdir:
+            db_path = Path(tmpdir) / "ro_no_theme.db"
+            ro_src = create_engine(f"sqlite+pysqlite:///{db_path}")
+            with ro_src.begin() as conn:
+                conn.execute(text("CREATE TABLE stock_basic (stock_id TEXT PRIMARY KEY, name TEXT, industry TEXT)"))
+                conn.execute(
+                    text(
+                        """
+                        CREATE TABLE valuation_snapshot (
+                          stock_id TEXT PRIMARY KEY, as_of TEXT, current_close REAL,
+                          annual_eps_est REAL, forecast_eps REAL, tier TEXT, status TEXT, band_metric TEXT
+                        )
+                        """
+                    )
+                )
+                conn.execute(
+                    text(
+                        "INSERT INTO stock_basic VALUES "
+                        "('2330', '台積電', ' 24 '), "
+                        "('2317', '零收盤', '24'), "
+                        "('2454', '負收盤', '24')"
+                    )
+                )
+                conn.execute(
+                    text(
+                        "INSERT INTO valuation_snapshot VALUES "
+                        "('2330', '2026-07-10', 1000.0, 50.0, 50.0, '合理', 'ok_own_pe', 'pe'), "
+                        "('2317', '2026-07-10', 0.0, 10.0, 10.0, '合理', 'ok_own_pe', 'pe'), "
+                        "('2454', '2026-07-10', -100.0, 10.0, 10.0, '合理', 'ok_own_pe', 'pe')"
+                    )
+                )
+            ro_src.dispose()
+
+            sha_before = _sha256(db_path)
+            with _open_readonly_session(db_path) as ro_db:
+                items = list_valuations(ro_db, industry="半導體業")
+                det_zero = get_valuation(ro_db, "2317", date(2026, 7, 10))
+                det_neg = get_valuation(ro_db, "2454", date(2026, 7, 10))
+            self.assertEqual(sha_before, _sha256(db_path))
+
+            by_sid = {x["stock_id"]: x for x in items}
+            self.assertEqual(set(by_sid.keys()), {"2330", "2317", "2454"})
+            self.assertAlmostEqual(by_sid["2330"]["current_pe"], 20.0, places=4)
+            self.assertIsNone(by_sid["2317"]["current_pe"])
+            self.assertIsNone(by_sid["2454"]["current_pe"])
+            self.assertIsNone(det_zero["snapshot"]["current_pe"])
+            self.assertIsNone(det_neg["snapshot"]["current_pe"])
+
+    def test_r3_get_valuation_catalyst_consensus_sync_negative_close_tier_and_integer_pe_sort(self):
+        # R3-3a: Live snapshot at 2026-04-20 (curated 3363 catalyst published 2026-04-20) queried at historical as_of=2026-04-01
+        engine = self._create_valuation_fixture()
+        with engine.begin() as conn:
+            conn.execute(
+                text(
+                    "INSERT INTO stock_basic(stock_id, name, industry) VALUES ('3363', '上詮', '半導體業')"
+                )
+            )
+            conn.execute(
+                text(
+                    "INSERT INTO kline_technical(date, stock_id, open, high, low, close, volume) "
+                    "VALUES ('2026-04-20', '3363', 200, 200, 200, 200, 2000)"
+                )
+            )
+        with Session(engine) as db:
+            rebuild_valuation_snapshot(db, date(2026, 4, 20))
+            det_apr20 = get_valuation(db, "3363", as_of=date(2026, 4, 20))
+            det_apr01 = get_valuation(db, "3363", as_of=date(2026, 4, 1))
+        self.assertTrue(det_apr20["has_catalyst"])
+        self.assertTrue(det_apr20["snapshot"]["has_catalyst"])
+        self.assertEqual(len(det_apr20["catalyst_scenarios"]), 1)
+        self.assertFalse(det_apr01["has_catalyst"])
+        self.assertFalse(det_apr01["snapshot"]["has_catalyst"])
+        self.assertEqual(det_apr01["catalyst_scenarios"], [])
+        engine.dispose()
+
+        # R3-3b: Legacy snapshot with NULL has_catalyst / has_consensus reconciled with live DB tables
+        leg_eng = self._create_valuation_fixture()
+        with leg_eng.begin() as conn:
+            conn.execute(
+                text("INSERT INTO stock_basic(stock_id, name, industry) VALUES ('3363', '上詮', '半導體業')")
+            )
+            conn.execute(
+                text(
+                    "INSERT INTO valuation_snapshot("
+                    "  stock_id, as_of, current_close, annual_eps_est, forecast_eps, "
+                    "  status, tier, band_metric, anchor_values_json, has_catalyst, has_consensus"
+                    ") VALUES ("
+                    "  '3363', '2026-04-20', -100.0, 10.0, 10.0, "
+                    "  'ok_own_pe', '未知', 'pe', '[10, 12, 14, 16, 18, 20]', NULL, NULL"
+                    ")"
+                )
+            )
+            conn.execute(
+                text(
+                    "INSERT INTO catalyst_scenario("
+                    "  scenario_id, stock_id, title, review_status, published_at, diluted_shares, asp, fx_rate, attribution_ratio, net_margin, updated_at"
+                    ") VALUES ('cat1', '3363', 'CPO', 'approved', '2026-04-20', 100000000, 10, 32, 1, 0.2, '2026-04-20')"
+                )
+            )
+            for idx, (inst, eps_v) in enumerate([("高盛證券", 10.0), ("瑞銀證券", 11.0), ("花旗證券", 12.0)], start=1):
+                conn.execute(
+                    text(
+                        "INSERT INTO forward_eps_estimate("
+                        "  estimate_id, stock_id, target_year, eps, institution, source_url, published_at, discovered_at, review_status, updated_at"
+                        ") VALUES (:eid, '3363', 2026, :eps, :inst, 'https://example.com', '2026-04-10', '2026-04-10', 'approved', '2026-04-10')"
+                    ),
+                    {"eid": f"est_{idx}", "eps": eps_v, "inst": inst},
+                )
+        with Session(leg_eng) as db:
+            det_leg = get_valuation(db, "3363", as_of=date(2026, 4, 20))
+        self.assertTrue(det_leg["has_catalyst"])
+        self.assertTrue(det_leg["snapshot"]["has_catalyst"])
+        self.assertEqual(len(det_leg["catalyst_scenarios"]), 1)
+        self.assertTrue(det_leg["has_consensus"])
+        self.assertTrue(det_leg["snapshot"]["has_consensus"])
+        self.assertEqual(det_leg["consensus"]["source_count"], 3)
+        # R3-4: Negative current_close=-100.0 must yield scenario tier == '未知' (never '特價')
+        self.assertTrue(det_leg["scenario_valuations"])
+        for sc in det_leg["scenario_valuations"]:
+            self.assertEqual(sc["tier"], "未知")
+            self.assertIsNone(sc["current_pe"])
+        leg_eng.dispose()
+
+        # R3-4b / DEF-R3-1: Direct _tier_from_price non-positive / non-finite guards +
+        # get_valuation() P/S scenario tier must return '未知' (never leak poisoned '特價')
+        # when current_close is 0.0, -100.0, 9e999 (+Inf), or NULL.
+        sample_bounds = [10.0, 20.0, 30.0, 40.0, 50.0]
+        for bad_px in (0.0, -100.0, float("nan"), float("inf"), float("-inf")):
+            self.assertEqual(_tier_from_price(bad_px, sample_bounds), "未知")
+        self.assertEqual(_tier_from_price(15.0, sample_bounds), "便宜")
+
+        ps_eng = self._create_valuation_fixture()
+        with ps_eng.begin() as conn:
+            conn.execute(
+                text(
+                    "INSERT INTO stock_basic(stock_id, name, industry) VALUES "
+                    "('6101', '零價PS', '半導體業'), "
+                    "('6102', '負價PS', '半導體業'), "
+                    "('6103', '無窮PS', '半導體業'), "
+                    "('6104', '空值PS', '半導體業'), "
+                    "('6105', '正常PS', '半導體業')"
+                )
+            )
+            conn.execute(
+                text(
+                    "INSERT INTO valuation_snapshot("
+                    "  stock_id, as_of, current_close, status, tier, band_metric, "
+                    "  anchor_values_json, price_anchors_json, peer_count"
+                    ") VALUES "
+                    "('6101', '2026-04-20', 0.0, 'ok_peer_ps', '特價', 'ps', '[1,2,3,4,5,6]', '[10,20,30,40,50,60]', 12), "
+                    "('6102', '2026-04-20', -100.0, 'ok_peer_ps', '特價', 'ps', '[1,2,3,4,5,6]', '[10,20,30,40,50,60]', 12), "
+                    "('6103', '2026-04-20', 9e999, 'ok_peer_ps', '特價', 'ps', '[1,2,3,4,5,6]', '[10,20,30,40,50,60]', 12), "
+                    "('6104', '2026-04-20', NULL, 'ok_peer_ps', '特價', 'ps', '[1,2,3,4,5,6]', '[10,20,30,40,50,60]', 12), "
+                    "('6105', '2026-04-20', 15.0, 'ok_peer_ps', '便宜', 'ps', '[1,2,3,4,5,6]', '[10,20,30,40,50,60]', 12)"
+                )
+            )
+        with Session(ps_eng) as db:
+            for sid in ("6101", "6102", "6103", "6104"):
+                det_ps = get_valuation(db, sid, as_of=date(2026, 4, 20))
+                self.assertEqual(len(det_ps["scenario_valuations"]), 1, sid)
+                self.assertEqual(det_ps["scenario_valuations"][0]["band_metric"], "ps", sid)
+                self.assertEqual(det_ps["scenario_valuations"][0]["tier"], "未知", sid)
+                self.assertIsNone(det_ps["scenario_valuations"][0]["current_pe"], sid)
+                if sid in ("6103", "6104"):
+                    self.assertIsNone(det_ps["snapshot"]["current_close"], sid)
+            det_ps_ok = get_valuation(db, "6105", as_of=date(2026, 4, 20))
+            self.assertEqual(len(det_ps_ok["scenario_valuations"]), 1)
+            self.assertEqual(det_ps_ok["scenario_valuations"][0]["tier"], "便宜")
+        ps_eng.dispose()
+
+        # R3-5: list_valuations(sort='current_pe', direction='desc') uses REAL float division on INTEGER columns
+        int_eng = create_engine("sqlite+pysqlite:///:memory:")
+        with int_eng.begin() as conn:
+            conn.execute(
+                text(
+                    "CREATE TABLE stock_basic (stock_id TEXT PRIMARY KEY, name TEXT, industry TEXT)"
+                )
+            )
+            conn.execute(
+                text(
+                    "CREATE TABLE valuation_snapshot ("
+                    "  stock_id TEXT PRIMARY KEY, as_of TEXT, current_close INTEGER, "
+                    "  annual_eps_est INTEGER, forecast_eps INTEGER, tier TEXT, status TEXT, band_metric TEXT"
+                    ")"
+                )
+            )
+            conn.execute(
+                text(
+                    "INSERT INTO stock_basic VALUES ('2001', '甲', '24'), ('2002', '乙', '24')"
+                )
+            )
+            conn.execute(
+                text(
+                    "INSERT INTO valuation_snapshot VALUES "
+                    "('2001', '2026-07-10', 100, 7, 7, '合理', 'ok_own_pe', 'pe'), "
+                    "('2002', '2026-07-10', 104, 7, 7, '合理', 'ok_own_pe', 'pe')"
+                )
+            )
+        with Session(int_eng) as db:
+            desc_items = list_valuations(db, sort="current_pe", direction="desc")
+            asc_items = list_valuations(db, sort="current_pe", direction="asc")
+        self.assertEqual([x["stock_id"] for x in desc_items], ["2002", "2001"])
+        self.assertEqual([x["stock_id"] for x in asc_items], ["2001", "2002"])
+        self.assertAlmostEqual(desc_items[0]["current_pe"], 104.0 / 7.0, places=4)
+        self.assertAlmostEqual(desc_items[1]["current_pe"], 100.0 / 7.0, places=4)
+        int_eng.dispose()
 
 
 if __name__ == "__main__":

@@ -7,7 +7,7 @@ import json
 import math
 import os
 import sys
-from datetime import date, datetime
+from datetime import datetime
 from pathlib import Path
 from typing import Any
 
@@ -19,11 +19,13 @@ if str(ROOT) not in sys.path:
 
 from backend.database import SessionLocal, init_database_schema
 from backend.services.etf_holdings_loader import (
+    classify_holding_freshness,
     etf_data_status,
     import_github_active_etf_history,
     load_etf_holdings,
     load_etf_list,
     select_tracked_etf_ids,
+    valid_kline_session_dates,
 )
 from backend.services.etf_toolkit import load_etf_dividend_calendar, refresh_etf_price_history
 from backend.services.scheduled_refresh import TAIPEI_TZ, resolve_scheduled_target
@@ -142,6 +144,7 @@ def run_refresh(*, passive_limit: int, max_workers: int, min_loaded_ratio: float
             text("SELECT etf_id, MAX(date) FROM etf_holdings GROUP BY etf_id")
         ).fetchall()
         latest_by_id = {str(etf_id): str(latest)[:10] for etf_id, latest in date_rows if latest}
+        session_dates = valid_kline_session_dates(db, up_to=target)
         distribution: dict[str, int] = {}
         recent_count = 0
         for etf_id in tracked_ids:
@@ -149,11 +152,13 @@ def run_refresh(*, passive_limit: int, max_workers: int, min_loaded_ratio: float
             if not latest:
                 continue
             distribution[latest] = distribution.get(latest, 0) + 1
-            try:
-                if (target - date.fromisoformat(latest)).days <= 3:
-                    recent_count += 1
-            except ValueError:
-                pass
+            _lag, freshness, _used_sessions = classify_holding_freshness(
+                latest,
+                target,
+                session_dates=session_dates,
+            )
+            if freshness in {"current", "recent"}:
+                recent_count += 1
         requested = int(load_result.get("etf_requested") or 0)
         loaded = int(load_result.get("etf_loaded") or 0)
         minimum_loaded = max(20, math.ceil(max(requested, 1) * min_loaded_ratio))
@@ -164,7 +169,7 @@ def run_refresh(*, passive_limit: int, max_workers: int, min_loaded_ratio: float
             errors.append(f"current refresh loaded {loaded}/{requested}; required {minimum_loaded}")
         if recent_count < math.ceil(max(len(tracked_ids), 1) * 0.8):
             errors.append(
-                f"only {recent_count}/{len(tracked_ids)} ETFs have a disclosure within three calendar days"
+                f"only {recent_count}/{len(tracked_ids)} ETFs have a disclosure within two trading sessions"
             )
         if not bool(price_history.get("coverage_ok")):
             errors.extend(str(value) for value in (price_history.get("errors") or ["ETF price freshness gate failed"]))
@@ -214,6 +219,7 @@ def run_refresh(*, passive_limit: int, max_workers: int, min_loaded_ratio: float
             "latest_date": max(latest_by_id.values()) if latest_by_id else None,
             "target_date_etfs": distribution.get(target.isoformat(), 0),
             "recent_disclosure_etfs": recent_count,
+            "recent_disclosure_max_lag_sessions": 2,
             "date_distribution": dict(sorted(distribution.items(), reverse=True)),
             "minimum_loaded": minimum_loaded,
             "errors": errors,

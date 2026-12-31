@@ -57,6 +57,7 @@ INDEXES = [
     "CREATE INDEX IF NOT EXISTS idx_forward_eps_stock_year ON forward_eps_estimate(stock_id, target_year, review_status)",
     "CREATE INDEX IF NOT EXISTS idx_catalyst_stock_status ON catalyst_scenario(stock_id, review_status)",
     "CREATE INDEX IF NOT EXISTS idx_capital_stock_date ON stock_capital_snapshot(stock_id, date)",
+    "CREATE INDEX IF NOT EXISTS idx_daily_market_val_stock_date ON daily_market_valuation(stock_id, date)",
     "CREATE INDEX IF NOT EXISTS idx_screen_cache_lookup ON screen_result_cache(screen_type, as_of, params_hash)",
     "CREATE INDEX IF NOT EXISTS idx_etf_holdings_etf_date ON etf_holdings(etf_id, date)",
     "CREATE INDEX IF NOT EXISTS idx_etf_holdings_stock_date ON etf_holdings(stock_id, date)",
@@ -188,6 +189,22 @@ def ensure_valuation_tables(conn) -> None:
         ("price_anchors_json", "TEXT"),
         ("peer_count", "INTEGER"),
         ("status_reason", "TEXT"),
+        ("fair_price", "REAL"),
+        ("upside_to_fair_pct", "REAL"),
+        ("current_ps", "REAL"),
+        ("peer_pe_percentile", "REAL"),
+        ("pb_ratio", "REAL"),
+        ("dividend_yield", "REAL"),
+        ("official_pe", "REAL"),
+        ("market_cap_billion", "REAL"),
+        ("revenue_avg_yoy", "REAL"),
+        ("latest_eps_quarter", "TEXT"),
+        ("eps_quarters_count", "INTEGER"),
+        ("eps_source", "TEXT"),
+        ("has_consensus", "INTEGER"),
+        ("has_catalyst", "INTEGER"),
+        ("quality_flags_json", "TEXT"),
+        ("pb_reference_json", "TEXT"),
     ]:
         if not _column_exists(conn, "valuation_snapshot", name):
             conn.execute(text(f"ALTER TABLE valuation_snapshot ADD COLUMN {name} {typ}"))
@@ -264,6 +281,24 @@ def ensure_valuation_tables(conn) -> None:
               diluted_shares REAL,
               source_name TEXT NOT NULL,
               source_url TEXT NOT NULL,
+              updated_at TEXT NOT NULL,
+              PRIMARY KEY (date, stock_id)
+            )
+            """
+        )
+    )
+    conn.execute(
+        text(
+            """
+            CREATE TABLE IF NOT EXISTS daily_market_valuation (
+              date TEXT NOT NULL,
+              stock_id TEXT NOT NULL,
+              official_pe REAL,
+              pb_ratio REAL,
+              dividend_yield REAL,
+              dividend_year INTEGER,
+              fiscal_yq TEXT,
+              source TEXT NOT NULL,
               updated_at TEXT NOT NULL,
               PRIMARY KEY (date, stock_id)
             )

@@ -11,6 +11,7 @@
         <GitCompareArrows :size="17" aria-hidden="true" />
         <strong>已選比較</strong>
         <span class="num">{{ items.length }}/{{ maxItems }}</span>
+        <span v-if="items.length >= maxItems" class="etf-compare__limit">已達上限</span>
         <ChevronDown :size="16" :class="{ 'is-rotated': !collapsed }" aria-hidden="true" />
       </button>
       <div class="etf-compare__header-actions">
@@ -63,6 +64,10 @@
           <Plus :size="20" aria-hidden="true" />
           <span>新增標的</span>
         </button>
+        <div v-else class="etf-compare__full-slot" role="status">
+          <strong class="num">已達上限（{{ items.length }}/{{ maxItems }}）</strong>
+          <span>先移除任一檔即可替換</span>
+        </div>
       </div>
 
       <div class="etf-compare__action">
@@ -89,6 +94,7 @@ import { formatPercent, formatSignedPercent, metricTone } from "./etfWorkbenchMo
 defineProps({
   items: { type: Array, default: () => [] },
   maxItems: { type: Number, default: 5 },
+  activeTab: { type: String, default: "decision" },
 });
 
 defineEmits(["add", "clear", "open", "remove"]);

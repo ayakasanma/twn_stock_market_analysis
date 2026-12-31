@@ -101,9 +101,16 @@
               <small v-else>無策略訊號，維持觀察</small>
             </td>
             <td class="valuation-cell">
-              <span :class="['tier-text', tierClass(r.valuation_tier)]">{{ r.valuation_tier || "-" }}</span>
+              <router-link :to="valuationLink(r.stock_id)" :class="['tier-text', 'val-inline-link', tierClass(r.valuation_tier)]">
+                {{ r.valuation_tier || EM_DASH }}
+              </router-link>
+              <small v-if="r.val_is_ps" class="num"><span class="ps-tag">{{ r.val_multiple_label }}</span></small>
+              <small v-else-if="r.val_multiple_label && r.val_multiple_label !== EM_DASH" class="num">PE {{ r.val_multiple_label }}</small>
+              <small v-if="r.val_upside_pct != null" class="num">
+                空間 <b :class="metricClass(r.val_upside_pct)">{{ formatSignedPercent(r.val_upside_pct, 1) }}</b>
+              </small>
               <small v-if="r.cycle_tier && r.cycle_tier !== r.valuation_tier">上緣 {{ r.cycle_tier }}</small>
-              <small v-if="r.forecast_eps != null" class="num">EPS {{ fmtNumber(r.forecast_eps) }}</small>
+              <small v-if="!r.val_is_ps && r.val_status !== 'no_eps' && valuationFinite(r.forecast_eps) !== null" class="num">EPS {{ formatFixed(r.forecast_eps, 2) }}</small>
             </td>
             <td class="plan-cell" :title="hasExecutablePlan(r) ? '' : executionBlockReason(r)">
               <template v-if="hasExecutablePlan(r)">
@@ -153,6 +160,8 @@
           <tr>
             <th>標的</th>
             <th>估值帶</th>
+            <th>PE / P/S</th>
+            <th>合理價空間</th>
             <th v-if="!isStaticApiMode">加入時間</th>
             <th>操作</th>
           </tr>
@@ -160,14 +169,27 @@
           <tbody>
           <tr v-for="item in watchlist" :key="item.stock_id">
             <td>
-              <router-link :to="`/chart?stock_id=${item.stock_id}`" class="stock-link">
-                <strong class="num">{{ item.stock_id }}</strong> {{ item.name || "-" }}
+              <router-link :to="chartLink(item.stock_id)" class="stock-link">
+                <strong class="num">{{ item.stock_id }}</strong> {{ item.name || EM_DASH }}
               </router-link>
             </td>
-            <td :class="tierClass(item.valuation_tier)">{{ item.valuation_tier || "-" }}</td>
+            <td>
+              <router-link :to="valuationLink(item.stock_id)" :class="['tier-text', 'val-inline-link', tierClass(item.valuation_tier)]">
+                {{ item.valuation_tier || EM_DASH }}
+              </router-link>
+            </td>
+            <td class="num val-multiple-cell">
+              <span v-if="item.is_ps" class="ps-tag">{{ item.multiple_label }}</span>
+              <template v-else>{{ item.multiple_label }}</template>
+            </td>
+            <td class="num val-upside-cell">
+              <strong :class="metricClass(item.upside_to_fair_pct)">{{ formatSignedPercent(item.upside_to_fair_pct, 1) }}</strong>
+              <small v-if="item.fair_price != null" class="sub-meta">合理 {{ formatDynamicPrice(item.fair_price) }}</small>
+            </td>
             <td v-if="!isStaticApiMode" class="num muted">{{ formatTime(item.added_at) }}</td>
             <td class="ops">
-              <router-link :to="`/chart?stock_id=${item.stock_id}`">K 線</router-link>
+              <router-link :to="chartLink(item.stock_id)">K 線</router-link>
+              <router-link :to="valuationLink(item.stock_id)">估值</router-link>
               <router-link :to="keyBranchLink(item.stock_id)">關鍵分點</router-link>
               <button class="danger" @click="removeStock(item.stock_id)">移除</button>
             </td>
@@ -183,7 +205,7 @@
 </template>
 
 <script setup>
-import { computed, ref, shallowRef, onMounted } from "vue";
+import { computed, ref, shallowRef, onMounted, onBeforeUnmount } from "vue";
 import { cachedFetch, fetchJson, fetchStaticManifest, invalidate, isStaticApiMode } from "../stores/apiCache";
 import {
   assessWatchlistRowDate,
@@ -192,10 +214,26 @@ import {
   resolveManifestKlineDate,
 } from "../models/chartModel.js";
 import { strategyFamilyLabel } from "../models/strategyEvidenceModel.js";
+import {
+  EM_DASH,
+  WATCHLIST_STORAGE_KEY,
+  computeFairPrice,
+  computeRowPe,
+  computeUpsidePct,
+  formatDynamicPrice,
+  formatFixed,
+  formatRowMultiple,
+  formatSignedPercent,
+  isPsValuation,
+  normalizeWatchlistStockId,
+  parseWatchlistStorage,
+  serializeWatchlistStorage,
+  valuationFinite,
+} from "../models/valuationModel.js";
 import StockSearch from "../components/StockSearch.vue";
 
-const WATCHLIST_KEY = "chip_strategy_watchlist_v1";
 const WATCHLIST_LEGACY_BACKUP_KEY = "chip_strategy_watchlist_v1_migrated_backup";
+const VALUATION_LIST_URL = "/api/valuation?sort=stock_id&direction=asc&limit=5000";
 
 const watchlist = ref([]);
 const watchlistSearch = ref(null);
@@ -206,9 +244,14 @@ const historyLoading = ref(false);
 const scanLoading = ref(false);
 const scanResult = shallowRef([]);
 const entrySignals = shallowRef({});
+const valuationMap = shallowRef({});
 const entrySignalsAsOf = ref("");
 const scanAsOf = ref("");
 const manifest = shallowRef(null);
+let unmounted = false;
+onBeforeUnmount(() => {
+  unmounted = true;
+});
 
 const manifestKlineDate = computed(() => resolveManifestKlineDate(manifest.value));
 const watchlistDateContext = computed(() => ({
@@ -236,34 +279,76 @@ const watchlistHistoricalBanner = computed(() => {
   return null;
 });
 
-function normalizeStockId(v) {
-  return String(v || "")
-    .trim()
-    .toUpperCase()
-    .replace(/[^0-9A-Z]/g, "");
+function extractValuationSummary(valRow) {
+  if (!valRow || typeof valRow !== "object") {
+    return {
+      tier: null,
+      valuation_status: null,
+      band_metric: null,
+      is_ps: false,
+      current_pe: null,
+      current_ps: null,
+      multiple_label: EM_DASH,
+      fair_price: null,
+      upside_to_fair_pct: null,
+      pb_ratio: null,
+      dividend_yield: null,
+    };
+  }
+  const status = typeof valRow.status === "string" ? valRow.status : null;
+  const isNonOk = Boolean(status && !status.startsWith("ok_"));
+  const isPs = !isNonOk && isPsValuation(valRow);
+  return {
+    tier: valRow.tier || null,
+    valuation_status: status,
+    band_metric: valRow.band_metric || null,
+    is_ps: isPs,
+    current_pe: (!isPs && !isNonOk) ? computeRowPe(valRow) : null,
+    current_ps: isPs ? valuationFinite(valRow.current_ps) : null,
+    multiple_label: isNonOk ? EM_DASH : formatRowMultiple(valRow),
+    fair_price: isNonOk ? null : computeFairPrice(valRow),
+    upside_to_fair_pct: isNonOk ? null : computeUpsidePct(valRow),
+    pb_ratio: valuationFinite(valRow.pb_ratio),
+    dividend_yield: valuationFinite(valRow.dividend_yield),
+  };
+}
+
+function attachScanValuation(row, valRow) {
+  const val = extractValuationSummary(valRow);
+  const resolvedTier = (row?.valuation_tier && row.valuation_tier !== "未知")
+    ? row.valuation_tier
+    : (val.tier || row?.valuation_tier || null);
+  return {
+    ...row,
+    valuation_tier: resolvedTier,
+    val_status: val.valuation_status,
+    val_is_ps: val.is_ps,
+    val_multiple_label: val.multiple_label,
+    val_fair_price: val.fair_price,
+    val_upside_pct: val.upside_to_fair_pct,
+  };
 }
 
 function readLegacyWatchlist() {
   try {
-    const raw = localStorage.getItem(WATCHLIST_KEY);
-    if (!raw) return [];
-    const parsed = JSON.parse(raw);
-    if (!Array.isArray(parsed)) return [];
-    return parsed
-      .map((x) => normalizeStockId(x?.stock_id || x))
-      .filter((x) => !!x);
+    return parseWatchlistStorage(localStorage.getItem(WATCHLIST_STORAGE_KEY));
   } catch {
     return [];
   }
 }
 
 function saveStaticWatchlist(ids) {
-  localStorage.setItem(WATCHLIST_KEY, JSON.stringify(ids.map((stock_id) => ({ stock_id }))));
+  try {
+    localStorage.setItem(WATCHLIST_STORAGE_KEY, serializeWatchlistStorage(ids));
+  } catch {
+    // 忽略儲存空間受限或隱私模式例外
+  }
 }
 
 async function loadEntrySignals(force = false) {
   const url = "/api/market/entry-signals?limit=5000";
   const payload = await cachedFetch(url, () => fetchJson(url, { force }), { force });
+  if (unmounted) return entrySignals.value;
   entrySignalsAsOf.value = payload?.as_of || "";
   entrySignals.value = Object.fromEntries(
     (payload.items || []).map((item) => [String(item.stock_id), item])
@@ -271,15 +356,51 @@ async function loadEntrySignals(force = false) {
   return entrySignals.value;
 }
 
+async function loadValuationSnapshotMap(force = false) {
+  try {
+    const payload = await cachedFetch(
+      VALUATION_LIST_URL,
+      () => fetchJson(VALUATION_LIST_URL, { force }),
+      { force }
+    );
+    if (unmounted) return valuationMap.value;
+    valuationMap.value = Object.fromEntries(
+      (payload?.items || [])
+        .filter((item) => item?.stock_id)
+        .map((item) => [String(item.stock_id), item])
+    );
+  } catch {
+    if (!unmounted && !Object.keys(valuationMap.value).length) {
+      valuationMap.value = {};
+    }
+  }
+  return valuationMap.value;
+}
+
 async function loadWatchlistFromApi(force = false) {
   if (isStaticApiMode) {
     const ids = readLegacyWatchlist();
     watchlist.value = ids.map((stockId) => {
       const signal = entrySignals.value[stockId] || {};
+      const rawVal = valuationMap.value[stockId] || null;
+      const val = extractValuationSummary(rawVal);
+      const resolvedTier = (val.tier && val.tier !== "未知")
+        ? val.tier
+        : (signal.valuation_tier || val.tier || null);
       return {
         stock_id: stockId,
-        name: signal.name || "",
-        valuation_tier: signal.valuation_tier || null,
+        name: signal.name || rawVal?.name || "",
+        valuation_tier: resolvedTier,
+        valuation_status: val.valuation_status,
+        band_metric: val.band_metric,
+        is_ps: val.is_ps,
+        current_pe: val.current_pe,
+        current_ps: val.current_ps,
+        multiple_label: val.multiple_label,
+        fair_price: val.fair_price,
+        upside_to_fair_pct: val.upside_to_fair_pct,
+        pb_ratio: val.pb_ratio,
+        dividend_yield: val.dividend_yield,
         added_at: "本機自選",
       };
     });
@@ -287,6 +408,7 @@ async function loadWatchlistFromApi(force = false) {
   }
   if (force) invalidate("/api/watchlist");
   const data = await cachedFetch("/api/watchlist", () => fetchJson("/api/watchlist", { force }), { force });
+  if (unmounted) return;
   const items = data.items || [];
   if (!items.length) {
     watchlist.value = [];
@@ -294,25 +416,57 @@ async function loadWatchlistFromApi(force = false) {
   }
   const ids = items.map((x) => x.stock_id).join(",");
   try {
-    const valUrl = `/api/valuation?stock_ids=${encodeURIComponent(ids)}&limit=${Math.max(50, items.length)}`;
+    const valLimit = Math.min(5000, Math.max(50, items.length));
+    const valUrl = `/api/valuation?stock_ids=${encodeURIComponent(ids)}&limit=${valLimit}`;
     const val = await cachedFetch(valUrl, () => fetchJson(valUrl, { force }), { force });
-    const tierMap = Object.fromEntries(
-      (val.items || []).map((v) => [v.stock_id, v.tier])
+    if (unmounted) return;
+    const vMap = Object.fromEntries(
+      (val.items || [])
+        .filter((v) => v?.stock_id)
+        .map((v) => [String(v.stock_id), v])
     );
+    valuationMap.value = vMap;
+    watchlist.value = items.map((x) => {
+      const summary = extractValuationSummary(vMap[String(x.stock_id)]);
+      return {
+        ...x,
+        valuation_tier: summary.tier,
+        valuation_status: summary.valuation_status,
+        band_metric: summary.band_metric,
+        is_ps: summary.is_ps,
+        current_pe: summary.current_pe,
+        current_ps: summary.current_ps,
+        multiple_label: summary.multiple_label,
+        fair_price: summary.fair_price,
+        upside_to_fair_pct: summary.upside_to_fair_pct,
+        pb_ratio: summary.pb_ratio,
+        dividend_yield: summary.dividend_yield,
+      };
+    });
+  } catch {
+    if (unmounted) return;
+    const emptyVal = extractValuationSummary(null);
     watchlist.value = items.map((x) => ({
       ...x,
-      valuation_tier: tierMap[x.stock_id] || null,
+      valuation_tier: x.valuation_tier || null,
+      ...emptyVal,
     }));
-  } catch {
-    watchlist.value = items;
   }
 }
 
 function tierClass(tier) {
-  if (!tier) return "muted";
+  if (!tier || tier === "未知") return "muted";
   if (tier === "特價" || tier === "便宜") return "positive";
   if (tier === "昂貴" || tier === "瘋狂") return "negative";
   return "";
+}
+
+function chartLink(stockId) {
+  return { path: "/chart", query: { stock_id: String(stockId || "") } };
+}
+
+function valuationLink(stockId) {
+  return { path: "/valuation", query: { stock_id: String(stockId || "") } };
 }
 
 function keyBranchLink(stockId) {
@@ -327,9 +481,9 @@ async function migrateLegacyWatchlistIfNeeded() {
     const ids = legacyIds.join(",");
     await fetchJson(`/api/watchlist/import?stock_ids=${encodeURIComponent(ids)}`, { method: "POST" });
     invalidate("/api/watchlist");
-    localStorage.setItem(WATCHLIST_LEGACY_BACKUP_KEY, localStorage.getItem(WATCHLIST_KEY) || "[]");
-    localStorage.removeItem(WATCHLIST_KEY);
-    message.value = `已將舊版本機自選股匯入資料庫（${legacyIds.length} 檔）。`;
+    localStorage.setItem(WATCHLIST_LEGACY_BACKUP_KEY, localStorage.getItem(WATCHLIST_STORAGE_KEY) || "[]");
+    localStorage.removeItem(WATCHLIST_STORAGE_KEY);
+    if (!unmounted) message.value = `已將舊版本機自選股匯入資料庫（${legacyIds.length} 檔）。`;
   } catch {
     // 保留舊資料，不中斷畫面
   }
@@ -338,10 +492,12 @@ async function migrateLegacyWatchlistIfNeeded() {
 async function initPage() {
   error.value = "";
   if (isStaticApiMode) {
-    const [signalsRes, manifestRes] = await Promise.allSettled([
+    const [signalsRes, , manifestRes] = await Promise.allSettled([
       loadEntrySignals(),
+      loadValuationSnapshotMap(),
       fetchStaticManifest(),
     ]);
+    if (unmounted) return;
     if (signalsRes.status === "rejected") {
       error.value = signalsRes.reason?.message || "載入全市場建倉資料失敗";
     }
@@ -350,7 +506,12 @@ async function initPage() {
     }
   }
   await migrateLegacyWatchlistIfNeeded();
+  if (unmounted) return;
   await loadWatchlistFromApi(false);
+  if (!unmounted && watchlist.value.length) {
+    // 預熱估值表路由分塊，讓自選股點擊「估值」立即切換無延遲
+    void import("./Valuation.vue").catch(() => {});
+  }
 }
 
 function submitWatchlistInput() {
@@ -366,7 +527,7 @@ function submitWatchlistInput() {
 async function addStock(selectedItem) {
   error.value = "";
   message.value = "";
-  const stockId = normalizeStockId(selectedItem?.stock_id || newStockId.value);
+  const stockId = normalizeWatchlistStockId(selectedItem?.stock_id || newStockId.value);
   if (!stockId) {
     error.value = "請先輸入股票代號。";
     return;
@@ -376,20 +537,27 @@ async function addStock(selectedItem) {
     return;
   }
   if (isStaticApiMode) {
-    if (!Object.keys(entrySignals.value).length) {
-      try {
-        await loadEntrySignals();
-      } catch (e) {
-        error.value = e?.message || "載入全市場建倉資料失敗";
-        return;
-      }
+    let signalsErr = null;
+    const needSignals = !Object.keys(entrySignals.value).length;
+    const needVal = !Object.keys(valuationMap.value).length;
+    if (needSignals || needVal) {
+      await Promise.all([
+        needSignals ? loadEntrySignals().catch((e) => { signalsErr = e; }) : Promise.resolve(),
+        needVal ? loadValuationSnapshotMap() : Promise.resolve(),
+      ]);
+      if (unmounted) return;
     }
-    if (!entrySignals.value[stockId]) {
+    if (signalsErr && !Object.keys(entrySignals.value).length && !Object.keys(valuationMap.value).length) {
+      error.value = signalsErr?.message || "載入全市場建倉資料失敗";
+      return;
+    }
+    if (!entrySignals.value[stockId] && !valuationMap.value[stockId]) {
       error.value = `找不到 ${stockId} 的市場資料。`;
       return;
     }
     saveStaticWatchlist([...readLegacyWatchlist(), stockId]);
     await loadWatchlistFromApi(false);
+    if (unmounted) return;
     newStockId.value = "";
     watchlistSearch.value?.reset();
     message.value = `已加入 ${stockId}（儲存在這台裝置）。`;
@@ -399,11 +567,12 @@ async function addStock(selectedItem) {
     await fetchJson(`/api/watchlist/add?stock_id=${encodeURIComponent(stockId)}`, { method: "POST" });
     invalidate("/api/watchlist");
     await loadWatchlistFromApi(true);
+    if (unmounted) return;
     newStockId.value = "";
     watchlistSearch.value?.reset();
     message.value = `已加入 ${stockId}。`;
   } catch (e) {
-    error.value = e?.message || "加入失敗";
+    if (!unmounted) error.value = e?.message || "加入失敗";
   }
 }
 
@@ -412,17 +581,19 @@ async function removeStock(stockId) {
   message.value = "";
   if (isStaticApiMode) {
     saveStaticWatchlist(readLegacyWatchlist().filter((id) => id !== stockId));
+    scanResult.value = scanResult.value.filter((r) => r.stock_id !== stockId);
     await loadWatchlistFromApi(false);
-    message.value = `已移除 ${stockId}。`;
+    if (!unmounted) message.value = `已移除 ${stockId}。`;
     return;
   }
   try {
     await fetchJson(`/api/watchlist/remove?stock_id=${encodeURIComponent(stockId)}`, { method: "POST" });
     invalidate("/api/watchlist");
+    scanResult.value = scanResult.value.filter((r) => r.stock_id !== stockId);
     await loadWatchlistFromApi(true);
-    message.value = `已移除 ${stockId}。`;
+    if (!unmounted) message.value = `已移除 ${stockId}。`;
   } catch (e) {
-    error.value = e?.message || "移除失敗";
+    if (!unmounted) error.value = e?.message || "移除失敗";
   }
 }
 
@@ -476,30 +647,39 @@ async function scanBuildCandidates() {
     if (isStaticApiMode) {
       const tasks = [];
       if (!Object.keys(entrySignals.value).length) tasks.push(loadEntrySignals());
+      if (!Object.keys(valuationMap.value).length) tasks.push(loadValuationSnapshotMap());
       if (!manifest.value) {
-        tasks.push(fetchStaticManifest().then((m) => { if (m) manifest.value = m; }));
+        tasks.push(fetchStaticManifest().then((m) => { if (!unmounted && m) manifest.value = m; }));
       }
       if (tasks.length) await Promise.all(tasks);
+      if (unmounted) return;
       scanAsOf.value = entrySignalsAsOf.value || "";
       scanResult.value = ids
         .split(",")
         .map((id) => entrySignals.value[id])
         .filter(Boolean)
+        .map((row) => attachScanValuation(row, valuationMap.value[String(row.stock_id)]))
         .sort((a, b) => Number(b.setup_score || 0) - Number(a.setup_score || 0));
-      message.value = `評估完成：${scanResult.value.length} 檔（基準日 ${entrySignalsAsOf.value || "-"}）。`;
+      message.value = `評估完成：${scanResult.value.length} 檔（基準日 ${entrySignalsAsOf.value || EM_DASH}）。`;
       return;
     }
+    const scanLimit = Math.min(100, Math.max(50, watchlist.value.length));
     const data = await fetchJson(
-      `/api/watchlist/build-candidates?stock_ids=${encodeURIComponent(ids)}&lookback_days=180&limit=${Math.max(50, watchlist.value.length)}`
+      `/api/watchlist/build-candidates?stock_ids=${encodeURIComponent(ids)}&lookback_days=180&limit=${scanLimit}`
     );
+    if (unmounted) return;
     scanAsOf.value = data.as_of || "";
-    scanResult.value = data.items || [];
-    message.value = `掃描完成：${scanResult.value.length} 檔（基準日 ${data.as_of || "-"}）。`;
+    scanResult.value = (data.items || []).map((row) => (
+      attachScanValuation(row, valuationMap.value[String(row.stock_id)])
+    ));
+    message.value = `掃描完成：${scanResult.value.length} 檔（基準日 ${data.as_of || EM_DASH}）。`;
   } catch (e) {
-    error.value = e?.message || "掃描失敗";
-    scanResult.value = [];
+    if (!unmounted) {
+      error.value = e?.message || "掃描失敗";
+      scanResult.value = [];
+    }
   } finally {
-    scanLoading.value = false;
+    if (!unmounted) scanLoading.value = false;
   }
 }
 
@@ -600,6 +780,11 @@ onMounted(initPage);
   display: flex;
   flex-direction: column;
   gap: 1rem;
+  min-width: 0;
+}
+.watchlist > .card {
+  min-width: 0;
+  max-width: 100%;
 }
 .subtitle {
   margin: 0.2rem 0 0;
@@ -629,8 +814,8 @@ onMounted(initPage);
   color: var(--text-2);
   font-size: 0.78rem;
 }
-.scan-table { min-width: 1020px; }
-.list-table { min-width: 480px; }
+.scan-table { min-width: 1040px; }
+.list-table { min-width: 580px; }
 .table-wrap {
   overflow-x: auto;
   max-width: 100%;
@@ -694,9 +879,25 @@ onMounted(initPage);
   font-size: 0.78rem;
   margin-top: 0.15rem;
 }
+.ps-tag {
+  display: inline-flex;
+  align-items: center;
+  border-radius: 6px;
+  padding: 0.14rem 0.42rem;
+  font-weight: 700;
+  font-size: 0.74rem;
+  white-space: nowrap;
+  color: var(--warn);
+  background: var(--warn-weak);
+}
+.val-multiple-cell { white-space: nowrap; }
+.val-upside-cell strong,
+.val-upside-cell small { display: block; white-space: nowrap; }
+.val-inline-link { text-decoration: none; }
+.val-inline-link:hover { text-decoration: underline; }
 .ops {
   display: flex;
-  gap: 0.75rem;
+  gap: 0.45rem 0.7rem;
   align-items: center;
   flex-wrap: wrap;
 }
@@ -704,6 +905,7 @@ onMounted(initPage);
   color: var(--accent);
   text-decoration: none;
   font-size: 0.86rem;
+  white-space: nowrap;
 }
 .ops a:hover { text-decoration: underline; }
 .stock-link { color: var(--accent); text-decoration: none; font-weight: 600; }
@@ -715,5 +917,10 @@ button.danger {
 }
 button.danger:hover {
   opacity: 0.85;
+}
+@media (max-width: 640px) {
+  .list-table { min-width: 520px; }
+  .list-table th,
+  .list-table td { padding: 0.45rem 0.5rem; }
 }
 </style>

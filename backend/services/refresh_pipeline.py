@@ -41,6 +41,7 @@ from backend.services.screening_engine import (
     screening_rising_storm,
     screening_seven_factors,
 )
+from backend.services.eps_loader import load_real_eps_mops
 from backend.services.financial_loader import load_latest_monthly_revenue
 from backend.services.sinotrade_chip_loader import (
     load_sinotrade_daily_chip,
@@ -59,10 +60,11 @@ from backend.services.scheduled_refresh import (
     production_freshness_report,
     resolve_scheduled_target,
     scheduled_data_snapshot,
+    taipei_today,
     validate_mainforce_snapshot,
     validate_market_close_snapshot,
 )
-from backend.services.sql_compat import FOUR_DIGIT_STOCK_SQL
+from backend.services.sql_compat import FOUR_DIGIT_STOCK_SQL, table_columns
 from backend.services.stock_theme import rebuild_stock_theme_cache, secondary_refine_theme_cache
 from backend.services.company_profile import rebuild_company_profile_cache
 from backend.services.stock_profile_loader import enrich_stock_profiles_from_twse_openapi
@@ -72,6 +74,7 @@ from backend.services.valuation_inputs import (
     discover_forward_eps_candidates,
     sync_capital_snapshots,
     sync_curated_valuation_inputs,
+    sync_daily_market_valuation,
 )
 
 
@@ -987,47 +990,111 @@ def refresh_stock_themes(
 
 
 def ensure_valuation_inputs(db: Session, progress_cb: Progress | None = None) -> dict[str, Any]:
-    from backend.services.scheduled_refresh import taipei_today
-
     settings = get_settings()
+    valuation_as_of = latest_kline_date(db) or taipei_today()
     curated_result = sync_curated_valuation_inputs(db)
     discovery_result = discover_forward_eps_candidates(db)
     _report(progress_cb, "同步MOPS公開股本", 85)
     capital_result = sync_capital_snapshots(db)
+    _report(progress_cb, "同步官方PE/PB/殖利率", 85)
+    try:
+        market_valuation_result: dict[str, Any] = sync_daily_market_valuation(
+            db, as_of=valuation_as_of
+        )
+    except Exception as exc:
+        db.rollback()
+        market_valuation_result = {"status": "failed", "rows": 0, "error": str(exc)[:300]}
     _report(progress_cb, "同步最新月營收", 85)
     try:
         revenue_result: dict[str, Any] = load_latest_monthly_revenue(db)
     except Exception as exc:
         db.rollback()
         revenue_result = {"status": "failed", "error": str(exc)[:300]}
-    rows = db.execute(
-        text(
-            f"""
-            SELECT s.stock_id,
-                   COALESCE(e.rows_n, 0) AS eps_rows,
-                   e.latest_eps_date
-            FROM stock_basic s
-            LEFT JOIN (
-              SELECT stock_id, COUNT(*) AS rows_n, MAX(date) AS latest_eps_date
-              FROM quarterly_eps
-              GROUP BY stock_id
-            ) e ON e.stock_id = s.stock_id
-            WHERE {FOUR_DIGIT_STOCK_SQL.replace("stock_id", "s.stock_id")}
-            ORDER BY s.stock_id
-            """
-        )
-    ).fetchall()
+
+    has_list_date = "list_date" in table_columns(db, "stock_basic")
+    list_date_expr = "s.list_date" if has_list_date else "NULL"
     expected_eps_date = _latest_reported_quarter_cutoff(taipei_today())
-    missing_eps = [
-        str(r[0])
-        for r in rows
-        if int(r[1] or 0) < 4 or (_to_date(r[2]) is None or _to_date(r[2]) < expected_eps_date)
-    ]
+
+    def _query_eps_coverage() -> tuple[int, list[str], list[str], int]:
+        rows = db.execute(
+            text(
+                f"""
+                SELECT s.stock_id,
+                       COALESCE(e.real_rows_n, 0) AS real_eps_rows,
+                       e.latest_real_eps_date,
+                       COALESCE(e.pe_implied_n, 0) AS pe_implied_rows,
+                       {list_date_expr} AS list_date
+                FROM stock_basic s
+                LEFT JOIN (
+                  SELECT stock_id,
+                         SUM(CASE WHEN LOWER(COALESCE(source, '')) <> 'pe_implied' AND eps_basic IS NOT NULL THEN 1 ELSE 0 END) AS real_rows_n,
+                         MAX(CASE WHEN LOWER(COALESCE(source, '')) <> 'pe_implied' AND eps_basic IS NOT NULL THEN date END) AS latest_real_eps_date,
+                         SUM(CASE WHEN LOWER(COALESCE(source, '')) = 'pe_implied' THEN 1 ELSE 0 END) AS pe_implied_n
+                  FROM quarterly_eps
+                  GROUP BY stock_id
+                ) e ON e.stock_id = s.stock_id
+                WHERE {FOUR_DIGIT_STOCK_SQL.replace("stock_id", "s.stock_id")}
+                  AND s.stock_id NOT LIKE '91%'
+                ORDER BY s.stock_id
+                """
+            )
+        ).fetchall()
+        needs_backfill_ids: list[str] = []
+        stale_or_missing_ids: list[str] = []
+        pe_implied_stocks = 0
+        for r in rows:
+            sid = str(r[0])
+            real_rows = int(r[1] or 0)
+            latest_real = _to_date(r[2])
+            pe_implied_n = int(r[3] or 0)
+            if pe_implied_n > 0:
+                pe_implied_stocks += 1
+            target_depth = 16
+            list_d = _to_date(r[4]) if has_list_date else None
+            if list_d is not None:
+                if list_d > expected_eps_date:
+                    target_depth = 0
+                else:
+                    listed_days = (expected_eps_date - list_d).days
+                    if listed_days < int(365 * 4.5):
+                        target_depth = max(0, min(16, listed_days // 92))
+            if real_rows < target_depth or pe_implied_n > 0:
+                needs_backfill_ids.append(sid)
+            if pe_implied_n > 0 or (
+                target_depth > 0
+                and (
+                    real_rows < min(4, target_depth)
+                    or latest_real is None
+                    or latest_real < expected_eps_date
+                )
+            ):
+                stale_or_missing_ids.append(sid)
+        return len(rows), needs_backfill_ids, stale_or_missing_ids, pe_implied_stocks
+
+    stocks_checked, needs_backfill, stale_or_missing, pe_implied_before = _query_eps_coverage()
+    eps_shallow_before = len(needs_backfill)
+    mops_backfill: dict[str, Any] | None = None
+
+    if needs_backfill:
+        _report(progress_cb, f"回補 5 年歷史季 EPS（MOPS，{len(needs_backfill)} 檔待補深）", 86)
+        try:
+            mops_backfill = load_real_eps_mops(db, years=5)
+        except Exception as exc:
+            db.rollback()
+            mops_backfill = {"source": "mops", "status": "failed", "rows_upserted": 0, "error": str(exc)[:300]}
+        if int((mops_backfill or {}).get("rows_upserted") or 0) > 0:
+            stocks_checked, needs_backfill, stale_or_missing, _ = _query_eps_coverage()
+
+    missing_eps = sorted(set(stale_or_missing) | set(needs_backfill))
     result: dict[str, Any] = {
-        "stocks_checked": len(rows),
+        "stocks_checked": stocks_checked,
         "eps_missing_or_partial": len(missing_eps),
+        "eps_shallow_before": eps_shallow_before,
+        "pe_implied_stocks_before": pe_implied_before,
         "expected_eps_date": str(expected_eps_date),
         "revenue": revenue_result,
+        "market_valuation": market_valuation_result,
+        "mops_backfill": mops_backfill,
         "curated": curated_result,
         "discovery": discovery_result,
         "capital": capital_result,
@@ -1036,7 +1103,7 @@ def ensure_valuation_inputs(db: Session, progress_cb: Progress | None = None) ->
     }
 
     if missing_eps:
-        _report(progress_cb, f"補齊或更新 EPS {len(missing_eps)} 檔", 86)
+        _report(progress_cb, f"補齊或更新 EPS {len(missing_eps)} 檔", 87)
         result["eps"] = load_real_eps_sinotrade(
             db,
             missing_eps,
@@ -1044,14 +1111,14 @@ def ensure_valuation_inputs(db: Session, progress_cb: Progress | None = None) ->
             progress_cb=lambda i, n: _report(
                 progress_cb,
                 f"補齊 EPS {i}/{n}",
-                86 + int(i / max(n, 1) * 5),
+                87 + int(i / max(n, 1) * 4),
             ),
         )
     else:
         result["eps"] = {"status": "already_ready"}
 
     _report(progress_cb, "重建月均 PE", 91)
-    result["monthly_pe"] = build_monthly_pe(db, years=5)
+    result["monthly_pe"] = build_monthly_pe(db, years=5, as_of=valuation_as_of)
     return result
 
 
@@ -1310,7 +1377,8 @@ def run_refresh_pipeline(
             result["valuation_inputs"] = ensure_valuation_inputs(db, progress_cb=progress_cb)
         _report(progress_cb, "重建估值快照", 96)
         try:
-            result["valuation"] = rebuild_valuation_snapshot(db)
+            valuation_as_of = latest_kline_date(db) or taipei_today()
+            result["valuation"] = rebuild_valuation_snapshot(db, as_of=valuation_as_of)
         except Exception as exc:
             db.rollback()
             result["valuation"] = {"status": "failed", "error": str(exc)[:300]}

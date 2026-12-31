@@ -343,7 +343,10 @@ class TestTier5Iter3DomainAHardening(unittest.TestCase):
                 )
                 conn.execute(
                     "INSERT INTO quarterly_eps(stock_id, date, eps_basic, year, quarter) VALUES "
-                    "('2330','2025-12-31',5.0,2025,4),"
+                    "('2330','2025-03-31',1.25,2025,1),"
+                    "('2330','2025-06-30',1.25,2025,2),"
+                    "('2330','2025-09-30',1.25,2025,3),"
+                    "('2330','2025-12-31',1.25,2025,4),"
                     "('2330','2026-03-31',1e999,'N/A','N/A')"
                 )
                 conn.execute(
@@ -363,7 +366,7 @@ class TestTier5Iter3DomainAHardening(unittest.TestCase):
 
                 idx = valuation_detail_index(db, quarters=8)
                 _assert_strict_json(self, idx, "valuation_detail_index")
-                self.assertEqual(len(idx["items"][0]["recent_quarters"]), 1)
+                self.assertEqual(len(idx["items"][0]["recent_quarters"]), 4)
 
                 build_monthly_pe(db, years=5)
                 close_avg = db.execute(
@@ -384,7 +387,7 @@ class TestTier5Iter3DomainAHardening(unittest.TestCase):
                     text("UPDATE kline_technical SET close = 1e308, open = 1e308, high = 1e308, low = 1e308 WHERE stock_id='2330' AND date='2026-04-10'")
                 )
                 db.execute(
-                    text("UPDATE quarterly_eps SET eps_basic = 1e-10 WHERE stock_id='2330' AND date='2025-12-31'")
+                    text("UPDATE quarterly_eps SET eps_basic = 1e-10 WHERE stock_id='2330' AND year = 2025")
                 )
                 db.commit()
                 pit = evaluate_valuation_pit(db, date(2026, 4, 15), stock_ids=["2330"])

@@ -125,6 +125,7 @@ from backend.services.etf_holdings_loader import (
     etf_overview,
     etf_holdings_diff,
     stock_flow_ranking,
+    stock_etf_exposure,
     stock_etf_reverse_lookup,
     etf_top_holdings_ranking,
     select_tracked_etf_ids,
@@ -133,7 +134,11 @@ from backend.services.etf_holdings_loader import (
     ensure_etf_history_ready,
     etf_recommendations,
 )
-from backend.services.etf_toolkit import etf_toolkit_payload
+from backend.services.etf_toolkit import (
+    etf_toolkit_payload,
+    load_etf_dividend_calendar,
+    refresh_etf_price_history,
+)
 from backend.services.data_status import database_status, stock_data_coverage
 from backend.services.data_quality import audit_and_repair_kline_data
 from backend.services.job_registry import create_job, get_job, run_in_background, update_job
@@ -224,12 +229,26 @@ def _latest_valid_kline_date(db: Session, stock_id: str | None = None) -> date |
             text(f"SELECT DISTINCT date FROM kline_technical WHERE {_VALID_KLINE_WHERE} ORDER BY date DESC")
         ).fetchall()
     for r in rows:
-        if not r or r[0] is None or isinstance(r[0], (bytes, bytearray)):
+        if not r or r[0] is None or isinstance(r[0], (bytes, bytearray, bool)):
             continue
-        raw_d = str(r[0]).strip()[:10]
-        if len(raw_d) != 10 or raw_d[4] != "-" or raw_d[7] != "-":
+        if isinstance(r[0], datetime):
+            return r[0].date()
+        if isinstance(r[0], date):
+            return r[0]
+        raw_full = str(r[0]).strip()
+        if len(raw_full) < 10 or (len(raw_full) > 10 and raw_full[10] not in ("T", "t", " ")):
             continue
-        if not (raw_d[:4].isdigit() and raw_d[5:7].isdigit() and raw_d[8:10].isdigit()):
+        raw_d = raw_full[:10]
+        if raw_d[4] != "-" or raw_d[7] != "-":
+            continue
+        if not (
+            raw_d[:4].isascii()
+            and raw_d[:4].isdigit()
+            and raw_d[5:7].isascii()
+            and raw_d[5:7].isdigit()
+            and raw_d[8:10].isascii()
+            and raw_d[8:10].isdigit()
+        ):
             continue
         try:
             return date.fromisoformat(raw_d)
@@ -688,16 +707,18 @@ def api_valuation_rebuild(
             from backend.database import SessionLocal
             session = SessionLocal()
             try:
-                pe = build_monthly_pe(session, years=5)
-                snapshot = rebuild_valuation_snapshot(session, as_of=as_of)
+                effective_as_of = as_of or _latest_valid_kline_date(session) or taipei_today()
+                pe = build_monthly_pe(session, years=5, as_of=effective_as_of)
+                snapshot = rebuild_valuation_snapshot(session, as_of=effective_as_of)
                 return {"monthly_pe": pe, "valuation": snapshot}
             finally:
                 session.close()
 
         run_in_background(job_id, _work)
         return {"job_id": job_id, "status": "pending"}
-    pe = build_monthly_pe(db, years=5)
-    snapshot = rebuild_valuation_snapshot(db, as_of=as_of)
+    effective_as_of = as_of or _latest_valid_kline_date(db) or taipei_today()
+    pe = build_monthly_pe(db, years=5, as_of=effective_as_of)
+    snapshot = rebuild_valuation_snapshot(db, as_of=effective_as_of)
     return {"monthly_pe": pe, "valuation": snapshot}
 
 
@@ -707,6 +728,10 @@ def api_valuation_list(
     min_eps: float | None = Query(None, ge=-1e6, le=1e6, allow_inf_nan=False),
     grade: str | None = Query(None),
     status: str | None = Query(None),
+    industry: str | None = Query(None),
+    precise_group: str | None = Query(None),
+    forecast_method: str | None = Query(None),
+    confidence: str | None = Query(None),
     q: str | None = Query(None),
     stock_ids: str | None = Query(None),
     sort: str = Query("annual_eps_est"),
@@ -717,16 +742,20 @@ def api_valuation_list(
 ):
     items = list_valuations(
         db,
-        tier=tier,
+        tier=(tier or "").strip() or None,
         min_eps=min_eps,
-        grade=grade,
-        status=status,
-        q=q,
-        stock_ids=stock_ids,
-        sort=sort,
-        direction=direction,
+        grade=(grade or "").strip() or None,
+        status=(status or "").strip() or None,
+        q=(q or "").strip() or None,
+        stock_ids=(stock_ids or "").strip() or None,
+        sort=(sort or "annual_eps_est").strip() or "annual_eps_est",
+        direction=(direction or "desc").strip() or "desc",
         limit=limit,
         offset=offset,
+        industry=(industry or "").strip() or None,
+        precise_group=(precise_group or "").strip() or None,
+        forecast_method=(forecast_method or "").strip() or None,
+        confidence=(confidence or "").strip() or None,
     )
     return {"count": len(items), "items": items}
 
@@ -754,12 +783,34 @@ def api_valuation_stock(
     return get_valuation(db, stock_id, as_of=as_of)
 
 
+def _sanitize_json_finite(value: Any) -> Any:
+    if value is None or isinstance(value, (str, bool, int)):
+        return value
+    if isinstance(value, float):
+        return value if math.isfinite(value) else None
+    if isinstance(value, (date, datetime)):
+        return value.isoformat()
+    if isinstance(value, dict):
+        return {
+            (k if isinstance(k, str) else str(k)): _sanitize_json_finite(v)
+            for k, v in value.items()
+        }
+    if isinstance(value, (list, tuple, set)):
+        return [_sanitize_json_finite(v) for v in value]
+    if hasattr(value, "item") and callable(value.item):
+        try:
+            return _sanitize_json_finite(value.item())
+        except Exception:
+            pass
+    return value
+
+
 @app.get("/api/jobs/{job_id}")
 def api_job_status(job_id: str):
     job = get_job(job_id)
     if not job:
         raise HTTPException(status_code=404, detail="job not found")
-    return job
+    return _sanitize_json_finite(job)
 
 
 @app.get("/api/data/status")
@@ -1118,12 +1169,123 @@ def api_etf_ensure_history(db: Session = Depends(get_db)):
     return ensure_etf_history_ready(db)
 
 
+def _strict_int_or_zero(value: Any) -> int:
+    if value is None or isinstance(value, bool):
+        return 0
+    try:
+        fv = float(value)
+    except (TypeError, ValueError, OverflowError):
+        return 0
+    return int(fv) if math.isfinite(fv) else 0
+
+
+def _run_etf_toolkit_sync(
+    session: Session,
+    *,
+    job_id: str,
+    tracked_ids: list[str],
+    target_date: date,
+    max_workers: int,
+    price_progress: int,
+    dividend_progress: int,
+) -> dict[str, Any]:
+    """Run tracked ETF price history + official dividend calendar sync with fail-closed gates."""
+    if not tracked_ids:
+        err = "no tracked ETFs available for toolkit refresh"
+        return {
+            "tracked_etf_count": 0,
+            "target_date": target_date.isoformat(),
+            "price_history": {"status": "failed", "coverage_ok": False, "error": err, "errors": [err]},
+            "dividend_calendar": {"status": "failed", "covered_etfs": 0, "error": err, "errors": [err]},
+            "errors": [err],
+            "status": "failed",
+        }
+
+    update_job(job_id, message="更新 ETF 歷史價格", progress=price_progress)
+    try:
+        price_history = refresh_etf_price_history(
+            session,
+            etf_ids=tracked_ids,
+            as_of=target_date,
+            max_workers=max_workers,
+        )
+    except Exception as exc:
+        session.rollback()
+        err = str(exc)[:300]
+        price_history = {
+            "status": "failed",
+            "coverage_ok": False,
+            "error": err,
+            "errors": [err],
+        }
+
+    update_job(job_id, message="更新 ETF 官方配息行事曆", progress=dividend_progress)
+    try:
+        dividend_calendar = load_etf_dividend_calendar(
+            session,
+            etf_ids=tracked_ids,
+            as_of=target_date,
+        )
+    except Exception as exc:
+        session.rollback()
+        err = str(exc)[:300]
+        dividend_calendar = {
+            "status": "failed",
+            "covered_etfs": 0,
+            "error": err,
+            "errors": [err],
+        }
+
+    price_res = price_history if isinstance(price_history, dict) else {}
+    div_res = dividend_calendar if isinstance(dividend_calendar, dict) else {}
+    price_ok = price_res.get("coverage_ok") is True and price_res.get("status") != "failed"
+    covered_etfs = _strict_int_or_zero(div_res.get("covered_etfs"))
+    dividend_ok = bool(
+        tracked_ids
+        and div_res.get("status") == "success"
+        and covered_etfs >= len(tracked_ids)
+    )
+
+    errors: list[str] = []
+    if not price_ok:
+        p_errs = price_res.get("errors")
+        if isinstance(p_errs, list) and p_errs:
+            errors.extend(str(e) for e in p_errs)
+        elif price_res.get("error"):
+            errors.append(str(price_res["error"]))
+        else:
+            errors.append("ETF price freshness gate failed")
+    if not dividend_ok:
+        d_errs = div_res.get("errors")
+        if isinstance(d_errs, list) and d_errs:
+            errors.extend(str(e) for e in d_errs)
+        elif div_res.get("error"):
+            errors.append(str(div_res["error"]))
+        else:
+            errors.append(
+                f"ETF dividend coverage gate failed: {covered_etfs}/{len(tracked_ids)}"
+            )
+
+    return _sanitize_json_finite(
+        {
+            "tracked_etf_count": len(tracked_ids),
+            "target_date": target_date.isoformat(),
+            "price_history": price_history,
+            "dividend_calendar": dividend_calendar,
+            "errors": errors,
+            "status": "success" if not errors else "failed",
+        }
+    )
+
+
 @app.post("/api/etf/ensure-history-job")
 def api_etf_ensure_history_job(
     passive_limit: int = Query(30, ge=0, le=100),
     max_workers: int = Query(4, ge=1, le=6),
+    include_toolkit: bool = Query(True, description="是否一併更新 ETF 歷史價格與官方配息行事曆"),
+    as_of: date | None = Query(None, description="目標交易日 YYYY-MM-DD；省略=最新有效 K 線日"),
 ):
-    """背景回補 ETF 歷史快照並抓最新持股，回傳 job_id 供 /api/jobs/{id} 輪詢。"""
+    """背景回補 ETF 歷史快照、抓取最新持股並同步工具箱價格/配息，回傳 job_id 供 /api/jobs/{id} 輪詢。"""
     job_id = create_job("etf_ensure_history")
 
     def _work():
@@ -1137,10 +1299,10 @@ def api_etf_ensure_history_job(
                 out["list"] = load_etf_list(session)
 
             if int(out["status_before"].get("snapshot_days") or 0) < 2:
-                update_job(job_id, message="回補主動式 ETF 歷史快照", progress=24)
+                update_job(job_id, message="回補主動式 ETF 歷史快照", progress=20)
                 out["github_import"] = import_github_active_etf_history(session)
 
-            update_job(job_id, message="抓取 ETF 最新持股 0/0", progress=55)
+            update_job(job_id, message="抓取 ETF 最新持股 0/0", progress=35)
             out["moneydj_load"] = load_etf_holdings(
                 session,
                 include_passive=True,
@@ -1149,10 +1311,107 @@ def api_etf_ensure_history_job(
                 progress_cb=lambda i, n: update_job(
                     job_id,
                     message=f"抓取 ETF 最新持股 {i}/{n}",
-                    progress=55 + int(i / max(n, 1) * 40),
+                    progress=35 + int(i / max(n, 1) * 33),
                 ),
             )
+            holdings_errors: list[str] = []
+            moneydj_res = out.get("moneydj_load")
+            if isinstance(moneydj_res, dict):
+                etf_requested = _strict_int_or_zero(moneydj_res.get("etf_requested"))
+                etf_loaded = _strict_int_or_zero(moneydj_res.get("etf_loaded"))
+                if etf_requested > 0 and etf_loaded == 0:
+                    failed_raw = moneydj_res.get("failed")
+                    sample = ""
+                    if isinstance(failed_raw, list) and failed_raw:
+                        first = failed_raw[0]
+                        if isinstance(first, dict):
+                            sample = f" ({first.get('etf_id')}: {first.get('error')})"
+                        else:
+                            sample = f" ({first})"
+                    holdings_errors.append(
+                        f"ETF holdings load failed for all {etf_requested} requested ETFs{sample}"
+                    )
+
+            if include_toolkit:
+                tracked_ids = select_tracked_etf_ids(
+                    session,
+                    include_passive=True,
+                    passive_limit=passive_limit,
+                )
+                target_date = as_of or _latest_valid_kline_date(session) or taipei_today()
+                toolkit_out = _run_etf_toolkit_sync(
+                    session,
+                    job_id=job_id,
+                    tracked_ids=tracked_ids,
+                    target_date=target_date,
+                    max_workers=max_workers,
+                    price_progress=72,
+                    dividend_progress=86,
+                )
+                out.update(toolkit_out)
+                combined_errors = holdings_errors + list(out.get("errors") or [])
+                out["errors"] = combined_errors
+                out["status"] = "failed" if combined_errors else "success"
+                out["status_after"] = etf_data_status(session)
+                out = _sanitize_json_finite(out)
+                if out["errors"]:
+                    update_job(job_id, result=out)
+                    raise RuntimeError("; ".join(out["errors"]))
+            else:
+                out["errors"] = list(holdings_errors)
+                out["status"] = "failed" if out["errors"] else "success"
+                out["status_after"] = etf_data_status(session)
+                out = _sanitize_json_finite(out)
+                if out["errors"]:
+                    update_job(job_id, result=out)
+                    raise RuntimeError("; ".join(out["errors"]))
+            return out
+        finally:
+            session.close()
+
+    run_in_background(job_id, _work)
+    return {"job_id": job_id, "status": "pending"}
+
+
+@app.post("/api/etf/refresh-toolkit-job")
+def api_etf_refresh_toolkit_job(
+    passive_limit: int = Query(30, ge=0, le=100),
+    max_workers: int = Query(4, ge=1, le=6),
+    as_of: date | None = Query(None, description="目標交易日 YYYY-MM-DD；省略=最新有效 K 線日"),
+):
+    """背景同步追蹤 ETF 歷史價格與官方配息行事曆，回傳 job_id 供 /api/jobs/{id} 輪詢。"""
+    job_id = create_job("etf_refresh_toolkit")
+
+    def _work():
+        from backend.database import SessionLocal
+
+        session = SessionLocal()
+        try:
+            out: dict[str, Any] = {"status_before": etf_data_status(session)}
+            if session.execute(text("SELECT COUNT(*) FROM etf_basic")).fetchone()[0] == 0:
+                update_job(job_id, message="載入 ETF 清單", progress=10)
+                out["list"] = load_etf_list(session)
+            tracked_ids = select_tracked_etf_ids(
+                session,
+                include_passive=True,
+                passive_limit=passive_limit,
+            )
+            target_date = as_of or _latest_valid_kline_date(session) or taipei_today()
+            toolkit_out = _run_etf_toolkit_sync(
+                session,
+                job_id=job_id,
+                tracked_ids=tracked_ids,
+                target_date=target_date,
+                max_workers=max_workers,
+                price_progress=25,
+                dividend_progress=65,
+            )
+            out.update(toolkit_out)
             out["status_after"] = etf_data_status(session)
+            out = _sanitize_json_finite(out)
+            if out["errors"]:
+                update_job(job_id, result=out)
+                raise RuntimeError("; ".join(out["errors"]))
             return out
         finally:
             session.close()
@@ -1227,10 +1486,9 @@ def api_etf_load_holdings(
 
     def _work():
         from backend.database import SessionLocal
-        from backend.services.job_registry import update_job
         session = SessionLocal()
         try:
-            return load_etf_holdings(
+            res = load_etf_holdings(
                 session,
                 etf_ids=ids,
                 include_passive=include_passive,
@@ -1240,6 +1498,24 @@ def api_etf_load_holdings(
                     job_id, message=f"ETF 持股 {i}/{n}", progress=int(i / max(n, 1) * 100)
                 ),
             )
+            res = _sanitize_json_finite(res)
+            if isinstance(res, dict):
+                etf_requested = _strict_int_or_zero(res.get("etf_requested"))
+                etf_loaded = _strict_int_or_zero(res.get("etf_loaded"))
+                if etf_requested > 0 and etf_loaded == 0:
+                    failed_raw = res.get("failed")
+                    sample = ""
+                    if isinstance(failed_raw, list) and failed_raw:
+                        first = failed_raw[0]
+                        if isinstance(first, dict):
+                            sample = f" ({first.get('etf_id')}: {first.get('error')})"
+                        else:
+                            sample = f" ({first})"
+                    update_job(job_id, result=res)
+                    raise RuntimeError(
+                        f"ETF holdings load failed for all {etf_requested} requested ETFs{sample}"
+                    )
+            return res
         finally:
             session.close()
 
@@ -1259,7 +1535,7 @@ def api_etf_overview(
 @app.get("/api/etf/recommendations")
 def api_etf_recommendations(
     only_active: bool | None = Query(None, description="true=只看主動式；false=只看被動；省略=全部"),
-    limit: int = Query(50, ge=1, le=100),
+    limit: int = Query(200, ge=1, le=500),
     db: Session = Depends(get_db),
 ):
     """依成分股多空、20 日動能、廣度、分散度與新鮮度排序 ETF。"""
@@ -1311,8 +1587,8 @@ def api_etf_flow_ranking(
 
 @app.get("/api/etf/stock/{stock_id}")
 def api_etf_stock_lookup(stock_id: str, db: Session = Depends(get_db)):
-    """用個股反查持有它的 ETF（權重、股數、最近增減）。"""
-    return stock_etf_reverse_lookup(db, stock_id)
+    """用個股反查持有它的 ETF 曝險摘要（權重、股數、最近增減、近期清倉與淨進出訊號）。"""
+    return stock_etf_exposure(db, stock_id)
 
 
 @app.get("/api/etf/top-holdings")

@@ -223,13 +223,22 @@ class TestTier5Iter4DomainAHardening(unittest.TestCase):
                 conn.executemany(
                     "INSERT INTO quarterly_eps(stock_id,date,eps_basic,year,quarter,source) VALUES (?,?,?,?,?,?)",
                     [
+                        ("2330", "2024-03-31", 1e-10, 2024, 1, "mops"),
+                        ("2330", "2024-06-30", 1e-10, 2024, 2, "mops"),
+                        ("2330", "2024-09-30", 1e-10, 2024, 3, "mops"),
                         ("2330", "2024-12-31", 1e-10, 2024, 4, "mops"),
-                        ("2317", "2024-12-31", 1e308, 2024, 4, "mops"),
+                        ("2317", "2024-03-31", 2.5e307, 2024, 1, "mops"),
+                        ("2317", "2024-06-30", 2.5e307, 2024, 2, "mops"),
+                        ("2317", "2024-09-30", 2.5e307, 2024, 3, "mops"),
+                        ("2317", "2024-12-31", 2.5e307, 2024, 4, "mops"),
                         ("2454", "2024-03-31", 1e308, 2024, 1, "mops"),
                         ("2454", "2024-06-30", 1e308, 2024, 2, "mops"),
                         ("2454", "2024-09-30", 1e308, 2024, 3, "mops"),
                         ("2454", "2024-12-31", 1e308, 2024, 4, "mops"),
-                        ("3008", "2024-12-31", -5.0, 2024, 4, "mops"),
+                        ("3008", "2024-03-31", -1.25, 2024, 1, "mops"),
+                        ("3008", "2024-06-30", -1.25, 2024, 2, "mops"),
+                        ("3008", "2024-09-30", -1.25, 2024, 3, "mops"),
+                        ("3008", "2024-12-31", -1.25, 2024, 4, "mops"),
                     ],
                 )
                 for m_idx in range(24):
@@ -285,6 +294,10 @@ class TestTier5Iter4DomainAHardening(unittest.TestCase):
                     self.assertNotEqual(pit_map["2317"]["status"], "ok_own_pe")
                     self.assertEqual(pit_map["3008"]["status"], "no_shares")
 
+                    cons = approved_consensus(db, "2330", as_of=as_of_d)
+                    self.assertIsNotNone(cons)
+                    self.assertEqual(cons["median_eps"], 50.0)
+
                     rebuild_valuation_snapshot(db, as_of=as_of_d)
                     # Force an inf column into valuation_snapshot to also test get_valuation / build_entry_signals sanitization
                     with closing(sqlite3.connect(db_path)) as conn:
@@ -306,10 +319,6 @@ class TestTier5Iter4DomainAHardening(unittest.TestCase):
                     self.assertEqual(rev_q["count"], 1)
                     self.assertIsNone(rev_q["items"][0]["eps"])
                     _assert_strict_json(self, rev_q, "valuation_review_queue")
-
-                    cons = approved_consensus(db, "2330", as_of=as_of_d)
-                    self.assertIsNotNone(cons)
-                    self.assertEqual(cons["median_eps"], 50.0)
 
                     cap_2330 = latest_capital(db, "2330")
                     self.assertIsNotNone(cap_2330)

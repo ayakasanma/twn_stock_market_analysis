@@ -13,11 +13,17 @@ from sqlalchemy.orm import Session
 
 from backend.services.bulk_write import upsert_many
 from backend.services.db_migrations import ensure_valuation_tables
+from backend.services.scheduled_refresh import taipei_today
+from backend.services.stock_theme import _INDUSTRY_CODE_MAP, normalize_industry
 from backend.services.valuation_inputs import (
+    approved_catalyst_stock_ids,
     approved_consensus,
     approved_consensus_map,
     catalyst_scenarios,
+    convertible_dilution_map,
     latest_capital,
+    latest_daily_market_valuation,
+    latest_daily_market_valuation_map,
     sync_curated_valuation_inputs,
 )
 
@@ -33,6 +39,13 @@ MIN_PE_MONTHS = 20
 DEFAULT_FORECAST_METHOD = "ttm"
 MIN_PRECISE_PEERS = 8
 MIN_INDUSTRY_PEERS = 12
+MAX_TTM_STALE_QUARTERS = 2
+MAX_REV_STALE_MONTHS = 3
+SPLIT_JUMP_THRESHOLD = 0.35
+LUMPY_INDUSTRY_MARKERS = ("建材營造", "生技醫療")
+PB_PREFERRED_INDUSTRIES = frozenset(
+    {"金融保險", "建材營造", "航運業", "鋼鐵工業", "水泥工業", "造紙工業", "玻璃陶瓷", "橡膠工業"}
+)
 MODEL_GUIDANCE = {
     "analyst_consensus": {
         "applicability": "大型法人覆蓋股與次年度估值",
@@ -61,6 +74,14 @@ MODEL_GUIDANCE = {
     "cyclical_revenue_run_rate": {
         "applicability": "循環股由谷底回升且營收、EPS同時加速",
         "limitations": "景氣反轉時衰退速度可能快於模型",
+    },
+    "downward_revenue_run_rate": {
+        "applicability": "營收年減幅度擴大且季獲利同步轉弱的下修估值",
+        "limitations": "短期庫存調整或一次性訂單遞延時可能過度保守",
+    },
+    "deteriorating_run_rate": {
+        "applicability": "當年度已公告季獲利明顯低於TTM且多項衰退訊號同時觸發",
+        "limitations": "淡季或一次性費用造成單季低谷時可能低估全年獲利",
     },
     "cycle_high": {
         "applicability": "循環股景氣上緣壓力測試",
@@ -134,6 +155,10 @@ _ALLOWED_INTROSPECT_TABLES = frozenset(
         "stock_theme_cache",
         "stock_basic",
         "forward_eps_estimate",
+        "daily_market_valuation",
+        "valuation_snapshot",
+        "catalyst_scenario",
+        "convertible_bond_snapshot",
     }
 )
 
@@ -149,6 +174,222 @@ def _table_columns(db: Session, table_name: str) -> set[str]:
     return {str(r[1]) for r in rows if r and len(r) > 1 and r[1]}
 
 
+def _is_pe_implied_source(src: Any) -> bool:
+    return str(src or "").strip().lower() == "pe_implied"
+
+
+def _quarter_index(year: int, quarter: int) -> int:
+    return year * 4 + (quarter - 1)
+
+
+def _is_missing_scalar(val: Any) -> bool:
+    """Return True only for absent/NULL/blank/NaN scalars (NOT Inf or invalid tokens)."""
+    if val is None or val is pd.NA or val is pd.NaT:
+        return True
+    if isinstance(val, str):
+        return val.strip() == ""
+    if isinstance(val, (float, np.floating)):
+        return math.isnan(float(val))
+    return False
+
+
+def _resolve_quarter_key(
+    q_date: date,
+    year_raw: Any,
+    quarter_raw: Any,
+) -> tuple[int, int] | None:
+    if _is_missing_scalar(year_raw):
+        y_i: int | None = q_date.year
+    else:
+        y_i = _safe_int(year_raw)
+    if y_i is None or not (1900 <= y_i <= 2200):
+        return None
+
+    if _is_missing_scalar(quarter_raw):
+        q_i: int | None = (q_date.month - 1) // 3 + 1
+    else:
+        q_i = _safe_int(quarter_raw)
+    if q_i is None or not (1 <= q_i <= 4):
+        return None
+
+    return (y_i, q_i)
+
+
+def _latest_statutory_quarter_index(on_date: date) -> int:
+    """Inverse of _quarter_available_after: newest calendar quarter statutorily filed by on_date."""
+    y = on_date.year
+    if on_date < date(y, 3, 31):
+        return _quarter_index(y - 1, 3)
+    if on_date < date(y, 5, 15):
+        return _quarter_index(y - 1, 4)
+    if on_date < date(y, 8, 14):
+        return _quarter_index(y, 1)
+    if on_date < date(y, 11, 14):
+        return _quarter_index(y, 2)
+    return _quarter_index(y, 3)
+
+
+def _contiguous_ttm_eps(
+    q_map: dict[int, float],
+    on_date: date,
+    *,
+    max_stale_quarters: int = MAX_TTM_STALE_QUARTERS,
+) -> float | None:
+    """Require 4 strictly consecutive calendar quarters with bounded reporting staleness."""
+    if len(q_map) < 4:
+        return None
+    latest_idx = max(q_map)
+    if latest_idx < _latest_statutory_quarter_index(on_date) - max_stale_quarters:
+        return None
+    needed = (latest_idx - 3, latest_idx - 2, latest_idx - 1, latest_idx)
+    if not all(idx in q_map for idx in needed):
+        return None
+    vals = [q_map[idx] for idx in needed]
+    if not all(math.isfinite(v) for v in vals):
+        return None
+    total = sum(vals)
+    return float(total) if math.isfinite(total) else None
+
+
+def _latest_statutory_revenue_month_index(on_date: date) -> int:
+    """Newest monthly-revenue period statutorily due by on_date (10th of next month)."""
+    ym_now = on_date.year * 12 + (on_date.month - 1)
+    return ym_now - 1 if on_date.day >= 10 else ym_now - 2
+
+
+def _resolve_revenue_ym(
+    d_obj: date,
+    ry_raw: Any,
+    rm_raw: Any,
+) -> tuple[int, int] | None:
+    if _is_missing_scalar(ry_raw):
+        y_i: int | None = d_obj.year
+    else:
+        y_i = _safe_int(ry_raw)
+    if y_i is None or not (1900 <= y_i <= 2200):
+        return None
+
+    if _is_missing_scalar(rm_raw):
+        m_i: int | None = d_obj.month
+    else:
+        m_i = _safe_int(rm_raw)
+    if m_i is None or not (1 <= m_i <= 12):
+        return None
+
+    return (y_i, m_i)
+
+
+def _extract_revenue_signals(
+    entries: list[tuple[date, int, int, Any, Any]],
+    as_of: date,
+    *,
+    max_stale_months: int = MAX_REV_STALE_MONTHS,
+) -> tuple[float | None, list[float]]:
+    """Compute strict 12M contiguous TTM revenue (NT$) and bounded-span 3M YoY list."""
+    if not entries:
+        return None, []
+    dedup_by_ym: dict[int, tuple[date, float | None, float | None]] = {}
+    for d_obj, y_int, m_int, rev_raw, yoy_raw in entries:
+        if d_obj > as_of:
+            continue
+        try:
+            avail_rev = max(d_obj, _monthly_revenue_available_after(y_int, m_int))
+        except (TypeError, ValueError, OverflowError):
+            continue
+        if avail_rev > as_of:
+            continue
+        ym_idx = y_int * 12 + (m_int - 1)
+        rev_f = _safe_finite_float(rev_raw)
+        yoy_f = _safe_finite_float(yoy_raw)
+        prev = dedup_by_ym.get(ym_idx)
+        if prev is None or d_obj >= prev[0]:
+            dedup_by_ym[ym_idx] = (d_obj, rev_f, yoy_f)
+
+    if not dedup_by_ym:
+        return None, []
+
+    expected_ym = _latest_statutory_revenue_month_index(as_of)
+
+    # 1. Strict 12M contiguous positive revenue (NT$ thousands -> NT$)
+    ttm_rev: float | None = None
+    pos_map = {
+        ym_idx: rev_f
+        for ym_idx, (_, rev_f, _) in dedup_by_ym.items()
+        if rev_f is not None and rev_f > 0.0
+    }
+    if len(pos_map) >= 12:
+        latest_pos = max(pos_map)
+        if latest_pos >= expected_ym - max_stale_months:
+            if all((latest_pos - off) in pos_map for off in range(12)):
+                total_ntd = sum(pos_map[latest_pos - off] for off in range(12)) * 1000.0
+                if math.isfinite(total_ntd) and total_ntd > 0.0:
+                    ttm_rev = float(total_ntd)
+
+    # 2. 3M YoY: filter non-NULL finite yoy_pct BEFORE taking newest 3; require bounded recency & span.
+    yoy_items = sorted(
+        (
+            (ym_idx, yoy_f)
+            for ym_idx, (_, _, yoy_f) in dedup_by_ym.items()
+            if yoy_f is not None
+        ),
+        key=lambda item: item[0],
+        reverse=True,
+    )
+    yoys_3m: list[float] = []
+    if len(yoy_items) >= 3:
+        top3 = yoy_items[:3]
+        newest_ym = top3[0][0]
+        third_ym = top3[2][0]
+        if newest_ym >= expected_ym - max_stale_months and (newest_ym - third_ym) <= 4:
+            yoys_3m = [y for _, y in top3]
+
+    return ttm_rev, yoys_3m
+
+
+def _robust_six_anchors_from_sorted(
+    sorted_vals: list[float],
+    min_samples: int = MIN_PE_MONTHS,
+) -> list[float] | None:
+    """Fast O(1) pure-Python anchor builder on pre-sorted finite (0, 200) values (tail_limit=None semantics)."""
+    n = len(sorted_vals)
+    if n < min_samples:
+        return None
+    trim = int(n * 0.10)
+    trimmed = sorted_vals[trim : n - trim] if trim and (n - trim * 2) >= 4 else sorted_vals
+    t_len = len(trimmed)
+    if t_len < 4:
+        return None
+    sample_n = min(10, max(4, int(t_len * 0.20)))
+    sample_n = min(sample_n, t_len // 2)
+    if sample_n <= 0:
+        return None
+    low = sum(trimmed[:sample_n]) / sample_n
+    high = sum(trimmed[-sample_n:]) / sample_n
+    if not math.isfinite(low) or not math.isfinite(high) or low <= 0.0 or high <= low:
+        return None
+    step = (high - low) / 5.0
+    anchors = [round(low + step * idx, 6) for idx in range(6)]
+    return anchors if all(anchors[idx] < anchors[idx + 1] for idx in range(5)) else None
+
+
+def _sanitize_json_finite(obj: Any) -> Any:
+    """Recursively ensure all nested numbers are JSON-strict finite Python primitives."""
+    if obj is None or isinstance(obj, bool):
+        return obj
+    if isinstance(obj, np.bool_):
+        return bool(obj)
+    if isinstance(obj, (int, np.integer)):
+        return int(obj)
+    if isinstance(obj, (float, np.floating)):
+        fv = float(obj)
+        return fv if math.isfinite(fv) else None
+    if isinstance(obj, dict):
+        return {k: _sanitize_json_finite(v) for k, v in obj.items()}
+    if isinstance(obj, (list, tuple)):
+        return [_sanitize_json_finite(v) for v in obj]
+    return obj
+
+
 def _eps_grade(annual_eps: float | None) -> str:
     if annual_eps is None or annual_eps < 10:
         return "無"
@@ -160,7 +401,7 @@ def _eps_grade(annual_eps: float | None) -> str:
 
 def _tier_from_price(price: float, bounds: list[float]) -> str:
     """bounds = [b1..b5] price breakpoints for 6 tiers."""
-    if not bounds or len(bounds) < 5:
+    if not bounds or len(bounds) < 5 or not math.isfinite(price) or price <= 0.0:
         return "未知"
     if price <= bounds[0]:
         return TIERS[0]
@@ -232,7 +473,7 @@ def _next_quarters(
     if annual_eps is None or annual_eps <= 0 or not recent:
         return []
     last = recent[-1]
-    inferred_year = fallback_year or date.today().year
+    inferred_year = fallback_year or taipei_today().year
     if not last.get("year") and last.get("date"):
         try:
             inferred_year = int(str(last["date"])[:4])
@@ -284,12 +525,13 @@ def _load_eps_series(db: Session | None, stock_id: str, as_of: date) -> pd.DataF
     year_expr = "year" if "year" in eps_cols else "NULL"
     quarter_expr = "quarter" if "quarter" in eps_cols else "NULL"
     source_expr = "source" if "source" in eps_cols else "NULL"
+    source_filter = "AND LOWER(COALESCE(source, '')) <> 'pe_implied'" if "source" in eps_cols else ""
     rows = db.execute(
         text(
             f"""
             SELECT date, eps_basic, {diluted_expr}, {year_expr}, {quarter_expr}, {source_expr}
             FROM quarterly_eps
-            WHERE stock_id=:sid AND date<=:d
+            WHERE stock_id=:sid AND date<=:d {source_filter}
             ORDER BY date
             """
         ),
@@ -302,38 +544,59 @@ def _load_eps_series(db: Session | None, stock_id: str, as_of: date) -> pd.DataF
     )
     df["date"] = pd.to_datetime(df["date"], errors="coerce")
     df["eps"] = pd.to_numeric(df["eps_basic"], errors="coerce")
-    return df.dropna(subset=["date", "eps"])
+    df = df.dropna(subset=["date", "eps"])
+    if "source" in df.columns:
+        df = df[~df["source"].apply(_is_pe_implied_source)]
+    return df
 
 
 def _ttm_eps_at(df: pd.DataFrame, on_date: date) -> float | None:
     if df.empty:
         return None
-    if "avail_after" in df.columns:
-        avail = df[(df["date"] <= pd.Timestamp(on_date)) & (df["avail_after"] <= on_date)]
-    else:
-        sub = df[df["date"] <= pd.Timestamp(on_date)]
+    sub = df[df["date"] <= pd.Timestamp(on_date)]
+    if sub.empty:
+        return None
+    if "source" in sub.columns:
+        sub = sub[~sub["source"].apply(_is_pe_implied_source)]
         if sub.empty:
             return None
-        dates_col = sub["date"].tolist()
-        years_col = sub["year"].tolist() if "year" in sub.columns else [None] * len(dates_col)
-        quarters_col = sub["quarter"].tolist() if "quarter" in sub.columns else [None] * len(dates_col)
-        mask: list[bool] = []
-        for d, y, q in zip(dates_col, years_col, quarters_col):
-            try:
-                y_i = int(y) if pd.notna(y) else d.year
-                q_i = int(q) if pd.notna(q) else ((d.month - 1) // 3 + 1)
-                mask.append(_quarter_available_after(y_i, q_i) <= on_date)
-            except (TypeError, ValueError, OverflowError):
-                mask.append(False)
-        avail = sub.loc[mask]
-    if avail.empty:
-        return None
-    tail = avail.sort_values("date").tail(4)
-    if len(tail) < 1:
-        return None
-    with np.errstate(over="ignore", divide="ignore", invalid="ignore"):
-        val = float(tail["eps"].sum())
-    return val if math.isfinite(val) else None
+    has_avail = "avail_after" in sub.columns
+    dates_col = sub["date"].tolist()
+    eps_col = sub["eps"].tolist()
+    years_col = sub["year"].tolist() if "year" in sub.columns else [None] * len(dates_col)
+    quarters_col = sub["quarter"].tolist() if "quarter" in sub.columns else [None] * len(dates_col)
+    avail_col = sub["avail_after"].tolist() if has_avail else [None] * len(dates_col)
+
+    q_latest_date: dict[int, date] = {}
+    q_map: dict[int, float] = {}
+    for d_ts, eps_raw, y_raw, q_raw, avail_raw in zip(
+        dates_col, eps_col, years_col, quarters_col, avail_col
+    ):
+        eps_val = _finite_float(eps_raw)
+        if eps_val is None or pd.isna(d_ts):
+            continue
+        q_d = d_ts.date() if isinstance(d_ts, (pd.Timestamp, datetime)) else _to_date(d_ts)
+        key = _resolve_quarter_key(q_d, None if pd.isna(y_raw) else y_raw, None if pd.isna(q_raw) else q_raw)
+        if key is None:
+            continue
+        y_i, q_i = key
+        try:
+            avail_after = (
+                avail_raw
+                if (has_avail and isinstance(avail_raw, date))
+                else max(q_d, _quarter_available_after(y_i, q_i))
+            )
+        except (TypeError, ValueError, OverflowError):
+            continue
+        if avail_after > on_date:
+            continue
+        q_idx = _quarter_index(y_i, q_i)
+        prev_d = q_latest_date.get(q_idx)
+        if prev_d is None or q_d >= prev_d:
+            q_latest_date[q_idx] = q_d
+            q_map[q_idx] = eps_val
+
+    return _contiguous_ttm_eps(q_map, on_date)
 
 
 def _finite_float(value: Any) -> float | None:
@@ -376,6 +639,10 @@ def _reported_eps_frame(edf: pd.DataFrame, as_of: date) -> pd.DataFrame:
     sub = edf[edf["date"] <= pd.Timestamp(as_of)]
     if sub.empty:
         return sub
+    if "source" in sub.columns:
+        sub = sub[~sub["source"].apply(_is_pe_implied_source)]
+        if sub.empty:
+            return sub
     if "avail_after" in sub.columns:
         out = sub[sub["avail_after"] <= as_of]
     else:
@@ -386,9 +653,12 @@ def _reported_eps_frame(edf: pd.DataFrame, as_of: date) -> pd.DataFrame:
         avail_after: list[date] = []
         for d, y, q in zip(dates_col, years_col, quarters_col):
             try:
-                y_i = int(y) if pd.notna(y) else d.year
-                q_i = int(q) if pd.notna(q) else ((d.month - 1) // 3 + 1)
-                aa = _quarter_available_after(y_i, q_i)
+                q_d = d.date() if isinstance(d, (pd.Timestamp, datetime)) else _to_date(d)
+                key = _resolve_quarter_key(q_d, None if pd.isna(y) else y, None if pd.isna(q) else q)
+                if key is None:
+                    keep_mask.append(False)
+                    continue
+                aa = max(q_d, _quarter_available_after(key[0], key[1]))
                 if aa <= as_of:
                     keep_mask.append(True)
                     avail_after.append(aa)
@@ -414,9 +684,7 @@ def _month_end_date(ym: str) -> date:
 
 
 def _is_bool_like(val: Any) -> bool:
-    return isinstance(val, bool) or (
-        type(val).__name__ == "bool" and getattr(type(val), "__module__", "") == "numpy"
-    )
+    return isinstance(val, (bool, np.bool_))
 
 
 def _safe_finite_float(val: Any) -> float | None:
@@ -477,9 +745,175 @@ def _kline_ohlcv_filter_sql(db: Session, alias: str = "", *, require_volume: boo
     return " AND ".join(parts)
 
 
-def build_monthly_pe(db: Session, years: int = 5) -> dict[str, Any]:
+def _detect_split_quarantine_cutoff_ym(
+    db: Session,
+    as_of: date,
+    *,
+    years: int = 5,
+    has_kline_volume: bool = True,
+    stock_ids: list[str] | None = None,
+) -> dict[str, str]:
+    """Detect raw >35% single-session close jumps (split / capital reduction) strictly <= as_of."""
+    kline_cols = _table_columns(db, "kline_technical")
+    if not kline_cols:
+        return {}
+    try:
+        start = as_of - timedelta(days=365 * years + 60)
+    except OverflowError:
+        start = date.min
+    kline_filter = _kline_ohlcv_filter_sql(db, require_volume=has_kline_volume)
+    sd_iso = start.isoformat()
+    ed_iso = as_of.isoformat()
+    cutoffs: dict[str, str] = {}
+
+    if stock_ids is not None:
+        scoped = list(dict.fromkeys(str(s).strip() for s in stock_ids if str(s).strip()))
+        if not scoped:
+            return {}
+        stmt = text(
+            f"""
+            WITH ordered AS (
+              SELECT stock_id, date, close,
+                     LAG(close) OVER (PARTITION BY stock_id ORDER BY date) AS prev_close
+              FROM kline_technical
+              WHERE stock_id IN :sids
+                AND date >= :sd AND date <= :ed
+                AND {kline_filter}
+            )
+            SELECT stock_id, MAX(date) AS last_jump_date
+            FROM ordered
+            WHERE prev_close IS NOT NULL AND prev_close > 0 AND prev_close < 9e999
+              AND close < 9e999
+              AND ABS((CAST(close AS REAL) - CAST(prev_close AS REAL)) / CAST(prev_close AS REAL)) > :threshold
+            GROUP BY stock_id
+            """
+        ).bindparams(bindparam("sids", expanding=True))
+        for idx in range(0, len(scoped), 500):
+            rows = db.execute(
+                stmt,
+                {
+                    "sids": scoped[idx : idx + 500],
+                    "sd": sd_iso,
+                    "ed": ed_iso,
+                    "threshold": SPLIT_JUMP_THRESHOLD,
+                },
+            ).fetchall()
+            for r in rows:
+                if r and r[0] and r[1]:
+                    cutoffs[str(r[0]).strip()] = str(r[1])[:7]
+    else:
+        rows = db.execute(
+            text(
+                f"""
+                WITH ordered AS (
+                  SELECT stock_id, date, close,
+                         LAG(close) OVER (PARTITION BY stock_id ORDER BY date) AS prev_close
+                  FROM kline_technical
+                  WHERE date >= :sd AND date <= :ed
+                    AND {kline_filter}
+                )
+                SELECT stock_id, MAX(date) AS last_jump_date
+                FROM ordered
+                WHERE prev_close IS NOT NULL AND prev_close > 0 AND prev_close < 9e999
+                  AND close < 9e999
+                  AND ABS((CAST(close AS REAL) - CAST(prev_close AS REAL)) / CAST(prev_close AS REAL)) > :threshold
+                GROUP BY stock_id
+                """
+            ),
+            {"sd": sd_iso, "ed": ed_iso, "threshold": SPLIT_JUMP_THRESHOLD},
+        ).fetchall()
+        for r in rows:
+            if r and r[0] and r[1]:
+                cutoffs[str(r[0]).strip()] = str(r[1])[:7]
+    return cutoffs
+
+
+def _load_daily_market_valuation_and_pb_history(
+    db: Session,
+    as_of: date,
+    *,
+    pit_strict: bool = False,
+) -> tuple[dict[str, dict[str, Any]], dict[str, list[float]]]:
+    """Read-only, PIT-bounded loader for official PE/PB/yield and own monthly P/B history."""
+    cols = _table_columns(db, "daily_market_valuation")
+    if not {"date", "stock_id"} <= cols:
+        return {}, {}
+    try:
+        latest_map = latest_daily_market_valuation_map(db, as_of=as_of)
+    except Exception:
+        latest_map = {}
+
+    pb_hist_by_sid: dict[str, list[float]] = {}
+    if "pb_ratio" in cols:
+        as_of_ym = as_of.strftime("%Y-%m")
+        ym_op = "<" if pit_strict else "<="
+        try:
+            pb_rows = db.execute(
+                text(
+                    f"""
+                    SELECT stock_id, substr(date, 1, 7) AS ym, AVG(pb_ratio) AS pb_avg
+                    FROM daily_market_valuation
+                    WHERE date IS NOT NULL
+                      AND date GLOB '[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]*'
+                      AND date <= :d
+                      AND substr(date, 1, 7) {ym_op} :as_of_ym
+                      AND pb_ratio IS NOT NULL
+                      AND typeof(pb_ratio) IN ('integer', 'real')
+                      AND pb_ratio > 0 AND pb_ratio < 50
+                    GROUP BY stock_id, substr(date, 1, 7)
+                    ORDER BY stock_id, ym
+                    """
+                ),
+                {"d": as_of.isoformat(), "as_of_ym": as_of_ym},
+            ).fetchall()
+        except Exception:
+            pb_rows = []
+        grouped: dict[str, list[float]] = {}
+        for r in pb_rows:
+            if not r or not r[0] or r[2] is None:
+                continue
+            val = _safe_finite_float(r[2])
+            if val is not None and 0.0 < val < 50.0:
+                grouped.setdefault(str(r[0]).strip(), []).append(val)
+        for sid, vals in grouped.items():
+            pb_hist_by_sid[sid] = vals[-60:]
+    return latest_map, pb_hist_by_sid
+
+
+def _latest_valid_kline_date(db: Session, up_to: date | None = None) -> date | None:
+    if not _table_columns(db, "kline_technical"):
+        return None
+    kline_filter = _kline_ohlcv_filter_sql(db, require_volume=True)
+    params: dict[str, Any] = {}
+    date_clause = ""
+    if up_to is not None:
+        date_clause = "AND date <= :up_to"
+        params["up_to"] = up_to.isoformat()
+    row = db.execute(
+        text(
+            f"""
+            SELECT MAX(date)
+            FROM kline_technical
+            WHERE {kline_filter} {date_clause}
+            """
+        ),
+        params,
+    ).fetchone()
+    if row and row[0]:
+        try:
+            return _to_date(row[0])
+        except (TypeError, ValueError):
+            return None
+    return None
+
+
+def build_monthly_pe(
+    db: Session,
+    years: int = 5,
+    as_of: date | None = None,
+) -> dict[str, Any]:
     ensure_valuation_tables(db)
-    end = date.today()
+    end = _to_date(as_of) if as_of is not None else taipei_today()
     start = end - timedelta(days=365 * years + 60)
 
     kline_filter = _kline_ohlcv_filter_sql(db, require_volume=True)
@@ -510,21 +944,37 @@ def build_monthly_pe(db: Session, years: int = 5) -> dict[str, Any]:
     if not monthly_by_sid:
         return {"rows_upserted": 0, "note": "no kline data"}
 
-    eps_rows = db.execute(
-        text(
-            """
-            SELECT stock_id, date, eps_basic, year, quarter
-            FROM quarterly_eps
-            WHERE eps_basic IS NOT NULL
-            ORDER BY stock_id, date
-            """
-        )
-    ).fetchall()
+    split_cutoff_by_sid = _detect_split_quarantine_cutoff_ym(
+        db, end, years=years, has_kline_volume=True
+    )
 
-    # Precompute effective availability date once per quarterly EPS row: O(Q) instead of O(M * Q).
-    eps_by_sid: dict[str, list[tuple[date, date, float]]] = {}
-    for sid_raw, d_raw, eps_raw, y_raw, q_raw in eps_rows:
-        if not sid_raw or not d_raw or eps_raw is None:
+    eps_cols = _table_columns(db, "quarterly_eps")
+    year_expr = "year" if "year" in eps_cols else "NULL"
+    quarter_expr = "quarter" if "quarter" in eps_cols else "NULL"
+    source_expr = "source" if "source" in eps_cols else "NULL"
+    source_filter = "AND LOWER(COALESCE(source, '')) <> 'pe_implied'" if "source" in eps_cols else ""
+    eps_rows = (
+        db.execute(
+            text(
+                f"""
+                SELECT stock_id, date, eps_basic, {year_expr}, {quarter_expr}, {source_expr}
+                FROM quarterly_eps
+                WHERE eps_basic IS NOT NULL
+                  AND date <= :ed
+                  {source_filter}
+                ORDER BY stock_id, date
+                """
+            ),
+            {"ed": end.isoformat()},
+        ).fetchall()
+        if eps_cols
+        else []
+    )
+
+    # Precompute effective availability date & quarter index once per EPS row: O(Q).
+    eps_by_sid: dict[str, list[tuple[date, int, date, float]]] = {}
+    for sid_raw, d_raw, eps_raw, y_raw, q_raw, src_raw in eps_rows:
+        if not sid_raw or not d_raw or eps_raw is None or _is_pe_implied_source(src_raw):
             continue
         try:
             eps_val = float(eps_raw)
@@ -533,15 +983,21 @@ def build_monthly_pe(db: Session, years: int = 5) -> dict[str, Any]:
             q_date = date.fromisoformat(str(d_raw)[:10])
         except (TypeError, ValueError):
             continue
+        if q_date > end:
+            continue
+        key = _resolve_quarter_key(q_date, y_raw, q_raw)
+        if key is None:
+            continue
+        y_int, q_int = key
         try:
-            y_int = int(y_raw) if y_raw is not None else q_date.year
-            q_int = int(q_raw) if q_raw is not None else ((q_date.month - 1) // 3 + 1)
             avail_after = max(q_date, _quarter_available_after(y_int, q_int))
         except (TypeError, ValueError, OverflowError):
             continue
-        eps_by_sid.setdefault(str(sid_raw), []).append((avail_after, q_date, eps_val))
+        eps_by_sid.setdefault(str(sid_raw), []).append(
+            (avail_after, _quarter_index(y_int, q_int), q_date, eps_val)
+        )
     for entries in eps_by_sid.values():
-        entries.sort(key=lambda item: (item[0], item[1]))
+        entries.sort(key=lambda item: (item[0], item[2]))
 
     out_rows: list[dict[str, Any]] = []
     now_s = datetime.now().isoformat(timespec="seconds")
@@ -550,7 +1006,9 @@ def build_monthly_pe(db: Session, years: int = 5) -> dict[str, Any]:
         q_entries = eps_by_sid.get(sid)
         q_len = len(q_entries) if q_entries else 0
         q_ptr = 0
-        available_by_qdate: list[tuple[date, float]] = []
+        avail_q_map: dict[int, float] = {}
+        avail_q_date: dict[int, date] = {}
+        split_cutoff_ym = split_cutoff_by_sid.get(sid)
         for ym, close_avg in month_list:
             month_end = month_end_cache.get(ym)
             if month_end is None:
@@ -559,25 +1017,27 @@ def build_monthly_pe(db: Session, years: int = 5) -> dict[str, Any]:
                 except (TypeError, ValueError, OverflowError):
                     continue
                 month_end_cache[ym] = month_end
+            eval_end = min(month_end, end)
             if q_entries:
-                added = False
-                while q_ptr < q_len and q_entries[q_ptr][0] <= month_end:
-                    available_by_qdate.append((q_entries[q_ptr][1], q_entries[q_ptr][2]))
+                while q_ptr < q_len and q_entries[q_ptr][0] <= eval_end:
+                    _, q_idx, q_d, eps_v = q_entries[q_ptr]
+                    prev_d = avail_q_date.get(q_idx)
+                    if prev_d is None or q_d >= prev_d:
+                        avail_q_date[q_idx] = q_d
+                        avail_q_map[q_idx] = eps_v
                     q_ptr += 1
-                    added = True
-                if added and len(available_by_qdate) > 1:
-                    available_by_qdate.sort(key=lambda item: item[0])
-                ttm_raw = (
-                    sum(val for _, val in available_by_qdate[-4:])
-                    if available_by_qdate
+            close_clean = close_avg if (close_avg is not None and math.isfinite(close_avg)) else None
+            if split_cutoff_ym is not None and ym <= split_cutoff_ym:
+                ttm = None
+                pe = None
+            else:
+                ttm = _contiguous_ttm_eps(avail_q_map, eval_end) if avail_q_map else None
+                pe_raw = (
+                    (close_clean / ttm)
+                    if (close_clean is not None and ttm is not None and ttm > 0)
                     else None
                 )
-                ttm = ttm_raw if (ttm_raw is not None and math.isfinite(ttm_raw)) else None
-            else:
-                ttm = None
-            close_clean = close_avg if (close_avg is not None and math.isfinite(close_avg)) else None
-            pe_raw = (close_clean / ttm) if (close_clean is not None and ttm is not None and ttm > 0) else None
-            pe = pe_raw if (pe_raw is not None and math.isfinite(pe_raw)) else None
+                pe = pe_raw if (pe_raw is not None and math.isfinite(pe_raw)) else None
             out_rows.append(
                 {
                     "ym": ym,
@@ -612,17 +1072,17 @@ def estimate_eps(
     prefetched_consensus: dict[str, Any] | None = None,
     has_prefetched_consensus: bool = False,
     prefetched_group: str | None = None,
+    prefetched_industry: str | None = None,
     pit_strict: bool = False,
 ) -> dict[str, Any]:
     """Build a transparent 12-month EPS estimate from reported data only.
 
-    TTM remains the fallback. When a company has clear reported acceleration,
-    the model can use the current reported run-rate and the latest monthly
-    revenue YoY. This matters most for cyclical groups, where TTM is late at a
-    trough-to-upcycle transition. Low/base/high cases remain visible so an
-    optimistic scenario is never presented as a fact.
+    TTM remains the neutral baseline. When a company has multi-signal reported
+    acceleration OR contraction, the model adjusts symmetrically using
+    seasonality-guarded YTD run-rate and revenue YoY momentum, with conservative
+    caps and non-degenerate [low, base, high] uncertainty bounds.
     """
-    as_of = _to_date(as_of) if as_of is not None else date.today()
+    as_of = _to_date(as_of) if as_of is not None else taipei_today()
     if has_prefetched_consensus:
         consensus = prefetched_consensus
     elif db is not None and _table_columns(db, "forward_eps_estimate"):
@@ -636,65 +1096,130 @@ def estimate_eps(
     reported = _reported_eps_frame(edf, as_of)
     ttm = _ttm_eps_at(reported, as_of)
 
-    ytd_annualized = None
+    # Deduplicate reported rows by (year, quarter) keeping latest date per quarter.
+    dedup_quarters: dict[tuple[int, int], tuple[date, float, str | None]] = {}
     if not reported.empty:
-        ytd = reported[(reported["date"].dt.year == as_of.year) & (reported["date"] <= pd.Timestamp(as_of))]
-        if not ytd.empty:
-            with np.errstate(over="ignore", divide="ignore", invalid="ignore"):
-                ytd_sum = float(ytd["eps"].sum())
-                if math.isfinite(ytd_sum):
-                    ytd_cand = ytd_sum / len(ytd) * 4.0
-                else:
-                    ytd_arr = pd.to_numeric(ytd["eps"], errors="coerce").to_numpy(dtype=np.float64)
-                    ytd_arr = ytd_arr[np.isfinite(ytd_arr)]
-                    ytd_cand = (
-                        float((ytd_arr / float(ytd_arr.size)).sum()) * 4.0
-                        if ytd_arr.size > 0
-                        else float("nan")
-                    )
-            if math.isfinite(ytd_cand):
-                ytd_annualized = ytd_cand
+        dates_col = reported["date"].tolist()
+        eps_col = reported["eps"].tolist()
+        years_col = reported["year"].tolist() if "year" in reported.columns else [None] * len(dates_col)
+        quarters_col = reported["quarter"].tolist() if "quarter" in reported.columns else [None] * len(dates_col)
+        sources_col = reported["source"].tolist() if "source" in reported.columns else [None] * len(dates_col)
+        for d_ts, eps_raw, y_raw, q_raw, src_raw in zip(
+            dates_col, eps_col, years_col, quarters_col, sources_col
+        ):
+            if _is_pe_implied_source(src_raw) or pd.isna(d_ts):
+                continue
+            ev = _finite_float(eps_raw)
+            if ev is None:
+                continue
+            q_d = d_ts.date() if isinstance(d_ts, (pd.Timestamp, datetime)) else _to_date(d_ts)
+            key = _resolve_quarter_key(q_d, None if pd.isna(y_raw) else y_raw, None if pd.isna(q_raw) else q_raw)
+            if key is None:
+                continue
+            src_clean = str(src_raw).strip() if (src_raw is not None and not pd.isna(src_raw) and str(src_raw).strip()) else None
+            prev = dedup_quarters.get(key)
+            if prev is None or q_d >= prev[0]:
+                dedup_quarters[key] = (q_d, ev, src_clean)
 
-    latest_eps = None
-    previous_eps = None
-    same_quarter_last_year = None
-    qoq_growth_pct = None
-    yoy_growth_pct = None
-    if not reported.empty:
-        tail = reported.tail(2)
-        latest = tail.iloc[-1]
-        latest_eps = _finite_float(latest["eps"])
-        if len(tail) >= 2:
-            previous_eps = _finite_float(tail.iloc[-2]["eps"])
+    ordered_q_items = sorted(
+        ((y, q, d_val, ev, src_v) for (y, q), (d_val, ev, src_v) in dedup_quarters.items()),
+        key=lambda item: (item[0], item[1]),
+    )
+    eps_quarters_count = len(ordered_q_items)
+    latest_eps_quarter: str | None = None
+    eps_source: str | None = None
+    if ordered_q_items:
+        ly, lq, _, _, lsrc = ordered_q_items[-1]
+        latest_eps_quarter = f"{ly}Q{lq}"
+        eps_source = lsrc
+
+    # Seasonality-adjusted YTD annualization requiring contiguous Q1..Qk prefix.
+    ytd_annualized: float | None = None
+    ytd_seasonality_adjusted = False
+    by_year_q: dict[int, dict[int, float]] = {}
+    for y, q, _, ev, _ in ordered_q_items:
+        by_year_q.setdefault(y, {})[q] = ev
+
+    ytd_q_map = by_year_q.get(as_of.year, {})
+    if ytd_q_map:
+        k = len(ytd_q_map)
+        if set(ytd_q_map.keys()) == set(range(1, k + 1)):
+            ytd_vals = [ytd_q_map[q_i] for q_i in range(1, k + 1)]
+            with np.errstate(over="ignore", divide="ignore", invalid="ignore"):
+                ytd_sum = float(sum(ytd_vals))
+            if k == 4:
+                if math.isfinite(ytd_sum):
+                    ytd_annualized = ytd_sum
+            else:
+                hist_shares: list[float] = []
+                prior_years = sorted((yr for yr in by_year_q if yr < as_of.year), reverse=True)
+                for py in prior_years:
+                    py_map = by_year_q[py]
+                    if set(py_map.keys()) == {1, 2, 3, 4}:
+                        ann_eps = sum(py_map[q_i] for q_i in (1, 2, 3, 4))
+                        if math.isfinite(ann_eps) and ann_eps > 0.0:
+                            prefix_eps = sum(py_map[q_i] for q_i in range(1, k + 1))
+                            share = prefix_eps / ann_eps
+                            if math.isfinite(share) and 0.10 <= share <= 0.90:
+                                hist_shares.append(share)
+                                if len(hist_shares) >= 3:
+                                    break
+                if len(hist_shares) >= 2 and math.isfinite(ytd_sum) and ytd_sum > 0.0:
+                    med_share = _cap(float(np.median(hist_shares)), 0.15, 0.90)
+                    ytd_cand = ytd_sum / med_share
+                    if math.isfinite(ytd_cand):
+                        ytd_annualized = ytd_cand
+                        ytd_seasonality_adjusted = True
+                else:
+                    if math.isfinite(ytd_sum):
+                        ytd_cand = ytd_sum / float(k) * 4.0
+                    else:
+                        ytd_arr = np.array(ytd_vals, dtype=np.float64)
+                        ytd_arr = ytd_arr[np.isfinite(ytd_arr)]
+                        ytd_cand = (
+                            float((ytd_arr / float(ytd_arr.size)).sum()) * 4.0
+                            if ytd_arr.size > 0
+                            else float("nan")
+                        )
+                    if math.isfinite(ytd_cand):
+                        ytd_annualized = ytd_cand
+
+    latest_eps: float | None = None
+    previous_eps: float | None = None
+    same_quarter_last_year: float | None = None
+    qoq_growth_pct: float | None = None
+    yoy_growth_pct: float | None = None
+    if ordered_q_items:
+        ly, lq, _, l_eps, _ = ordered_q_items[-1]
+        latest_eps = l_eps
+        if len(ordered_q_items) >= 2:
+            previous_eps = ordered_q_items[-2][3]
             if latest_eps is not None and previous_eps is not None and abs(previous_eps) >= 0.25:
                 qoq_cand = (latest_eps - previous_eps) / abs(previous_eps) * 100.0
                 if math.isfinite(qoq_cand):
                     qoq_growth_pct = qoq_cand
-        if pd.notna(latest.get("year")) and pd.notna(latest.get("quarter")):
-            same = reported[
-                (reported["year"] == int(latest["year"]) - 1)
-                & (reported["quarter"] == int(latest["quarter"]))
-            ]
-            if not same.empty:
-                same_quarter_last_year = _finite_float(same.iloc[-1]["eps"])
-                if latest_eps is not None and same_quarter_last_year is not None and abs(same_quarter_last_year) >= 0.25:
-                    yoy_cand = (latest_eps - same_quarter_last_year) / abs(same_quarter_last_year) * 100.0
-                    if math.isfinite(yoy_cand):
-                        yoy_growth_pct = yoy_cand
+        same_last_yr = by_year_q.get(ly - 1, {}).get(lq)
+        if same_last_yr is not None:
+            same_quarter_last_year = same_last_yr
+            if latest_eps is not None and abs(same_quarter_last_year) >= 0.25:
+                yoy_cand = (latest_eps - same_quarter_last_year) / abs(same_quarter_last_year) * 100.0
+                if math.isfinite(yoy_cand):
+                    yoy_growth_pct = yoy_cand
 
     if prefetched_rev_yoys is not None:
         yoys = [fv for v in prefetched_rev_yoys if (fv := _finite_float(v)) is not None]
-    elif pit_strict and db is not None:
+    elif db is not None:
         rev_cols = _table_columns(db, "monthly_revenue")
         yoys = []
         if rev_cols:
+            rev_expr = "revenue" if "revenue" in rev_cols else "NULL"
             ry_expr = "revenue_year" if "revenue_year" in rev_cols else "NULL"
             rm_expr = "revenue_month" if "revenue_month" in rev_cols else "NULL"
             yoy_expr = "yoy_pct" if "yoy_pct" in rev_cols else "NULL"
             rev_rows = db.execute(
                 text(
                     f"""
-                    SELECT date, {ry_expr}, {rm_expr}, {yoy_expr}
+                    SELECT date, {rev_expr}, {ry_expr}, {rm_expr}, {yoy_expr}
                     FROM monthly_revenue
                     WHERE stock_id=:sid AND date<=:d
                     ORDER BY date DESC
@@ -702,7 +1227,7 @@ def estimate_eps(
                 ),
                 {"sid": stock_id, "d": as_of.isoformat()},
             ).fetchall()
-            eligible_rows: list[Any] = []
+            rev_entries: list[tuple[date, int, int, Any, Any]] = []
             for r in rev_rows:
                 if not r or r[0] is None:
                     continue
@@ -710,74 +1235,82 @@ def estimate_eps(
                     d_obj = _to_date(r[0])
                 except (TypeError, ValueError):
                     continue
-                try:
-                    y_int = int(r[1]) if r[1] is not None else d_obj.year
-                    m_int = int(r[2]) if r[2] is not None else d_obj.month
-                    if not (1 <= m_int <= 12):
-                        m_int = d_obj.month
-                    avail_rev = max(d_obj, _monthly_revenue_available_after(y_int, m_int))
-                except (TypeError, ValueError, OverflowError):
+                ym_resolved = _resolve_revenue_ym(d_obj, r[2], r[3])
+                if ym_resolved is None:
                     continue
-                if avail_rev <= as_of:
-                    eligible_rows.append(r[3])
-                    if len(eligible_rows) >= 3:
-                        break
-            yoys = [fv for v in eligible_rows if (fv := _finite_float(v)) is not None]
-    elif db is not None:
-        rev_rows = db.execute(
-            text(
-                """
-                SELECT yoy_pct FROM monthly_revenue
-                WHERE stock_id=:sid AND date<=:d
-                ORDER BY date DESC LIMIT 3
-                """
-            ),
-            {"sid": stock_id, "d": as_of.isoformat()},
-        ).fetchall()
-        yoys = [fv for r in rev_rows if r and (fv := _finite_float(r[0])) is not None]
+                y_int, m_int = ym_resolved
+                rev_entries.append((d_obj, y_int, m_int, r[1], r[4]))
+            _, yoys = _extract_revenue_signals(rev_entries, as_of)
     else:
         yoys = []
+
     if len(yoys) >= 3:
-        raw_yoy_avg = sum(yoys) / len(yoys)
+        raw_yoy_avg = sum(yoys[:3]) / 3.0
         if not math.isfinite(raw_yoy_avg):
-            raw_yoy_avg = sum(y / len(yoys) for y in yoys)
+            raw_yoy_avg = sum(y / 3.0 for y in yoys[:3])
         revenue_avg_yoy: float | None = raw_yoy_avg if math.isfinite(raw_yoy_avg) else None
     else:
         revenue_avg_yoy = None
-    revenue_adjusted = None
+
+    precise_group = prefetched_group if prefetched_group is not None else _forecast_group(db, stock_id)
+    industry_norm = normalize_industry(prefetched_industry) if prefetched_industry else ""
+    is_cyclical = any(marker in precise_group for marker in CYCLICAL_GROUP_MARKERS)
+    is_lumpy = any(
+        marker in precise_group or marker in industry_norm
+        for marker in LUMPY_INDUSTRY_MARKERS
+    )
+
+    revenue_adjusted: float | None = None
     if ttm is not None and math.isfinite(ttm) and ttm > 0 and revenue_avg_yoy is not None:
-        # A half-elasticity prevents a revenue spike from becoming a one-for-one
-        # EPS assumption; the cap protects a small TTM denominator at a trough.
-        factor = _cap(1.0 + (revenue_avg_yoy / 100.0) * 0.5, 0.55, 6.0)
+        max_factor = 2.0 if is_lumpy else 3.0
+        factor = _cap(1.0 + (revenue_avg_yoy / 100.0) * 0.5, 0.45, max_factor)
         rev_adj_cand = ttm * factor
         if math.isfinite(rev_adj_cand):
             revenue_adjusted = rev_adj_cand
 
-    precise_group = prefetched_group if prefetched_group is not None else _forecast_group(db, stock_id)
-    is_cyclical = any(marker in precise_group for marker in CYCLICAL_GROUP_MARKERS)
+    # Gate ALL positive acceleration signals on latest_eps > 0 so loss-making
+    # quarters (e.g. -0.30 -> -0.10) never accumulate acceleration signals.
+    is_profitable_latest = latest_eps is not None and latest_eps > 0.0
     signal_count = 0
-    if (
-        ytd_annualized is not None
-        and ttm is not None
-        and ytd_annualized > 0
-        and (ttm <= 0 or ytd_annualized > ttm * 1.15)
-    ):
-        signal_count += 1
-    if latest_eps is not None and qoq_growth_pct is not None and qoq_growth_pct >= 25:
-        signal_count += 1
-    if latest_eps is not None and (
-        (
+    if is_profitable_latest:
+        if (
+            ytd_annualized is not None
+            and ttm is not None
+            and ytd_annualized > 0
+            and (ttm <= 0 or ytd_annualized > ttm * 1.15)
+        ):
+            signal_count += 1
+        if qoq_growth_pct is not None and qoq_growth_pct >= 25:
+            signal_count += 1
+        if (
             same_quarter_last_year is not None
             and same_quarter_last_year <= 0
-            and (latest_eps > 0 or latest_eps > same_quarter_last_year)
-        )
-        or (yoy_growth_pct is not None and yoy_growth_pct >= 25)
-    ):
-        signal_count += 1
-    if revenue_avg_yoy is not None and revenue_avg_yoy >= 30:
-        signal_count += 1
-    if is_cyclical and signal_count >= 2:
-        signal_count += 1
+            and latest_eps > 0
+        ) or (yoy_growth_pct is not None and yoy_growth_pct >= 25):
+            signal_count += 1
+        if revenue_avg_yoy is not None and revenue_avg_yoy >= 30:
+            signal_count += 1
+        if is_cyclical and signal_count >= 2:
+            signal_count += 1
+
+    # Symmetric downside contraction signals when TTM is still positive.
+    downside_signal_count = 0
+    if ttm is not None and math.isfinite(ttm) and ttm > 0.0:
+        if ytd_annualized is not None and (ytd_annualized <= 0.0 or ytd_annualized < ttm * 0.85):
+            downside_signal_count += 1
+        if (qoq_growth_pct is not None and qoq_growth_pct <= -25.0) or (
+            latest_eps is not None and latest_eps <= 0.0
+        ):
+            downside_signal_count += 1
+        if (yoy_growth_pct is not None and yoy_growth_pct <= -25.0) or (
+            same_quarter_last_year is not None
+            and same_quarter_last_year > 0.0
+            and latest_eps is not None
+            and latest_eps <= 0.0
+        ):
+            downside_signal_count += 1
+        if revenue_avg_yoy is not None and revenue_avg_yoy <= -15.0:
+            downside_signal_count += 1
 
     forecast_eps = ttm
     forecast_method = DEFAULT_FORECAST_METHOD
@@ -788,20 +1321,18 @@ def estimate_eps(
         forecast_eps = revenue_adjusted
         forecast_method = "revenue_adjusted"
 
+    upward_fired = False
     if forecast_eps is not None and ytd_annualized is not None and signal_count >= 2:
         if ytd_annualized > forecast_eps:
             forecast_eps = ytd_annualized
             forecast_method = "reported_run_rate"
+            upward_fired = True
 
-    # A memory/passive-component upcycle shows in monthly revenue before the
-    # following three earnings reports. The stronger path needs both a positive
-    # reported quarter and multiple independent acceleration signals.
     if (
         forecast_eps is not None
         and revenue_adjusted is not None
         and is_cyclical
-        and latest_eps is not None
-        and latest_eps > 0
+        and is_profitable_latest
         and revenue_avg_yoy is not None
         and revenue_avg_yoy >= 80
         and signal_count >= 3
@@ -809,9 +1340,11 @@ def estimate_eps(
     ):
         forecast_eps = revenue_adjusted
         forecast_method = "cyclical_revenue_run_rate"
+        upward_fired = True
     elif (
         forecast_eps is not None
         and revenue_adjusted is not None
+        and is_profitable_latest
         and revenue_avg_yoy is not None
         and revenue_avg_yoy >= 60
         and signal_count >= 3
@@ -819,28 +1352,106 @@ def estimate_eps(
     ):
         forecast_eps = revenue_adjusted
         forecast_method = "revenue_run_rate"
+        upward_fired = True
 
-    forecast_low_eps = None
-    forecast_high_eps = None
+    # Symmetric downside adjustment when no upward run-rate fired and >= 2 contraction signals fire.
+    if (
+        not upward_fired
+        and ttm is not None
+        and math.isfinite(ttm)
+        and ttm > 0.0
+        and forecast_eps is not None
+        and downside_signal_count >= 2
+    ):
+        if (
+            ytd_annualized is not None
+            and 0.0 < ytd_annualized < ttm * 0.85
+            and (
+                revenue_avg_yoy is None
+                or revenue_avg_yoy <= -10.0
+                or (yoy_growth_pct is not None and yoy_growth_pct <= -25.0)
+            )
+        ):
+            forecast_eps = ytd_annualized
+            forecast_method = "deteriorating_run_rate"
+        if (
+            revenue_adjusted is not None
+            and revenue_avg_yoy is not None
+            and revenue_avg_yoy <= -20.0
+            and 0.0 < revenue_adjusted < forecast_eps
+        ):
+            forecast_eps = revenue_adjusted
+            forecast_method = "downward_revenue_run_rate"
+        if (
+            ytd_annualized is not None
+            and ytd_annualized <= 0.0
+            and forecast_method == DEFAULT_FORECAST_METHOD
+        ):
+            if revenue_adjusted is not None and 0.0 < revenue_adjusted < ttm:
+                forecast_eps = revenue_adjusted
+                forecast_method = "downward_revenue_run_rate"
+            else:
+                forecast_eps = ttm * 0.65
+                forecast_method = "deteriorating_run_rate"
+
+    risk_flags: list[str] = []
+    if (
+        forecast_method in {"downward_revenue_run_rate", "deteriorating_run_rate"}
+        or downside_signal_count >= 2
+    ):
+        risk_flags.append("earnings_deceleration")
+
+    forecast_low_eps: float | None = None
+    forecast_high_eps: float | None = None
     forecast_confidence = "low"
     if forecast_eps is not None and not math.isfinite(float(forecast_eps)):
         forecast_eps = None
-    if forecast_eps is not None and forecast_eps > 0:
-        downside_ratio = 0.55 if is_cyclical else 0.75
-        low_cand = max(float(ttm) if (ttm is not None and math.isfinite(ttm)) else 0.0, float(forecast_eps) * downside_ratio)
+    if forecast_eps is not None and forecast_eps > 0.0:
+        q_cv: float | None = None
+        if len(ordered_q_items) >= 4:
+            q_vals = [item[3] for item in ordered_q_items[-8:]]
+            q_mean = float(np.mean(q_vals))
+            q_std = float(np.std(q_vals))
+            if math.isfinite(q_mean) and math.isfinite(q_std) and abs(q_mean) > 0.1:
+                q_cv = _cap((q_std / abs(q_mean)) * 0.35, 0.08, 0.30)
+        base_down = max(0.25 if is_cyclical else 0.15, q_cv or 0.0)
+        base_up = max(0.20 if is_cyclical else 0.12, (q_cv * 0.85) if q_cv is not None else 0.0)
+        feps = float(forecast_eps)
+
+        if forecast_method in {"reported_run_rate", "revenue_run_rate", "cyclical_revenue_run_rate"}:
+            upside_bonus = 0.0
+            if signal_count >= 2:
+                upside_bonus += 0.08
+            if is_cyclical and revenue_avg_yoy is not None and revenue_avg_yoy >= 80:
+                upside_bonus += 0.08
+            if qoq_growth_pct is not None and qoq_growth_pct >= 50:
+                upside_bonus += 0.06
+            low_cand = feps * (1.0 - base_down)
+            if ttm is not None and math.isfinite(ttm) and ttm > 0.0:
+                ttm_floor = max(float(ttm) * 0.90, feps * (0.55 if is_cyclical else 0.75))
+                low_cand = min(low_cand, ttm_floor)
+            low_cand = max(feps * 0.35, min(low_cand, feps * 0.95))
+            high_cand = feps * min(1.0 + base_up + upside_bonus, 1.35)
+        elif forecast_method in {"downward_revenue_run_rate", "deteriorating_run_rate"}:
+            low_cand = feps * (0.65 if is_cyclical else 0.75)
+            high_cand = feps * (1.0 + base_up)
+            if ttm is not None and math.isfinite(ttm) and float(ttm) > feps:
+                high_cand = max(high_cand, min(float(ttm), feps * 1.25))
+        else:
+            low_cand = feps * (1.0 - base_down)
+            high_cand = feps * (1.0 + base_up)
+
+        # Guarantee strict 0 < forecast_low_eps < forecast_eps < forecast_high_eps.
+        if not math.isfinite(low_cand) or low_cand <= 0.0 or low_cand >= feps:
+            low_cand = feps * 0.85
+        if not math.isfinite(high_cand) or high_cand <= feps:
+            high_cand = feps * 1.15
         forecast_low_eps = low_cand if math.isfinite(low_cand) else None
-        upside = 1.0
-        if signal_count >= 2:
-            upside += 0.10
-        if is_cyclical and revenue_avg_yoy is not None and revenue_avg_yoy >= 80:
-            upside += 0.10
-        if qoq_growth_pct is not None and qoq_growth_pct >= 50:
-            upside += 0.08
-        high_cand = float(forecast_eps) * min(upside, 1.30)
-        forecast_high_eps = high_cand if math.isfinite(high_cand) else float(forecast_eps)
+        forecast_high_eps = high_cand if math.isfinite(high_cand) else None
+
         if signal_count >= 4 and yoys:
             forecast_confidence = "medium"
-        elif signal_count >= 2:
+        elif signal_count >= 2 or downside_signal_count >= 2:
             forecast_confidence = "low_medium"
 
     target_period = f"next_12_months_from_{as_of}"
@@ -857,23 +1468,29 @@ def estimate_eps(
             target_period = str(consensus.get("target_period") or as_of.year + 1)
 
     recent_eps = []
-    if not reported.empty:
-        for _, r in reported.tail(8).iterrows():
-            r_eps = _finite_float(r["eps"])
-            if r_eps is None:
-                continue
+    if ordered_q_items:
+        for y, q, q_d, r_eps, r_src in ordered_q_items[-8:]:
             recent_eps.append(
                 {
-                    "date": r["date"].strftime("%Y-%m-%d"),
+                    "date": q_d.isoformat(),
                     "eps": r_eps,
-                    "year": int(r["year"]) if pd.notna(r.get("year")) else None,
-                    "quarter": int(r["quarter"]) if pd.notna(r.get("quarter")) else None,
+                    "year": y,
+                    "quarter": q,
+                    "source": r_src,
                 }
             )
 
     scenario_defs = [
         ("base", "自動推薦", forecast_eps, forecast_method, forecast_confidence, target_period, True),
-        ("consensus", "法人共識", consensus.get("median_eps") if consensus else None, "analyst_consensus", consensus.get("confidence") if consensus else "reference_only", str(consensus.get("target_period")) if consensus else "", False),
+        (
+            "consensus",
+            "法人共識",
+            consensus.get("median_eps") if consensus else None,
+            "analyst_consensus",
+            consensus.get("confidence") if consensus else "reference_only",
+            str(consensus.get("target_period")) if consensus else "",
+            False,
+        ),
         ("ttm", "近四季 TTM", ttm, "ttm", "reported", "TTM", False),
         ("reported", "公告季年化", ytd_annualized, "ytd_annualized", "reported", str(as_of.year), False),
         ("revenue", "營收動能", revenue_adjusted, "revenue_adjusted", "low_medium", "next_12_months", False),
@@ -909,6 +1526,7 @@ def estimate_eps(
         "as_of": str(as_of),
         "ttm": ttm,
         "ytd_annualized": ytd_annualized,
+        "ytd_seasonality_adjusted": ytd_seasonality_adjusted,
         "revenue_adjusted": revenue_adjusted,
         "revenue_avg_yoy": revenue_avg_yoy,
         "revenue_samples": len(yoys),
@@ -924,13 +1542,65 @@ def estimate_eps(
         "forecast_high_eps": forecast_high_eps,
         "forecast_confidence": forecast_confidence,
         "forecast_signal_count": signal_count,
+        "downside_signal_count": downside_signal_count,
         "forecast_method": forecast_method,
         "target_period": target_period,
+        "risk_flags": risk_flags,
+        "latest_eps_quarter": latest_eps_quarter,
+        "eps_quarters_count": eps_quarters_count,
+        "eps_source": eps_source,
         "consensus": consensus,
         "forecast_scenarios": forecast_scenarios,
         "future_quarters": _next_quarters(recent_eps, forecast_eps, fallback_year=as_of.year),
         "recent_quarters": recent_eps,
     }
+
+
+def _prepare_peer_pools(
+    raw_pools: dict[str, list[tuple[float, str]]],
+) -> dict[str, tuple[list[tuple[float, str]], set[str]]]:
+    prepared: dict[str, tuple[list[tuple[float, str]], set[str]]] = {}
+    for key, pairs in raw_pools.items():
+        if not pairs:
+            continue
+        sorted_pairs = sorted(pairs, key=lambda item: item[0])
+        members = {sid for _, sid in sorted_pairs}
+        prepared[key] = (sorted_pairs, members)
+    return prepared
+
+
+def _loo_peer_anchors(
+    prepared_pools: dict[str, tuple[list[tuple[float, str]], set[str]]],
+    full_cache: dict[tuple[str, int], tuple[list[float] | None, list[float]]],
+    group_key: str,
+    sid: str,
+    min_peers: int,
+) -> tuple[list[float], list[float], int] | None:
+    """True leave-one-out peer anchors requiring strictly >= min_peers OTHER peers."""
+    if not group_key or group_key not in prepared_pools:
+        return None
+    sorted_pairs, members = prepared_pools[group_key]
+    if sid in members:
+        if len(sorted_pairs) - 1 < min_peers:
+            return None
+        loo_vals = [val for val, peer_sid in sorted_pairs if peer_sid != sid]
+        anchors = _robust_six_anchors_from_sorted(loo_vals, min_peers)
+        if not anchors:
+            return None
+        return anchors, loo_vals, len(loo_vals)
+    if len(sorted_pairs) < min_peers:
+        return None
+    cache_key = (group_key, min_peers)
+    cached = full_cache.get(cache_key)
+    if cached is None:
+        all_vals = [val for val, _ in sorted_pairs]
+        anchors = _robust_six_anchors_from_sorted(all_vals, min_peers)
+        full_cache[cache_key] = (anchors, all_vals)
+    else:
+        anchors, all_vals = cached
+    if not anchors:
+        return None
+    return anchors, all_vals, len(all_vals)
 
 
 def _compute_valuation_records(
@@ -946,21 +1616,41 @@ def _compute_valuation_records(
     capital_map: dict[str, float],
     consensus_by_sid: dict[str, dict[str, Any]],
     now_s: str | None = None,
+    market_val_map: dict[str, dict[str, Any]] | None = None,
+    pb_hist_by_sid: dict[str, list[float]] | None = None,
+    catalyst_sids: set[str] | None = None,
+    cb_dilution_sids: set[str] | None = None,
+    split_cutoff_by_sid: dict[str, str] | None = None,
 ) -> list[dict[str, Any]]:
     """Pure, zero-DB valuation scoring kernel shared by rebuild_valuation_snapshot and evaluate_valuation_pit."""
     empty_eps_df = pd.DataFrame()
     snap_rows: list[dict[str, Any]] = []
     ts_now = now_s or datetime.now().isoformat(timespec="seconds")
+    mv_map = market_val_map or {}
+    pb_hist_map = pb_hist_by_sid or {}
+    cat_set = catalyst_sids or set()
+    cb_set = cb_dilution_sids or set()
+    split_map = split_cutoff_by_sid or {}
+
     inputs: dict[str, dict[str, Any]] = {}
-    precise_peers: dict[str, list[float]] = {}
-    industry_peers: dict[str, list[float]] = {}
-    precise_ps: dict[str, list[float]] = {}
-    industry_ps: dict[str, list[float]] = {}
+    raw_precise_peers: dict[str, list[tuple[float, str]]] = {}
+    raw_industry_peers: dict[str, list[tuple[float, str]]] = {}
+    raw_precise_ps: dict[str, list[tuple[float, str]]] = {}
+    raw_industry_ps: dict[str, list[tuple[float, str]]] = {}
+    raw_precise_pb: dict[str, list[tuple[float, str]]] = {}
+    raw_industry_pb: dict[str, list[tuple[float, str]]] = {}
 
     for sid in sorted(all_sids):
         valid_pe = pe_by_sid.get(sid, [])
         current_close = close_map.get(sid)
-        meta = stock_meta.get(sid) or {"name": "", "industry": "", "precise_group": ""}
+        raw_meta = stock_meta.get(sid) or {"name": "", "industry": "", "precise_group": ""}
+        norm_ind = normalize_industry(raw_meta.get("industry"))
+        precise_grp = str(raw_meta.get("precise_group") or "").strip()
+        meta = {
+            "name": str(raw_meta.get("name") or ""),
+            "industry": norm_ind,
+            "precise_group": precise_grp,
+        }
         est = estimate_eps(
             None,
             sid,
@@ -969,34 +1659,75 @@ def _compute_valuation_records(
             prefetched_rev_yoys=rev_yoys_by_sid.get(sid, []),
             prefetched_consensus=consensus_by_sid.get(sid),
             has_prefetched_consensus=True,
-            prefetched_group=meta["precise_group"],
+            prefetched_group=precise_grp,
+            prefetched_industry=norm_ind,
         )
+        mv_info = mv_map.get(sid) or {}
+        pb_val = _safe_finite_float(mv_info.get("pb_ratio"))
+        if pb_val is not None and pb_val <= 0.0:
+            pb_val = None
+        yld_val = _safe_finite_float(mv_info.get("dividend_yield"))
+        if yld_val is not None and yld_val < 0.0:
+            yld_val = None
+        off_pe_val = _safe_finite_float(mv_info.get("official_pe"))
+        if off_pe_val is not None and off_pe_val <= 0.0:
+            off_pe_val = None
+
+        revenue = revenue_map.get(sid)
+        shares = capital_map.get(sid)
+        current_ps: float | None = None
+        if current_close and revenue and shares:
+            ps_raw = float(current_close) * float(shares) / float(revenue)
+            if math.isfinite(ps_raw) and ps_raw > 0.0:
+                current_ps = round(ps_raw, 4)
+                if ps_raw < 200.0:
+                    if precise_grp:
+                        raw_precise_ps.setdefault(precise_grp, []).append((ps_raw, sid))
+                    if norm_ind:
+                        raw_industry_ps.setdefault(norm_ind, []).append((ps_raw, sid))
+
+        forecast_eps = est.get("forecast_eps")
+        if current_close and forecast_eps and float(forecast_eps) > 0:
+            peer_pe = float(current_close) / float(forecast_eps)
+            if math.isfinite(peer_pe) and 0.0 < peer_pe < 200.0:
+                if precise_grp:
+                    raw_precise_peers.setdefault(precise_grp, []).append((peer_pe, sid))
+                if norm_ind:
+                    raw_industry_peers.setdefault(norm_ind, []).append((peer_pe, sid))
+
+        if pb_val is not None and 0.0 < pb_val < 50.0:
+            if precise_grp:
+                raw_precise_pb.setdefault(precise_grp, []).append((pb_val, sid))
+            if norm_ind:
+                raw_industry_pb.setdefault(norm_ind, []).append((pb_val, sid))
+
         inputs[sid] = {
             "valid_pe": valid_pe,
             "months_covered": len(valid_pe),
             "current_close": current_close,
             "est": est,
             "meta": meta,
-            "revenue": revenue_map.get(sid),
-            "shares": capital_map.get(sid),
+            "revenue": revenue,
+            "shares": shares,
+            "current_ps": current_ps,
+            "pb_ratio": pb_val,
+            "dividend_yield": yld_val,
+            "official_pe": off_pe_val,
         }
-        forecast_eps = est.get("forecast_eps")
-        if current_close and forecast_eps and float(forecast_eps) > 0:
-            peer_pe = float(current_close) / float(forecast_eps)
-            if 0 < peer_pe < 200:
-                if meta["precise_group"]:
-                    precise_peers.setdefault(meta["precise_group"], []).append(peer_pe)
-                if meta["industry"]:
-                    industry_peers.setdefault(meta["industry"], []).append(peer_pe)
-        revenue = revenue_map.get(sid)
-        shares = capital_map.get(sid)
-        if current_close and revenue and shares:
-            ps = float(current_close) * float(shares) / float(revenue)
-            if 0 < ps < 200:
-                if meta["precise_group"]:
-                    precise_ps.setdefault(meta["precise_group"], []).append(ps)
-                if meta["industry"]:
-                    industry_ps.setdefault(meta["industry"], []).append(ps)
+
+    precise_peers = _prepare_peer_pools(raw_precise_peers)
+    industry_peers = _prepare_peer_pools(raw_industry_peers)
+    precise_ps = _prepare_peer_pools(raw_precise_ps)
+    industry_ps = _prepare_peer_pools(raw_industry_ps)
+    precise_pb = _prepare_peer_pools(raw_precise_pb)
+    industry_pb = _prepare_peer_pools(raw_industry_pb)
+
+    pe_prec_cache: dict[tuple[str, int], tuple[list[float] | None, list[float]]] = {}
+    pe_ind_cache: dict[tuple[str, int], tuple[list[float] | None, list[float]]] = {}
+    ps_prec_cache: dict[tuple[str, int], tuple[list[float] | None, list[float]]] = {}
+    ps_ind_cache: dict[tuple[str, int], tuple[list[float] | None, list[float]]] = {}
+    pb_prec_cache: dict[tuple[str, int], tuple[list[float] | None, list[float]]] = {}
+    pb_ind_cache: dict[tuple[str, int], tuple[list[float] | None, list[float]]] = {}
 
     for sid in sorted(inputs):
         item = inputs[sid]
@@ -1013,6 +1744,13 @@ def _compute_valuation_records(
         forecast_signal_count = int(est.get("forecast_signal_count") or 0)
         ttm = est.get("ttm")
         annual_eps = forecast_eps
+        consensus = est.get("consensus")
+        shares = item.get("shares")
+        revenue = item.get("revenue")
+        current_ps = item.get("current_ps")
+        pb_ratio = item.get("pb_ratio")
+        dividend_yield = item.get("dividend_yield")
+        official_pe = item.get("official_pe")
 
         status = "insufficient_peers"
         status_reason = "找不到足量可比公司"
@@ -1021,7 +1759,9 @@ def _compute_valuation_records(
         price_b: list[float | None] = [None] * 5
         anchors: list[float] | None = None
         price_anchors: list[float] | None = None
-        pe_pct = None
+        pe_pct: float | None = None
+        peer_pe_pct: float | None = None
+        used_peer_pe_pool: list[float] | None = None
         cycle_tier = "未知"
         valuation_method = ""
         band_metric = ""
@@ -1041,25 +1781,27 @@ def _compute_valuation_records(
                 band_metric = "pe"
                 band_source = "own_history"
             else:
-                precise_values = precise_peers.get(meta["precise_group"], []) if meta["precise_group"] else []
-                industry_values = industry_peers.get(meta["industry"], []) if meta["industry"] else []
-                anchors = robust_six_anchors(precise_values, MIN_PRECISE_PEERS, tail_limit=None)
-                if anchors:
+                prec_res = _loo_peer_anchors(
+                    precise_peers, pe_prec_cache, meta["precise_group"], sid, MIN_PRECISE_PEERS
+                )
+                if prec_res is not None:
+                    anchors, used_peer_pe_pool, peer_count = prec_res
                     status = "ok_peer_pe"
                     status_reason = f"自身僅{months_covered}個有效月，改用精細族群前瞻PE"
                     valuation_method = "peer_pe"
                     band_metric = "pe"
                     band_source = "precise_group"
-                    peer_count = len(precise_values)
                 else:
-                    anchors = robust_six_anchors(industry_values, MIN_INDUSTRY_PEERS, tail_limit=None)
-                    if anchors:
+                    ind_res = _loo_peer_anchors(
+                        industry_peers, pe_ind_cache, meta["industry"], sid, MIN_INDUSTRY_PEERS
+                    )
+                    if ind_res is not None:
+                        anchors, used_peer_pe_pool, peer_count = ind_res
                         status = "ok_peer_pe"
                         status_reason = f"精細族群不足，改用{meta['industry'] or '原產業'}前瞻PE"
                         valuation_method = "peer_pe"
                         band_metric = "pe"
                         band_source = "industry"
-                        peer_count = len(industry_values)
             if anchors:
                 pe_q = anchors[1:]
                 raw_pa = [float(anchor) * float(forecast_eps) for anchor in anchors]
@@ -1076,9 +1818,8 @@ def _compute_valuation_records(
                     band_metric = ""
                     band_source = ""
                     peer_count = 0
+                    used_peer_pe_pool = None
         else:
-            shares = item.get("shares")
-            revenue = item.get("revenue")
             if not shares:
                 status = "no_shares"
                 status_reason = "缺少MOPS普通股數，無法計算P/S價格帶"
@@ -1086,17 +1827,19 @@ def _compute_valuation_records(
                 status = "no_eps"
                 status_reason = "EPS非正且缺少近12月營收"
             else:
-                precise_values = precise_ps.get(meta["precise_group"], []) if meta["precise_group"] else []
-                industry_values = industry_ps.get(meta["industry"], []) if meta["industry"] else []
-                anchors = robust_six_anchors(precise_values, MIN_PRECISE_PEERS, tail_limit=None)
-                if anchors:
+                ps_prec_res = _loo_peer_anchors(
+                    precise_ps, ps_prec_cache, meta["precise_group"], sid, MIN_PRECISE_PEERS
+                )
+                if ps_prec_res is not None:
+                    anchors, _, peer_count = ps_prec_res
                     band_source = "precise_group"
-                    peer_count = len(precise_values)
                 else:
-                    anchors = robust_six_anchors(industry_values, MIN_INDUSTRY_PEERS, tail_limit=None)
-                    if anchors:
+                    ps_ind_res = _loo_peer_anchors(
+                        industry_ps, ps_ind_cache, meta["industry"], sid, MIN_INDUSTRY_PEERS
+                    )
+                    if ps_ind_res is not None:
+                        anchors, _, peer_count = ps_ind_res
                         band_source = "industry"
-                        peer_count = len(industry_values)
                 if anchors:
                     status = "ok_peer_ps"
                     status_reason = "EPS非正，使用同業P/S與TTM營收替代估值"
@@ -1131,17 +1874,181 @@ def _compute_valuation_records(
             band_metric = ""
             band_source = ""
             peer_count = 0
+            used_peer_pe_pool = None
 
+        fair_price: float | None = None
+        upside_to_fair_pct: float | None = None
         if valid_price_anchors(price_anchors) and len(price_b) == 5:
             tier = _tier_from_price(float(current_close), price_b)
-            if band_metric == "pe" and forecast_high_eps is not None and math.isfinite(float(forecast_high_eps)) and float(forecast_high_eps) > 0:
-                cycle_bounds = [float(q) * float(forecast_high_eps) for q in pe_q]
-                if all(math.isfinite(x) for x in cycle_bounds):
-                    cycle_tier = _tier_from_price(float(current_close), cycle_bounds)
-            if band_metric == "pe" and forecast_eps and math.isfinite(float(forecast_eps)) and float(forecast_eps) > 0:
-                cur_pe = float(current_close) / float(forecast_eps)
-                if math.isfinite(cur_pe):
-                    pe_pct = _pe_percentile(cur_pe, valid_pe)
+            b2_f = _safe_finite_float(price_b[1])
+            b3_f = _safe_finite_float(price_b[2])
+            if b2_f is not None and b3_f is not None:
+                fp_raw = b2_f / 2.0 + b3_f / 2.0
+                if math.isfinite(fp_raw) and fp_raw > 0.0:
+                    fair_price = round(fp_raw, 2)
+                    if current_close is not None and float(current_close) > 0.0:
+                        up_raw = (fair_price / float(current_close) - 1.0) * 100.0
+                        if math.isfinite(up_raw):
+                            upside_to_fair_pct = round(up_raw, 2)
+
+            if (
+                band_metric == "pe"
+                and forecast_high_eps is not None
+                and math.isfinite(float(forecast_high_eps))
+                and float(forecast_high_eps) > 0
+                and all(q is not None for q in pe_q)
+            ):
+                raw_cb = [float(q) * float(forecast_high_eps) for q in pe_q]  # type: ignore[arg-type]
+                if all(math.isfinite(x) for x in raw_cb):
+                    cycle_bounds = [round(x, 2) for x in raw_cb]
+                    if all(b > 0.0 for b in cycle_bounds) and all(
+                        cycle_bounds[idx] < cycle_bounds[idx + 1] for idx in range(4)
+                    ):
+                        cycle_tier = _tier_from_price(float(current_close), cycle_bounds)
+
+            # Strict TTM-vs-TTM own pe_percentile (only when >= MIN_PE_MONTHS own history & TTM > 0).
+            if (
+                band_metric == "pe"
+                and months_covered >= MIN_PE_MONTHS
+                and current_close is not None
+                and float(current_close) > 0.0
+                and ttm is not None
+                and math.isfinite(float(ttm))
+                and float(ttm) > 0.0
+            ):
+                ttm_pe = float(current_close) / float(ttm)
+                if math.isfinite(ttm_pe) and ttm_pe > 0.0:
+                    pct_raw = _pe_percentile(ttm_pe, valid_pe[-60:])
+                    if pct_raw is not None and math.isfinite(pct_raw):
+                        pe_pct = round(pct_raw, 2)
+
+            # Additive LOO peer forward-PE percentile.
+            if (
+                band_metric == "pe"
+                and current_close is not None
+                and float(current_close) > 0.0
+                and forecast_eps is not None
+                and math.isfinite(float(forecast_eps))
+                and float(forecast_eps) > 0.0
+            ):
+                pool_for_pct = used_peer_pe_pool
+                if pool_for_pct is None:
+                    p_res = _loo_peer_anchors(
+                        precise_peers, pe_prec_cache, meta["precise_group"], sid, MIN_PRECISE_PEERS
+                    )
+                    if p_res is None:
+                        p_res = _loo_peer_anchors(
+                            industry_peers, pe_ind_cache, meta["industry"], sid, MIN_INDUSTRY_PEERS
+                        )
+                    if p_res is not None:
+                        pool_for_pct = p_res[1]
+                if pool_for_pct:
+                    fwd_pe = float(current_close) / float(forecast_eps)
+                    if math.isfinite(fwd_pe) and fwd_pe > 0.0:
+                        pp_raw = _pe_percentile(fwd_pe, pool_for_pct)
+                        if pp_raw is not None and math.isfinite(pp_raw):
+                            peer_pe_pct = round(pp_raw, 2)
+
+        market_cap_billion: float | None = None
+        if current_close is not None and float(current_close) > 0.0 and shares and float(shares) > 0.0:
+            mc_raw = float(current_close) * float(shares) / 1e8  # Taiwan 億元
+            if math.isfinite(mc_raw) and mc_raw > 0.0:
+                market_cap_billion = round(mc_raw, 2)
+
+        rev_yoy_clean: float | None = None
+        raw_rev_yoy = _safe_finite_float(est.get("revenue_avg_yoy"))
+        if raw_rev_yoy is not None:
+            rev_yoy_clean = round(raw_rev_yoy, 2)
+
+        has_consensus = bool(consensus is not None and int(consensus.get("source_count") or 0) > 0)
+        has_catalyst = sid in cat_set
+
+        quality_flags: list[str] = []
+        if valuation_method == "peer_pe":
+            quality_flags.append("short_history_peer_fallback")
+        if "earnings_deceleration" in (est.get("risk_flags") or []):
+            quality_flags.append("earnings_deceleration")
+        if sid in split_map:
+            quality_flags.append("split_discontinuity_quarantined")
+        if forecast_method == "analyst_consensus" and band_metric == "pe":
+            cons_fwd_mismatch = (
+                bool(consensus.get("forward_consensus_vs_ttm_multiple"))
+                if isinstance(consensus, dict) and "forward_consensus_vs_ttm_multiple" in consensus
+                else bool(isinstance(consensus, dict) and int(consensus.get("target_year") or 0) > as_of.year)
+            )
+            if cons_fwd_mismatch:
+                quality_flags.append("forward_consensus_vs_ttm_multiple")
+        if sid in cb_set:
+            quality_flags.append("convertible_dilution_possible")
+
+        # Additive P/B reference (NEVER mutates status, tier, price_b1..b5, or pe_q1..pe_q5).
+        pb_reference: dict[str, Any] | None = None
+        if pb_ratio is not None and pb_ratio > 0.0 and current_close is not None and float(current_close) > 0.0:
+            implied_bps_raw = float(current_close) / float(pb_ratio)
+            if math.isfinite(implied_bps_raw) and implied_bps_raw > 0.0:
+                implied_bps = round(implied_bps_raw, 2)
+                pb_src = "spot_only"
+                pb_anchors: list[float] | None = None
+                pb_peer_count = 0
+                own_pb_hist = pb_hist_map.get(sid, [])
+                own_pb_anchors = robust_six_anchors(own_pb_hist)
+                if own_pb_anchors:
+                    pb_anchors = own_pb_anchors
+                    pb_src = "own_history"
+                    pb_peer_count = len(own_pb_hist)
+                else:
+                    pb_prec_res = _loo_peer_anchors(
+                        precise_pb, pb_prec_cache, meta["precise_group"], sid, MIN_PRECISE_PEERS
+                    )
+                    if pb_prec_res is not None:
+                        pb_anchors, _, pb_peer_count = pb_prec_res
+                        pb_src = "precise_group"
+                    else:
+                        pb_ind_res = _loo_peer_anchors(
+                            industry_pb, pb_ind_cache, meta["industry"], sid, MIN_INDUSTRY_PEERS
+                        )
+                        if pb_ind_res is not None:
+                            pb_anchors, _, pb_peer_count = pb_ind_res
+                            pb_src = "industry"
+
+                pb_price_bounds: list[float] = []
+                pb_tier: str | None = None
+                pb_fair_price: float | None = None
+                if pb_anchors:
+                    raw_pb_pa = [float(a) * implied_bps_raw for a in pb_anchors]
+                    if all(math.isfinite(x) for x in raw_pb_pa):
+                        pb_pa = [round(x, 2) for x in raw_pb_pa]
+                        if valid_price_anchors(pb_pa):
+                            pb_price_bounds = pb_pa[1:]
+                            pb_tier = _tier_from_price(float(current_close), pb_price_bounds)
+                            pb_fp = (pb_pa[2] + pb_pa[3]) / 2.0
+                            pb_fair_price = round(pb_fp, 2) if math.isfinite(pb_fp) else None
+                        else:
+                            pb_anchors = None
+                            pb_src = "spot_only"
+                            pb_peer_count = 0
+                    else:
+                        pb_anchors = None
+                        pb_src = "spot_only"
+                        pb_peer_count = 0
+
+                pb_reference = _sanitize_json_finite(
+                    {
+                        "pb_ratio": round(float(pb_ratio), 4),
+                        "implied_bps": implied_bps,
+                        "source": pb_src,
+                        "peer_count": pb_peer_count,
+                        "pb_anchors": pb_anchors or [],
+                        "price_bounds": pb_price_bounds,
+                        "pb_tier": pb_tier,
+                        "fair_price": pb_fair_price,
+                        "is_pb_preferred": bool(
+                            meta["industry"] in PB_PREFERRED_INDUSTRIES
+                            or est.get("is_cyclical")
+                            or band_metric == "ps"
+                        ),
+                    }
+                )
 
         snap_rows.append(
             {
@@ -1170,6 +2077,7 @@ def _compute_valuation_records(
                 "cycle_tier": cycle_tier,
                 "eps_grade": _eps_grade(annual_eps),
                 "pe_percentile": pe_pct,
+                "peer_pe_percentile": peer_pe_pct,
                 "months_covered": months_covered,
                 "status": status,
                 "status_reason": status_reason,
@@ -1177,9 +2085,28 @@ def _compute_valuation_records(
                 "band_metric": band_metric,
                 "target_period": target_period,
                 "band_source": band_source,
-                "anchor_values_json": json.dumps(anchors, ensure_ascii=False) if anchors else None,
-                "price_anchors_json": json.dumps(price_anchors, ensure_ascii=False) if price_anchors else None,
+                "anchor_values_json": json.dumps(anchors, ensure_ascii=False, allow_nan=False) if anchors else None,
+                "price_anchors_json": json.dumps(price_anchors, ensure_ascii=False, allow_nan=False) if price_anchors else None,
                 "peer_count": peer_count,
+                "fair_price": fair_price,
+                "upside_to_fair_pct": upside_to_fair_pct,
+                "current_ps": current_ps,
+                "pb_ratio": round(float(pb_ratio), 4) if pb_ratio is not None else None,
+                "dividend_yield": round(float(dividend_yield), 4) if dividend_yield is not None else None,
+                "official_pe": round(float(official_pe), 4) if official_pe is not None else None,
+                "market_cap_billion": market_cap_billion,
+                "revenue_avg_yoy": rev_yoy_clean,
+                "latest_eps_quarter": est.get("latest_eps_quarter"),
+                "eps_quarters_count": int(est.get("eps_quarters_count") or 0),
+                "eps_source": est.get("eps_source"),
+                "has_consensus": 1 if has_consensus else 0,
+                "has_catalyst": 1 if has_catalyst else 0,
+                "quality_flags_json": json.dumps(quality_flags, ensure_ascii=False, allow_nan=False),
+                "pb_reference_json": (
+                    json.dumps(pb_reference, ensure_ascii=False, allow_nan=False)
+                    if pb_reference is not None
+                    else None
+                ),
                 "updated_at": ts_now,
             }
         )
@@ -1194,6 +2121,7 @@ def _compute_monthly_pe_pit_in_memory(
     years: int = 5,
     has_kline_volume: bool = True,
     stock_ids: list[str] | None = None,
+    split_cutoff_by_sid: dict[str, str] | None = None,
 ) -> dict[str, list[float]]:
     """Read-only in-memory PIT monthly P/E fallback when monthly_pe lacks coverage < as_of_ym."""
     if not eps_all_rows:
@@ -1260,9 +2188,12 @@ def _compute_monthly_pe_pit_in_memory(
     if not monthly_by_sid:
         return {}
 
-    eps_by_sid: dict[str, list[tuple[date, date, float]]] = {}
+    eps_by_sid: dict[str, list[tuple[date, int, date, float]]] = {}
     for row in eps_all_rows:
         if not row or not row[0] or not row[1] or row[2] is None:
+            continue
+        src_raw = row[6] if len(row) > 6 else None
+        if _is_pe_implied_source(src_raw):
             continue
         sid_str = str(row[0])
         if target_set is not None and sid_str not in target_set:
@@ -1276,18 +2207,21 @@ def _compute_monthly_pe_pit_in_memory(
             continue
         y_raw = row[4] if len(row) > 4 else None
         q_raw = row[5] if len(row) > 5 else None
+        key = _resolve_quarter_key(q_date, y_raw, q_raw)
+        if key is None:
+            continue
+        y_int, q_int = key
         try:
-            y_int = int(y_raw) if y_raw is not None else q_date.year
-            q_int = int(q_raw) if q_raw is not None else ((q_date.month - 1) // 3 + 1)
-            if not (1 <= q_int <= 4):
-                q_int = (q_date.month - 1) // 3 + 1
             avail_after = max(q_date, _quarter_available_after(y_int, q_int))
         except (TypeError, ValueError, OverflowError):
             continue
-        eps_by_sid.setdefault(sid_str, []).append((avail_after, q_date, eps_val))
+        eps_by_sid.setdefault(sid_str, []).append(
+            (avail_after, _quarter_index(y_int, q_int), q_date, eps_val)
+        )
     for entries in eps_by_sid.values():
-        entries.sort(key=lambda item: (item[0], item[1]))
+        entries.sort(key=lambda item: (item[0], item[2]))
 
+    split_map = split_cutoff_by_sid or {}
     pe_by_sid: dict[str, list[float]] = {}
     month_end_cache: dict[str, date] = {}
     for sid, month_list in monthly_by_sid.items():
@@ -1296,8 +2230,10 @@ def _compute_monthly_pe_pit_in_memory(
             continue
         q_len = len(q_entries)
         q_ptr = 0
-        available_by_qdate: list[tuple[date, float]] = []
+        avail_q_map: dict[int, float] = {}
+        avail_q_date: dict[int, date] = {}
         valid_pes: list[float] = []
+        split_cutoff_ym = split_map.get(sid)
         for ym, close_avg in month_list:
             month_end = month_end_cache.get(ym)
             if month_end is None:
@@ -1306,23 +2242,135 @@ def _compute_monthly_pe_pit_in_memory(
                 except (TypeError, ValueError, OverflowError):
                     continue
                 month_end_cache[ym] = month_end
-            added = False
             while q_ptr < q_len and q_entries[q_ptr][0] <= month_end:
-                available_by_qdate.append((q_entries[q_ptr][1], q_entries[q_ptr][2]))
+                _, q_idx, q_d, eps_v = q_entries[q_ptr]
+                prev_d = avail_q_date.get(q_idx)
+                if prev_d is None or q_d >= prev_d:
+                    avail_q_date[q_idx] = q_d
+                    avail_q_map[q_idx] = eps_v
                 q_ptr += 1
-                added = True
-            if added and len(available_by_qdate) > 1:
-                available_by_qdate.sort(key=lambda item: item[0])
-            if not available_by_qdate:
+            if split_cutoff_ym is not None and ym <= split_cutoff_ym:
                 continue
-            ttm = sum(val for _, val in available_by_qdate[-4:])
-            if ttm > 0:
+            ttm = _contiguous_ttm_eps(avail_q_map, month_end) if avail_q_map else None
+            if ttm is not None and ttm > 0:
                 pe = close_avg / ttm
                 if math.isfinite(pe) and 0 < pe < 200:
                     valid_pes.append(float(pe))
         if valid_pes:
             pe_by_sid[sid] = valid_pes[-60:]
     return pe_by_sid
+
+
+def _parse_json_float_list(raw: Any) -> list[float]:
+    if not raw:
+        return []
+    try:
+        parsed = json.loads(str(raw))
+        if not isinstance(parsed, list):
+            return []
+        clean: list[float] = []
+        for x in parsed:
+            val = _safe_finite_float(x)
+            if val is not None:
+                clean.append(val)
+        return clean
+    except (TypeError, ValueError, json.JSONDecodeError):
+        return []
+
+
+def _parse_json_str_list(raw: Any) -> list[str]:
+    if not raw:
+        return []
+    if isinstance(raw, list):
+        return [str(x).strip() for x in raw if str(x).strip()]
+    try:
+        parsed = json.loads(str(raw))
+        if not isinstance(parsed, list):
+            return []
+        return [str(x).strip() for x in parsed if str(x).strip()]
+    except (TypeError, ValueError, json.JSONDecodeError):
+        return []
+
+
+def _parse_json_dict(raw: Any) -> dict[str, Any] | None:
+    if not raw:
+        return None
+    if isinstance(raw, dict):
+        return _sanitize_json_finite(raw)
+    try:
+        parsed = json.loads(str(raw))
+        if isinstance(parsed, dict):
+            return _sanitize_json_finite(parsed)
+        return None
+    except (TypeError, ValueError, json.JSONDecodeError):
+        return None
+
+
+def _hydrate_snapshot_derived_fields(snap: dict[str, Any]) -> dict[str, Any]:
+    """Ensure all 16 V-ACC-08 additive fields and PS current_pe guard are normalized on a snapshot dict."""
+    band_metric = str(snap.get("band_metric") or "")
+    status = str(snap.get("status") or "")
+    is_ps = band_metric == "ps" or status == "ok_peer_ps"
+
+    close_f = _safe_finite_float(snap.get("current_close"))
+    if is_ps:
+        snap["current_pe"] = None
+    else:
+        eps = _safe_finite_float(snap.get("annual_eps_est"))
+        if eps is None:
+            eps = _safe_finite_float(snap.get("forecast_eps"))
+        raw_pe = (
+            (close_f / eps)
+            if (close_f is not None and close_f > 0.0 and eps is not None and eps > 0.0)
+            else None
+        )
+        snap["current_pe"] = raw_pe if (raw_pe is not None and math.isfinite(raw_pe)) else None
+
+    fp = _safe_finite_float(snap.get("fair_price"))
+    if fp is None:
+        b2 = _safe_finite_float(snap.get("price_b2"))
+        b3 = _safe_finite_float(snap.get("price_b3"))
+        if b2 is not None and b3 is not None:
+            raw_fp = b2 / 2.0 + b3 / 2.0
+            if math.isfinite(raw_fp) and raw_fp > 0.0:
+                fp = round(raw_fp, 2)
+    snap["fair_price"] = fp
+
+    up = _safe_finite_float(snap.get("upside_to_fair_pct"))
+    if up is None and fp is not None and close_f is not None and close_f > 0.0:
+        raw_up = (fp / close_f - 1.0) * 100.0
+        if math.isfinite(raw_up):
+            up = round(raw_up, 2)
+    snap["upside_to_fair_pct"] = up
+
+    for num_key in (
+        "current_ps",
+        "peer_pe_percentile",
+        "pb_ratio",
+        "dividend_yield",
+        "official_pe",
+        "market_cap_billion",
+        "revenue_avg_yoy",
+    ):
+        snap[num_key] = _safe_finite_float(snap.get(num_key))
+
+    snap["latest_eps_quarter"] = str(snap["latest_eps_quarter"]).strip() if snap.get("latest_eps_quarter") else None
+    snap["eps_quarters_count"] = int(snap.get("eps_quarters_count") or 0)
+    snap["eps_source"] = str(snap["eps_source"]).strip() if snap.get("eps_source") else None
+    snap["has_consensus"] = bool(snap.get("has_consensus"))
+    snap["has_catalyst"] = bool(snap.get("has_catalyst"))
+
+    if "quality_flags" in snap and isinstance(snap["quality_flags"], list):
+        snap["quality_flags"] = _parse_json_str_list(snap["quality_flags"])
+    else:
+        snap["quality_flags"] = _parse_json_str_list(snap.get("quality_flags_json"))
+
+    if "pb_reference" in snap and isinstance(snap["pb_reference"], dict):
+        snap["pb_reference"] = _sanitize_json_finite(snap["pb_reference"])
+    else:
+        snap["pb_reference"] = _parse_json_dict(snap.get("pb_reference_json"))
+
+    return snap
 
 
 def evaluate_valuation_pit(
@@ -1335,9 +2383,11 @@ def evaluate_valuation_pit(
 
     Enforces:
       - monthly_pe.ym < as_of.strftime('%Y-%m') (or in-memory PIT monthly P/E fallback)
+      - >35% raw K-line split quarantine strictly <= as_of
+      - daily_market_valuation.date <= as_of (optional / fail-soft)
       - stock_capital_snapshot.date <= as_of
-      - monthly_revenue statutory filing lag: max(date, 10th of next month) <= as_of
-      - quarterly_eps statutory filing lag via _quarter_available_after
+      - monthly_revenue statutory filing lag + 12M contiguity + bounded-span 3M YoY
+      - quarterly_eps statutory filing lag + strict 4Q contiguous TTM + pe_implied exclusion
       - approved_consensus_map(db, as_of) bounded to [as_of - 180d, as_of]
       - peer pools constructed across the full available universe before filtering stock_ids
     """
@@ -1387,7 +2437,6 @@ def evaluate_valuation_pit(
             ),
             {"d": as_of_iso},
         ).fetchall()
-        close_map = {}
         for r in close_rows:
             if not r or not r[0] or r[1] is None:
                 continue
@@ -1396,15 +2445,26 @@ def evaluate_valuation_pit(
                 close_map[str(r[0])] = c_val
 
     theme_groups: dict[str, str] = {}
+    theme_industries: dict[str, str] = {}
     if group_map is not None:
         theme_source = "injected_group_map"
         theme_groups = {str(k): str(v or "").strip() for k, v in group_map.items()}
-    elif _table_columns(db, "stock_theme_cache"):
-        theme_source = "stock_theme_cache"
-        t_rows = db.execute(text("SELECT stock_id, precise_group FROM stock_theme_cache")).fetchall()
-        theme_groups = {str(r[0]): str(r[1] or "").strip() for r in t_rows if r and r[0]}
     else:
-        theme_source = "none"
+        theme_cols = _table_columns(db, "stock_theme_cache")
+        if theme_cols:
+            theme_source = "stock_theme_cache"
+            ind_expr = "industry" if "industry" in theme_cols else "NULL"
+            t_rows = db.execute(
+                text(f"SELECT stock_id, precise_group, {ind_expr} FROM stock_theme_cache")
+            ).fetchall()
+            for r in t_rows:
+                if r and r[0]:
+                    sid = str(r[0])
+                    theme_groups[sid] = str(r[1] or "").strip()
+                    if r[2] and str(r[2]).strip():
+                        theme_industries[sid] = str(r[2]).strip()
+        else:
+            theme_source = "none"
 
     stock_meta: dict[str, dict[str, str]] = {}
     if _table_columns(db, "stock_basic"):
@@ -1412,9 +2472,10 @@ def evaluate_valuation_pit(
         for r in s_rows:
             if r and r[0]:
                 sid = str(r[0])
+                raw_ind = theme_industries.get(sid) or str(r[2] or "")
                 stock_meta[sid] = {
                     "name": str(r[1] or ""),
-                    "industry": str(r[2] or ""),
+                    "industry": normalize_industry(raw_ind),
                     "precise_group": theme_groups.get(sid, ""),
                 }
 
@@ -1426,12 +2487,13 @@ def evaluate_valuation_pit(
         year_expr = "year" if "year" in eps_cols else "NULL"
         quarter_expr = "quarter" if "quarter" in eps_cols else "NULL"
         source_expr = "source" if "source" in eps_cols else "NULL"
+        source_filter = "AND LOWER(COALESCE(source, '')) <> 'pe_implied'" if "source" in eps_cols else ""
         eps_all_rows = db.execute(
             text(
                 f"""
                 SELECT stock_id, date, eps_basic, {diluted_expr}, {year_expr}, {quarter_expr}, {source_expr}
                 FROM quarterly_eps
-                WHERE date <= :d AND eps_basic IS NOT NULL
+                WHERE date <= :d AND eps_basic IS NOT NULL {source_filter}
                 ORDER BY stock_id, date
                 """
             ),
@@ -1447,6 +2509,7 @@ def evaluate_valuation_pit(
             eps_all_df["eps"] = pd.to_numeric(eps_all_df["eps_basic"], errors="coerce")
             eps_all_df = eps_all_df.dropna(subset=["date", "eps"])
             eps_all_df = eps_all_df[np.isfinite(eps_all_df["eps"].to_numpy(dtype=np.float64))]
+            eps_all_df = eps_all_df[~eps_all_df["source"].apply(_is_pe_implied_source)]
             if not eps_all_df.empty:
                 dates_col = eps_all_df["date"].tolist()
                 years_col = eps_all_df["year"].tolist()
@@ -1455,12 +2518,16 @@ def evaluate_valuation_pit(
                 avail_after_list: list[date] = []
                 for d_ts, y_val, q_val in zip(dates_col, years_col, quarters_col):
                     q_d = d_ts.date()
+                    key = _resolve_quarter_key(
+                        q_d,
+                        None if pd.isna(y_val) else y_val,
+                        None if pd.isna(q_val) else q_val,
+                    )
+                    if key is None:
+                        keep_mask_pit.append(False)
+                        continue
                     try:
-                        y_int = int(y_val) if pd.notna(y_val) else q_d.year
-                        q_int = int(q_val) if pd.notna(q_val) else ((q_d.month - 1) // 3 + 1)
-                        if not (1 <= q_int <= 4):
-                            q_int = (q_d.month - 1) // 3 + 1
-                        avail_after_list.append(max(q_d, _quarter_available_after(y_int, q_int)))
+                        avail_after_list.append(max(q_d, _quarter_available_after(key[0], key[1])))
                         keep_mask_pit.append(True)
                     except (TypeError, ValueError, OverflowError):
                         keep_mask_pit.append(False)
@@ -1469,6 +2536,12 @@ def evaluate_valuation_pit(
                     eps_all_df["avail_after"] = avail_after_list
                     for sid_key, grp in eps_all_df.groupby("stock_id", sort=False):
                         eps_by_sid[str(sid_key)] = grp
+
+    split_cutoff_by_sid = (
+        _detect_split_quarantine_cutoff_ym(db, as_of_d, years=5, has_kline_volume=has_vol)
+        if kline_cols
+        else {}
+    )
 
     pe_by_sid: dict[str, list[float]] = {}
     if _table_columns(db, "monthly_pe"):
@@ -1487,13 +2560,18 @@ def evaluate_valuation_pit(
         if pe_rows:
             pe_df = pd.DataFrame(pe_rows, columns=["stock_id", "ym", "pe"])
             pe_df["stock_id"] = pe_df["stock_id"].astype(str)
+            pe_df["ym"] = pe_df["ym"].astype(str)
             pe_df["pe"] = pd.to_numeric(pe_df["pe"], errors="coerce")
             pe_df = pe_df.dropna(subset=["pe"])
             pe_df = pe_df[(pe_df["pe"] > 0) & (pe_df["pe"] < 200)].sort_values(["stock_id", "ym"])
             for sid_key, grp in pe_df.groupby("stock_id", sort=False):
-                pe_by_sid[str(sid_key)] = [
-                    float(x) for x in grp["pe"].tail(60).tolist() if math.isfinite(float(x))
-                ]
+                sid_s = str(sid_key)
+                cutoff_ym = split_cutoff_by_sid.get(sid_s)
+                if cutoff_ym is not None:
+                    grp = grp[grp["ym"] > cutoff_ym]
+                vals = [float(x) for x in grp["pe"].tail(60).tolist() if math.isfinite(float(x))]
+                if vals:
+                    pe_by_sid[sid_s] = vals
     if kline_cols and eps_all_rows:
         if not pe_by_sid:
             pe_by_sid = _compute_monthly_pe_pit_in_memory(
@@ -1502,6 +2580,7 @@ def evaluate_valuation_pit(
                 eps_all_rows,
                 years=5,
                 has_kline_volume=has_vol,
+                split_cutoff_by_sid=split_cutoff_by_sid,
             )
         else:
             universe_for_pe = set(close_map) | set(stock_meta)
@@ -1518,6 +2597,7 @@ def evaluate_valuation_pit(
                     years=5,
                     has_kline_volume=has_vol,
                     stock_ids=underfilled_sids if len(underfilled_sids) <= 500 else None,
+                    split_cutoff_by_sid=split_cutoff_by_sid,
                 )
                 for sid, vals in fallback_pe.items():
                     existing = pe_by_sid.get(sid, [])
@@ -1543,7 +2623,7 @@ def evaluate_valuation_pit(
             ),
             {"d": as_of_iso},
         ).fetchall()
-        eligible_by_sid: dict[str, list[tuple[date, int, int, Any, Any]]] = {}
+        entries_by_sid: dict[str, list[tuple[date, int, int, Any, Any]]] = {}
         for r in rev_rows:
             if not r or not r[0] or r[1] is None:
                 continue
@@ -1552,50 +2632,18 @@ def evaluate_valuation_pit(
                 d_obj = _to_date(r[1])
             except (TypeError, ValueError):
                 continue
-            try:
-                y_int = int(r[3]) if r[3] is not None else d_obj.year
-                m_int = int(r[4]) if r[4] is not None else d_obj.month
-                if not (1 <= m_int <= 12):
-                    m_int = d_obj.month
-                avail_rev = max(d_obj, _monthly_revenue_available_after(y_int, m_int))
-            except (TypeError, ValueError, OverflowError):
+            ym_resolved = _resolve_revenue_ym(d_obj, r[3], r[4])
+            if ym_resolved is None:
                 continue
-            if avail_rev > as_of_d:
-                continue
-            eligible_by_sid.setdefault(sid, []).append((d_obj, y_int, m_int, r[2], r[5]))
+            y_int, m_int = ym_resolved
+            entries_by_sid.setdefault(sid, []).append((d_obj, y_int, m_int, r[2], r[5]))
 
-        for sid, entries in eligible_by_sid.items():
-            entries.sort(key=lambda x: (x[0], x[1], x[2]), reverse=True)
-            yoys_sid: list[float] = []
-            for entry in entries[:3]:
-                yoy_raw = entry[4]
-                if yoy_raw is not None:
-                    try:
-                        yoy_f = float(yoy_raw)
-                    except (TypeError, ValueError):
-                        continue
-                    if math.isfinite(yoy_f):
-                        yoys_sid.append(yoy_f)
-            if yoys_sid:
-                rev_yoys_by_sid[sid] = yoys_sid
-
-            pos_revs: list[float] = []
-            for entry in entries:
-                rev_raw = entry[3]
-                if rev_raw is not None:
-                    try:
-                        rev_f = float(rev_raw)
-                    except (TypeError, ValueError):
-                        continue
-                    if math.isfinite(rev_f) and rev_f > 0:
-                        pos_revs.append(rev_f)
-                        if len(pos_revs) >= 12:
-                            break
-            if len(pos_revs) == 12:
-                # MOPS monthly revenue is reported in NT$ thousands; market cap is in NT$.
-                rev_total = sum(pos_revs) * 1000.0
-                if math.isfinite(rev_total) and rev_total > 0:
-                    revenue_map[sid] = rev_total
+        for sid, entries in entries_by_sid.items():
+            ttm_rev, yoys_3m = _extract_revenue_signals(entries, as_of_d)
+            if ttm_rev is not None:
+                revenue_map[sid] = ttm_rev
+            if yoys_3m:
+                rev_yoys_by_sid[sid] = yoys_3m
 
     capital_map: dict[str, float] = {}
     if _table_columns(db, "stock_capital_snapshot"):
@@ -1621,24 +2669,10 @@ def evaluate_valuation_pit(
         for r in cap_rows:
             if not r or not r[0]:
                 continue
-            diluted = r[2]
-            issued = r[1]
-            chosen = None
-            if diluted is not None:
-                try:
-                    d_val = float(diluted)
-                    if math.isfinite(d_val) and d_val > 0:
-                        chosen = d_val
-                except (TypeError, ValueError):
-                    pass
-            if chosen is None and issued is not None:
-                try:
-                    i_val = float(issued)
-                    if math.isfinite(i_val) and i_val > 0:
-                        chosen = i_val
-                except (TypeError, ValueError):
-                    pass
-            if chosen is not None:
+            chosen = _safe_finite_float(r[2])
+            if chosen is None or chosen <= 0.0:
+                chosen = _safe_finite_float(r[1])
+            if chosen is not None and chosen > 0.0:
                 capital_map[str(r[0])] = chosen
 
     consensus_by_sid: dict[str, dict[str, Any]] = {}
@@ -1647,6 +2681,20 @@ def evaluate_valuation_pit(
             consensus_by_sid = approved_consensus_map(db, as_of_d)
         except Exception:
             consensus_by_sid = {}
+
+    market_val_map, pb_hist_by_sid = _load_daily_market_valuation_and_pb_history(
+        db, as_of_d, pit_strict=True
+    )
+    catalyst_sids = (
+        approved_catalyst_stock_ids(db, as_of=as_of_d)
+        if _table_columns(db, "catalyst_scenario")
+        else set()
+    )
+    cb_dilution_sids = (
+        set(convertible_dilution_map(db, as_of=as_of_d).keys())
+        if _table_columns(db, "convertible_bond_snapshot")
+        else set()
+    )
 
     requested_set = (
         {str(s).strip() for s in stock_ids if str(s).strip()}
@@ -1657,8 +2705,12 @@ def evaluate_valuation_pit(
     if requested_set is not None:
         all_sids |= requested_set
     for sid in all_sids:
-        if sid not in stock_meta and sid in theme_groups:
-            stock_meta[sid] = {"name": "", "industry": "", "precise_group": theme_groups[sid]}
+        if sid not in stock_meta and (sid in theme_groups or sid in theme_industries):
+            stock_meta[sid] = {
+                "name": "",
+                "industry": normalize_industry(theme_industries.get(sid, "")),
+                "precise_group": theme_groups.get(sid, ""),
+            }
 
     records = _compute_valuation_records(
         all_sids=all_sids,
@@ -1672,61 +2724,48 @@ def evaluate_valuation_pit(
         capital_map=capital_map,
         consensus_by_sid=consensus_by_sid,
         now_s=as_of_iso,
+        market_val_map=market_val_map,
+        pb_hist_by_sid=pb_hist_by_sid,
+        catalyst_sids=catalyst_sids,
+        cb_dilution_sids=cb_dilution_sids,
+        split_cutoff_by_sid=split_cutoff_by_sid,
     )
-
-    def _parse_json_floats(raw: Any) -> list[float]:
-        if not raw:
-            return []
-        try:
-            parsed = json.loads(str(raw))
-            if not isinstance(parsed, list):
-                return []
-            clean: list[float] = []
-            for x in parsed:
-                val = _safe_finite_float(x)
-                if val is not None:
-                    clean.append(val)
-            return clean
-        except (TypeError, ValueError, json.JSONDecodeError):
-            return []
 
     out: dict[str, dict[str, Any]] = {}
     for row in records:
         sid = str(row["stock_id"])
         if requested_set is not None and sid not in requested_set:
             continue
-        close = _safe_finite_float(row.get("current_close"))
-        feps = _safe_finite_float(row.get("forecast_eps"))
-        raw_fpe = (
-            close / feps
-            if close is not None and feps is not None and feps > 0.0
-            else None
+        hydrated = _hydrate_snapshot_derived_fields(dict(row))
+        close = _safe_finite_float(hydrated.get("current_close"))
+        feps = _safe_finite_float(hydrated.get("forecast_eps"))
+        is_ps = hydrated.get("band_metric") == "ps" or hydrated.get("status") == "ok_peer_ps"
+        if is_ps:
+            forward_pe = None
+        else:
+            raw_fpe = (
+                close / feps
+                if close is not None and close > 0.0 and feps is not None and feps > 0.0
+                else None
+            )
+            forward_pe = raw_fpe if (raw_fpe is not None and math.isfinite(raw_fpe)) else None
+        anchor_values = _parse_json_float_list(hydrated.get("anchor_values_json"))
+        anchor_prices = _parse_json_float_list(hydrated.get("price_anchors_json"))
+        enriched = _sanitize_json_finite(
+            {
+                **hydrated,
+                "valuation_tier": hydrated["tier"],
+                "tier_rank": TIER_RANK.get(str(hydrated["tier"] or ""), None),
+                "forward_eps": feps,
+                "current_price": close,
+                "forward_pe": forward_pe,
+                "current_pe": forward_pe,
+                "anchor_values": anchor_values,
+                "anchor_prices": anchor_prices,
+                "price_anchors": anchor_prices,
+                "theme_source": theme_source,
+            }
         )
-        forward_pe = raw_fpe if (raw_fpe is not None and math.isfinite(raw_fpe)) else None
-        anchor_values = _parse_json_floats(row.get("anchor_values_json"))
-        anchor_prices = _parse_json_floats(row.get("price_anchors_json"))
-        b2 = _safe_finite_float(row.get("price_b2"))
-        b3 = _safe_finite_float(row.get("price_b3"))
-        raw_fair = (b2 / 2.0 + b3 / 2.0) if (b2 is not None and b3 is not None) else None
-        fair_price = (
-            round(raw_fair, 2)
-            if raw_fair is not None and math.isfinite(raw_fair)
-            else None
-        )
-        enriched = {
-            **row,
-            "valuation_tier": row["tier"],
-            "tier_rank": TIER_RANK.get(str(row["tier"] or ""), None),
-            "forward_eps": feps,
-            "current_price": close,
-            "forward_pe": forward_pe,
-            "current_pe": forward_pe,
-            "anchor_values": anchor_values,
-            "anchor_prices": anchor_prices,
-            "price_anchors": anchor_prices,
-            "fair_price": fair_price,
-            "theme_source": theme_source,
-        }
         out[sid] = enriched
     return out
 
@@ -1734,7 +2773,14 @@ def evaluate_valuation_pit(
 def rebuild_valuation_snapshot(db: Session, as_of: date | None = None) -> dict[str, Any]:
     ensure_valuation_tables(db)
     _ensure_theme_cache_table(db)
-    as_of = as_of or date.today()
+    today_tw = taipei_today()
+    as_of_d = (
+        _to_date(as_of)
+        if as_of is not None
+        else (_latest_valid_kline_date(db, up_to=today_tw) or today_tw)
+    )
+    as_of_iso = as_of_d.isoformat()
+    as_of_ym = as_of_d.strftime("%Y-%m")
     sync_curated_valuation_inputs(db)
 
     pe_rows = db.execute(
@@ -1742,23 +2788,32 @@ def rebuild_valuation_snapshot(db: Session, as_of: date | None = None) -> dict[s
             """
             SELECT stock_id, ym, pe
             FROM monthly_pe
-            WHERE pe IS NOT NULL AND pe > 0 AND pe < 200
+            WHERE ym <= :as_of_ym
+              AND pe IS NOT NULL AND pe > 0 AND pe < 200
             ORDER BY stock_id, ym
             """
-        )
+        ),
+        {"as_of_ym": as_of_ym},
     ).fetchall()
     pe_df = pd.DataFrame(pe_rows, columns=["stock_id", "ym", "pe"])
     if pe_df.empty:
-        build_monthly_pe(db, years=5)
+        build_monthly_pe(db, years=5, as_of=as_of_d)
         pe_rows = db.execute(
             text(
                 """
                 SELECT stock_id, ym, pe FROM monthly_pe
-                WHERE pe IS NOT NULL AND pe > 0 AND pe < 200
+                WHERE ym <= :as_of_ym
+                  AND pe IS NOT NULL AND pe > 0 AND pe < 200
+                ORDER BY stock_id, ym
                 """
-            )
+            ),
+            {"as_of_ym": as_of_ym},
         ).fetchall()
         pe_df = pd.DataFrame(pe_rows, columns=["stock_id", "ym", "pe"])
+
+    split_cutoff_by_sid = _detect_split_quarantine_cutoff_ym(
+        db, as_of_d, years=5, has_kline_volume=True
+    )
 
     kline_filter_inner = _kline_ohlcv_filter_sql(db, require_volume=True)
     kline_filter_outer = _kline_ohlcv_filter_sql(db, alias="k", require_volume=True)
@@ -1776,7 +2831,7 @@ def rebuild_valuation_snapshot(db: Session, as_of: date | None = None) -> dict[s
             WHERE {kline_filter_outer}
             """
         ),
-        {"d": as_of.isoformat()},
+        {"d": as_of_iso},
     ).fetchall()
     close_map: dict[str, float] = {}
     for r in close_rows:
@@ -1789,40 +2844,62 @@ def rebuild_valuation_snapshot(db: Session, as_of: date | None = None) -> dict[s
     stock_rows = db.execute(
         text(
             """
-            SELECT s.stock_id, s.name, s.industry, COALESCE(t.precise_group, '')
+            SELECT s.stock_id, s.name,
+                   COALESCE(NULLIF(TRIM(t.industry), ''), s.industry),
+                   COALESCE(t.precise_group, '')
             FROM stock_basic s LEFT JOIN stock_theme_cache t ON t.stock_id=s.stock_id
             """
         )
     ).fetchall()
     stock_meta = {
-        str(r[0]): {"name": str(r[1] or ""), "industry": str(r[2] or ""), "precise_group": str(r[3] or "")}
-        for r in stock_rows if r and r[0]
+        str(r[0]): {
+            "name": str(r[1] or ""),
+            "industry": normalize_industry(str(r[2] or "")),
+            "precise_group": str(r[3] or "").strip(),
+        }
+        for r in stock_rows
+        if r and r[0]
     }
-    revenue_rows = db.execute(
-        text(
-            """
-            SELECT stock_id, SUM(revenue) FROM (
-              SELECT stock_id, revenue,
-                     ROW_NUMBER() OVER (PARTITION BY stock_id ORDER BY date DESC) AS rn
-              FROM monthly_revenue
-              WHERE date<=:d AND revenue IS NOT NULL
-                AND typeof(revenue) IN ('integer', 'real')
-                AND revenue > 0 AND revenue < 9e999
-            ) x WHERE rn<=12 GROUP BY stock_id HAVING COUNT(*) = 12
-            """
-        ),
-        {"d": as_of.isoformat()},
-    ).fetchall()
-    # MOPS monthly revenue is reported in NT$ thousands; market cap is in NT$.
+
     revenue_map: dict[str, float] = {}
-    for r in revenue_rows:
-        if not r or not r[0]:
-            continue
-        rev_val = _safe_finite_float(r[1])
-        if rev_val is not None and rev_val > 0.0:
-            scaled = rev_val * 1000.0
-            if math.isfinite(scaled):
-                revenue_map[str(r[0])] = scaled
+    rev_yoys_by_sid: dict[str, list[float]] = {}
+    rev_cols = _table_columns(db, "monthly_revenue")
+    if rev_cols:
+        rev_expr = "revenue" if "revenue" in rev_cols else "NULL"
+        ry_expr = "revenue_year" if "revenue_year" in rev_cols else "NULL"
+        rm_expr = "revenue_month" if "revenue_month" in rev_cols else "NULL"
+        yoy_expr = "yoy_pct" if "yoy_pct" in rev_cols else "NULL"
+        rev_rows = db.execute(
+            text(
+                f"""
+                SELECT stock_id, date, {rev_expr}, {ry_expr}, {rm_expr}, {yoy_expr}
+                FROM monthly_revenue
+                WHERE date <= :d
+                ORDER BY stock_id, date DESC
+                """
+            ),
+            {"d": as_of_iso},
+        ).fetchall()
+        rev_entries_by_sid: dict[str, list[tuple[date, int, int, Any, Any]]] = {}
+        for r in rev_rows:
+            if not r or not r[0] or r[1] is None:
+                continue
+            try:
+                d_obj = _to_date(r[1])
+            except (TypeError, ValueError):
+                continue
+            ym_resolved = _resolve_revenue_ym(d_obj, r[3], r[4])
+            if ym_resolved is None:
+                continue
+            y_int, m_int = ym_resolved
+            rev_entries_by_sid.setdefault(str(r[0]), []).append((d_obj, y_int, m_int, r[2], r[5]))
+        for sid, entries in rev_entries_by_sid.items():
+            ttm_rev, yoys_3m = _extract_revenue_signals(entries, as_of_d)
+            if ttm_rev is not None:
+                revenue_map[sid] = ttm_rev
+            if yoys_3m:
+                rev_yoys_by_sid[sid] = yoys_3m
+
     capital_rows = db.execute(
         text(
             """
@@ -1840,7 +2917,7 @@ def rebuild_valuation_snapshot(db: Session, as_of: date | None = None) -> dict[s
             ) latest ON latest.stock_id=c.stock_id AND latest.max_date=c.date
             """
         ),
-        {"d": as_of.isoformat()},
+        {"d": as_of_iso},
     ).fetchall()
     capital_map: dict[str, float] = {}
     for r in capital_rows:
@@ -1852,86 +2929,91 @@ def rebuild_valuation_snapshot(db: Session, as_of: date | None = None) -> dict[s
         if cap_val is not None and cap_val > 0.0:
             capital_map[str(r[0])] = cap_val
 
-    # Pre-group monthly P/E, quarterly EPS, recent 3-month revenue YoY, and consensus once.
     pe_by_sid: dict[str, list[float]] = {}
     if not pe_df.empty:
         pe_df = pe_df.copy()
         pe_df["stock_id"] = pe_df["stock_id"].astype(str)
+        pe_df["ym"] = pe_df["ym"].astype(str)
         pe_df["pe"] = pd.to_numeric(pe_df["pe"], errors="coerce")
         pe_df = pe_df.dropna(subset=["pe"])
         pe_df = pe_df[(pe_df["pe"] > 0) & (pe_df["pe"] < 200)].sort_values(["stock_id", "ym"])
         for sid_key, grp in pe_df.groupby("stock_id", sort=False):
-            pe_by_sid[str(sid_key)] = [float(x) for x in grp["pe"].tail(60).tolist() if math.isfinite(float(x))]
+            sid_s = str(sid_key)
+            cutoff_ym = split_cutoff_by_sid.get(sid_s)
+            if cutoff_ym is not None:
+                grp = grp[grp["ym"] > cutoff_ym]
+            vals = [float(x) for x in grp["pe"].tail(60).tolist() if math.isfinite(float(x))]
+            if vals:
+                pe_by_sid[sid_s] = vals
 
-    eps_all_rows = db.execute(
-        text(
-            """
-            SELECT stock_id, date, eps_basic, eps_diluted, year, quarter, source
-            FROM quarterly_eps
-            WHERE date <= :d
-            ORDER BY stock_id, date
-            """
-        ),
-        {"d": as_of.isoformat()},
-    ).fetchall()
+    eps_cols = _table_columns(db, "quarterly_eps")
     eps_by_sid: dict[str, pd.DataFrame] = {}
-    if eps_all_rows:
-        eps_all_df = pd.DataFrame(
-            eps_all_rows,
-            columns=["stock_id", "date", "eps_basic", "eps_diluted", "year", "quarter", "source"],
-        )
-        eps_all_df["stock_id"] = eps_all_df["stock_id"].astype(str)
-        eps_all_df["date"] = pd.to_datetime(eps_all_df["date"], errors="coerce")
-        eps_all_df["eps"] = pd.to_numeric(eps_all_df["eps_basic"], errors="coerce")
-        eps_all_df = eps_all_df.dropna(subset=["date", "eps"])
-        eps_all_df = eps_all_df[np.isfinite(eps_all_df["eps"].to_numpy(dtype=np.float64))]
-        if not eps_all_df.empty:
-            dates_col = eps_all_df["date"].tolist()
-            years_col = eps_all_df["year"].tolist()
-            quarters_col = eps_all_df["quarter"].tolist()
-            keep_mask_rec: list[bool] = []
-            avail_after_rec: list[date] = []
-            for d, y, q in zip(dates_col, years_col, quarters_col):
-                try:
-                    y_i = int(y) if pd.notna(y) else d.year
-                    q_i = int(q) if pd.notna(q) else ((d.month - 1) // 3 + 1)
-                    avail_after_rec.append(_quarter_available_after(y_i, q_i))
-                    keep_mask_rec.append(True)
-                except (TypeError, ValueError, OverflowError):
-                    keep_mask_rec.append(False)
-            if avail_after_rec:
-                eps_all_df = eps_all_df.loc[keep_mask_rec].copy()
-                eps_all_df["avail_after"] = avail_after_rec
-                for sid_key, grp in eps_all_df.groupby("stock_id", sort=False):
-                    eps_by_sid[str(sid_key)] = grp
+    if eps_cols:
+        diluted_expr = "eps_diluted" if "eps_diluted" in eps_cols else "NULL"
+        year_expr = "year" if "year" in eps_cols else "NULL"
+        quarter_expr = "quarter" if "quarter" in eps_cols else "NULL"
+        source_expr = "source" if "source" in eps_cols else "NULL"
+        source_filter = "AND LOWER(COALESCE(source, '')) <> 'pe_implied'" if "source" in eps_cols else ""
+        eps_all_rows = db.execute(
+            text(
+                f"""
+                SELECT stock_id, date, eps_basic, {diluted_expr}, {year_expr}, {quarter_expr}, {source_expr}
+                FROM quarterly_eps
+                WHERE date <= :d AND eps_basic IS NOT NULL {source_filter}
+                ORDER BY stock_id, date
+                """
+            ),
+            {"d": as_of_iso},
+        ).fetchall()
+        if eps_all_rows:
+            eps_all_df = pd.DataFrame(
+                eps_all_rows,
+                columns=["stock_id", "date", "eps_basic", "eps_diluted", "year", "quarter", "source"],
+            )
+            eps_all_df["stock_id"] = eps_all_df["stock_id"].astype(str)
+            eps_all_df["date"] = pd.to_datetime(eps_all_df["date"], errors="coerce")
+            eps_all_df["eps"] = pd.to_numeric(eps_all_df["eps_basic"], errors="coerce")
+            eps_all_df = eps_all_df.dropna(subset=["date", "eps"])
+            eps_all_df = eps_all_df[np.isfinite(eps_all_df["eps"].to_numpy(dtype=np.float64))]
+            eps_all_df = eps_all_df[~eps_all_df["source"].apply(_is_pe_implied_source)]
+            if not eps_all_df.empty:
+                dates_col = eps_all_df["date"].tolist()
+                years_col = eps_all_df["year"].tolist()
+                quarters_col = eps_all_df["quarter"].tolist()
+                keep_mask_rec: list[bool] = []
+                avail_after_rec: list[date] = []
+                for d_ts, y_v, q_v in zip(dates_col, years_col, quarters_col):
+                    q_d = d_ts.date()
+                    key = _resolve_quarter_key(
+                        q_d,
+                        None if pd.isna(y_v) else y_v,
+                        None if pd.isna(q_v) else q_v,
+                    )
+                    if key is None:
+                        keep_mask_rec.append(False)
+                        continue
+                    try:
+                        avail_after_rec.append(max(q_d, _quarter_available_after(key[0], key[1])))
+                        keep_mask_rec.append(True)
+                    except (TypeError, ValueError, OverflowError):
+                        keep_mask_rec.append(False)
+                if avail_after_rec:
+                    eps_all_df = eps_all_df.loc[keep_mask_rec].copy()
+                    eps_all_df["avail_after"] = avail_after_rec
+                    for sid_key, grp in eps_all_df.groupby("stock_id", sort=False):
+                        eps_by_sid[str(sid_key)] = grp
 
-    rev_yoy_rows = db.execute(
-        text(
-            """
-            SELECT stock_id, yoy_pct FROM (
-              SELECT stock_id, yoy_pct,
-                     ROW_NUMBER() OVER (PARTITION BY stock_id ORDER BY date DESC) AS rn
-              FROM monthly_revenue
-              WHERE date <= :d
-            ) x
-            WHERE rn <= 3
-            ORDER BY stock_id, rn
-            """
-        ),
-        {"d": as_of.isoformat()},
-    ).fetchall()
-    rev_yoys_by_sid: dict[str, list[float]] = {}
-    for sid_raw, yoy_raw in rev_yoy_rows:
-        if sid_raw and yoy_raw is not None:
-            yoy_f = _safe_finite_float(yoy_raw)
-            if yoy_f is not None:
-                rev_yoys_by_sid.setdefault(str(sid_raw), []).append(yoy_f)
+    consensus_by_sid = approved_consensus_map(db, as_of_d)
+    market_val_map, pb_hist_by_sid = _load_daily_market_valuation_and_pb_history(
+        db, as_of_d, pit_strict=False
+    )
+    catalyst_sids = approved_catalyst_stock_ids(db, as_of=as_of_d)
+    cb_dilution_sids = set(convertible_dilution_map(db, as_of=as_of_d).keys())
 
-    consensus_by_sid = approved_consensus_map(db, as_of)
     all_sids = set(pe_by_sid) | set(close_map) | set(stock_meta)
     snap_rows = _compute_valuation_records(
         all_sids=all_sids,
-        as_of=as_of,
+        as_of=as_of_d,
         close_map=close_map,
         stock_meta=stock_meta,
         pe_by_sid=pe_by_sid,
@@ -1940,6 +3022,11 @@ def rebuild_valuation_snapshot(db: Session, as_of: date | None = None) -> dict[s
         revenue_map=revenue_map,
         capital_map=capital_map,
         consensus_by_sid=consensus_by_sid,
+        market_val_map=market_val_map,
+        pb_hist_by_sid=pb_hist_by_sid,
+        catalyst_sids=catalyst_sids,
+        cb_dilution_sids=cb_dilution_sids,
+        split_cutoff_by_sid=split_cutoff_by_sid,
     )
 
     sql = """
@@ -1948,17 +3035,25 @@ def rebuild_valuation_snapshot(db: Session, as_of: date | None = None) -> dict[s
       forecast_confidence, forecast_signal_count, ttm_eps, annual_eps_est,
       pe_q1, pe_q2, pe_q3, pe_q4, pe_q5,
       price_b1, price_b2, price_b3, price_b4, price_b5,
-      current_close, tier, cycle_tier, eps_grade, pe_percentile, months_covered, status,
-      valuation_method, band_metric, target_period, band_source, anchor_values_json,
-      price_anchors_json, peer_count, status_reason, updated_at
+      current_close, tier, cycle_tier, eps_grade, pe_percentile, peer_pe_percentile,
+      months_covered, status, valuation_method, band_metric, target_period, band_source,
+      anchor_values_json, price_anchors_json, peer_count, status_reason,
+      fair_price, upside_to_fair_pct, current_ps, pb_ratio, dividend_yield, official_pe,
+      market_cap_billion, revenue_avg_yoy, latest_eps_quarter, eps_quarters_count,
+      eps_source, has_consensus, has_catalyst, quality_flags_json, pb_reference_json,
+      updated_at
     ) VALUES(
       :stock_id, :as_of, :forecast_eps, :forecast_method, :forecast_low_eps, :forecast_high_eps,
       :forecast_confidence, :forecast_signal_count, :ttm_eps, :annual_eps_est,
       :pe_q1, :pe_q2, :pe_q3, :pe_q4, :pe_q5,
       :price_b1, :price_b2, :price_b3, :price_b4, :price_b5,
-      :current_close, :tier, :cycle_tier, :eps_grade, :pe_percentile, :months_covered, :status,
-      :valuation_method, :band_metric, :target_period, :band_source, :anchor_values_json,
-      :price_anchors_json, :peer_count, :status_reason, :updated_at
+      :current_close, :tier, :cycle_tier, :eps_grade, :pe_percentile, :peer_pe_percentile,
+      :months_covered, :status, :valuation_method, :band_metric, :target_period, :band_source,
+      :anchor_values_json, :price_anchors_json, :peer_count, :status_reason,
+      :fair_price, :upside_to_fair_pct, :current_ps, :pb_ratio, :dividend_yield, :official_pe,
+      :market_cap_billion, :revenue_avg_yoy, :latest_eps_quarter, :eps_quarters_count,
+      :eps_source, :has_consensus, :has_catalyst, :quality_flags_json, :pb_reference_json,
+      :updated_at
     )
     ON CONFLICT(stock_id) DO UPDATE SET
       as_of=excluded.as_of,
@@ -1977,6 +3072,7 @@ def rebuild_valuation_snapshot(db: Session, as_of: date | None = None) -> dict[s
       current_close=excluded.current_close,
       tier=excluded.tier, cycle_tier=excluded.cycle_tier, eps_grade=excluded.eps_grade,
       pe_percentile=excluded.pe_percentile,
+      peer_pe_percentile=excluded.peer_pe_percentile,
       months_covered=excluded.months_covered,
       status=excluded.status,
       valuation_method=excluded.valuation_method, band_metric=excluded.band_metric,
@@ -1984,106 +3080,284 @@ def rebuild_valuation_snapshot(db: Session, as_of: date | None = None) -> dict[s
       anchor_values_json=excluded.anchor_values_json,
       price_anchors_json=excluded.price_anchors_json,
       peer_count=excluded.peer_count, status_reason=excluded.status_reason,
+      fair_price=excluded.fair_price,
+      upside_to_fair_pct=excluded.upside_to_fair_pct,
+      current_ps=excluded.current_ps,
+      pb_ratio=excluded.pb_ratio,
+      dividend_yield=excluded.dividend_yield,
+      official_pe=excluded.official_pe,
+      market_cap_billion=excluded.market_cap_billion,
+      revenue_avg_yoy=excluded.revenue_avg_yoy,
+      latest_eps_quarter=excluded.latest_eps_quarter,
+      eps_quarters_count=excluded.eps_quarters_count,
+      eps_source=excluded.eps_source,
+      has_consensus=excluded.has_consensus,
+      has_catalyst=excluded.has_catalyst,
+      quality_flags_json=excluded.quality_flags_json,
+      pb_reference_json=excluded.pb_reference_json,
       updated_at=excluded.updated_at
     """
     written = upsert_many(db, sql, snap_rows)
+
+    # Purge delisted / removed stocks no longer present in the active universe.
+    existing_snap_sids = {
+        str(r[0])
+        for r in db.execute(text("SELECT stock_id FROM valuation_snapshot")).fetchall()
+        if r and r[0]
+    }
+    stale_sids = sorted(existing_snap_sids - all_sids)
+    if stale_sids:
+        for idx in range(0, len(stale_sids), 500):
+            chunk = stale_sids[idx : idx + 500]
+            placeholders = ",".join(f":sid{n}" for n in range(len(chunk)))
+            db.execute(
+                text(f"DELETE FROM valuation_snapshot WHERE stock_id IN ({placeholders})"),
+                {f"sid{n}": val for n, val in enumerate(chunk)},
+            )
+        db.commit()
+
     status_counts: dict[str, int] = {}
     for row in snap_rows:
         status_counts[row["status"]] = status_counts.get(row["status"], 0) + 1
-    return {"stocks": len(snap_rows), "rows_upserted": written, "as_of": str(as_of), "status_counts": status_counts}
+    return {
+        "stocks": len(snap_rows),
+        "rows_upserted": written,
+        "purged_stale": len(stale_sids),
+        "as_of": as_of_iso,
+        "status_counts": status_counts,
+    }
 
 
 def get_valuation(db: Session, stock_id: str, as_of: date | None = None) -> dict[str, Any]:
-    as_of = as_of or date.today()
-    row = db.execute(
-        text("SELECT * FROM valuation_snapshot WHERE stock_id=:sid"),
-        {"sid": stock_id},
-    ).fetchone()
-    name_row = db.execute(
-        text("SELECT name, industry FROM stock_basic WHERE stock_id=:sid"),
-        {"sid": stock_id},
-    ).fetchone()
-    est = estimate_eps(db, stock_id, as_of)
-
-    pe_hist = db.execute(
-        text(
-            """
-            SELECT ym, pe, close_avg, ttm_eps
-            FROM monthly_pe
-            WHERE stock_id=:sid AND pe IS NOT NULL AND pe > 0
-            ORDER BY ym DESC LIMIT 60
-            """
-        ),
-        {"sid": stock_id},
-    ).fetchall()
-
-    rev_hist = db.execute(
-        text(
-            """
-            SELECT date, revenue, yoy_pct FROM monthly_revenue
-            WHERE stock_id=:sid ORDER BY date DESC LIMIT 12
-            """
-        ),
-        {"sid": stock_id},
-    ).fetchall()
-
-    snap = {}
+    row = (
+        db.execute(
+            text("SELECT * FROM valuation_snapshot WHERE stock_id=:sid"),
+            {"sid": stock_id},
+        ).fetchone()
+        if _table_columns(db, "valuation_snapshot")
+        else None
+    )
+    snap: dict[str, Any] = {}
     if row:
         cols = row._mapping.keys()
         snap = _sanitize_row_floats({k: row._mapping[k] for k in cols})
-        eps = _safe_finite_float(snap.get("annual_eps_est"))
-        if eps is None:
-            eps = _safe_finite_float(snap.get("forecast_eps"))
-        close_f = _safe_finite_float(snap.get("current_close"))
-        raw_pe = (close_f / eps) if (close_f is not None and eps is not None and eps > 0.0) else None
-        snap["current_pe"] = raw_pe if (raw_pe is not None and math.isfinite(raw_pe)) else None
-        snap["tier_rank"] = TIER_RANK.get(str(snap.get("tier") or ""), None)
 
-    def parse_list(value: Any) -> list[float]:
+    if as_of is not None:
+        as_of_d = _to_date(as_of)
+    elif snap.get("as_of"):
         try:
-            parsed = json.loads(str(value or "[]"))
-            if not isinstance(parsed, list):
-                return []
-            clean: list[float] = []
-            for x in parsed:
-                val = _safe_finite_float(x)
-                if val is not None:
-                    clean.append(val)
-            return clean
-        except (TypeError, ValueError, json.JSONDecodeError):
-            return []
+            as_of_d = _to_date(snap["as_of"])
+        except (TypeError, ValueError):
+            as_of_d = taipei_today()
+    else:
+        as_of_d = taipei_today()
+    as_of_iso = as_of_d.isoformat()
+    as_of_ym = as_of_d.strftime("%Y-%m")
 
-    band_anchors = parse_list(snap.get("anchor_values_json"))
-    price_anchors = parse_list(snap.get("price_anchors_json"))
+    basic_cols = _table_columns(db, "stock_basic")
+    name_row = None
+    if "stock_id" in basic_cols:
+        name_expr = "name" if "name" in basic_cols else "NULL"
+        ind_expr = "industry" if "industry" in basic_cols else "NULL"
+        name_row = db.execute(
+            text(f"SELECT {name_expr}, {ind_expr} FROM stock_basic WHERE stock_id=:sid"),
+            {"sid": stock_id},
+        ).fetchone()
+    theme_cols = _table_columns(db, "stock_theme_cache")
+    theme_row = None
+    if "stock_id" in theme_cols:
+        pg_expr = "precise_group" if "precise_group" in theme_cols else "NULL"
+        tags_expr = "hot_tags" if "hot_tags" in theme_cols else "NULL"
+        upd_expr = "updated_at" if "updated_at" in theme_cols else "NULL"
+        t_ind_expr = "industry" if "industry" in theme_cols else "NULL"
+        theme_row = db.execute(
+            text(
+                f"""
+                SELECT {pg_expr}, {tags_expr}, {upd_expr}, {t_ind_expr}
+                FROM stock_theme_cache
+                WHERE stock_id=:sid
+                """
+            ),
+            {"sid": stock_id},
+        ).fetchone()
+    theme_ind = str(theme_row[3] or "").strip() if theme_row else ""
+    basic_ind = str(name_row[1] or "").strip() if name_row else ""
+    raw_industry = theme_ind or basic_ind
+    industry_norm = normalize_industry(raw_industry)
+    precise_group = str(theme_row[0] or "").strip() if theme_row else ""
+
+    est = estimate_eps(
+        db,
+        stock_id,
+        as_of_d,
+        prefetched_group=precise_group,
+        prefetched_industry=industry_norm,
+        pit_strict=True,
+    )
+
+    split_cutoff_ym = _detect_split_quarantine_cutoff_ym(
+        db, as_of_d, years=5, stock_ids=[stock_id]
+    ).get(str(stock_id))
+
+    pe_hist: list[Any] = []
+    if _table_columns(db, "monthly_pe"):
+        pe_params: dict[str, Any] = {"sid": stock_id, "as_of_ym": as_of_ym}
+        split_clause = ""
+        if split_cutoff_ym is not None:
+            split_clause = "AND ym > :split_cutoff_ym"
+            pe_params["split_cutoff_ym"] = split_cutoff_ym
+        pe_hist = db.execute(
+            text(
+                f"""
+                SELECT ym, pe, close_avg, ttm_eps
+                FROM monthly_pe
+                WHERE stock_id=:sid
+                  AND pe IS NOT NULL AND pe > 0 AND pe < 200
+                  AND ym <= :as_of_ym
+                  {split_clause}
+                ORDER BY ym DESC LIMIT 60
+                """
+            ),
+            pe_params,
+        ).fetchall()
+
+    rev_hist_items: list[dict[str, Any]] = []
+    rev_cols = _table_columns(db, "monthly_revenue")
+    if rev_cols:
+        ry_expr = "revenue_year" if "revenue_year" in rev_cols else "NULL"
+        rm_expr = "revenue_month" if "revenue_month" in rev_cols else "NULL"
+        yoy_expr = "yoy_pct" if "yoy_pct" in rev_cols else "NULL"
+        rev_rows = db.execute(
+            text(
+                f"""
+                SELECT date, revenue, {yoy_expr}, {ry_expr}, {rm_expr}
+                FROM monthly_revenue
+                WHERE stock_id=:sid AND date <= :d
+                ORDER BY date DESC
+                """
+            ),
+            {"sid": stock_id, "d": as_of_iso},
+        ).fetchall()
+        seen_ym: set[tuple[int, int]] = set()
+        for r in rev_rows:
+            if not r or r[0] is None:
+                continue
+            try:
+                d_obj = _to_date(r[0])
+            except (TypeError, ValueError):
+                continue
+            ym_resolved = _resolve_revenue_ym(d_obj, r[3], r[4])
+            if ym_resolved is None:
+                continue
+            y_i, m_i = ym_resolved
+            try:
+                avail_rev = max(d_obj, _monthly_revenue_available_after(y_i, m_i))
+            except (TypeError, ValueError, OverflowError):
+                continue
+            if avail_rev > as_of_d:
+                continue
+            if (y_i, m_i) in seen_ym:
+                continue
+            seen_ym.add((y_i, m_i))
+            rev_hist_items.append(
+                {
+                    "date": str(r[0]),
+                    "revenue": _safe_finite_float(r[1]),
+                    "yoy_pct": _safe_finite_float(r[2]),
+                }
+            )
+            if len(rev_hist_items) >= 12:
+                break
+
+    if snap:
+        snap = _hydrate_snapshot_derived_fields(snap)
+        snap["tier_rank"] = TIER_RANK.get(str(snap.get("tier") or ""), None)
+        if snap.get("pb_ratio") is None and snap.get("dividend_yield") is None and snap.get("official_pe") is None:
+            dmv = latest_daily_market_valuation(db, stock_id, as_of=as_of_d)
+            if dmv:
+                snap["pb_ratio"] = dmv.get("pb_ratio")
+                snap["dividend_yield"] = dmv.get("dividend_yield")
+                snap["official_pe"] = dmv.get("official_pe")
+
+    band_anchors = _parse_json_float_list(snap.get("anchor_values_json"))
+    price_anchors = _parse_json_float_list(snap.get("price_anchors_json"))
 
     pe_quantiles = [_safe_finite_float(snap.get(f"pe_q{i}")) for i in range(1, 6)]
     scenario_valuations = []
     close = _safe_finite_float(snap.get("current_close"))
     if snap.get("band_metric") == "pe" and len(band_anchors) == 6:
         metric_boundaries = band_anchors[1:]
+        snap_annual_eps = _safe_finite_float(snap.get("annual_eps_est"))
+        snap_forecast_method = str(snap.get("forecast_method") or "")
+        snap_has_valid_pa = valid_price_anchors(price_anchors)
+        unrounded_by_id = {
+            "base": _safe_finite_float(est.get("forecast_eps")),
+            "ttm": _safe_finite_float(est.get("ttm")),
+            "reported": _safe_finite_float(est.get("ytd_annualized")),
+            "revenue": _safe_finite_float(est.get("revenue_adjusted")),
+            "high": _safe_finite_float(est.get("forecast_high_eps")),
+        }
         for scenario in est.get("forecast_scenarios") or []:
             eps_value = _safe_finite_float(scenario.get("eps"))
             if eps_value is None or eps_value <= 0.0:
                 continue
-            raw_bounds = [q * eps_value for q in metric_boundaries]
-            if not all(math.isfinite(b) for b in raw_bounds):
-                continue
-            scenario_bounds = [round(b, 2) for b in raw_bounds]
-            sc_pe = (close / eps_value) if close is not None else None
-            if sc_pe is not None and not math.isfinite(sc_pe):
-                sc_pe = None
+            sc_id = str(scenario.get("id") or "")
+            exact_cand = unrounded_by_id.get(sc_id)
+            calc_eps = (
+                exact_cand
+                if (
+                    exact_cand is not None
+                    and exact_cand > 0.0
+                    and round(exact_cand, 4) == round(eps_value, 4)
+                )
+                else eps_value
+            )
+            is_aligned_base = (
+                sc_id == "base"
+                and snap_has_valid_pa
+                and (not snap_forecast_method or str(scenario.get("method") or "") == snap_forecast_method)
+                and (
+                    snap_annual_eps is None
+                    or round(snap_annual_eps, 4) == round(eps_value, 4)
+                )
+            )
+            if is_aligned_base:
+                scenario_pa = list(price_anchors)
+                scenario_bounds = scenario_pa[1:]
+                base_eps = snap_annual_eps if (snap_annual_eps is not None and snap_annual_eps > 0.0) else calc_eps
+                sc_pe = (close / base_eps) if (close is not None and close > 0.0) else None
+                if sc_pe is not None and not math.isfinite(sc_pe):
+                    sc_pe = None
+                sc_tier = _tier_from_price(close, scenario_bounds) if (close is not None and close > 0.0) else "未知"
+            else:
+                raw_pa = [a * calc_eps for a in band_anchors]
+                if not all(math.isfinite(b) for b in raw_pa):
+                    continue
+                scenario_pa = [round(b, 2) for b in raw_pa]
+                if not valid_price_anchors(scenario_pa):
+                    continue
+                scenario_bounds = scenario_pa[1:]
+                sc_pe = (close / calc_eps) if (close is not None and close > 0.0) else None
+                if sc_pe is not None and not math.isfinite(sc_pe):
+                    sc_pe = None
+                sc_tier = _tier_from_price(close, scenario_bounds) if (close is not None and close > 0.0) else "未知"
             scenario_valuations.append(
                 {
                     **scenario,
                     "band_metric": "pe",
                     "metric_anchors": band_anchors,
                     "metric_boundaries": metric_boundaries,
+                    "price_anchors": scenario_pa,
                     "price_bounds": scenario_bounds,
-                    "tier": _tier_from_price(close, scenario_bounds) if close is not None else "未知",
+                    "tier": sc_tier,
                     "current_pe": sc_pe,
                 }
             )
-    elif snap.get("band_metric") == "ps" and len(band_anchors) == 6 and len(price_anchors) == 6:
+    elif (
+        snap.get("band_metric") == "ps"
+        and len(band_anchors) == 6
+        and valid_price_anchors(price_anchors)
+    ):
         scenario_valuations.append(
             {
                 "id": "base",
@@ -2098,8 +3372,9 @@ def get_valuation(db: Session, stock_id: str, as_of: date | None = None) -> dict
                 "band_metric": "ps",
                 "metric_anchors": band_anchors,
                 "metric_boundaries": band_anchors[1:],
+                "price_anchors": price_anchors,
                 "price_bounds": price_anchors[1:],
-                "tier": snap.get("tier") or "未知",
+                "tier": (snap.get("tier") or "未知") if (close is not None and close > 0.0) else "未知",
                 "current_pe": None,
                 "future_quarters": [],
             }
@@ -2121,74 +3396,92 @@ def get_valuation(db: Session, stock_id: str, as_of: date | None = None) -> dict
         "peer_count": int(snap.get("peer_count") or 0),
     }
 
-    theme_row = db.execute(
-        text(
-            """
-            SELECT precise_group, hot_tags, updated_at, industry
-            FROM stock_theme_cache
-            WHERE stock_id=:sid
-            """
-        ),
-        {"sid": stock_id},
-    ).fetchone()
     hot_tags: list[str] = []
     if theme_row:
-        try:
-            tags = json.loads(str(theme_row[1] or "[]"))
-            if isinstance(tags, list):
-                hot_tags = [str(x).strip() for x in tags if str(x).strip()]
-        except Exception:
-            hot_tags = []
+        hot_tags = _parse_json_str_list(theme_row[1])
 
-    return {
-        "stock_id": stock_id,
-        "name": str(name_row[0]) if name_row else "",
-        "industry": str(theme_row[3] or "") if theme_row and theme_row[3] else (str(name_row[1]) if name_row and name_row[1] else ""),
-        "precise_group": str(theme_row[0] or "") if theme_row else "",
-        "hot_tags": hot_tags,
-        "theme_updated_at": str(theme_row[2] or "") if theme_row else "",
-        "as_of": str(as_of),
-        "snapshot": snap,
-        "estimates": est,
-        "pe_history": [
-            {
-                "ym": r[0],
-                "pe": _safe_finite_float(r[1]),
-                "close_avg": _safe_finite_float(r[2]),
-                "ttm_eps": _safe_finite_float(r[3]),
-            }
-            for r in pe_hist
-        ],
-        "revenue_history": [
-            {
-                "date": r[0],
-                "revenue": _safe_finite_float(r[1]),
-                "yoy_pct": _safe_finite_float(r[2]),
-            }
-            for r in rev_hist
-        ],
-        "tiers": TIERS,
-        "price_bounds": {
-            "b1": _safe_finite_float(snap.get("price_b1")),
-            "b2": _safe_finite_float(snap.get("price_b2")),
-            "b3": _safe_finite_float(snap.get("price_b3")),
-            "b4": _safe_finite_float(snap.get("price_b4")),
-            "b5": _safe_finite_float(snap.get("price_b5")),
-        },
-        "pe_quantiles": pe_quantiles,
-        "scenario_valuations": scenario_valuations,
-        "primary_valuation": primary_valuation,
-        "consensus": est.get("consensus"),
-        "peer_basis": {
-            "source": snap.get("band_source"),
-            "sample_count": int(snap.get("peer_count") or 0),
-            "metric": snap.get("band_metric"),
-            "precise_group": str(theme_row[0] or "") if theme_row else "",
-            "industry": str(theme_row[3] or "") if theme_row and theme_row[3] else (str(name_row[1]) if name_row and name_row[1] else ""),
-        },
-        "capital": latest_capital(db, stock_id),
-        "catalyst_scenarios": catalyst_scenarios(db, stock_id),
-    }
+    has_cat_table = bool(_table_columns(db, "catalyst_scenario"))
+    cat_list = (
+        catalyst_scenarios(db, stock_id, as_of=as_of_d)
+        if has_cat_table
+        else []
+    )
+    cap_info = latest_capital(db, stock_id, as_of=as_of_d)
+
+    has_cons_table = bool(_table_columns(db, "forward_eps_estimate"))
+    has_consensus = (
+        bool(
+            est.get("consensus") is not None
+            and int((est.get("consensus") or {}).get("source_count") or 0) > 0
+        )
+        if has_cons_table
+        else bool(snap.get("has_consensus"))
+    )
+    has_catalyst = bool(cat_list) if has_cat_table else bool(snap.get("has_catalyst"))
+    if snap:
+        snap["has_consensus"] = has_consensus
+        snap["has_catalyst"] = has_catalyst
+
+    return _sanitize_json_finite(
+        {
+            "stock_id": stock_id,
+            "name": str(name_row[0] or "") if name_row else "",
+            "industry": industry_norm,
+            "precise_group": precise_group,
+            "hot_tags": hot_tags,
+            "theme_updated_at": str(theme_row[2] or "") if theme_row else "",
+            "as_of": as_of_iso,
+            "snapshot": snap,
+            "estimates": est,
+            "fair_price": snap.get("fair_price"),
+            "upside_to_fair_pct": snap.get("upside_to_fair_pct"),
+            "current_ps": snap.get("current_ps"),
+            "pb_ratio": snap.get("pb_ratio"),
+            "dividend_yield": snap.get("dividend_yield"),
+            "official_pe": snap.get("official_pe"),
+            "market_cap_billion": snap.get("market_cap_billion"),
+            "peer_pe_percentile": snap.get("peer_pe_percentile"),
+            "revenue_avg_yoy": snap.get("revenue_avg_yoy") if snap else est.get("revenue_avg_yoy"),
+            "latest_eps_quarter": snap.get("latest_eps_quarter") if snap else est.get("latest_eps_quarter"),
+            "eps_quarters_count": snap.get("eps_quarters_count") if snap else est.get("eps_quarters_count", 0),
+            "eps_source": snap.get("eps_source") if snap else est.get("eps_source"),
+            "has_consensus": has_consensus,
+            "has_catalyst": has_catalyst,
+            "quality_flags": snap.get("quality_flags") if snap else list(est.get("risk_flags") or []),
+            "pb_reference": snap.get("pb_reference") if snap else None,
+            "pe_history": [
+                {
+                    "ym": r[0],
+                    "pe": _safe_finite_float(r[1]),
+                    "close_avg": _safe_finite_float(r[2]),
+                    "ttm_eps": _safe_finite_float(r[3]),
+                }
+                for r in pe_hist
+            ],
+            "revenue_history": rev_hist_items,
+            "tiers": TIERS,
+            "price_bounds": {
+                "b1": _safe_finite_float(snap.get("price_b1")),
+                "b2": _safe_finite_float(snap.get("price_b2")),
+                "b3": _safe_finite_float(snap.get("price_b3")),
+                "b4": _safe_finite_float(snap.get("price_b4")),
+                "b5": _safe_finite_float(snap.get("price_b5")),
+            },
+            "pe_quantiles": pe_quantiles,
+            "scenario_valuations": scenario_valuations,
+            "primary_valuation": primary_valuation,
+            "consensus": est.get("consensus"),
+            "peer_basis": {
+                "source": snap.get("band_source"),
+                "sample_count": int(snap.get("peer_count") or 0),
+                "metric": snap.get("band_metric"),
+                "precise_group": precise_group,
+                "industry": industry_norm,
+            },
+            "capital": cap_info,
+            "catalyst_scenarios": cat_list,
+        }
+    )
 
 
 def list_valuations(
@@ -2203,8 +3496,44 @@ def list_valuations(
     direction: str = "desc",
     limit: int = 200,
     offset: int = 0,
+    *,
+    industry: str | None = None,
+    precise_group: str | None = None,
+    forecast_method: str | None = None,
+    confidence: str | None = None,
 ) -> list[dict[str, Any]]:
-    _ensure_theme_cache_table(db)
+    snap_cols = _table_columns(db, "valuation_snapshot")
+    if not snap_cols:
+        return []
+    basic_cols = _table_columns(db, "stock_basic")
+    has_basic_table = "stock_id" in basic_cols
+    theme_cols = _table_columns(db, "stock_theme_cache")
+    has_theme_table = "stock_id" in theme_cols
+
+    name_select_expr = "s.name" if (has_basic_table and "name" in basic_cols) else "NULL"
+    s_ind_expr = "TRIM(s.industry)" if (has_basic_table and "industry" in basic_cols) else "''"
+    if has_theme_table and "industry" in theme_cols:
+        eff_ind_expr = f"COALESCE(NULLIF(TRIM(stc.industry), ''), {s_ind_expr}, '')"
+    else:
+        eff_ind_expr = f"COALESCE({s_ind_expr}, '')"
+    pg_select_expr = (
+        "stc.precise_group"
+        if (has_theme_table and "precise_group" in theme_cols)
+        else "NULL"
+    )
+    tags_select_expr = (
+        "COALESCE(stc.hot_tags, '[]')"
+        if (has_theme_table and "hot_tags" in theme_cols)
+        else "'[]'"
+    )
+    theme_upd_select_expr = (
+        "stc.updated_at"
+        if (has_theme_table and "updated_at" in theme_cols)
+        else "NULL"
+    )
+    basic_join = "LEFT JOIN stock_basic s ON s.stock_id = v.stock_id" if has_basic_table else ""
+    theme_join = "LEFT JOIN stock_theme_cache stc ON stc.stock_id = v.stock_id" if has_theme_table else ""
+
     clauses = ["1=1"]
     params: dict[str, Any] = {"lim": limit, "off": offset}
     if tier:
@@ -2219,18 +3548,61 @@ def list_valuations(
     if min_eps is not None:
         clauses.append("v.annual_eps_est >= :min_eps")
         params["min_eps"] = min_eps
-    if q:
-        clauses.append(
-            """
-            (
-              v.stock_id LIKE :kw OR COALESCE(s.name,'') LIKE :kw
-              OR COALESCE(s.industry,'') LIKE :kw
-              OR COALESCE(stc.precise_group,'') LIKE :kw
-              OR COALESCE(stc.hot_tags,'') LIKE :kw
-            )
-            """
+    if industry:
+        norm_ind = normalize_industry(industry)
+        matching_raw = sorted(
+            {norm_ind, str(industry).strip()}
+            | {code for code, label in _INDUSTRY_CODE_MAP.items() if label == norm_ind}
+            | {code.lstrip("0") for code, label in _INDUSTRY_CODE_MAP.items() if label == norm_ind and code.lstrip("0")}
         )
-        params["kw"] = f"%{q.strip()}%"
+        ind_placeholders = ",".join(f":ind{i}" for i in range(len(matching_raw)))
+        clauses.append(f"{eff_ind_expr} IN ({ind_placeholders})")
+        for i, val in enumerate(matching_raw):
+            params[f"ind{i}"] = val
+    if precise_group:
+        if has_theme_table and "precise_group" in theme_cols:
+            clauses.append("COALESCE(stc.precise_group, '') = :precise_group")
+            params["precise_group"] = precise_group.strip()
+        else:
+            clauses.append("1=0")
+    if forecast_method:
+        clauses.append("v.forecast_method = :forecast_method")
+        params["forecast_method"] = forecast_method.strip()
+    if confidence and "forecast_confidence" in snap_cols:
+        clauses.append("v.forecast_confidence = :confidence")
+        params["confidence"] = confidence.strip()
+    if q:
+        q_clean = q.strip()
+        q_lower = q_clean.lower()
+        search_parts = ["v.stock_id LIKE :kw", f"{eff_ind_expr} LIKE :kw"]
+        if has_basic_table and "name" in basic_cols:
+            search_parts.append("COALESCE(s.name, '') LIKE :kw")
+        if has_basic_table and "industry" in basic_cols:
+            search_parts.append("COALESCE(s.industry, '') LIKE :kw")
+        if q_clean:
+            q_matched_codes = sorted(
+                {
+                    raw_code
+                    for code, label in _INDUSTRY_CODE_MAP.items()
+                    if q_lower in normalize_industry(code).lower() or q_lower in label.lower()
+                    for raw_code in ({code, code.lstrip("0")} if code.lstrip("0") else {code})
+                }
+            )
+            if q_matched_codes:
+                code_placeholders = ",".join(
+                    f":q_ind_code_{i}" for i in range(len(q_matched_codes))
+                )
+                search_parts.append(f"{eff_ind_expr} IN ({code_placeholders})")
+                if has_basic_table and "industry" in basic_cols:
+                    search_parts.append(f"TRIM(COALESCE(s.industry, '')) IN ({code_placeholders})")
+                for i, code_val in enumerate(q_matched_codes):
+                    params[f"q_ind_code_{i}"] = code_val
+        if has_theme_table and "precise_group" in theme_cols:
+            search_parts.append("COALESCE(stc.precise_group, '') LIKE :kw")
+        if has_theme_table and "hot_tags" in theme_cols:
+            search_parts.append("COALESCE(stc.hot_tags, '') LIKE :kw")
+        clauses.append(f"({' OR '.join(search_parts)})")
+        params["kw"] = f"%{q_clean}%"
     if stock_ids:
         ids = [s.strip() for s in stock_ids.split(",") if s.strip()]
         if ids:
@@ -2239,38 +3611,64 @@ def list_valuations(
             for i, sid in enumerate(ids):
                 params[f"sid{i}"] = sid
 
+    fair_price_sql = (
+        "v.fair_price"
+        if "fair_price" in snap_cols
+        else "CASE WHEN v.price_b2 > 0 AND v.price_b3 > 0 THEN (v.price_b2 + v.price_b3) / 2.0 ELSE NULL END"
+    )
+    upside_sql = (
+        "v.upside_to_fair_pct"
+        if "upside_to_fair_pct" in snap_cols
+        else "CASE WHEN v.price_b2 > 0 AND v.price_b3 > 0 AND v.current_close > 0 THEN (((v.price_b2 + v.price_b3) / 2.0) / v.current_close - 1.0) * 100.0 ELSE NULL END"
+    )
     order_exprs = {
         "stock_id": "CAST(v.stock_id AS INTEGER)",
-        "name": "s.name",
+        "name": "s.name" if (has_basic_table and "name" in basic_cols) else "v.stock_id",
         "annual_eps_est": "v.annual_eps_est",
         "forecast_eps": "v.forecast_eps",
         "current_pe": "current_pe",
         "pe": "current_pe",
         "pe_percentile": "v.pe_percentile",
+        "peer_pe_percentile": "v.peer_pe_percentile" if "peer_pe_percentile" in snap_cols else "NULL",
         "current_close": "v.current_close",
         "tier": "tier_rank",
         "tier_rank": "tier_rank",
         "months_covered": "v.months_covered",
         "updated_at": "v.updated_at",
+        "fair_price": fair_price_sql,
+        "upside_to_fair_pct": upside_sql,
+        "current_ps": "v.current_ps" if "current_ps" in snap_cols else "NULL",
+        "pb_ratio": "v.pb_ratio" if "pb_ratio" in snap_cols else "NULL",
+        "dividend_yield": "v.dividend_yield" if "dividend_yield" in snap_cols else "NULL",
+        "official_pe": "v.official_pe" if "official_pe" in snap_cols else "NULL",
+        "market_cap_billion": "v.market_cap_billion" if "market_cap_billion" in snap_cols else "NULL",
+        "revenue_avg_yoy": "v.revenue_avg_yoy" if "revenue_avg_yoy" in snap_cols else "NULL",
     }
     order_expr = order_exprs.get(sort, "v.annual_eps_est")
     direction_sql = "ASC" if str(direction).lower() == "asc" else "DESC"
+    band_metric_guard = (
+        "AND COALESCE(v.band_metric, '') != 'ps'"
+        if "band_metric" in snap_cols
+        else ""
+    )
     sql = f"""
     SELECT
       v.*,
-      s.name,
-      COALESCE(stc.industry, s.industry) AS industry,
-      stc.precise_group,
-      COALESCE(stc.hot_tags, '[]') AS hot_tags,
-      stc.updated_at AS theme_updated_at,
+      {name_select_expr} AS name,
+      {eff_ind_expr} AS industry,
+      {pg_select_expr} AS precise_group,
+      {tags_select_expr} AS hot_tags,
+      {theme_upd_select_expr} AS theme_updated_at,
       CASE
         WHEN typeof(v.current_close) IN ('integer', 'real')
          AND typeof(v.annual_eps_est) IN ('integer', 'real')
-         AND v.current_close < 9e999 AND v.current_close > -9e999
+         AND v.current_close > 0 AND v.current_close < 9e999
          AND v.annual_eps_est > 0 AND v.annual_eps_est < 9e999
-         AND (v.current_close / v.annual_eps_est) < 9e999
-         AND (v.current_close / v.annual_eps_est) > -9e999
-        THEN v.current_close / v.annual_eps_est
+         AND COALESCE(v.status, '') != 'ok_peer_ps'
+         {band_metric_guard}
+         AND (CAST(v.current_close AS REAL) / CAST(v.annual_eps_est AS REAL)) < 9e999
+         AND (CAST(v.current_close AS REAL) / CAST(v.annual_eps_est AS REAL)) > -9e999
+        THEN CAST(v.current_close AS REAL) / CAST(v.annual_eps_est AS REAL)
         ELSE NULL
       END AS current_pe,
       CASE v.tier
@@ -2280,35 +3678,33 @@ def list_valuations(
         WHEN '偏高' THEN 3
         WHEN '昂貴' THEN 4
         WHEN '瘋狂' THEN 5
-        ELSE 99
+        ELSE NULL
       END AS tier_rank
     FROM valuation_snapshot v
-    LEFT JOIN stock_basic s ON s.stock_id = v.stock_id
-    LEFT JOIN stock_theme_cache stc ON stc.stock_id = v.stock_id
+    {basic_join}
+    {theme_join}
     WHERE {' AND '.join(clauses)}
     ORDER BY {order_expr} {direction_sql} NULLS LAST, CAST(v.stock_id AS INTEGER) ASC
     LIMIT :lim OFFSET :off
     """
     rows = db.execute(text(sql), params).fetchall()
-    out = []
+    out: list[dict[str, Any]] = []
     for r in rows:
-        import json
-
         m = _sanitize_row_floats(dict(r._mapping))
-        try:
-            tags = json.loads(str(m.get("hot_tags") or "[]"))
-            if not isinstance(tags, list):
-                tags = []
-        except Exception:
-            tags = []
-        m["hot_tags"] = [str(x).strip() for x in tags if str(x).strip()]
+        m["industry"] = normalize_industry(m.get("industry"))
+        m["hot_tags"] = _parse_json_str_list(m.get("hot_tags"))
         if m.get("precise_group") is None:
             m["precise_group"] = ""
-        out.append(m)
+        m = _hydrate_snapshot_derived_fields(m)
+        out.append(_sanitize_json_finite(m))
     return out
 
 
-def valuation_detail_index(db: Session, quarters: int = 8) -> dict[str, Any]:
+def valuation_detail_index(
+    db: Session,
+    quarters: int = 8,
+    as_of: date | None = None,
+) -> dict[str, Any]:
     """Compact all-market EPS history for the static valuation board.
 
     The full valuation list already contains snapshot metrics. Keeping just the
@@ -2316,34 +3712,81 @@ def valuation_detail_index(db: Session, quarters: int = 8) -> dict[str, Any]:
     EPS chart without exporting thousands of per-stock valuation files.
     """
     q_limit = max(4, min(int(quarters or 8), 12))
+    if as_of is not None:
+        as_of_d = _to_date(as_of)
+    else:
+        snap_as_of: Any = None
+        if _table_columns(db, "valuation_snapshot"):
+            snap_as_of = db.execute(text("SELECT MAX(as_of) FROM valuation_snapshot")).scalar()
+        if snap_as_of:
+            try:
+                as_of_d = _to_date(snap_as_of)
+            except (TypeError, ValueError):
+                as_of_d = taipei_today()
+        else:
+            as_of_d = taipei_today()
+
+    eps_cols = _table_columns(db, "quarterly_eps")
+    if not eps_cols:
+        return {"count": 0, "quarters": q_limit, "as_of": as_of_d.isoformat(), "items": []}
+
+    year_expr = "year" if "year" in eps_cols else "NULL"
+    quarter_expr = "quarter" if "quarter" in eps_cols else "NULL"
+    source_expr = "source" if "source" in eps_cols else "NULL"
+    source_filter = "AND LOWER(COALESCE(source, '')) <> 'pe_implied'" if "source" in eps_cols else ""
     rows = db.execute(
         text(
-            """
-            SELECT stock_id, date, eps_basic, year, quarter
+            f"""
+            SELECT stock_id, date, eps_basic, {year_expr}, {quarter_expr}, {source_expr}
             FROM quarterly_eps
-            WHERE eps_basic IS NOT NULL
+            WHERE eps_basic IS NOT NULL AND date <= :d {source_filter}
             ORDER BY stock_id, date DESC
             """
-        )
+        ),
+        {"d": as_of_d.isoformat()},
     ).fetchall()
-    grouped: dict[str, list[dict[str, Any]]] = {}
+
+    grouped: dict[str, dict[tuple[int, int], tuple[date, dict[str, Any]]]] = {}
     for row in rows:
-        sid = str(row[0] or "")
-        if not sid or len(grouped.get(sid, [])) >= q_limit:
+        sid = str(row[0] or "").strip()
+        if not sid or _is_pe_implied_source(row[5]):
             continue
         eps = _safe_finite_float(row[2])
-        if eps is None:
+        if eps is None or row[1] is None:
             continue
-        grouped.setdefault(sid, []).append(
-            {
-                "date": str(row[1]),
-                "eps": eps,
-                "year": _safe_int(row[3]),
-                "quarter": _safe_int(row[4]),
-            }
-        )
-    items = [
-        {"stock_id": sid, "recent_quarters": list(reversed(values))}
-        for sid, values in sorted(grouped.items())
-    ]
-    return {"count": len(items), "quarters": q_limit, "items": items}
+        try:
+            q_d = _to_date(row[1])
+        except (TypeError, ValueError):
+            continue
+        key = _resolve_quarter_key(q_d, row[3], row[4])
+        if key is None:
+            continue
+        y_i, q_i = key
+        try:
+            avail_after = max(q_d, _quarter_available_after(y_i, q_i))
+        except (TypeError, ValueError, OverflowError):
+            continue
+        if avail_after > as_of_d:
+            continue
+        src_clean = str(row[5]).strip() if row[5] else None
+        per_sid = grouped.setdefault(sid, {})
+        prev = per_sid.get(key)
+        if prev is None or q_d >= prev[0]:
+            per_sid[key] = (
+                q_d,
+                {
+                    "date": str(row[1]),
+                    "eps": eps,
+                    "year": y_i,
+                    "quarter": q_i,
+                    "source": src_clean,
+                },
+            )
+
+    items = []
+    for sid, q_dict in sorted(grouped.items()):
+        ordered = [q_dict[k][1] for k in sorted(q_dict.keys())][-q_limit:]
+        items.append({"stock_id": sid, "recent_quarters": ordered})
+    return _sanitize_json_finite(
+        {"count": len(items), "quarters": q_limit, "as_of": as_of_d.isoformat(), "items": items}
+    )

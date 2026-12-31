@@ -13,8 +13,10 @@ import io
 import math
 import re
 import time
+from bisect import bisect_right
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import date, datetime, timedelta
+from fractions import Fraction
 from typing import Any, Callable
 
 import requests
@@ -35,6 +37,8 @@ TWSE_ETF_LIST_URL = "https://openapi.twse.com.tw/v1/opendata/t187ap47_L"
 ETF_MASTER_MIN_ROWS = 100
 ETF_MASTER_MIN_RETAIN_RATIO = 0.80
 MONEYDJ_HOLDINGS_URL = "https://www.moneydj.com/ETF/X/Basic/Basic0007B.xdjhtm?etfid={etf_id}.TW"
+MONEYDJ_FETCH_MAX_ATTEMPTS = 3
+MONEYDJ_RETRY_BACKOFF_SECONDS = 0.5
 GITHUB_ACTIVE_ETF_REPO = "https://api.github.com/repos/zrkluke/active-etf-crawler/contents/data"
 GITHUB_ACTIVE_ETF_RAW = (
     "https://raw.githubusercontent.com/zrkluke/active-etf-crawler/main/data/{sym}/snapshots/{fname}"
@@ -42,15 +46,43 @@ GITHUB_ACTIVE_ETF_RAW = (
 GITHUB_TRACKED_ETFS = ("00981A", "00991A", "00992A", "00403A")
 
 _ETF_THEME_RULES: tuple[tuple[tuple[str, ...], str], ...] = (
-    (("高股息", "高息", "股利"), "高股息"),
+    (("高股息", "高息", "股利", "優息", "填息"), "高股息"),
     (("半導體",), "半導體"),
     (("AI", "人工智慧"), "AI 與算力"),
     (("科技", "電子"), "科技成長"),
     (("金融",), "金融"),
     (("電動車", "新能源", "綠能"), "電動車與綠能"),
     (("ESG", "永續", "低碳"), "ESG 永續"),
-    (("台灣50", "臺灣50", "市值", "大盤"), "台灣大型權值"),
+    (("台灣50", "臺灣50", "台50", "臺50", "市值", "大盤"), "台灣大型權值"),
+    (("中型100", "中小型"), "台灣中小型"),
 )
+
+_KNOWN_MULTI_CHAR_ISSUERS: tuple[str, ...] = (
+    # Longest first so 4-char names match before 3-char / 2-char fallback
+    "華南永昌",
+    "中國信託",
+    "富蘭克林",
+    "鋒裕匯理",
+    "保德信",
+    "貝萊德",
+    "路博邁",
+    "施羅德",
+    "第一金",
+    "大華銀",
+)
+
+
+def _parse_etf_issuer(short_name: str) -> str:
+    s = str(short_name or "").strip()
+    if s.startswith("主動"):
+        s = s[2:].strip()
+    if not s:
+        return ""
+    for prefix in _KNOWN_MULTI_CHAR_ISSUERS:
+        if s.startswith(prefix):
+            return prefix
+    m = re.match(r"^(.{2})", s)
+    return m.group(1) if m else s
 
 _ETF_UPSERT_SQL = """
 INSERT INTO etf_basic(etf_id, name, full_name, issuer, fund_type, is_active, is_domestic,
@@ -113,12 +145,9 @@ def load_etf_list(db: Session) -> dict[str, Any]:
             continue
         fund_type = str(r.get("基金類型") or "").strip()
         full_name = str(r.get("基金中文名稱") or "").strip()
-        # 發行商取簡稱第一段（如「主動統一台股增長」-> 統一）
+        # 發行商取簡稱第一段（含多字投信名稱，如「主動保德信...」-> 保德信、「主動統一台股增長」-> 統一）
         short = str(r.get("基金簡稱") or "").strip()
-        issuer = ""
-        m = re.match(r"^(?:主動)?(.{2})", short)
-        if m:
-            issuer = m.group(1)
+        issuer = _parse_etf_issuer(short)
         try:
             units = float(str(r.get("發行單位數/轉換數") or "").replace(",", "") or 0)
         except Exception:
@@ -217,15 +246,128 @@ def select_tracked_etf_ids(
     return ids
 
 
+_TRACKED_BASIC_COLUMNS = frozenset(
+    {"etf_id", "is_active", "is_domestic", "fund_type", "units_outstanding"}
+)
+
+
+def _etf_basic_columns(db: Session) -> set[str]:
+    try:
+        return {
+            str(r[1])
+            for r in db.execute(text("PRAGMA table_info(etf_basic)")).fetchall()
+            if r and len(r) > 1 and r[1]
+        }
+    except Exception:
+        return set()
+
+
+def _has_etf_basic_rows(db: Session) -> bool:
+    try:
+        return db.execute(text("SELECT 1 FROM etf_basic LIMIT 1")).fetchone() is not None
+    except Exception:
+        return False
+
+
+def _has_twse_classified_etf_basic(db: Session) -> bool:
+    try:
+        return (
+            db.execute(
+                text(
+                    """
+                    SELECT 1 FROM etf_basic
+                    WHERE fund_type LIKE '%基金%'
+                       OR fund_type LIKE '%ETF%'
+                       OR fund_type LIKE '%股票%'
+                       OR fund_type LIKE '%債券%'
+                       OR fund_type LIKE '%期貨%'
+                       OR fund_type LIKE '%指數%'
+                       OR fund_type LIKE '%槓桿%'
+                       OR fund_type LIKE '%反向%'
+                    LIMIT 1
+                    """
+                )
+            ).fetchone()
+            is not None
+        )
+    except Exception:
+        return False
+
+
+def _scoped_etf_ids(
+    db: Session,
+    *,
+    include_passive: bool = True,
+    passive_limit: int = 30,
+) -> list[str] | None:
+    """Return sorted tracked ETF IDs when `etf_basic` is TWSE-classified; else None.
+
+    Returns ``[]`` (never ``None``) when ``etf_basic`` holds real TWSE-classified
+    rows (e.g. bond/foreign/leveraged/inverse ETFs) with zero tracked domestic
+    equity ETFs, preventing untracked leaks while keeping minimal/empty/synthetic
+    English ``fund_type='equity'`` fixtures on the unscoped fallback.
+    """
+    cols = _etf_basic_columns(db)
+    if not _TRACKED_BASIC_COLUMNS.issubset(cols):
+        return None
+    tracked = select_tracked_etf_ids(
+        db,
+        include_passive=include_passive,
+        passive_limit=passive_limit,
+    )
+    if tracked:
+        return sorted(set(tracked))
+    if _has_twse_classified_etf_basic(db):
+        return []
+    return None
+
+
 # ---------------------------------------------------------------------------
 # 2) MoneyDJ 每日持股
 # ---------------------------------------------------------------------------
 
-def fetch_moneydj_holdings(etf_id: str, timeout: int = 30) -> tuple[str, list[dict[str, Any]]]:
-    """抓取單一 ETF 的 MoneyDJ 持股明細。回傳 (資料日期 ISO, rows)。"""
+def _is_transient_moneydj_error(exc: Exception) -> bool:
+    if isinstance(exc, requests.HTTPError):
+        resp = exc.response
+        code = int(resp.status_code) if resp is not None and resp.status_code is not None else 0
+        return code == 429 or 500 <= code < 600
+    if isinstance(
+        exc,
+        (
+            requests.exceptions.InvalidURL,
+            requests.exceptions.MissingSchema,
+            requests.exceptions.InvalidSchema,
+        ),
+    ):
+        return False
+    return isinstance(exc, requests.RequestException)
+
+
+def fetch_moneydj_holdings(
+    etf_id: str,
+    timeout: int = 30,
+    *,
+    max_attempts: int = MONEYDJ_FETCH_MAX_ATTEMPTS,
+    retry_backoff_seconds: float = MONEYDJ_RETRY_BACKOFF_SECONDS,
+    sleep_fn: Callable[[float], None] | None = None,
+) -> tuple[str, list[dict[str, Any]]]:
+    """抓取單一 ETF 的 MoneyDJ 持股明細（對暫時性網路/429/5xx 錯誤做有限次重試）。回傳 (資料日期 ISO, rows)。"""
     url = MONEYDJ_HOLDINGS_URL.format(etf_id=etf_id)
-    resp = requests.get(url, timeout=timeout, headers=_HEADERS)
-    resp.raise_for_status()
+    attempts = max(1, min(int(max_attempts), 5))
+    backoff = max(0.0, float(retry_backoff_seconds))
+    sleeper = sleep_fn if sleep_fn is not None else time.sleep
+    resp: requests.Response | None = None
+    for attempt in range(1, attempts + 1):
+        try:
+            resp = requests.get(url, timeout=timeout, headers=_HEADERS)
+            resp.raise_for_status()
+            break
+        except Exception as exc:
+            if attempt >= attempts or not _is_transient_moneydj_error(exc):
+                raise
+            if backoff > 0:
+                sleeper(min(backoff * (2 ** (attempt - 1)), 5.0))
+    assert resp is not None
     # MoneyDJ 未在 header 宣告 charset，requests 會誤判為 ISO-8859-1
     resp.encoding = "utf-8"
     page = resp.text
@@ -254,12 +396,15 @@ def load_etf_holdings(
     max_workers: int = 4,
     progress_cb: Callable[[int, int], None] | None = None,
 ) -> dict[str, Any]:
-    """抓取追蹤清單所有 ETF 的最新持股快照並 UPSERT。"""
-    if not etf_ids:
+    """抓取追蹤清單所有 ETF 的最新持股快照並原子性 UPSERT 與清理同日過期列。"""
+    if etf_ids is None:
         etf_ids = select_tracked_etf_ids(db, include_passive, passive_limit)
+    else:
+        etf_ids = list(etf_ids)
     now_s = datetime.now().isoformat(timespec="seconds")
     ok, failed = 0, []
     upserted = 0
+    stale_rows_pruned = 0
     results: list[tuple[str, str, list[dict[str, Any]]]] = []
 
     def _one(eid: str):
@@ -267,41 +412,63 @@ def load_etf_holdings(
         time.sleep(0.2)
         return eid, *fetch_moneydj_holdings(eid)
 
-    with ThreadPoolExecutor(max_workers=max(1, min(max_workers, 6))) as pool:
-        futures = {pool.submit(_one, eid): eid for eid in etf_ids}
-        done = 0
-        for fut in as_completed(futures):
-            eid = futures[fut]
-            done += 1
-            if progress_cb:
-                progress_cb(done, len(etf_ids))
-            try:
-                _, data_date, rows = fut.result()
-                results.append((eid, data_date, rows))
-            except Exception as exc:
-                failed.append({"etf_id": eid, "error": str(exc)[:200]})
+    if etf_ids:
+        with ThreadPoolExecutor(max_workers=max(1, min(max_workers, 6))) as pool:
+            futures = {pool.submit(_one, eid): eid for eid in etf_ids}
+            done = 0
+            for fut in as_completed(futures):
+                eid = futures[fut]
+                done += 1
+                if progress_cb:
+                    progress_cb(done, len(etf_ids))
+                try:
+                    _, data_date, rows = fut.result()
+                    results.append((eid, data_date, rows))
+                except Exception as exc:
+                    failed.append({"etf_id": eid, "error": str(exc)[:200]})
 
-    for eid, data_date, rows in results:
-        batch = [
-            {
-                "date": data_date,
-                "etf_id": eid,
-                "stock_id": r["stock_id"],
-                "stock_name": r["stock_name"],
-                "weight_pct": r["weight_pct"],
-                "shares": r["shares"],
-                "updated_at": now_s,
-            }
-            for r in rows
-        ]
-        upsert_many(db, _HOLDING_UPSERT_SQL, batch)
-        upserted += len(batch)
-        ok += 1
-    db.commit()
+    delete_stale_sql = text(
+        "DELETE FROM etf_holdings "
+        "WHERE date = :d AND etf_id = :e AND stock_id NOT IN :sids"
+    ).bindparams(bindparam("sids", expanding=True))
+    try:
+        for eid, data_date, rows in results:
+            batch = [
+                {
+                    "date": data_date,
+                    "etf_id": eid,
+                    "stock_id": str(r["stock_id"]).strip(),
+                    "stock_name": r["stock_name"],
+                    "weight_pct": r["weight_pct"],
+                    "shares": r["shares"],
+                    "updated_at": now_s,
+                }
+                for r in rows
+                if str(r.get("stock_id") or "").strip()
+            ]
+            parsed_sids = sorted({item["stock_id"] for item in batch})
+            if not parsed_sids:
+                continue
+            upsert_many(db, _HOLDING_UPSERT_SQL, batch, commit=False)
+            deleted = int(
+                db.execute(
+                    delete_stale_sql,
+                    {"d": data_date, "e": eid, "sids": parsed_sids},
+                ).rowcount
+                or 0
+            )
+            stale_rows_pruned += deleted
+            upserted += len(batch)
+            ok += 1
+        db.commit()
+    except Exception:
+        db.rollback()
+        raise
     return {
         "etf_requested": len(etf_ids),
         "etf_loaded": ok,
         "holdings_upserted": upserted,
+        "stale_rows_pruned": stale_rows_pruned,
         "failed": failed,
     }
 
@@ -510,17 +677,44 @@ def etf_holdings_diff(
             "status": status,
         })
     if baseline:
-        items.sort(key=lambda x: (-_finite_float(x["cur_weight_pct"], 0.0), str(x["stock_id"])))
+        items.sort(
+            key=lambda x: (
+                x.get("cur_weight_pct") is None,
+                -_finite_float(x.get("cur_weight_pct"), 0.0),
+                str(x["stock_id"]),
+            )
+        )
     else:
-        items.sort(key=lambda x: (-abs(_finite_float(x["change_value"], 0.0)), str(x["stock_id"])))
-    net_value = None if baseline else sum(int(x["change_value"]) for x in items if isinstance(x.get("change_value"), int))
+        items.sort(
+            key=lambda x: (
+                -abs(_finite_float(x.get("change_value"), 0.0)),
+                x.get("cur_weight_pct") is None,
+                -_finite_float(x.get("cur_weight_pct"), 0.0),
+                str(x["stock_id"]),
+            )
+        )
+    changed_items = [] if baseline else [x for x in items if x["status"] != "unchanged"]
+    changed_count = len(changed_items)
+    priced_changed_values = [
+        int(x["change_value"])
+        for x in changed_items
+        if isinstance(x.get("change_value"), int) and not isinstance(x.get("change_value"), bool)
+    ]
+    if baseline:
+        net_value: int | None = None
+    elif changed_count == 0:
+        net_value = 0
+    elif not priced_changed_values:
+        net_value = None
+    else:
+        net_value = sum(priced_changed_values)
     return {
         "etf_id": etf_id,
         "as_of": d,
         "prev_date": prev_d,
         "is_baseline": baseline,
         "net_buy_value": net_value,
-        "changed_count": 0 if baseline else sum(1 for x in items if x["status"] != "unchanged"),
+        "changed_count": changed_count,
         "items": items,
     }
 
@@ -547,22 +741,38 @@ def etf_data_status(db: Session) -> dict[str, Any]:
 
 def etf_overview(db: Session, only_active: bool | None = None) -> list[dict[str, Any]]:
     """所有追蹤中 ETF 的卡片列表：最新持股日、持股數、當日淨買賣估值或重倉股。"""
+    scoped_ids = _scoped_etf_ids(db)
+    if scoped_ids == []:
+        return []
+    has_basic = True if scoped_ids is not None else _has_etf_basic_rows(db)
+    basic_join = (
+        "JOIN etf_basic b ON b.etf_id = h.etf_id"
+        if has_basic
+        else "LEFT JOIN etf_basic b ON b.etf_id = h.etf_id"
+    )
+    is_active_expr = "b.is_active" if has_basic else "COALESCE(b.is_active, 0)"
+    name_expr = "b.name" if has_basic else "COALESCE(b.name, h.etf_id)"
+    issuer_expr = "b.issuer" if has_basic else "COALESCE(b.issuer, '')"
     cond = ""
     if only_active is True:
-        cond = "AND b.is_active=1"
+        cond = f"AND {is_active_expr}=1"
     elif only_active is False:
-        cond = "AND b.is_active=0"
-    etfs = db.execute(
-        text(
-            f"""
-            SELECT DISTINCT h.etf_id, b.name, b.issuer, b.is_active
-            FROM etf_holdings h
-            JOIN etf_basic b ON b.etf_id = h.etf_id
-            WHERE 1=1 {cond}
-            ORDER BY b.is_active DESC, h.etf_id
-            """
-        )
-    ).fetchall()
+        cond = f"AND {is_active_expr}=0"
+    scoped_cond = "AND h.etf_id IN :scoped_ids" if scoped_ids is not None else ""
+    stmt = text(
+        f"""
+        SELECT DISTINCT h.etf_id, {name_expr}, {issuer_expr}, {is_active_expr}
+        FROM etf_holdings h
+        {basic_join}
+        WHERE 1=1 {cond} {scoped_cond}
+        ORDER BY {is_active_expr} DESC, h.etf_id
+        """
+    )
+    params: dict[str, Any] = {}
+    if scoped_ids is not None:
+        stmt = stmt.bindparams(bindparam("scoped_ids", expanding=True))
+        params["scoped_ids"] = scoped_ids
+    etfs = db.execute(stmt, params).fetchall()
     closes_cache: dict[str, dict[str, float]] = {}
     out: list[dict[str, Any]] = []
     for eid, name, issuer, is_active in etfs:
@@ -641,17 +851,47 @@ def _finite_float(value: Any, default: float = 0.0) -> float:
     return out if out is not None else default
 
 
+def _exact_finite_sum(values: list[float]) -> float | None:
+    """Compute an exact, order-independent finite float sum.
+
+    Uses ``math.fsum`` on the fast path and falls back to exact rational
+    ``Fraction`` summation when CPython's ``fsum`` hits an intermediate
+    overflow on canceling extremes (e.g. ``[1e308, 1e308, -1e308]``).
+    """
+    if not values:
+        return 0.0
+    if any(not math.isfinite(v) for v in values):
+        return None
+    try:
+        total = math.fsum(values)
+    except OverflowError:
+        try:
+            total = float(sum((Fraction(v) for v in values), Fraction(0)))
+        except (OverflowError, ValueError):
+            return None
+    if not math.isfinite(total):
+        return None
+    return 0.0 if total == 0.0 else total
+
+
 def _usable_market_view(view: Any) -> bool:
     if not isinstance(view, dict) or view.get("stance") not in {"bullish", "bearish"}:
         return False
     return _optional_finite_float(view.get("score")) is not None
 
 
+def _theme_needle_matches(upper_name: str, needle: str) -> bool:
+    token = str(needle).upper()
+    if token.isascii() and token.isalpha():
+        return re.search(rf"(?<![A-Z]){re.escape(token)}(?![A-Z])", upper_name) is not None
+    return token in upper_name
+
+
 def _etf_theme(name: str, weighted_groups: dict[str, float], *, is_active: bool) -> str:
     normalized = str(name or "")
     upper_name = normalized.upper()
     for needles, label in _ETF_THEME_RULES:
-        if any(str(needle).upper() in upper_name for needle in needles):
+        if any(_theme_needle_matches(upper_name, needle) for needle in needles):
             return label
     dominant = max(weighted_groups, key=weighted_groups.get) if weighted_groups else ""
     if dominant:
@@ -671,13 +911,148 @@ def _recommendation_action(score: float, coverage_ratio: float, freshness: str) 
     return "暫緩"
 
 
+def _kline_valid_ohlcv_sql(db: Session, alias: str = "") -> str:
+    try:
+        kline_cols = {
+            str(r[1])
+            for r in db.execute(text("PRAGMA table_info(kline_technical)")).fetchall()
+            if r and len(r) > 1 and r[1]
+        }
+    except Exception:
+        kline_cols = set()
+    prefix = f"{alias}." if alias else ""
+    parts = [
+        f"{prefix}date IS NOT NULL",
+        f"typeof({prefix}date) = 'text'",
+        f"{prefix}date GLOB '[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]*'",
+    ]
+    for col in ("open", "high", "low", "close", "volume"):
+        if not kline_cols or col in kline_cols:
+            parts.append(
+                f"{prefix}{col} IS NOT NULL AND typeof({prefix}{col}) IN ('integer', 'real') "
+                f"AND {prefix}{col} > 0 AND {prefix}{col} < 9e999"
+            )
+    return " AND ".join(parts)
+
+
+def valid_kline_session_dates(
+    db: Session,
+    *,
+    up_to: date | datetime | str | None = None,
+) -> list[str]:
+    """Return sorted ascending distinct valid ISO trading dates from `kline_technical` (PIT-safe)."""
+    up_to_iso = _normalize_as_of(up_to)
+    up_to_filter = "AND date <= :up_to" if up_to_iso is not None else ""
+    params: dict[str, Any] = {"up_to": up_to_iso} if up_to_iso is not None else {}
+    try:
+        rows = db.execute(
+            text(
+                f"""
+                SELECT DISTINCT date FROM kline_technical
+                WHERE {_kline_valid_ohlcv_sql(db)}
+                  {up_to_filter}
+                ORDER BY date ASC
+                """
+            ),
+            params,
+        ).fetchall()
+    except Exception:
+        return []
+    seen: set[str] = set()
+    out: list[str] = []
+    for row in rows:
+        if not row or row[0] is None or isinstance(row[0], (bytes, bytearray)):
+            continue
+        raw_d = str(row[0]).strip()[:10]
+        if len(raw_d) != 10 or raw_d[4] != "-" or raw_d[7] != "-":
+            continue
+        try:
+            iso = date.fromisoformat(raw_d).isoformat()
+        except (TypeError, ValueError, OverflowError):
+            continue
+        if iso not in seen:
+            seen.add(iso)
+            out.append(iso)
+    out.sort()
+    return out
+
+
+def classify_holding_freshness(
+    holding_date: date | datetime | str | None,
+    ref_date: date | datetime | str | None,
+    *,
+    session_dates: list[str] | None = None,
+    db: Session | None = None,
+) -> tuple[int | None, str, bool]:
+    """Classify ETF holding disclosure lag in trading sessions.
+
+    Returns ``(lag_sessions, status, used_session_calendar)`` where ``status`` is
+    ``"current"`` (0), ``"recent"`` (1..2), or ``"stale"`` (>2 or invalid date).
+    """
+    try:
+        holding_iso = _normalize_as_of(holding_date)
+    except (TypeError, ValueError, OverflowError):
+        return (None, "stale", False)
+    if holding_iso is None:
+        return (None, "stale", False)
+    try:
+        ref_iso = _normalize_as_of(ref_date)
+    except (TypeError, ValueError, OverflowError):
+        return (None, "stale", False)
+    if ref_iso is None:
+        return (0, "current", False)
+    if holding_iso >= ref_iso:
+        return (0, "current", bool(session_dates))
+
+    if session_dates is not None:
+        is_strictly_ascending = all(
+            session_dates[i] < session_dates[i + 1]
+            for i in range(len(session_dates) - 1)
+        )
+        sessions = list(session_dates) if is_strictly_ascending else sorted(set(session_dates))
+    elif db is not None:
+        sessions = valid_kline_session_dates(db, up_to=ref_iso)
+    else:
+        sessions = []
+    sessions_le_ref = sessions[: bisect_right(sessions, ref_iso)]
+    cal_days = (date.fromisoformat(ref_iso) - date.fromisoformat(holding_iso)).days
+
+    if not sessions_le_ref:
+        lag = cal_days
+        used_session_calendar = False
+    elif sessions_le_ref[-1] == ref_iso:
+        obs_lag = len(sessions_le_ref) - bisect_right(sessions_le_ref, holding_iso)
+        if holding_iso < sessions_le_ref[0] and obs_lag <= 2:
+            lag = max(obs_lag, cal_days)
+            used_session_calendar = False
+        else:
+            lag = obs_lag
+            used_session_calendar = True
+    else:
+        tail_gap_days = (date.fromisoformat(ref_iso) - date.fromisoformat(sessions_le_ref[-1])).days
+        if tail_gap_days > 14:
+            lag = cal_days
+            used_session_calendar = False
+        else:
+            obs_lag = (len(sessions_le_ref) - bisect_right(sessions_le_ref, holding_iso)) + 1
+            if holding_iso < sessions_le_ref[0] and obs_lag <= 2:
+                lag = max(obs_lag, cal_days)
+                used_session_calendar = False
+            else:
+                lag = obs_lag
+                used_session_calendar = True
+
+    status = "current" if lag <= 0 else ("recent" if lag <= 2 else "stale")
+    return (lag, status, used_session_calendar)
+
+
 def etf_recommendations(
     db: Session,
     *,
     strategy_decisions: dict[str, dict[str, Any]] | None = None,
     strategy_as_of: str | None = None,
     only_active: bool | None = None,
-    limit: int = 50,
+    limit: int | None = 200,
     as_of: date | str | None = None,
     group_map: dict[str, str] | None = None,
 ) -> dict[str, Any]:
@@ -688,8 +1063,6 @@ def etf_recommendations(
     """
     as_of_iso = _normalize_as_of(as_of)
     holding_date_filter = "AND h2.date <= :as_of" if as_of_iso is not None else ""
-    kline_date_filter = "AND date <= :as_of" if as_of_iso is not None else ""
-    kline_k_date_filter = "AND k.date <= :as_of" if as_of_iso is not None else ""
     sql_params: dict[str, Any] = {"as_of": as_of_iso} if as_of_iso is not None else {}
 
     decisions = strategy_decisions or {}
@@ -725,27 +1098,48 @@ def etf_recommendations(
     else:
         market_label = "震盪盤"
 
+    scoped_ids = _scoped_etf_ids(db)
+    if scoped_ids == []:
+        return {
+            "as_of": None,
+            "strategy_as_of": strategy_as_of,
+            "market_context": {"label": "資料不足", "score": None, "bullish_ratio_pct": None},
+            "count": 0,
+            "items": [],
+            "methodology": "尚無 ETF 持股快照，無法建立盤面匹配排序。",
+        }
+    has_basic = True if scoped_ids is not None else _has_etf_basic_rows(db)
+    basic_join = (
+        "JOIN etf_basic b ON b.etf_id=h.etf_id"
+        if has_basic
+        else "LEFT JOIN etf_basic b ON b.etf_id=h.etf_id"
+    )
+    is_active_expr = "b.is_active" if has_basic else "COALESCE(b.is_active, 0)"
+    name_expr = "b.name" if has_basic else "COALESCE(b.name, h.etf_id)"
+    issuer_expr = "b.issuer" if has_basic else "COALESCE(b.issuer, '')"
     condition = ""
     if only_active is True:
-        condition = "AND b.is_active=1"
+        condition = f"AND {is_active_expr}=1"
     elif only_active is False:
-        condition = "AND b.is_active=0"
-    holdings = db.execute(
-        text(
-            f"""
-            SELECT h.etf_id, b.name, b.issuer, b.is_active, h.date,
-                   h.stock_id, h.stock_name, h.weight_pct
-            FROM etf_holdings h
-            JOIN etf_basic b ON b.etf_id=h.etf_id
-            WHERE h.date=(
-                SELECT MAX(h2.date) FROM etf_holdings h2
-                WHERE h2.etf_id=h.etf_id {holding_date_filter}
-            ) {condition}
-            ORDER BY h.etf_id, h.weight_pct DESC, h.stock_id
-            """
-        ),
-        sql_params,
-    ).fetchall()
+        condition = f"AND {is_active_expr}=0"
+    scoped_cond = "AND h.etf_id IN :scoped_ids" if scoped_ids is not None else ""
+    holdings_stmt = text(
+        f"""
+        SELECT h.etf_id, {name_expr}, {issuer_expr}, {is_active_expr}, h.date,
+               h.stock_id, h.stock_name, h.weight_pct
+        FROM etf_holdings h
+        {basic_join}
+        WHERE h.date=(
+            SELECT MAX(h2.date) FROM etf_holdings h2
+            WHERE h2.etf_id=h.etf_id {holding_date_filter}
+        ) {condition} {scoped_cond}
+        ORDER BY h.etf_id, h.weight_pct DESC, h.stock_id
+        """
+    )
+    if scoped_ids is not None:
+        holdings_stmt = holdings_stmt.bindparams(bindparam("scoped_ids", expanding=True))
+        sql_params["scoped_ids"] = scoped_ids
+    holdings = db.execute(holdings_stmt, sql_params).fetchall()
     if not holdings:
         return {
             "as_of": None,
@@ -756,54 +1150,16 @@ def etf_recommendations(
             "methodology": "尚無 ETF 持股快照，無法建立盤面匹配排序。",
         }
 
-    try:
-        kline_cols = {
-            str(r[1])
-            for r in db.execute(text("PRAGMA table_info(kline_technical)")).fetchall()
-            if r and len(r) > 1 and r[1]
-        }
-    except Exception:
-        kline_cols = set()
+    session_dates = valid_kline_session_dates(db, up_to=as_of_iso)
+    market_as_of: str | None = session_dates[-1] if session_dates else None
+    returns_recency_floor: str | None = None
+    if market_as_of is not None and session_dates:
+        session_floor = session_dates[max(0, len(session_dates) - 6)]
+        calendar_floor = (date.fromisoformat(market_as_of) - timedelta(days=21)).isoformat()
+        returns_recency_floor = max(session_floor, calendar_floor)
 
-    def _ohlcv_sql(alias: str = "") -> str:
-        prefix = f"{alias}." if alias else ""
-        parts = [
-            f"{prefix}date IS NOT NULL",
-            f"typeof({prefix}date) = 'text'",
-            f"{prefix}date GLOB '[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]*'",
-        ]
-        for col in ("open", "high", "low", "close", "volume"):
-            if not kline_cols or col in kline_cols:
-                parts.append(
-                    f"{prefix}{col} IS NOT NULL AND typeof({prefix}{col}) IN ('integer', 'real') "
-                    f"AND {prefix}{col} > 0 AND {prefix}{col} < 9e999"
-                )
-        return " AND ".join(parts)
-
-    market_as_of_rows = db.execute(
-        text(
-            f"""
-            SELECT DISTINCT date FROM kline_technical
-            WHERE {_ohlcv_sql()}
-              {kline_date_filter}
-            ORDER BY date DESC
-            """
-        ),
-        sql_params,
-    ).fetchall()
-    market_as_of: str | None = None
-    for row in market_as_of_rows:
-        if not row or row[0] is None or isinstance(row[0], (bytes, bytearray)):
-            continue
-        raw_d = str(row[0]).strip()[:10]
-        if len(raw_d) != 10 or raw_d[4] != "-" or raw_d[7] != "-":
-            continue
-        try:
-            market_as_of = date.fromisoformat(raw_d).isoformat()
-            break
-        except (TypeError, ValueError, OverflowError):
-            continue
-
+    ohlcv_plain = _kline_valid_ohlcv_sql(db)
+    ohlcv_k = _kline_valid_ohlcv_sql(db, "k")
     momentum_as_of = market_as_of if market_as_of is not None else as_of_iso
     momentum_date_filter = "AND k.date <= :momentum_as_of" if momentum_as_of is not None else ""
     momentum_params = dict(sql_params)
@@ -814,44 +1170,50 @@ def etf_recommendations(
         bad_rows = db.execute(
             text(
                 f"SELECT DISTINCT stock_id FROM kline_technical "
-                f"WHERE date = :d AND NOT ({_ohlcv_sql()})"
+                f"WHERE date = :d AND NOT ({ohlcv_plain})"
             ),
             {"d": market_as_of},
         ).fetchall()
         corrupt_market_day_sids = {str(r[0]) for r in bad_rows if r and r[0] is not None}
 
-    momentum_rows = db.execute(
-        text(
-            f"""
-            WITH held AS (
-              SELECT DISTINCT h.stock_id
-              FROM etf_holdings h
-              WHERE h.date=(
-                SELECT MAX(h2.date) FROM etf_holdings h2
-                WHERE h2.etf_id=h.etf_id {holding_date_filter}
-              )
-            ), ranked AS (
-              SELECT k.stock_id, k.close,
-                     ROW_NUMBER() OVER (PARTITION BY k.stock_id ORDER BY k.date DESC) AS rn
-              FROM kline_technical k
-              JOIN held ON held.stock_id=k.stock_id
-              WHERE {_ohlcv_sql("k")}
-                {momentum_date_filter}
-            )
-            SELECT stock_id,
-                   MAX(CASE WHEN rn=1 THEN close END) AS latest_close,
-                   MAX(CASE WHEN rn=21 THEN close END) AS close_20_sessions_ago
-            FROM ranked
-            WHERE rn IN (1, 21)
-            GROUP BY stock_id
-            """
-        ),
-        momentum_params,
-    ).fetchall()
+    momentum_stmt = text(
+        f"""
+        WITH held AS (
+          SELECT DISTINCT h.stock_id
+          FROM etf_holdings h
+          {basic_join}
+          WHERE h.date=(
+            SELECT MAX(h2.date) FROM etf_holdings h2
+            WHERE h2.etf_id=h.etf_id {holding_date_filter}
+          ) {condition} {scoped_cond}
+        ), ranked AS (
+          SELECT k.stock_id, k.date, k.close,
+                 ROW_NUMBER() OVER (PARTITION BY k.stock_id ORDER BY k.date DESC) AS rn
+          FROM kline_technical k
+          JOIN held ON held.stock_id=k.stock_id
+          WHERE {ohlcv_k}
+            {momentum_date_filter}
+        )
+        SELECT stock_id,
+               MAX(CASE WHEN rn=1 THEN date END) AS latest_date,
+               MAX(CASE WHEN rn=1 THEN close END) AS latest_close,
+               MAX(CASE WHEN rn=21 THEN close END) AS close_20_sessions_ago
+        FROM ranked
+        WHERE rn IN (1, 21)
+        GROUP BY stock_id
+        """
+    )
+    if scoped_ids is not None:
+        momentum_stmt = momentum_stmt.bindparams(bindparam("scoped_ids", expanding=True))
+    momentum_rows = db.execute(momentum_stmt, momentum_params).fetchall()
     returns_20d: dict[str, float] = {}
-    for stock_id, latest_close, old_close in momentum_rows:
+    for stock_id, latest_bar_date, latest_close, old_close in momentum_rows:
         if latest_close is None or old_close is None or str(stock_id) in corrupt_market_day_sids:
             continue
+        if returns_recency_floor is not None:
+            bar_iso = str(latest_bar_date or "").strip()[:10]
+            if not bar_iso or bar_iso < returns_recency_floor:
+                continue
         try:
             lc = float(latest_close)
             oc = float(old_close)
@@ -944,22 +1306,32 @@ def etf_recommendations(
                 weighted_groups[group] = weighted_groups.get(group, 0.0) + weight
 
         coverage_ratio = decision_weight / total_weight if total_weight > 0 else 0.0
+        view_available = False
+        weighted_view_score: float | None = None
+        bullish_weight_pct: float | None = None
         if decision_weight > 0:
             raw_ws = sum(w * s for w, s in decision_pairs) / decision_weight
             if not math.isfinite(raw_ws):
                 raw_ws = sum((w / decision_weight) * s for w, s in decision_pairs)
-            weighted_view_score = raw_ws if math.isfinite(raw_ws) else 0.0
-        else:
-            weighted_view_score = 0.0
-        bullish_weight_pct = bullish_weight / decision_weight * 100.0 if decision_weight > 0 else 0.0
+            if math.isfinite(raw_ws):
+                weighted_view_score = raw_ws
+                view_available = True
+            raw_bw = bullish_weight / decision_weight * 100.0
+            if math.isfinite(raw_bw):
+                bullish_weight_pct = raw_bw
+        breadth_available = bool(decision_weight > 0 and bullish_weight_pct is not None)
+
         momentum_coverage = momentum_weight / total_weight if total_weight > 0 else 0.0
+        momentum_available = False
+        weighted_return: float | None = None
         if momentum_weight > 0:
             raw_wr = sum(w * r for w, r in momentum_pairs) / momentum_weight
             if not math.isfinite(raw_wr):
                 raw_wr = sum((w / momentum_weight) * r for w, r in momentum_pairs)
-            weighted_return = raw_wr if math.isfinite(raw_wr) else 0.0
-        else:
-            weighted_return = 0.0
+            if math.isfinite(raw_wr):
+                weighted_return = raw_wr
+                momentum_available = True
+
         raw_top_ten = sum(row["weight_pct"] for row in rows[:10])
         if math.isfinite(raw_top_ten):
             top_ten_weight = raw_top_ten
@@ -971,40 +1343,90 @@ def etf_recommendations(
             )
         if not math.isfinite(coverage_ratio):
             coverage_ratio = 0.0
-        if not math.isfinite(weighted_view_score):
-            weighted_view_score = 0.0
-        if not math.isfinite(bullish_weight_pct):
-            bullish_weight_pct = 0.0
         if not math.isfinite(momentum_coverage):
             momentum_coverage = 0.0
-        if not math.isfinite(weighted_return):
-            weighted_return = 0.0
         if not math.isfinite(top_ten_weight):
             top_ten_weight = 0.0
+        diversification_available = bool(has_weights)
 
-        view_component = _clamp(50.0 + weighted_view_score * 0.5)
-        momentum_component = _clamp(50.0 + weighted_return * 3.0)
-        breadth_component = _clamp(bullish_weight_pct)
-        diversification_component = _clamp(100.0 - max(0.0, top_ten_weight - 55.0) * 1.5, 35.0, 100.0)
+        view_component = (
+            _clamp(50.0 + weighted_view_score * 0.5)
+            if view_available and weighted_view_score is not None
+            else 50.0
+        )
+        momentum_component = (
+            _clamp(50.0 + weighted_return * 3.0)
+            if momentum_available and weighted_return is not None
+            else 50.0
+        )
+        breadth_component = (
+            _clamp(bullish_weight_pct)
+            if breadth_available and bullish_weight_pct is not None
+            else 0.0
+        )
+        diversification_component = _clamp(
+            100.0 - max(0.0, top_ten_weight - 55.0) * 1.5, 35.0, 100.0
+        )
         ref_date_str = market_as_of or as_of_iso
-        try:
-            lag_days = (
-                date.fromisoformat(str(ref_date_str)) - date.fromisoformat(bucket["as_of"])
-            ).days if ref_date_str else 0
-        except ValueError:
-            lag_days = 99
-        freshness = "current" if lag_days <= 0 else "recent" if lag_days <= 3 else "stale"
-        freshness_component = 100.0 if freshness == "current" else 72.0 if freshness == "recent" else 25.0
+        lag_sessions, freshness, used_session_calendar = classify_holding_freshness(
+            bucket["as_of"],
+            ref_date_str,
+            session_dates=session_dates,
+        )
+        freshness_component = (
+            100.0 if freshness == "current" else 72.0 if freshness == "recent" else 25.0
+        )
+        bearish_penalty = 4.0 if market_score <= -12 else 0.0
         score = (
             view_component * 0.35
             + momentum_component * 0.25
             + breadth_component * 0.15
             + diversification_component * 0.15
             + freshness_component * 0.10
+            - bearish_penalty
         )
-        if market_score <= -12:
-            score -= 4.0
         score = round(_clamp(score), 1)
+        score_breakdown = {
+            "view": {
+                "score": round(view_component, 1),
+                "weight": 0.35,
+                "raw": round(weighted_view_score, 1)
+                if view_available and weighted_view_score is not None
+                else None,
+                "available": view_available,
+            },
+            "momentum": {
+                "score": round(momentum_component, 1),
+                "weight": 0.25,
+                "raw": round(weighted_return, 2)
+                if momentum_available and weighted_return is not None
+                else None,
+                "available": momentum_available,
+            },
+            "breadth": {
+                "score": round(breadth_component, 1),
+                "weight": 0.15,
+                "raw": round(bullish_weight_pct, 1)
+                if breadth_available and bullish_weight_pct is not None
+                else None,
+                "available": breadth_available,
+            },
+            "diversification": {
+                "score": round(diversification_component, 1),
+                "weight": 0.15,
+                "raw": round(top_ten_weight, 1) if diversification_available else None,
+                "available": diversification_available,
+            },
+            "freshness": {
+                "score": round(freshness_component, 1),
+                "weight": 0.10,
+                "lag_sessions": lag_sessions,
+                "status": freshness,
+                "available": bool(ref_date_str is not None and lag_sessions is not None),
+            },
+            "bearish_penalty": bearish_penalty,
+            "total": score,
+        }
         confidence = (
             "high"
             if coverage_ratio >= 0.8 and momentum_coverage >= 0.8 and freshness == "current"
@@ -1014,33 +1436,57 @@ def etf_recommendations(
         )
         theme = _etf_theme(bucket["name"], weighted_groups, is_active=bucket["is_active"])
         reasons = [
-            f"成分股偏多權重 {bullish_weight_pct:.0f}%",
-            f"成分股近 20 個交易日加權報酬 {weighted_return:+.1f}%",
-            f"前十大持股集中度 {top_ten_weight:.1f}%",
+            (
+                f"成分股偏多權重 {bullish_weight_pct:.0f}%"
+                if bullish_weight_pct is not None
+                else "策略覆蓋不足，暫不計偏多權重"
+            ),
+            (
+                f"成分股近 20 個交易日加權報酬 {weighted_return:+.1f}%"
+                if weighted_return is not None
+                else "近 20 日價格覆蓋不足，暫不計動能報酬"
+            ),
+            (
+                f"前十大持股集中度 {top_ten_weight:.1f}%"
+                if has_weights
+                else "持股權重待補，暫採等權重估算"
+            ),
         ]
         risk_flags: list[str] = []
         if freshness != "current":
-            risk_flags.append(f"持股揭露落後盤面 {max(lag_days, 1)} 日")
+            if lag_sessions is not None:
+                unit = "個交易日" if used_session_calendar else "日"
+                risk_flags.append(f"持股揭露落後盤面 {max(lag_sessions, 1)} {unit}")
+            else:
+                risk_flags.append("持股揭露落後盤面（日期異常）")
         if coverage_ratio < 0.55:
             risk_flags.append("策略覆蓋不足")
-        if top_ten_weight > 75:
+        if has_weights and top_ten_weight > 75:
             risk_flags.append("持股集中度偏高")
-        if weighted_return < 0:
+        if weighted_return is not None and weighted_return < 0:
             risk_flags.append("近 20 日動能為負")
         recommendation_items.append(
             {
                 **bucket,
                 "theme": theme,
                 "score": score,
+                "score_breakdown": score_breakdown,
                 "action": _recommendation_action(score, coverage_ratio, freshness),
                 "confidence": confidence,
                 "freshness": freshness,
+                "holding_lag_sessions": lag_sessions,
                 "holding_count": len(rows),
                 "strategy_coverage_pct": round(coverage_ratio * 100.0, 1),
                 "momentum_coverage_pct": round(momentum_coverage * 100.0, 1),
-                "bullish_weight_pct": round(bullish_weight_pct, 1),
-                "weighted_view_score": round(weighted_view_score, 1),
-                "weighted_return_20d_pct": round(weighted_return, 2),
+                "bullish_weight_pct": round(bullish_weight_pct, 1)
+                if bullish_weight_pct is not None
+                else None,
+                "weighted_view_score": round(weighted_view_score, 1)
+                if weighted_view_score is not None
+                else None,
+                "weighted_return_20d_pct": round(weighted_return, 2)
+                if weighted_return is not None
+                else None,
                 "top10_weight_pct": round(top_ten_weight, 1),
                 "top_holdings": rows[:5],
                 "reasons": reasons,
@@ -1051,7 +1497,7 @@ def etf_recommendations(
     recommendation_items.sort(key=lambda row: (-row["score"], row["etf_id"]))
     for rank, row in enumerate(recommendation_items, start=1):
         row["rank"] = rank
-    if limit > 0:
+    if limit is not None and limit > 0:
         recommendation_items = recommendation_items[:limit]
     effective_as_of = market_as_of or as_of_iso
     return {
@@ -1085,24 +1531,36 @@ def stock_flow_ranking(
     跨 ETF 個股買賣超排行：近 N 個快照日內所有 ETF 對每檔個股的增減股數估值合計。
     """
     as_of_iso = _normalize_as_of(as_of)
-    cond = "AND b.is_active=1" if only_active else ""
+    scoped_ids = _scoped_etf_ids(db)
+    if scoped_ids == []:
+        return {"as_of": None, "buys": [], "sells": [], "message": "尚無 ETF 持股資料"}
+    has_basic = True if scoped_ids is not None else _has_etf_basic_rows(db)
+    basic_join = (
+        "JOIN etf_basic b ON b.etf_id = h.etf_id"
+        if has_basic
+        else "LEFT JOIN etf_basic b ON b.etf_id = h.etf_id"
+    )
+    is_active_expr = "b.is_active" if has_basic else "COALESCE(b.is_active, 0)"
+    cond = f"AND {is_active_expr}=1" if only_active else ""
+    scoped_cond = "AND h.etf_id IN :scoped_ids" if scoped_ids is not None else ""
     as_of_cond = "AND h.date <= :as_of" if as_of_iso is not None else ""
     date_params: dict[str, Any] = {"n": days + 1}
     if as_of_iso is not None:
         date_params["as_of"] = as_of_iso
-    dates = db.execute(
-        text(
-            f"""
-            SELECT DISTINCT h.date
-            FROM etf_holdings h
-            JOIN etf_basic b ON b.etf_id = h.etf_id
-            WHERE 1=1 {cond} {as_of_cond}
-            ORDER BY h.date DESC
-            LIMIT :n
-            """
-        ),
-        date_params,
-    ).fetchall()
+    dates_stmt = text(
+        f"""
+        SELECT DISTINCT h.date
+        FROM etf_holdings h
+        {basic_join}
+        WHERE 1=1 {cond} {scoped_cond} {as_of_cond}
+        ORDER BY h.date DESC
+        LIMIT :n
+        """
+    )
+    if scoped_ids is not None:
+        dates_stmt = dates_stmt.bindparams(bindparam("scoped_ids", expanding=True))
+        date_params["scoped_ids"] = scoped_ids
+    dates = db.execute(dates_stmt, date_params).fetchall()
     dlist = sorted(str(r[0]) for r in dates if r and r[0])
     if not dlist:
         return {"as_of": None, "buys": [], "sells": [], "message": "尚無 ETF 持股資料"}
@@ -1110,18 +1568,20 @@ def stock_flow_ranking(
         return {"as_of": dlist[-1], "buys": [], "sells": [], "message": "快照不足兩日，尚無法計算進出"}
     start_d, end_d = dlist[0], dlist[-1]
 
-    rows = db.execute(
-        text(
-            f"""
-            SELECT h.etf_id, h.stock_id, h.stock_name, h.date, h.shares
-            FROM etf_holdings h
-            JOIN etf_basic b ON b.etf_id = h.etf_id
-            WHERE h.date >= :sd AND h.date <= :ed {cond}
-            ORDER BY h.etf_id, h.stock_id, h.date
-            """
-        ),
-        {"sd": start_d, "ed": end_d},
-    ).fetchall()
+    rows_params: dict[str, Any] = {"sd": start_d, "ed": end_d}
+    rows_stmt = text(
+        f"""
+        SELECT h.etf_id, h.stock_id, h.stock_name, h.date, h.shares
+        FROM etf_holdings h
+        {basic_join}
+        WHERE h.date >= :sd AND h.date <= :ed {cond} {scoped_cond}
+        ORDER BY h.etf_id, h.stock_id, h.date
+        """
+    )
+    if scoped_ids is not None:
+        rows_stmt = rows_stmt.bindparams(bindparam("scoped_ids", expanding=True))
+        rows_params["scoped_ids"] = scoped_ids
+    rows = db.execute(rows_stmt, rows_params).fetchall()
     closes = _close_price_map(db, end_d)
 
     # 每檔 (etf, stock) 取期間首末快照的股數差
@@ -1155,22 +1615,97 @@ def stock_flow_ranking(
         val = val_raw if (val_raw is not None and math.isfinite(val_raw)) else None
         a = agg.setdefault(
             sid,
-            {"stock_id": sid, "stock_name": names.get(sid, ""), "total_change_shares": 0.0,
-             "total_value": 0.0, "etf_count": 0, "etfs": []},
+            {
+                "stock_id": sid,
+                "stock_name": names.get(sid, ""),
+                "total_change_shares": None,
+                "total_value": None,
+                "has_price": False,
+                "etf_count": 0,
+                "etfs": [],
+                "_share_changes": [],
+                "_value_changes": [],
+                "_value_valid": price is not None,
+            },
         )
-        if math.isfinite(a["total_change_shares"] + chg):
-            a["total_change_shares"] += chg
-        if val is not None and math.isfinite(a["total_value"] + val):
-            a["total_value"] += val
+        a["_share_changes"].append(chg)
+        if val is not None and a["_value_valid"]:
+            a["_value_changes"].append(val)
+        else:
+            a["_value_valid"] = False
         a["etf_count"] += 1
-        a["etfs"].append({"etf_id": eid, "change_shares": chg, "value": round(val) if val is not None else None})
+        a["etfs"].append(
+            {
+                "etf_id": eid,
+                "change_shares": chg,
+                "value": round(val) if val is not None else None,
+            }
+        )
 
-    ranked = list(agg.values())
-    for a in ranked:
-        a["total_value"] = round(a["total_value"]) if math.isfinite(a["total_value"]) else 0
-        a["etfs"].sort(key=lambda x: (-abs(x["value"] or 0), x["etf_id"]))
-    buys = sorted([a for a in ranked if a["total_value"] > 0], key=lambda x: (-x["total_value"], x["stock_id"]))[:limit]
-    sells = sorted([a for a in ranked if a["total_value"] < 0], key=lambda x: (x["total_value"], x["stock_id"]))[:limit]
+    ranked: list[dict[str, Any]] = []
+    for a in agg.values():
+        share_changes = a.pop("_share_changes")
+        value_changes = a.pop("_value_changes")
+        value_valid = bool(a.pop("_value_valid", False))
+        a["total_change_shares"] = _exact_finite_sum(share_changes)
+
+        if value_valid and value_changes:
+            total_val = _exact_finite_sum(value_changes)
+            if total_val is not None:
+                a["total_value"] = round(total_val)
+                a["has_price"] = True
+            else:
+                a["total_value"] = None
+                a["has_price"] = False
+        else:
+            a["total_value"] = None
+            a["has_price"] = False
+        a["etfs"].sort(
+            key=lambda x: (
+                x["value"] is None,
+                -abs(x["value"] or 0),
+                -abs(_finite_float(x.get("change_shares"), 0.0)),
+                x["etf_id"],
+            )
+        )
+        ranked.append(a)
+
+    buys = sorted(
+        [
+            a
+            for a in ranked
+            if (a["total_value"] is not None and a["total_value"] > 0)
+            or (
+                a["total_value"] is None
+                and a["total_change_shares"] is not None
+                and a["total_change_shares"] > 0
+            )
+        ],
+        key=lambda x: (
+            x["total_value"] is None,
+            -(x["total_value"] or 0),
+            -(x["total_change_shares"] or 0.0),
+            x["stock_id"],
+        ),
+    )[:limit]
+    sells = sorted(
+        [
+            a
+            for a in ranked
+            if (a["total_value"] is not None and a["total_value"] < 0)
+            or (
+                a["total_value"] is None
+                and a["total_change_shares"] is not None
+                and a["total_change_shares"] < 0
+            )
+        ],
+        key=lambda x: (
+            x["total_value"] is None,
+            x["total_value"] or 0,
+            x["total_change_shares"] or 0.0,
+            x["stock_id"],
+        ),
+    )[:limit]
     return {"as_of": end_d, "start_date": start_d, "days": days, "buys": buys, "sells": sells}
 
 
@@ -1179,61 +1714,276 @@ def stock_etf_reverse_lookup(
     stock_id: str,
     as_of: date | str | None = None,
 ) -> dict[str, Any]:
-    """用個股反查：哪些 ETF 持有它、權重、最近一次增減（單次 SQL CTE 避免 2N 查詢）。"""
+    """用個股反查：哪些 ETF 持有它、權重、最近一次增減與完整清倉退場（單次 SQL CTE）。"""
+    scoped_ids = _scoped_etf_ids(db)
+    if scoped_ids == []:
+        return {
+            "stock_id": stock_id,
+            "holder_count": 0,
+            "items": [],
+            "exited_etf_count": 0,
+            "recent_exits": [],
+        }
     as_of_iso = _normalize_as_of(as_of)
-    date_where = "WHERE date <= :as_of" if as_of_iso is not None else ""
+    where_clauses: list[str] = []
     params: dict[str, Any] = {"sid": stock_id}
     if as_of_iso is not None:
+        where_clauses.append("date <= :as_of")
         params["as_of"] = as_of_iso
-    rows = db.execute(
-        text(
-            f"""
-            WITH etf_dates AS (
-              SELECT etf_id, date,
-                     ROW_NUMBER() OVER (PARTITION BY etf_id ORDER BY date DESC) AS rn
-              FROM (SELECT DISTINCT etf_id, date FROM etf_holdings {date_where}) d
-            ), latest_pair AS (
-              SELECT etf_id,
-                     MAX(CASE WHEN rn = 1 THEN date END) AS cur_date,
-                     MAX(CASE WHEN rn = 2 THEN date END) AS prev_date
-              FROM etf_dates
-              WHERE rn <= 2
-              GROUP BY etf_id
-            )
-            SELECT h.etf_id, b.name, b.is_active, lp.cur_date, h.weight_pct, h.shares,
-                   lp.prev_date, p.shares AS prev_shares
-            FROM latest_pair lp
-            JOIN etf_holdings h
-              ON h.etf_id = lp.etf_id AND h.date = lp.cur_date AND h.stock_id = :sid
-            JOIN etf_basic b ON b.etf_id = h.etf_id
-            LEFT JOIN etf_holdings p
-              ON p.etf_id = lp.etf_id AND p.date = lp.prev_date AND p.stock_id = :sid
-            ORDER BY h.weight_pct DESC, h.etf_id
-            """
-        ),
-        params,
-    ).fetchall()
+    if scoped_ids is not None:
+        where_clauses.append("etf_id IN :scoped_ids")
+        params["scoped_ids"] = scoped_ids
+    date_where = f"WHERE {' AND '.join(where_clauses)}" if where_clauses else ""
+    stmt = text(
+        f"""
+        WITH etf_dates AS (
+          SELECT etf_id, date,
+                 ROW_NUMBER() OVER (PARTITION BY etf_id ORDER BY date DESC) AS rn
+          FROM (SELECT DISTINCT etf_id, date FROM etf_holdings {date_where}) d
+        ), latest_pair AS (
+          SELECT etf_id,
+                 MAX(CASE WHEN rn = 1 THEN date END) AS cur_date,
+                 MAX(CASE WHEN rn = 2 THEN date END) AS prev_date
+          FROM etf_dates
+          WHERE rn <= 2
+          GROUP BY etf_id
+        )
+        SELECT 'current' AS row_kind,
+               h.etf_id, b.name, b.is_active, lp.cur_date, lp.prev_date,
+               h.weight_pct AS cur_weight_pct, h.shares AS cur_shares,
+               p.weight_pct AS prev_weight_pct, p.shares AS prev_shares
+        FROM latest_pair lp
+        JOIN etf_holdings h
+          ON h.etf_id = lp.etf_id AND h.date = lp.cur_date AND h.stock_id = :sid
+        JOIN etf_basic b ON b.etf_id = h.etf_id
+        LEFT JOIN etf_holdings p
+          ON p.etf_id = lp.etf_id AND p.date = lp.prev_date AND p.stock_id = :sid
+
+        UNION ALL
+
+        SELECT 'exit' AS row_kind,
+               p.etf_id, b.name, b.is_active, lp.cur_date, lp.prev_date,
+               NULL AS cur_weight_pct, NULL AS cur_shares,
+               p.weight_pct AS prev_weight_pct, p.shares AS prev_shares
+        FROM latest_pair lp
+        JOIN etf_holdings p
+          ON p.etf_id = lp.etf_id AND p.date = lp.prev_date AND p.stock_id = :sid
+        JOIN etf_basic b ON b.etf_id = p.etf_id
+        LEFT JOIN etf_holdings h
+          ON h.etf_id = lp.etf_id AND h.date = lp.cur_date AND h.stock_id = :sid
+        WHERE lp.prev_date IS NOT NULL
+          AND lp.prev_date < lp.cur_date
+          AND h.stock_id IS NULL
+        """
+    )
+    if scoped_ids is not None:
+        stmt = stmt.bindparams(bindparam("scoped_ids", expanding=True))
+    rows = db.execute(stmt, params).fetchall()
     items: list[dict[str, Any]] = []
-    for eid, name, is_active, cur_d, weight, shares, prev_d, prev_sh_raw in rows:
-        cur_sh = _finite_float(shares, 0.0)
-        weight_clean = _optional_finite_float(weight)
-        if prev_d is not None:
-            prev_sh = _finite_float(prev_sh_raw, 0.0)
-            raw_diff = cur_sh - prev_sh
-            change_shares: float | None = raw_diff if math.isfinite(raw_diff) else None
+    recent_exits: list[dict[str, Any]] = []
+    for (
+        row_kind,
+        eid,
+        name,
+        is_active,
+        cur_d,
+        prev_d,
+        cur_wt_raw,
+        cur_sh_raw,
+        prev_wt_raw,
+        prev_sh_raw,
+    ) in rows:
+        if row_kind == "current":
+            cur_sh = _finite_float(cur_sh_raw, 0.0)
+            weight_clean = _optional_finite_float(cur_wt_raw)
+            if prev_d is not None:
+                prev_sh = _finite_float(prev_sh_raw, 0.0)
+                raw_diff = cur_sh - prev_sh
+                change_shares: float | None = raw_diff if math.isfinite(raw_diff) else None
+            else:
+                change_shares = None
+            items.append({
+                "etf_id": str(eid),
+                "etf_name": name,
+                "is_active": bool(is_active),
+                "as_of": str(cur_d),
+                "weight_pct": weight_clean,
+                "shares": cur_sh,
+                "change_shares": change_shares,
+            })
         else:
-            change_shares = None
-        items.append({
-            "etf_id": str(eid),
-            "etf_name": name,
-            "is_active": bool(is_active),
-            "as_of": str(cur_d),
-            "weight_pct": weight_clean,
-            "shares": cur_sh,
-            "change_shares": change_shares,
-        })
+            raw_prev_wt = _optional_finite_float(prev_wt_raw)
+            raw_prev_sh = _optional_finite_float(prev_sh_raw)
+            prev_wt_clean = raw_prev_wt if (raw_prev_wt is not None and raw_prev_wt >= 0.0) else None
+            prev_sh_clean = raw_prev_sh if (raw_prev_sh is not None and raw_prev_sh >= 0.0) else None
+            change_sh: float | None = (
+                (0.0 if prev_sh_clean == 0.0 else -prev_sh_clean)
+                if prev_sh_clean is not None and math.isfinite(-prev_sh_clean)
+                else None
+            )
+            change_wt: float | None = (
+                (0.0 if prev_wt_clean == 0.0 else -prev_wt_clean)
+                if prev_wt_clean is not None and math.isfinite(-prev_wt_clean)
+                else None
+            )
+            recent_exits.append({
+                "etf_id": str(eid),
+                "etf_name": name,
+                "is_active": bool(is_active),
+                "prev_date": str(prev_d),
+                "cur_date": str(cur_d),
+                "prev_weight_pct": prev_wt_clean,
+                "prev_shares": prev_sh_clean,
+                "change_shares": change_sh,
+                "change_weight_pct": change_wt,
+            })
     items.sort(key=lambda row: (-_finite_float(row.get("weight_pct"), 0.0), str(row["etf_id"])))
-    return {"stock_id": stock_id, "holder_count": len(items), "items": items}
+    recent_exits.sort(
+        key=lambda row: (
+            -abs(_finite_float(row.get("change_shares"), 0.0)),
+            -_finite_float(row.get("prev_weight_pct"), 0.0),
+            str(row["etf_id"]),
+        )
+    )
+    return {
+        "stock_id": stock_id,
+        "holder_count": len(items),
+        "items": items,
+        "exited_etf_count": len(recent_exits),
+        "recent_exits": recent_exits,
+    }
+
+
+def empty_etf_exposure_payload(stock_id: str) -> dict[str, Any]:
+    """Canonical empty per-stock ETF exposure contract (shared by live API & static export)."""
+    return {
+        "stock_id": stock_id,
+        "holder_count": 0,
+        "items": [],
+        "exited_etf_count": 0,
+        "recent_exits": [],
+        "total_weight_pct": 0.0,
+        "net_change_shares": 0,
+        "buying_etf_count": 0,
+        "selling_etf_count": 0,
+        "signal": "none",
+        "top_holdings": [],
+        "top_buying": [],
+        "top_selling": [],
+    }
+
+
+def build_stock_etf_exposure(
+    stock_id: str,
+    items: list[dict[str, Any]],
+    recent_exits: list[dict[str, Any]] | None = None,
+) -> dict[str, Any]:
+    """Build deterministic per-stock ETF exposure dict from current holders and recent exits."""
+    sorted_items = sorted(
+        list(items or []),
+        key=lambda row: (-_finite_float(row.get("weight_pct"), 0.0), str(row.get("etf_id") or "")),
+    )
+    sorted_exits = sorted(
+        list(recent_exits or []),
+        key=lambda row: (
+            -abs(_finite_float(row.get("change_shares"), 0.0)),
+            -_finite_float(row.get("prev_weight_pct"), 0.0),
+            str(row.get("etf_id") or ""),
+        ),
+    )
+    if not sorted_items and not sorted_exits:
+        return empty_etf_exposure_payload(stock_id)
+
+    comparable_items = [
+        row for row in sorted_items if _optional_finite_float(row.get("change_shares")) is not None
+    ]
+    comparable_exits = [
+        row for row in sorted_exits if _optional_finite_float(row.get("change_shares")) is not None
+    ]
+    comparable_all = comparable_items + comparable_exits
+
+    buying = [
+        row for row in comparable_items if _finite_float(row.get("change_shares"), 0.0) > 0.0
+    ]
+    selling_items = [
+        row for row in comparable_items if _finite_float(row.get("change_shares"), 0.0) < 0.0
+    ]
+    selling_exits = [
+        row for row in comparable_exits if _finite_float(row.get("change_shares"), 0.0) < 0.0
+    ]
+    buying_etf_count = len(buying)
+    selling_etf_count = len(selling_items) + len(selling_exits)
+
+    top_buying = sorted(
+        buying,
+        key=lambda row: (
+            -_finite_float(row.get("change_shares"), 0.0),
+            str(row.get("etf_id") or ""),
+        ),
+    )[:5]
+    normalized_exit_sells = [
+        {
+            "etf_id": str(row.get("etf_id") or ""),
+            "etf_name": row.get("etf_name"),
+            "is_active": bool(row.get("is_active")),
+            "as_of": row.get("cur_date"),
+            "weight_pct": 0.0,
+            "shares": 0.0,
+            "change_shares": _optional_finite_float(row.get("change_shares")),
+        }
+        for row in selling_exits
+    ]
+    top_selling = sorted(
+        selling_items + normalized_exit_sells,
+        key=lambda row: (
+            _finite_float(row.get("change_shares"), 0.0),
+            str(row.get("etf_id") or ""),
+        ),
+    )[:5]
+
+    if not comparable_all:
+        net_change_shares: int | None = None
+        signal = "insufficient_history"
+    else:
+        raw_net_change = sum(
+            _finite_float(row.get("change_shares"), 0.0) for row in comparable_all
+        )
+        net_change_fin = raw_net_change if math.isfinite(raw_net_change) else None
+        net_change_shares = round(net_change_fin) if net_change_fin is not None else None
+        if (
+            buying_etf_count > 0
+            and net_change_fin is not None
+            and net_change_fin > 0
+            and buying_etf_count >= selling_etf_count
+        ):
+            signal = "net_inflow"
+        elif (
+            selling_etf_count > 0
+            and net_change_fin is not None
+            and net_change_fin < 0
+            and selling_etf_count >= buying_etf_count
+        ):
+            signal = "net_outflow"
+        else:
+            signal = "mixed"
+
+    raw_total_weight = sum(_finite_float(row.get("weight_pct"), 0.0) for row in sorted_items)
+    total_weight_pct = round(raw_total_weight, 2) if math.isfinite(raw_total_weight) else None
+    return {
+        "stock_id": stock_id,
+        "holder_count": len(sorted_items),
+        "items": sorted_items,
+        "exited_etf_count": len(sorted_exits),
+        "recent_exits": sorted_exits,
+        "total_weight_pct": total_weight_pct,
+        "net_change_shares": net_change_shares,
+        "buying_etf_count": buying_etf_count,
+        "selling_etf_count": selling_etf_count,
+        "signal": signal,
+        "top_holdings": sorted_items[:8],
+        "top_buying": top_buying,
+        "top_selling": top_selling,
+    }
 
 
 def stock_etf_exposure(
@@ -1243,36 +1993,11 @@ def stock_etf_exposure(
 ) -> dict[str, Any]:
     """Compact ETF holding/flow interpretation for one stock workbench."""
     payload = stock_etf_reverse_lookup(db, stock_id, as_of=as_of)
-    items = payload.get("items") or []
-    comparable = [row for row in items if _optional_finite_float(row.get("change_shares")) is not None]
-    raw_net_change = sum(_finite_float(row.get("change_shares"), 0.0) for row in comparable)
-    net_change_fin = raw_net_change if math.isfinite(raw_net_change) else None
-    buying = [row for row in comparable if _finite_float(row.get("change_shares"), 0.0) > 0.0]
-    selling = [row for row in comparable if _finite_float(row.get("change_shares"), 0.0) < 0.0]
-    ranked = sorted(items, key=lambda row: (-_finite_float(row.get("weight_pct"), 0.0), str(row.get("etf_id") or "")))
-    top_buying = sorted(buying, key=lambda row: _finite_float(row.get("change_shares"), 0.0), reverse=True)[:5]
-    top_selling = sorted(selling, key=lambda row: _finite_float(row.get("change_shares"), 0.0))[:5]
-    if not comparable:
-        signal = "insufficient_history"
-    elif net_change_fin is not None and net_change_fin > 0 and len(buying) >= len(selling):
-        signal = "net_inflow"
-    elif net_change_fin is not None and net_change_fin < 0 and len(selling) > len(buying):
-        signal = "net_outflow"
-    else:
-        signal = "mixed"
-    raw_total_weight = sum(_finite_float(row.get("weight_pct"), 0.0) for row in items)
-    total_weight_pct = round(raw_total_weight, 2) if math.isfinite(raw_total_weight) else None
-    return {
-        **payload,
-        "total_weight_pct": total_weight_pct,
-        "net_change_shares": round(net_change_fin) if net_change_fin is not None else None,
-        "buying_etf_count": len(buying),
-        "selling_etf_count": len(selling),
-        "signal": signal,
-        "top_holdings": ranked[:8],
-        "top_buying": top_buying,
-        "top_selling": top_selling,
-    }
+    return build_stock_etf_exposure(
+        stock_id,
+        payload.get("items") or [],
+        payload.get("recent_exits") or [],
+    )
 
 
 def etf_top_holdings_ranking(
@@ -1283,47 +2008,76 @@ def etf_top_holdings_ranking(
 ) -> dict[str, Any]:
     """ETF 重倉股排行：最新快照中，個股被持有的合計權重與 ETF 檔數。"""
     as_of_iso = _normalize_as_of(as_of)
-    latest = latest_holding_date(db, as_of=as_of_iso)
+    scoped_ids = _scoped_etf_ids(db)
+    if scoped_ids == []:
+        return {"as_of": None, "items": []}
+    has_basic = True if scoped_ids is not None else _has_etf_basic_rows(db)
+    basic_join = (
+        "JOIN etf_basic b ON b.etf_id = h.etf_id"
+        if has_basic
+        else "LEFT JOIN etf_basic b ON b.etf_id = h.etf_id"
+    )
+    is_active_expr = "b.is_active" if has_basic else "COALESCE(b.is_active, 0)"
+    cond = f"AND {is_active_expr}=1" if only_active else ""
+    scoped_cond = "AND h.etf_id IN :scoped_ids" if scoped_ids is not None else ""
+    as_of_h_cond = "AND h.date <= :as_of" if as_of_iso is not None else ""
+    latest_params: dict[str, Any] = {}
+    if as_of_iso is not None:
+        latest_params["as_of"] = as_of_iso
+    latest_stmt = text(
+        f"""
+        SELECT MAX(h.date)
+        FROM etf_holdings h
+        {basic_join}
+        WHERE 1=1 {as_of_h_cond} {cond} {scoped_cond}
+        """
+    )
+    if scoped_ids is not None:
+        latest_stmt = latest_stmt.bindparams(bindparam("scoped_ids", expanding=True))
+        latest_params["scoped_ids"] = scoped_ids
+    latest_row = db.execute(latest_stmt, latest_params).fetchone()
+    latest = str(latest_row[0]) if latest_row and latest_row[0] else None
     if not latest:
         return {"as_of": None, "items": []}
-    cond = "AND b.is_active=1" if only_active else ""
+
     as_of_cond = "AND h2.date <= :as_of" if as_of_iso is not None else ""
     params: dict[str, Any] = {"n": limit}
     if as_of_iso is not None:
         params["as_of"] = as_of_iso
-    rows = db.execute(
-        text(
-            f"""
-            SELECT h.stock_id, MAX(h.stock_name) AS stock_name,
-                   COUNT(DISTINCT h.etf_id) AS etf_count,
-                   SUM(
-                       CASE
-                           WHEN typeof(h.weight_pct) IN ('integer', 'real')
-                            AND h.weight_pct >= 0 AND h.weight_pct < 9e999
-                           THEN h.weight_pct ELSE 0.0
-                       END
-                   ) AS total_weight,
-                   AVG(
-                       CASE
-                           WHEN typeof(h.weight_pct) IN ('integer', 'real')
-                            AND h.weight_pct >= 0 AND h.weight_pct < 9e999
-                           THEN h.weight_pct ELSE NULL
-                       END
-                   ) AS avg_weight
-            FROM etf_holdings h
-            JOIN etf_basic b ON b.etf_id = h.etf_id
-            WHERE h.date = (
-                SELECT MAX(date) FROM etf_holdings h2
-                WHERE h2.etf_id = h.etf_id {as_of_cond}
-            )
-              {cond}
-            GROUP BY h.stock_id
-            ORDER BY etf_count DESC, total_weight DESC, h.stock_id ASC
-            LIMIT :n
-            """
-        ),
-        params,
-    ).fetchall()
+    rows_stmt = text(
+        f"""
+        SELECT h.stock_id, MAX(h.stock_name) AS stock_name,
+               COUNT(DISTINCT h.etf_id) AS etf_count,
+               SUM(
+                   CASE
+                       WHEN typeof(h.weight_pct) IN ('integer', 'real')
+                        AND h.weight_pct >= 0 AND h.weight_pct < 9e999
+                       THEN h.weight_pct ELSE 0.0
+                   END
+               ) AS total_weight,
+               AVG(
+                   CASE
+                       WHEN typeof(h.weight_pct) IN ('integer', 'real')
+                        AND h.weight_pct >= 0 AND h.weight_pct < 9e999
+                       THEN h.weight_pct ELSE NULL
+                   END
+               ) AS avg_weight
+        FROM etf_holdings h
+        {basic_join}
+        WHERE h.date = (
+            SELECT MAX(date) FROM etf_holdings h2
+            WHERE h2.etf_id = h.etf_id {as_of_cond}
+        )
+          {cond} {scoped_cond}
+        GROUP BY h.stock_id
+        ORDER BY etf_count DESC, total_weight DESC, h.stock_id ASC
+        LIMIT :n
+        """
+    )
+    if scoped_ids is not None:
+        rows_stmt = rows_stmt.bindparams(bindparam("scoped_ids", expanding=True))
+        params["scoped_ids"] = scoped_ids
+    rows = db.execute(rows_stmt, params).fetchall()
     items = [
         {
             "stock_id": str(r[0]),
@@ -1436,41 +2190,72 @@ def daily_etf_changes(
     """
     彙總所有 ETF 相對前一快照日的持股加減碼明細（每日加減倉）。
     """
-    cond = ""
-    if only_active:
-        cond = "AND b.is_active=1"
-    etfs = db.execute(
-        text(
-            f"""
-            SELECT DISTINCT h.etf_id, b.name
-            FROM etf_holdings h
-            JOIN etf_basic b ON b.etf_id = h.etf_id
-            WHERE 1=1 {cond}
-            ORDER BY h.etf_id
-            """
-        )
-    ).fetchall()
+    scoped_ids = _scoped_etf_ids(db)
+    if scoped_ids == []:
+        return {
+            "as_of": None,
+            "prev_date": None,
+            "count": 0,
+            "items": [],
+            "message": "尚無可加減倉比較（需至少兩個快照日；可執行 import-github-history 回補）",
+        }
+    has_basic = True if scoped_ids is not None else _has_etf_basic_rows(db)
+    basic_join = (
+        "JOIN etf_basic b ON b.etf_id = h.etf_id"
+        if has_basic
+        else "LEFT JOIN etf_basic b ON b.etf_id = h.etf_id"
+    )
+    is_active_expr = "b.is_active" if has_basic else "COALESCE(b.is_active, 0)"
+    name_expr = "b.name" if has_basic else "COALESCE(b.name, h.etf_id)"
+    cond = f"AND {is_active_expr}=1" if only_active else ""
+    scoped_cond = "AND h.etf_id IN :scoped_ids" if scoped_ids is not None else ""
+    etfs_stmt = text(
+        f"""
+        SELECT DISTINCT h.etf_id, {name_expr}
+        FROM etf_holdings h
+        {basic_join}
+        WHERE 1=1 {cond} {scoped_cond}
+        ORDER BY h.etf_id
+        """
+    )
+    etfs_params: dict[str, Any] = {}
+    if scoped_ids is not None:
+        etfs_stmt = etfs_stmt.bindparams(bindparam("scoped_ids", expanding=True))
+        etfs_params["scoped_ids"] = scoped_ids
+    etfs = db.execute(etfs_stmt, etfs_params).fetchall()
     closes_cache: dict[str, dict[str, float]] = {}
     items: list[dict[str, Any]] = []
-    as_of_used: str | None = None
-    prev_used: str | None = None
+    included_dates: list[tuple[str, str | None]] = []
     for eid, ename in etfs:
         diff = etf_holdings_diff(db, str(eid), as_of=as_of, closes_cache=closes_cache)
         if diff.get("is_baseline") or not diff.get("items"):
             continue
-        as_of_used = as_of_used or diff.get("as_of")
-        prev_used = prev_used or diff.get("prev_date")
+        diff_as_of = diff.get("as_of")
+        diff_prev = diff.get("prev_date")
+        if diff_as_of:
+            included_dates.append((str(diff_as_of), str(diff_prev) if diff_prev else None))
         for row in diff["items"]:
             if row.get("status") in ("unchanged", "baseline"):
                 continue
             items.append({
                 "etf_id": str(eid),
                 "etf_name": ename,
-                "as_of": diff.get("as_of"),
-                "prev_date": diff.get("prev_date"),
+                "as_of": diff_as_of,
+                "prev_date": diff_prev,
                 **row,
             })
-    items.sort(key=lambda x: abs(_finite_float(x.get("change_value"), 0.0)), reverse=True)
+    as_of_used = max((d for d, _ in included_dates), default=None)
+    prev_candidates = [p for d, p in included_dates if d == as_of_used and p]
+    prev_used = max(prev_candidates) if prev_candidates else None
+    items.sort(
+        key=lambda x: (
+            x.get("change_value") is None,
+            -abs(_finite_float(x.get("change_value"), 0.0)),
+            -abs(_finite_float(x.get("change_shares"), 0.0)),
+            str(x.get("etf_id") or ""),
+            str(x.get("stock_id") or ""),
+        )
+    )
     if limit > 0:
         items = items[:limit]
     return {

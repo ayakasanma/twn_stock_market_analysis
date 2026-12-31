@@ -8,7 +8,10 @@ from sqlalchemy.orm import Session
 
 from backend.services.chip_strength import chip_strength_series, chip_strength_summary
 from backend.services.derivatives_loader import derivative_snapshot
-from backend.services.etf_holdings_loader import stock_etf_exposure
+from backend.services.etf_holdings_loader import (
+    empty_etf_exposure_payload,
+    stock_etf_exposure,
+)
 from backend.services.institutional_behavior import chip_conclusion, institutional_behavior_summary
 from backend.services.key_branch_analyzer import (
     _build_recent_battle,
@@ -18,6 +21,7 @@ from backend.services.key_branch_analyzer import (
 from backend.services.kline_read import get_kline_series, get_stock_name
 from backend.services.pattern_detector import detect_patterns
 from backend.services.scheduled_refresh import taipei_today
+from backend.services.sql_compat import table_columns
 from backend.services.supply_chain_intelligence import SupplyChainExportCache, supply_chain_snapshot
 from backend.services.valuation_engine import get_valuation
 from backend.services.warrant_flow import warrant_flow_snapshot
@@ -32,6 +36,75 @@ def _as_date(value: Any) -> date:
         return datetime.strptime(str(value or "")[:10], "%Y-%m-%d").date()
     except Exception:
         return taipei_today()
+
+
+def _parse_strict_iso_date(value: Any) -> date | None:
+    if isinstance(value, datetime):
+        return value.date()
+    if isinstance(value, date):
+        return value
+    if value is None or isinstance(value, (bytes, bytearray, bool)):
+        return None
+    raw_full = str(value).strip()
+    if len(raw_full) < 10 or (len(raw_full) > 10 and raw_full[10] not in ("T", "t", " ")):
+        return None
+    raw = raw_full[:10]
+    if raw[4] != "-" or raw[7] != "-":
+        return None
+    if not (
+        raw[:4].isascii()
+        and raw[:4].isdigit()
+        and raw[5:7].isascii()
+        and raw[5:7].isdigit()
+        and raw[8:10].isascii()
+        and raw[8:10].isdigit()
+    ):
+        return None
+    try:
+        return date.fromisoformat(raw)
+    except (TypeError, ValueError, OverflowError):
+        return None
+
+
+def _resolve_valuation_as_of(
+    db: Session,
+    stock_id: str,
+    fallback_as_of: date,
+    *,
+    export_context: dict[str, Any] | None = None,
+) -> date:
+    snap_as_of_map = (
+        export_context.get("valuation_as_of_by_stock") if export_context else None
+    )
+    if isinstance(snap_as_of_map, dict):
+        parsed = _parse_strict_iso_date(snap_as_of_map.get(stock_id))
+        return parsed if parsed is not None else fallback_as_of
+    if hasattr(db, "get_bind"):
+        try:
+            if "as_of" not in table_columns(db, "valuation_snapshot"):
+                return fallback_as_of
+        except Exception:
+            try:
+                db.rollback()
+            except Exception:
+                pass
+            return fallback_as_of
+    try:
+        row = db.execute(
+            text("SELECT as_of FROM valuation_snapshot WHERE stock_id = :sid"),
+            {"sid": stock_id},
+        ).fetchone()
+    except Exception:
+        try:
+            db.rollback()
+        except Exception:
+            pass
+        return fallback_as_of
+    if row and row[0] is not None:
+        parsed = _parse_strict_iso_date(row[0])
+        if parsed is not None:
+            return parsed
+    return fallback_as_of
 
 
 def stock_analysis_payload(
@@ -119,30 +192,26 @@ def stock_analysis_payload(
 
     etf_preload = export_context.get("etf_exposure_by_stock") if export_context else None
     if etf_preload is not None:
-        etf_payload = etf_preload.get(stock_id) or {
-            "stock_id": stock_id,
-            "holder_count": 0,
-            "items": [],
-            "total_weight_pct": 0.0,
-            "net_change_shares": 0,
-            "buying_etf_count": 0,
-            "selling_etf_count": 0,
-            "signal": "insufficient_history",
-            "top_holdings": [],
-            "top_buying": [],
-            "top_selling": [],
-        }
+        etf_payload = etf_preload.get(stock_id)
+        if etf_payload is None:
+            etf_payload = empty_etf_exposure_payload(stock_id)
     else:
         etf_payload = stock_etf_exposure(db, stock_id)
 
     derivatives_preload = export_context.get("derivatives_cache") if export_context else None
     warrant_preload = export_context.get("warrant_cache") if export_context else None
+    valuation_as_of = _resolve_valuation_as_of(
+        db,
+        stock_id,
+        as_of,
+        export_context=export_context,
+    )
 
     return {
         "stock_id": stock_id,
         "name": stock_name,
         "as_of": str(as_of),
-        "valuation": get_valuation(db, stock_id, as_of=as_of),
+        "valuation": get_valuation(db, stock_id, as_of=valuation_as_of),
         "chip": chip,
         "chip_series": chip_series,
         "patterns": patterns,

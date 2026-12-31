@@ -70,6 +70,20 @@ class EtfFrontendLayoutTests(unittest.TestCase):
         self.assertIn('`${target}?refresh=${Date.now()}`', cache)
         self.assertIn('cache: force ? "reload"', cache)
 
+    def test_m4_workbench_uses_backend_score_breakdown_and_hoisted_compare_tray(self):
+        workbench = Path(
+            "frontend/src/components/etf/EtfExplorerWorkbench.vue"
+        ).read_text(encoding="utf-8")
+        flow = Path("frontend/src/views/EtfFlow.vue").read_text(encoding="utf-8")
+
+        self.assertNotIn("parsed - 45", workbench)
+        self.assertNotIn("parsed * 4", workbench)
+        self.assertIn("selectedBreakdown", workbench)
+        self.assertIn("<EtfCompareTray", flow)
+        self.assertIn("/api/etf/top-holdings?only_active=false", flow)
+        self.assertNotIn("/api/etf/top-holdings?only_active=true", flow)
+
 
 if __name__ == "__main__":
     unittest.main()
+

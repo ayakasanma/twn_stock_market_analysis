@@ -102,51 +102,123 @@ def _stock_ids_4digit(db: Session) -> list[str]:
     return [str(r[0]) for r in rows if r and r[0]]
 
 
+_BASIC_EPS_EXACT = frozenset(
+    {"基本每股盈餘", "基本每股盈餘(元)", "基本每股盈餘（元）", "基本每股盈餘合計"}
+)
+_DILUTED_EPS_EXACT = frozenset(
+    {"稀釋每股盈餘", "稀釋每股盈餘(元)", "稀釋每股盈餘（元）", "稀釋每股盈餘合計"}
+)
+_BASIC_EPS_DISQUALIFIERS = ("停業", "稀釋", "稅前")
+_DILUTED_EPS_DISQUALIFIERS = ("停業", "稅前")
+
+
+def _eps_basic_priority(label: str) -> int | None:
+    s = str(label or "").strip()
+    if not s:
+        return None
+    if any(bad in s for bad in _BASIC_EPS_DISQUALIFIERS):
+        return None
+    if s in _BASIC_EPS_EXACT:
+        return 0
+    if "基本每股盈餘" in s:
+        if "繼續營業" not in s:
+            return 1
+        return 2
+    if "每股盈餘" in s:
+        return 3
+    if s.upper() == "EPS":
+        return 4
+    return None
+
+
+def _eps_diluted_priority(label: str) -> int | None:
+    s = str(label or "").strip()
+    if not s:
+        return None
+    if any(bad in s for bad in _DILUTED_EPS_DISQUALIFIERS):
+        return None
+    if s in _DILUTED_EPS_EXACT:
+        return 0
+    if "稀釋每股盈餘" in s:
+        if "繼續營業" not in s:
+            return 1
+        return 2
+    return None
+
+
 def _pick_eps_from_fs(fs_df: pd.DataFrame) -> pd.DataFrame:
     """
-    從財報明細挑出 EPS 欄位：
-    - 優先 type 含「基本每股盈餘」
-    - 次選 type 含「每股盈餘」
+    從財報明細決定性挑出 EPS 欄位（以優先序挑選，不使用 .max() 避免混入較大的繼續營業或稅前數值）：
+    - eps_basic: 精確「基本每股盈餘」 > 非繼續營業/非稅前「基本每股盈餘」 > 繼續營業基本每股盈餘 > 一般每股盈餘 > 泛用 type="EPS"
+    - eps_diluted: 精確「稀釋每股盈餘」 > 非繼續營業/非稅前「稀釋每股盈餘」 > 繼續營業稀釋每股盈餘
     """
     if fs_df.empty:
         return pd.DataFrame(columns=["date", "stock_id", "eps_basic", "eps_diluted"])
 
     x = fs_df.copy()
-    x["type"] = x["type"].astype(str)
+    x["type"] = x["type"].fillna("").astype(str)
+    has_origin = "origin_name" in x.columns
+    if has_origin:
+        x["origin_name"] = x["origin_name"].fillna("").astype(str)
     x["value"] = pd.to_numeric(x["value"], errors="coerce")
-    x = x.dropna(subset=["value"])
+    x = x[x["value"].apply(lambda v: v is not None and math.isfinite(float(v)))]
     x["date"] = pd.to_datetime(x["date"], errors="coerce")
     x = x.dropna(subset=["date"])
+    if x.empty:
+        return pd.DataFrame(columns=["date", "stock_id", "eps_basic", "eps_diluted"])
     x["stock_id"] = x["stock_id"].astype(str)
 
-    basic = x[x["type"].str.contains("基本每股盈餘", na=False)]
-    diluted = x[x["type"].str.contains("稀釋每股盈餘", na=False)]
-    if basic.empty:
-        basic = x[x["type"].str.contains("每股盈餘", na=False)]
+    def _row_priority(row: Any, fn: Any, disqualifiers: tuple[str, ...]) -> int | None:
+        t_str = str(row["type"] or "").strip()
+        o_str = str(row["origin_name"] or "").strip() if has_origin else ""
+        if any(bad in t_str for bad in disqualifiers) or any(bad in o_str for bad in disqualifiers):
+            return None
+        p_type = fn(t_str)
+        p_origin = fn(o_str) if o_str else None
+        if o_str:
+            if p_origin is not None:
+                if t_str.upper() == "EPS" or p_type is None:
+                    return p_origin
+                return min(p_type, p_origin)
+            if t_str.upper() == "EPS" and ("每股盈餘" in o_str or "eps" in o_str.lower()):
+                return None
+        return p_type
 
-    def _agg(df: pd.DataFrame, col: str) -> pd.DataFrame:
-        if df.empty:
+    def _select_by_priority(
+        df: pd.DataFrame,
+        col: str,
+        fn: Any,
+        disqualifiers: tuple[str, ...],
+    ) -> pd.DataFrame:
+        priorities = [_row_priority(r, fn, disqualifiers) for _, r in df.iterrows()]
+        sub = df.copy()
+        sub["_priority"] = priorities
+        sub = sub.dropna(subset=["_priority"])
+        if sub.empty:
             return pd.DataFrame(columns=["date", "stock_id", col])
-        g = (
-            df.sort_values(["stock_id", "date"])
-            .groupby(["date", "stock_id"], as_index=False)["value"]
-            .max()
+        sub["_priority"] = sub["_priority"].astype(int)
+        selected = (
+            sub.sort_values(["stock_id", "date", "_priority"], kind="mergesort")
+            .drop_duplicates(subset=["date", "stock_id"], keep="first")[["date", "stock_id", "value"]]
             .rename(columns={"value": col})
         )
-        return g
+        return selected
 
-    b = _agg(basic, "eps_basic")
-    d = _agg(diluted, "eps_diluted")
+    b = _select_by_priority(x, "eps_basic", _eps_basic_priority, _BASIC_EPS_DISQUALIFIERS)
+    d = _select_by_priority(x, "eps_diluted", _eps_diluted_priority, _DILUTED_EPS_DISQUALIFIERS)
     out = pd.merge(b, d, on=["date", "stock_id"], how="outer")
     return out
 
 
 def _to_float(v: Any) -> float | None:
+    if v is None or isinstance(v, bool):
+        return None
     try:
         s = str(v).strip().replace(",", "")
-        if s in {"", "-", "--", "N/A", "nan"}:
+        if s.lower() in {"", "-", "--", "n/a", "na", "nan", "none", "null"}:
             return None
-        return float(s)
+        fv = float(s)
+        return fv if math.isfinite(fv) else None
     except Exception:
         return None
 
@@ -180,7 +252,7 @@ def _parse_twse_monthly_csv(raw: str, revenue_year: int, revenue_month: int) -> 
         if idx_sid >= len(cells) or idx_rev >= len(cells):
             continue
         sid = cells[idx_sid].replace('"', "").replace("'", "").strip()
-        if not (sid.isdigit() and len(sid) == 4):
+        if not (sid.isascii() and sid.isdigit() and len(sid) == 4):
             continue
         rev = _to_float(cells[idx_rev])
         if rev is None:
@@ -218,7 +290,7 @@ def _fetch_twse_monthly_revenue(roc_year: int, month: int, market: str) -> list[
             resp = requests.get(
                 url,
                 timeout=25,
-                verify=False,
+                verify=True,
                 headers={"User-Agent": "Mozilla/5.0"},
             )
             if resp.status_code != 200:
@@ -308,11 +380,41 @@ def _upsert_monthly_revenue_rows(db: Session, rows: list[dict[str, Any]]) -> int
     return upsert_many(db, sql, payload, commit=True)
 
 
+def _parse_valid_int_in_range(raw: Any, lo: int, hi: int) -> int | None:
+    if raw is None or isinstance(raw, bool) or (
+        type(raw).__module__ == "numpy" and type(raw).__name__ in ("bool", "bool_")
+    ):
+        return None
+    if isinstance(raw, int):
+        val = int(raw)
+    elif isinstance(raw, float):
+        if not math.isfinite(raw) or not raw.is_integer():
+            return None
+        val = int(raw)
+    elif isinstance(raw, str):
+        s = raw.strip()
+        if not s or not (s.isascii() and s.isdigit() and len(s) <= 4):
+            return None
+        try:
+            val = int(s)
+        except ValueError:
+            return None
+    else:
+        try:
+            fv = float(raw)
+            if not math.isfinite(fv) or not fv.is_integer():
+                return None
+            val = int(fv)
+        except (TypeError, ValueError, OverflowError):
+            return None
+    return val if lo <= val <= hi else None
+
+
 def _recalc_monthly_revenue_yoy(db: Session) -> int:
     rows = db.execute(
         text(
             """
-            SELECT date, stock_id, revenue, revenue_year, revenue_month
+            SELECT date, stock_id, revenue, revenue_year, revenue_month, yoy_pct
             FROM monthly_revenue
             ORDER BY stock_id, date
             """
@@ -321,8 +423,8 @@ def _recalc_monthly_revenue_yoy(db: Session) -> int:
     if not rows:
         return 0
     rev_lookup: dict[tuple[str, int, int], float] = {}
-    parsed_rows: list[tuple[str, str, float, int, int]] = []
-    for d_raw, sid_raw, rev_raw, ry_raw, rm_raw in rows:
+    parsed_rows: list[tuple[str, str, float, int, int, float | None]] = []
+    for d_raw, sid_raw, rev_raw, ry_raw, rm_raw, existing_yoy_raw in rows:
         rev = _safe_float(rev_raw)
         if rev is None:
             continue
@@ -332,19 +434,25 @@ def _recalc_monthly_revenue_yoy(db: Session) -> int:
             d_obj = date.fromisoformat(d_s)
         except ValueError:
             continue
-        ry = int(ry_raw) if ry_raw is not None else d_obj.year
-        rm = int(rm_raw) if rm_raw is not None else d_obj.month
+        ry_cand = _parse_valid_int_in_range(ry_raw, 1900, 2200)
+        rm_cand = _parse_valid_int_in_range(rm_raw, 1, 12)
+        if ry_cand is not None and rm_cand is not None:
+            ry, rm = ry_cand, rm_cand
+        else:
+            ry, rm = d_obj.year, d_obj.month
         rev_lookup[(sid, ry, rm)] = rev
-        parsed_rows.append((d_obj.isoformat(), sid, rev, ry, rm))
+        parsed_rows.append((str(d_raw), sid, rev, ry, rm, _safe_float(existing_yoy_raw)))
 
     now_s = datetime.now().isoformat(timespec="seconds")
     updates: list[dict[str, Any]] = []
-    for d_iso, sid, rev, ry, rm in parsed_rows:
+    for d_iso, sid, rev, ry, rm, existing_yoy in parsed_rows:
         prev_rev = rev_lookup.get((sid, ry - 1, rm))
         if prev_rev is None or prev_rev <= 0:
             continue
         yoy = _safe_float((rev - prev_rev) / prev_rev * 100.0)
         if yoy is None:
+            continue
+        if existing_yoy is not None and abs(existing_yoy - yoy) < 1e-6:
             continue
         updates.append({"yoy": yoy, "u": now_s, "d": d_iso, "sid": sid})
 
@@ -371,12 +479,21 @@ def _load_monthly_revenue_from_twse_openapi_latest(db: Session, sid_set: set[str
     rows: list[dict[str, Any]] = []
     for u in urls:
         try:
-            arr = requests.get(u, timeout=45, verify=False).json()
+            resp = requests.get(
+                u,
+                timeout=45,
+                verify=True,
+                headers={"User-Agent": "twn-stock-market-analysis/1.0"},
+            )
+            resp.raise_for_status()
+            arr = resp.json()
         except Exception:
             arr = []
         if not isinstance(arr, list) or not arr:
             continue
         sample = arr[0]
+        if not isinstance(sample, dict):
+            continue
         k_sid = next((k for k in ("公司代號", "SecuritiesCompanyCode", "Code") if k in sample), None)
         k_ym = next((k for k in ("資料年月", "YearMonth") if k in sample), None)
         k_rev = next((k for k in ("營業收入-當月營收", "MonthlyRevenue", "Revenue") if k in sample), None)
@@ -387,20 +504,27 @@ def _load_monthly_revenue_from_twse_openapi_latest(db: Session, sid_set: set[str
         if not (k_sid and k_ym and k_rev):
             continue
         for r in arr:
+            if not isinstance(r, dict):
+                continue
             sid = str(r.get(k_sid) or "").strip()
             if sid not in sid_set:
                 continue
             ym = str(r.get(k_ym) or "").strip()
-            if not (ym.isdigit() and len(ym) == 5):
+            if not (ym.isascii() and ym.isdigit() and len(ym) == 5):
                 continue
-            roc_y = int(ym[:3])
-            mm = int(ym[3:5])
-            if not (1 <= mm <= 12):
+            try:
+                roc_y = int(ym[:3])
+                mm = int(ym[3:5])
+            except ValueError:
+                continue
+            if roc_y <= 0 or not (1 <= mm <= 12):
                 continue
             rev = _to_float(r.get(k_rev))
             if rev is None:
                 continue
             ad_y = roc_y + 1911
+            if not (1900 <= ad_y <= 2200):
+                continue
             rows.append(
                 {
                     "date": date(ad_y, mm, 1).isoformat(),
@@ -420,15 +544,17 @@ def _load_monthly_revenue_from_twse_openapi_latest(db: Session, sid_set: set[str
 
 
 def load_latest_monthly_revenue(db: Session) -> dict[str, Any]:
-    """快速同步最新公告月營收，供每日估值刷新使用。"""
+    """快速同步最新公告月營收並立即重算缺失 YoY，供每日估值刷新使用。"""
     ensure_financial_tables(db)
     sid_set = set(_stock_ids_4digit(db))
     if not sid_set:
-        return {"rows_upserted": 0, "stocks": 0, "status": "no_stock_basic"}
+        return {"rows_upserted": 0, "yoy_updated": 0, "stocks": 0, "status": "no_stock_basic"}
     rows = _load_monthly_revenue_from_twse_openapi_latest(db, sid_set)
+    yoy_updated = _recalc_monthly_revenue_yoy(db)
     latest = db.execute(text("SELECT MAX(date) FROM monthly_revenue")).fetchone()
     return {
         "rows_upserted": rows,
+        "yoy_updated": yoy_updated,
         "stocks": len(sid_set),
         "latest_date": str(latest[0]) if latest and latest[0] else None,
     }
@@ -520,129 +646,114 @@ def _latest_close_on_or_before(db: Session, stock_id: str, d: date) -> float | N
     return float(row[0]) if row and row[0] is not None else None
 
 
-def _fetch_twse_per_map(d: date) -> dict[str, float]:
-    out: dict[str, float] = {}
-    try:
-        j = requests.get(
-            "https://www.twse.com.tw/exchangeReport/BWIBBU_d",
-            params={"response": "json", "date": d.strftime("%Y%m%d"), "selectType": "ALL"},
-            timeout=25,
-            verify=False,
-        ).json()
-        if (j.get("stat") or "").startswith("OK"):
-            for r in (j.get("data") or []):
-                if len(r) < 6:
-                    continue
-                sid = str(r[0]).strip()
-                if not (sid.isdigit() and len(sid) == 4):
-                    continue
-                pe = _to_float(r[4])
-                if pe is not None and pe > 0:
-                    out[sid] = pe
-    except Exception:
-        pass
+def _candidate_trading_dates(d: date, max_lookback_days: int = 7) -> list[date]:
+    """Return weekday candidate dates starting from d and looking back up to max_lookback_days."""
+    out: list[date] = []
+    for offset in range(0, max(0, int(max_lookback_days)) + 1):
+        cand = d - timedelta(days=offset)
+        if cand.weekday() < 5:
+            out.append(cand)
     return out
+
+
+def _fetch_twse_per_map(d: date) -> dict[str, float]:
+    for cand in _candidate_trading_dates(d):
+        out: dict[str, float] = {}
+        try:
+            resp = requests.get(
+                "https://www.twse.com.tw/exchangeReport/BWIBBU_d",
+                params={"response": "json", "date": cand.strftime("%Y%m%d"), "selectType": "ALL"},
+                timeout=25,
+                verify=True,
+                headers={"User-Agent": "twn-stock-market-analysis/1.0"},
+            )
+            resp.raise_for_status()
+            j = resp.json()
+            if not isinstance(j, dict) or not (j.get("stat") or "").startswith("OK"):
+                continue
+            fields = [str(f).strip() for f in (j.get("fields") or [])]
+            sid_idx = next((i for i, f in enumerate(fields) if "代號" in f), 0)
+            pe_idx = next(
+                (i for i, f in enumerate(fields) if "本益比" in f),
+                5 if len(fields) >= 8 else 4,
+            )
+            req_len = max(sid_idx, pe_idx) + 1
+            for r in (j.get("data") or []):
+                if not isinstance(r, (list, tuple)) or len(r) < req_len:
+                    continue
+                sid = str(r[sid_idx]).strip()
+                if not (sid.isascii() and sid.isdigit() and len(sid) == 4):
+                    continue
+                pe = _to_float(r[pe_idx])
+                if pe is not None and math.isfinite(pe) and pe > 0:
+                    out[sid] = pe
+        except Exception:
+            continue
+        if out:
+            return out
+    return {}
 
 
 def _fetch_tpex_per_map(d: date) -> dict[str, float]:
-    out: dict[str, float] = {}
-    try:
-        roc = f"{d.year - 1911:03d}/{d.month:02d}/{d.day:02d}"
-        j = requests.get(
-            "https://www.tpex.org.tw/web/stock/aftertrading/peratio_analysis/pera_result.php",
-            params={"l": "zh-tw", "o": "json", "d": roc},
-            timeout=25,
-            verify=False,
-        ).json()
-        tables = j.get("tables") or []
-        if not tables:
+    for cand in _candidate_trading_dates(d):
+        out: dict[str, float] = {}
+        try:
+            roc = f"{cand.year - 1911:03d}/{cand.month:02d}/{cand.day:02d}"
+            resp = requests.get(
+                "https://www.tpex.org.tw/web/stock/aftertrading/peratio_analysis/pera_result.php",
+                params={"l": "zh-tw", "o": "json", "d": roc},
+                timeout=25,
+                verify=True,
+                headers={"User-Agent": "twn-stock-market-analysis/1.0"},
+            )
+            resp.raise_for_status()
+            j = resp.json()
+            if not isinstance(j, dict):
+                continue
+            tables = j.get("tables") or []
+            if not tables or not isinstance(tables[0], dict):
+                continue
+            fields = [str(f).strip() for f in (tables[0].get("fields") or [])]
+            sid_idx = next((i for i, f in enumerate(fields) if "代號" in f), 0)
+            pe_idx = next((i for i, f in enumerate(fields) if "本益比" in f), 2)
+            req_len = max(sid_idx, pe_idx) + 1
+            data = tables[0].get("data") or []
+            for row in data:
+                if isinstance(row, (list, tuple)):
+                    if len(row) < req_len:
+                        continue
+                    sid = str(row[sid_idx]).strip()
+                    if not (sid.isascii() and sid.isdigit() and len(sid) == 4):
+                        continue
+                    pe = _to_float(row[pe_idx])
+                elif isinstance(row, str):
+                    parts = row.strip().split()
+                    if len(parts) < req_len:
+                        continue
+                    sid = parts[sid_idx].strip()
+                    if not (sid.isascii() and sid.isdigit() and len(sid) == 4):
+                        continue
+                    pe = _to_float(parts[pe_idx])
+                else:
+                    continue
+                if pe is not None and math.isfinite(pe) and pe > 0:
+                    out[sid] = pe
+        except Exception:
+            continue
+        if out:
             return out
-        data = tables[0].get("data") or []
-        for line in data:
-            s = str(line).strip()
-            if not s:
-                continue
-            parts = s.split()
-            if len(parts) < 3:
-                continue
-            sid = parts[0]
-            if not (sid.isdigit() and len(sid) == 4):
-                continue
-            # 第一個可解析數值視為本益比
-            pe = None
-            for token in parts[1:]:
-                f = _to_float(token)
-                if f is not None:
-                    pe = f
-                    break
-            if pe is not None and pe > 0:
-                out[sid] = pe
-    except Exception:
-        pass
-    return out
+    return {}
 
 
 def _load_eps_by_per_quarter(db: Session, start: date, end: date) -> int:
+    """Deprecated safe no-op: NEVER insert 4Q TTM annual close/PE into single-quarter quarterly_eps.
+
+    ``close / PE`` represents 4-quarter trailing annual EPS, not a single quarter. Writing it into
+    single-quarter ``quarterly_eps`` corrupts 4-quarter TTM sums by ~4x (0.25x P/E). Real quarterly
+    EPS must come from MOPS / FinMind / Sinotrade single-quarter loaders.
     """
-    以公開本益比 + 收盤價推估 EPS（EPS ~= close / PE），按季度基準日寫入 quarterly_eps。
-    主要作為財報資料不可用時的穩定 fallback，絕不覆寫真實財報 EPS。
-    """
-    rows_written = 0
-    upsert_sql = """
-    INSERT INTO quarterly_eps(date, stock_id, eps_basic, eps_diluted, source, year, quarter, updated_at)
-    VALUES(:d, :sid, :b, :di, 'pe_implied', :year, :quarter, :u)
-    ON CONFLICT(date, stock_id) DO UPDATE SET
-      eps_basic=CASE
-        WHEN COALESCE(quarterly_eps.source, 'pe_implied')='pe_implied' THEN excluded.eps_basic
-        ELSE quarterly_eps.eps_basic
-      END,
-      eps_diluted=CASE
-        WHEN COALESCE(quarterly_eps.source, 'pe_implied')='pe_implied' THEN excluded.eps_diluted
-        ELSE quarterly_eps.eps_diluted
-      END,
-      source=CASE
-        WHEN COALESCE(quarterly_eps.source, 'pe_implied')='pe_implied' THEN 'pe_implied'
-        ELSE quarterly_eps.source
-      END,
-      year=COALESCE(quarterly_eps.year, excluded.year),
-      quarter=COALESCE(quarterly_eps.quarter, excluded.quarter),
-      updated_at=CASE
-        WHEN COALESCE(quarterly_eps.source, 'pe_implied')='pe_implied' THEN excluded.updated_at
-        ELSE quarterly_eps.updated_at
-      END
-    """
-    for qd in _quarter_marks(start, end):
-        pe_map = {}
-        pe_map.update(_fetch_twse_per_map(qd))
-        pe_map.update(_fetch_tpex_per_map(qd))
-        if not pe_map:
-            continue
-        now_s = datetime.now().isoformat(timespec="seconds")
-        quarter = (qd.month - 1) // 3 + 1
-        batch: list[dict[str, Any]] = []
-        for sid, pe in pe_map.items():
-            if pe <= 0:
-                continue
-            close = _latest_close_on_or_before(db, sid, qd)
-            if close is None or close <= 0:
-                continue
-            eps = _safe_float(close / pe)
-            if eps is None:
-                continue
-            batch.append(
-                {
-                    "d": qd.isoformat(),
-                    "sid": sid,
-                    "b": eps,
-                    "di": None,
-                    "year": qd.year,
-                    "quarter": quarter,
-                    "u": now_s,
-                }
-            )
-        if batch:
-            rows_written += upsert_many(db, upsert_sql, batch, commit=True)
-    return rows_written
+    _ = (db, start, end)
+    return 0
 
 
 def load_financial_two_years(
@@ -677,7 +788,7 @@ def load_financial_two_years(
 
     monthly_rows = 0
     eps_rows = 0
-    eps_source = "twse_tpex_pe_implied_eps"
+    eps_source = "pe_implied_disabled"
     monthly_source = "twse_openapi+mops_history"
     history_month_hits = 0
     browser_history_used = False
@@ -728,8 +839,9 @@ def load_financial_two_years(
     ).fetchone()
     covered_months = int(month_cov[0]) if month_cov and month_cov[0] is not None else 0
 
-    # EPS：純官方推估（本益比 + 收盤價）
-    eps_rows = _load_eps_by_per_quarter(db, start=start, end=end)
+    # Never synthesize 4Q TTM close/PE into single-quarter quarterly_eps.
+    eps_rows = 0
+    eps_source = "pe_implied_disabled"
 
     return {
         "start": start_s,
