@@ -444,6 +444,181 @@ class StaticExportQualityTests(unittest.TestCase):
             self.assertFalse(db_path.with_name(f"{db_path.name}-wal").exists())
             self.assertFalse(db_path.with_name(f"{db_path.name}-shm").exists())
 
+    def test_write_json_strict_finite_fallback_sanitizes_nan_and_inf(self):
+        import json
+        import tempfile
+        from datetime import date
+        from pathlib import Path
+        import numpy as np
+        from scripts.export_static_api import write_json
+
+        def _reject_const(const: str):
+            raise AssertionError(f"non-finite JSON constant emitted: {const}")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            out_path = Path(tmp) / "strict.json"
+            payload = {
+                "nan_v": float("nan"),
+                "inf_v": float("inf"),
+                "ninf_v": float("-inf"),
+                "np_nan": np.float64("nan"),
+                "np_inf": np.float64("inf"),
+                "ok_date": date(2026, 7, 1),
+                "nested": [1.5, float("nan"), {"x": float("inf")}],
+            }
+            write_json(out_path, payload)
+            parsed = json.loads(out_path.read_text(encoding="utf-8"), parse_constant=_reject_const)
+            self.assertIsNone(parsed["nan_v"])
+            self.assertIsNone(parsed["inf_v"])
+            self.assertIsNone(parsed["ninf_v"])
+            self.assertIsNone(parsed["np_nan"])
+            self.assertIsNone(parsed["np_inf"])
+            self.assertEqual(parsed["ok_date"], "2026-07-01")
+            self.assertEqual(parsed["nested"], [1.5, None, {"x": None}])
+
+    def test_export_etf_static_assets_uncaps_recommendations_and_adds_all_top_holdings(self):
+        import json
+        import tempfile
+        from pathlib import Path
+        from sqlalchemy import create_engine, text
+        from sqlalchemy.orm import sessionmaker
+        from sqlalchemy.pool import StaticPool
+
+        import backend.models  # noqa: F401
+        from backend.database import Base
+        from backend.services.db_migrations import register_sqlite_pragmas, run_migrations
+        from scripts.export_static_api import export_etf_static_assets
+
+        engine = create_engine(
+            "sqlite:///:memory:",
+            connect_args={"check_same_thread": False},
+            poolclass=StaticPool,
+        )
+        register_sqlite_pragmas(engine)
+        Base.metadata.create_all(bind=engine)
+        run_migrations(engine)
+        db = sessionmaker(bind=engine)()
+        try:
+            db.execute(text("INSERT INTO stock_basic(stock_id, name, industry, type) VALUES ('2330', '台積電', '半導體業', 'twse')"))
+            active_ids = [f"009{60 + i:02d}A" for i in range(22)]
+            passive_ids = [f"005{i:02d}" for i in range(30)]
+            all_etfs = [(eid, 1, 100_000_000.0) for eid in active_ids] + [
+                (eid, 0, 500_000_000.0 - idx * 1_000_000.0) for idx, eid in enumerate(passive_ids)
+            ]
+            db.execute(
+                text(
+                    """
+                    INSERT INTO etf_basic(etf_id, name, full_name, issuer, fund_type, is_active, is_domestic, listed_date, units_outstanding, updated_at)
+                    VALUES (:eid, :nm, :nm, '元大', :ft, :act, 1, '2020-01-02', :units, '2026-06-30')
+                    """
+                ),
+                [
+                    {
+                        "eid": eid,
+                        "nm": f"{'主動' if act else ''}測試{eid}",
+                        "ft": "主動式國內成分證券股票型ETF" if act else "國內成分證券股票型ETF",
+                        "act": act,
+                        "units": units,
+                    }
+                    for eid, act, units in all_etfs
+                ],
+            )
+            db.execute(
+                text(
+                    """
+                    INSERT INTO kline_technical(date, stock_id, open, high, low, close, volume)
+                    VALUES ('2026-06-30', '2330', 1000, 1010, 995, 1005, 30000)
+                    """
+                )
+            )
+            db.execute(
+                text(
+                    """
+                    INSERT INTO etf_holdings(date, etf_id, stock_id, stock_name, weight_pct, shares, updated_at)
+                    VALUES ('2026-06-30', :eid, '2330', '台積電', 12.0, 100000, '2026-06-30')
+                    """
+                ),
+                [{"eid": eid} for eid, _, _ in all_etfs],
+            )
+            db.commit()
+
+            with tempfile.TemporaryDirectory() as tmp:
+                out_dir = Path(tmp)
+                exporter = StaticApiExporter(out_dir)
+                recs = export_etf_static_assets(exporter, db, require_toolkit=False)
+                self.assertEqual(len(recs["items"]), 52)
+                self.assertIn("score_breakdown", recs["items"][0])
+
+                by_url = {e["url"]: e for e in exporter.urls}
+                self.assertIn("/api/etf/top-holdings", by_url)
+                self.assertIn("/api/etf/top-holdings?only_active=false", by_url)
+                self.assertEqual(
+                    by_url["/api/etf/top-holdings?only_active=false"]["file"],
+                    "api_etf_top-holdings_only_active_false.json",
+                )
+                self.assertFalse(any(u.startswith("/api/stocks/") for u in by_url))
+                self.assertFalse(any(u.startswith("/api/etf/stock/") for u in by_url))
+
+                top_act = json.loads((out_dir / by_url["/api/etf/top-holdings"]["file"]).read_text(encoding="utf-8"))
+                top_all = json.loads(
+                    (out_dir / by_url["/api/etf/top-holdings?only_active=false"]["file"]).read_text(encoding="utf-8")
+                )
+                self.assertEqual(top_act["items"][0]["etf_count"], 22)
+                self.assertEqual(top_all["items"][0]["etf_count"], 52)
+        finally:
+            db.close()
+            engine.dispose()
+
+    def test_stock_analysis_fallback_payload_has_canonical_etf_and_safe_finite_valuation(self):
+        import json
+        import tempfile
+        from pathlib import Path
+        from backend.services.etf_holdings_loader import empty_etf_exposure_payload
+        from scripts.export_static_api import empty_etf_exposure, stock_analysis_fallback_payload, write_json
+
+        self.assertEqual(empty_etf_exposure("8358"), empty_etf_exposure_payload("8358"))
+        fb = stock_analysis_fallback_payload(None, "8358", {}, {})
+        self.assertEqual(fb["etf"], empty_etf_exposure_payload("8358"))
+        val = fb["valuation"]
+        for key in (
+            "stock_id",
+            "snapshot",
+            "estimates",
+            "fair_price",
+            "upside_to_fair_pct",
+            "current_ps",
+            "pb_ratio",
+            "dividend_yield",
+            "official_pe",
+            "market_cap_billion",
+            "peer_pe_percentile",
+            "revenue_avg_yoy",
+            "latest_eps_quarter",
+            "eps_quarters_count",
+            "eps_source",
+            "has_consensus",
+            "has_catalyst",
+            "quality_flags",
+            "pb_reference",
+            "pe_history",
+            "revenue_history",
+            "scenario_valuations",
+            "catalyst_scenarios",
+        ):
+            self.assertIn(key, val, msg=f"missing fallback valuation key: {key}")
+        self.assertEqual(val["stock_id"], "8358")
+        self.assertEqual(val["snapshot"], {})
+        self.assertEqual(val["eps_quarters_count"], 0)
+        self.assertIs(val["has_consensus"], False)
+        self.assertIs(val["has_catalyst"], False)
+        self.assertEqual(val["quality_flags"], [])
+
+        with tempfile.TemporaryDirectory() as tmp:
+            p = Path(tmp) / "fallback.json"
+            write_json(p, fb)
+            parsed = json.loads(p.read_text(encoding="utf-8"))
+            self.assertEqual(parsed["etf"], empty_etf_exposure_payload("8358"))
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -556,19 +556,19 @@ class TestIter5WhiteBoxHardening(unittest.TestCase):
             # is strictly earlier than real_cap_start = days_5y[-45] (2024-10-24), ensuring cap_first_by_sid
             # truly governs max(cap_first_by_sid, sorted_avails[11]).
             days_5y = _trading_days(date(2020, 1, 2), 1300)
-            sids_12 = [f"{2300 + i:04d}" for i in range(12)]
+            sids_13 = [f"{2300 + i:04d}" for i in range(13)]
             real_cap_start = days_5y[-45]
 
             db_clean = create_empty_schema_db(tmp, filename="c5_a06_clean.db")
             with closing(sqlite3.connect(db_clean)) as conn:
                 conn.executemany(
                     "INSERT INTO stock_basic(stock_id,name,industry,type) VALUES (?,?,?,?)",
-                    [(s, f"S{s}", "Semi", "TWSE") for s in sids_12],
+                    [(s, f"S{s}", "Semi", "TWSE") for s in sids_13],
                 )
-                prices_12 = [40.0, 45.0, 50.0, 55.0, 60.0, 100.0, 105.0, 110.0, 150.0, 160.0, 170.0, 180.0]
+                prices_13 = [40.0, 45.0, 50.0, 55.0, 60.0, 100.0, 105.0, 110.0, 150.0, 160.0, 170.0, 180.0, 190.0]
                 k_rows = [
                     (s, d.isoformat(), px, px * 1.01, px * 0.99, px, 2000)
-                    for s, px in zip(sids_12, prices_12)
+                    for s, px in zip(sids_13, prices_13)
                     for d in days_5y
                 ]
                 conn.executemany(
@@ -577,7 +577,7 @@ class TestIter5WhiteBoxHardening(unittest.TestCase):
                 )
                 rev_rows = [
                     (s, date(yr, mo, 28).isoformat(), yr, mo, 500_000_000.0)
-                    for s in sids_12
+                    for s in sids_13
                     for yr in range(2019, 2025)
                     for mo in range(1, 13)
                 ]
@@ -587,7 +587,7 @@ class TestIter5WhiteBoxHardening(unittest.TestCase):
                 )
                 cap_rows = [
                     (s, real_cap_start.isoformat(), 100_000_000.0, 100_000_000.0, "finmind", "https://example.test/cap", "2025-01-01T00:00:00Z")
-                    for s in sids_12
+                    for s in sids_13
                 ]
                 conn.executemany(
                     "INSERT INTO stock_capital_snapshot(stock_id,date,issued_common_shares,diluted_shares,source_name,source_url,updated_at) VALUES (?,?,?,?,?,?,?)",
@@ -602,21 +602,21 @@ class TestIter5WhiteBoxHardening(unittest.TestCase):
                 conn.executemany(
                     "INSERT INTO stock_capital_snapshot(stock_id,date,issued_common_shares,diluted_shares,source_name,source_url,updated_at) VALUES (?,?,?,?,?,?,?)",
                     [
-                        (sids_12[0], "2020-01-02", 0.0, None, "finmind", "https://example.test/cap", "2025-01-01T00:00:00Z"),
-                        (sids_12[1], "2020-01-02", 0.0, float("inf"), "finmind", "https://example.test/cap", "2025-01-01T00:00:00Z"),
-                        (sids_12[2], "2020-01-02", float("inf"), 0.0, "finmind", "https://example.test/cap", "2025-01-01T00:00:00Z"),
-                        (sids_12[3], "2020-01-02", -100.0, "not_a_num", "finmind", "https://example.test/cap", "2025-01-01T00:00:00Z"),
+                        (sids_13[0], "2020-01-02", 0.0, None, "finmind", "https://example.test/cap", "2025-01-01T00:00:00Z"),
+                        (sids_13[1], "2020-01-02", 0.0, float("inf"), "finmind", "https://example.test/cap", "2025-01-01T00:00:00Z"),
+                        (sids_13[2], "2020-01-02", float("inf"), 0.0, "finmind", "https://example.test/cap", "2025-01-01T00:00:00Z"),
+                        (sids_13[3], "2020-01-02", -100.0, "not_a_num", "finmind", "https://example.test/cap", "2025-01-01T00:00:00Z"),
                     ],
                 )
                 conn.commit()
 
-            # Isolated delta copy 2: BOTH '' AND '2020-02-30' with positive shares across ALL 12 stocks
+            # Isolated delta copy 2: BOTH '' AND '2020-02-30' with positive shares across ALL 13 stocks
             # (kills SQL MIN(date) reverts both with and without GLOB)
             db_corrupt_dates = Path(tmp) / "c5_a06_corrupt_dates.db"
             shutil.copy2(db_clean, db_corrupt_dates)
             with closing(sqlite3.connect(db_corrupt_dates)) as conn:
                 corrupt_date_rows = []
-                for s in sids_12:
+                for s in sids_13:
                     corrupt_date_rows.append((s, "", 100_000_000.0, 100_000_000.0, "finmind", "https://example.test/cap", "2025-01-01T00:00:00Z"))
                     corrupt_date_rows.append((s, "2020-02-30", 100_000_000.0, 100_000_000.0, "finmind", "https://example.test/cap", "2025-01-01T00:00:00Z"))
                 conn.executemany(

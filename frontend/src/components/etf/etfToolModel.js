@@ -1,14 +1,83 @@
 import { shiftIsoDate, taipeiDate } from "../../utils/intradayBoard.js";
 
+const DAY_MS = 86_400_000;
+const CONTRIBUTION_PERIODS = { monthly: 12, quarterly: 4, annual: 1 };
+const PERFORMANCE_PALETTE = ["#0071e3", "#1d9a44", "#d97706", "#9333ea", "#e0271c"];
+
 const finiteNumber = (value, fallback = null) => {
-  if (value === null || value === undefined || value === "" || typeof value === "boolean") return fallback;
-  const parsed = Number(value);
-  return Number.isFinite(parsed) ? parsed : fallback;
+  if (typeof value === "number") return Number.isFinite(value) ? value : fallback;
+  if (typeof value === "string") {
+    const trimmed = value.trim();
+    if (!trimmed) return fallback;
+    const parsed = Number(trimmed);
+    return Number.isFinite(parsed) ? parsed : fallback;
+  }
+  return fallback;
 };
 
 const clamp = (value, minimum, maximum) => Math.min(maximum, Math.max(minimum, value));
 
+function parseValidIsoDate(raw) {
+  const iso = String(raw || "").trim().slice(0, 10);
+  const match = /^(\d{4})-(\d{2})-(\d{2})$/.exec(iso);
+  if (!match) return null;
+  const year = Number(match[1]);
+  const month = Number(match[2]);
+  const day = Number(match[3]);
+  const utc = Date.UTC(year, month - 1, day);
+  const check = new Date(utc);
+  if (
+    check.getUTCFullYear() !== year
+    || check.getUTCMonth() !== month - 1
+    || check.getUTCDate() !== day
+  ) {
+    return null;
+  }
+  return { iso, year, month, day, utc };
+}
+
+function daysBetweenIsoDates(fromIso, toIso) {
+  const from = parseValidIsoDate(fromIso);
+  const to = parseValidIsoDate(toIso);
+  if (!from || !to) return null;
+  return Math.round((to.utc - from.utc) / DAY_MS);
+}
+
+function subtractCalendarMonths(isoDate, monthsBack) {
+  const parsed = parseValidIsoDate(isoDate);
+  if (!parsed) return null;
+  const totalMonths = parsed.year * 12 + (parsed.month - 1) - monthsBack;
+  const targetYear = Math.floor(totalMonths / 12);
+  const targetMonth = (totalMonths % 12 + 12) % 12 + 1;
+  const maxDay = new Date(Date.UTC(targetYear, targetMonth, 0)).getUTCDate();
+  const targetDay = Math.min(parsed.day, maxDay);
+  return `${String(targetYear).padStart(4, "0")}-${String(targetMonth).padStart(2, "0")}-${String(targetDay).padStart(2, "0")}`;
+}
+
+function resolveTaipeiToday(now, today) {
+  const direct = parseValidIsoDate(today);
+  if (direct) return direct;
+  let targetDate;
+  if (now === undefined) {
+    targetDate = new Date();
+  } else if (now instanceof Date) {
+    if (Number.isNaN(now.getTime())) return null;
+    targetDate = now;
+  } else if (typeof now === "number" && Number.isFinite(now)) {
+    targetDate = new Date(now);
+    if (Number.isNaN(targetDate.getTime())) return null;
+  } else {
+    return null;
+  }
+  try {
+    return parseValidIsoDate(taipeiDate(targetDate));
+  } catch {
+    return null;
+  }
+}
+
 export function canAutoFillRetirementReturn(item = {}) {
+  if (!item || typeof item !== "object") return false;
   if (typeof item.auto_fill_return === "boolean") return item.auto_fill_return;
   if (typeof item.suggestion_auto_fill === "boolean") return item.suggestion_auto_fill;
   const historyYears = finiteNumber(item.history_years ?? item.available_history_years);
@@ -17,12 +86,41 @@ export function canAutoFillRetirementReturn(item = {}) {
     || (historyDays !== null && historyDays >= 1095);
 }
 
+export function formatLots(value, options = {}) {
+  const { signed = false, emptyText = "—" } = options && typeof options === "object" ? options : {};
+  const parsed = finiteNumber(value);
+  if (parsed === null) return emptyText;
+  const rawLots = parsed / 1_000;
+  const maxDigits = Math.abs(rawLots) > 0 && Math.abs(rawLots) < 1 ? 3 : 1;
+  const factor = 10 ** maxDigits;
+  let rounded = Math.round(rawLots * factor) / factor;
+  if (Object.is(rounded, -0) || rounded === 0) rounded = 0;
+  const prefix = signed && rounded > 0 ? "+" : "";
+  return `${prefix}${rounded.toLocaleString("zh-TW", { maximumFractionDigits: maxDigits })} 張`;
+}
+
+export function formatExactSharesTooltip(value, options = {}) {
+  const { signed = false } = options && typeof options === "object" ? options : {};
+  const parsed = finiteNumber(value);
+  if (parsed === null) return "";
+  const rawRounded = Math.round(parsed);
+  const rounded = Object.is(rawRounded, -0) || rawRounded === 0 ? 0 : rawRounded;
+  const prefix = signed && rounded > 0 ? "+" : "";
+  return `${prefix}${rounded.toLocaleString("zh-TW")} 股`;
+}
+
 export function buildStockEtfIntersection(lookups = []) {
-  const normalized = (Array.isArray(lookups) ? lookups : [])
-    .filter((lookup) => String(lookup?.stock_id || "").trim() && Array.isArray(lookup?.items));
+  const seenStocks = new Set();
+  const normalized = [];
+  for (const lookup of Array.isArray(lookups) ? lookups : []) {
+    const stockId = String(lookup?.stock_id || "").trim();
+    if (!stockId || !Array.isArray(lookup?.items) || seenStocks.has(stockId)) continue;
+    seenStocks.add(stockId);
+    normalized.push({ ...lookup, stock_id: stockId });
+  }
   if (!normalized.length) return [];
 
-  const stockOrder = normalized.map((lookup) => String(lookup.stock_id).trim());
+  const stockOrder = normalized.map((lookup) => lookup.stock_id);
   const byEtf = new Map();
   for (const [lookupIndex, lookup] of normalized.entries()) {
     const stockId = stockOrder[lookupIndex];
@@ -88,16 +186,114 @@ export function buildStockEtfFlowRows(lookup = {}) {
     ));
 }
 
+export function buildStockEtfExitRows(lookup = {}) {
+  const rows = Array.isArray(lookup?.recent_exits) ? lookup.recent_exits : [];
+  return rows
+    .map((item) => ({
+      etf_id: String(item?.etf_id || "").trim(),
+      etf_name: item?.etf_name || "名稱待補",
+      is_active: Boolean(item?.is_active),
+      prev_date: item?.prev_date || null,
+      cur_date: item?.cur_date || null,
+      prev_weight_pct: finiteNumber(item?.prev_weight_pct),
+      prev_shares: finiteNumber(item?.prev_shares),
+      change_shares: finiteNumber(item?.change_shares),
+      change_weight_pct: finiteNumber(item?.change_weight_pct),
+    }))
+    .filter((item) => item.etf_id)
+    .sort((left, right) => (
+      Math.abs(right.change_shares || 0) - Math.abs(left.change_shares || 0)
+      || (right.prev_weight_pct || 0) - (left.prev_weight_pct || 0)
+      || left.etf_id.localeCompare(right.etf_id, "zh-Hant", { numeric: true })
+    ));
+}
+
 export function isSameEtfPair(pair = {}, selectedLeft, selectedRight) {
-  const left = String(pair.left_etf_id || pair.etf_id_a || pair.etf_a || "");
-  const right = String(pair.right_etf_id || pair.etf_id_b || pair.etf_b || "");
-  const selectedA = String(selectedLeft || "");
-  const selectedB = String(selectedRight || "");
+  if (!pair || typeof pair !== "object") return false;
+  const left = String(pair.left_etf_id || pair.etf_id_a || pair.etf_a || "").trim();
+  const right = String(pair.right_etf_id || pair.etf_id_b || pair.etf_b || "").trim();
+  const selectedA = String(selectedLeft || "").trim();
+  const selectedB = String(selectedRight || "").trim();
   if (!left || !right || !selectedA || !selectedB || selectedA === selectedB) return false;
   return (left === selectedA && right === selectedB) || (left === selectedB && right === selectedA);
 }
 
-export function resolveNormalizedHoldingWeight({ normalized, weight, raw, coverage } = {}) {
+export function alignSimilarityPair(pair, leftId, rightId) {
+  if (!pair || typeof pair !== "object" || Array.isArray(pair)) return null;
+  const pairLeft = String(pair.left_etf_id || pair.etf_id_a || pair.etf_a || "").trim();
+  const pairRight = String(pair.right_etf_id || pair.etf_id_b || pair.etf_b || "").trim();
+  const targetLeft = String(leftId || "").trim();
+  const targetRight = String(rightId || "").trim();
+  if (!pairLeft || !pairRight || !targetLeft || !targetRight || targetLeft === targetRight) {
+    return null;
+  }
+
+  const sameOrder = pairLeft === targetLeft && pairRight === targetRight;
+  const swapped = pairLeft === targetRight && pairRight === targetLeft;
+  if (!sameOrder && !swapped) return null;
+
+  const rawHoldings = Array.isArray(pair.top_common_holdings)
+    ? pair.top_common_holdings.filter((row) => row && typeof row === "object" && !Array.isArray(row))
+    : [];
+  if (!swapped) {
+    return {
+      ...pair,
+      left_etf_id: pairLeft,
+      right_etf_id: pairRight,
+      top_common_holdings: rawHoldings.map((row) => ({ ...row })),
+    };
+  }
+
+  const aligned = {
+    ...pair,
+    left_etf_id: pairRight,
+    right_etf_id: pairLeft,
+    left_weight_coverage_pct: pair.right_weight_coverage_pct,
+    right_weight_coverage_pct: pair.left_weight_coverage_pct,
+  };
+  if ("left_holding_date" in pair || "right_holding_date" in pair) {
+    aligned.left_holding_date = pair.right_holding_date;
+    aligned.right_holding_date = pair.left_holding_date;
+  }
+  if ("left_as_of" in pair || "right_as_of" in pair) {
+    aligned.left_as_of = pair.right_as_of;
+    aligned.right_as_of = pair.left_as_of;
+  }
+  if ("etf_id_a" in pair || "etf_id_b" in pair) {
+    aligned.etf_id_a = pair.etf_id_b;
+    aligned.etf_id_b = pair.etf_id_a;
+  }
+  if ("etf_a" in pair || "etf_b" in pair) {
+    aligned.etf_a = pair.etf_b;
+    aligned.etf_b = pair.etf_a;
+  }
+
+  aligned.top_common_holdings = rawHoldings.map((row) => {
+    const next = { ...row };
+    if ("left_weight_pct" in row || "right_weight_pct" in row) {
+      next.left_weight_pct = row.right_weight_pct;
+      next.right_weight_pct = row.left_weight_pct;
+    }
+    if ("left_normalized_weight_pct" in row || "right_normalized_weight_pct" in row) {
+      next.left_normalized_weight_pct = row.right_normalized_weight_pct;
+      next.right_normalized_weight_pct = row.left_normalized_weight_pct;
+    }
+    if ("raw_left_weight_pct" in row || "raw_right_weight_pct" in row) {
+      next.raw_left_weight_pct = row.raw_right_weight_pct;
+      next.raw_right_weight_pct = row.raw_left_weight_pct;
+    }
+    if ("weight_a_pct" in row || "weight_b_pct" in row) {
+      next.weight_a_pct = row.weight_b_pct;
+      next.weight_b_pct = row.weight_a_pct;
+    }
+    return next;
+  });
+
+  return aligned;
+}
+
+export function resolveNormalizedHoldingWeight(input = {}) {
+  const { normalized, weight, raw, coverage } = input && typeof input === "object" ? input : {};
   const directNormalized = finiteNumber(normalized);
   if (directNormalized !== null) return directNormalized;
   // Per contract, top_common_holdings.left/right_weight_pct are already normalized within each ETF.
@@ -109,53 +305,234 @@ export function resolveNormalizedHoldingWeight({ normalized, weight, raw, covera
   return coverageValue !== null && coverageValue > 0 ? rawValue / coverageValue * 100 : rawValue;
 }
 
-export function filterAndSortDividends(items = [], { query = "", range = "upcoming", now = new Date(), today } = {}) {
-  const todayIso = /^\d{4}-\d{2}-\d{2}$/.test(String(today || "")) ? String(today) : taipeiDate(now);
-  const recentStartIso = shiftIsoDate(todayIso, -90);
+export function daysUntilExDate(exDate, now = new Date(), today) {
+  const parsedEx = parseValidIsoDate(exDate);
+  if (!parsedEx) return null;
+  const parsedToday = resolveTaipeiToday(now, today);
+  if (!parsedToday) return null;
+  return Math.round((parsedEx.utc - parsedToday.utc) / DAY_MS);
+}
+
+export function dividendCountdownStatus(exDate, options = {}) {
+  const { now = new Date(), today } = options && typeof options === "object" ? options : {};
+  const days = daysUntilExDate(exDate, now, today);
+  if (days === null) return { days: null, label: "日期待確認", tone: "is-warn" };
+  if (days < 0) return { days, label: "已除息", tone: "is-muted" };
+  if (days === 0) return { days: 0, label: "今日除息", tone: "is-warn" };
+  return { days, label: `${days} 天後`, tone: "is-ok" };
+}
+
+export function classifyDividendStatus(item = {}) {
+  const status = String(item?.dividend_data_status || "").trim();
+  const events = finiteNumber(item?.distribution_events_365d);
+  const trailingCash = finiteNumber(item?.trailing_cash_distribution_twd);
+  const trailingYield = finiteNumber(item?.trailing_cash_distribution_yield_pct ?? item?.ttm_dividend_yield_pct);
+  const hasTrailing = item?.has_trailing_distribution;
+
+  if (status === "ready") {
+    const isVerifiedZero = hasTrailing === false
+      || (events !== null && events === 0)
+      || (trailingCash !== null && trailingCash === 0);
+    if (isVerifiedZero) {
+      return {
+        state: "zero",
+        label: "近 12 月無現金配息",
+        tone: "is-muted",
+        yieldPct: trailingYield ?? 0,
+        cashTwd: trailingCash ?? 0,
+      };
+    }
+    const hasPayingEvidence = hasTrailing === true
+      || (events !== null && events > 0)
+      || (trailingCash !== null && trailingCash > 0)
+      || (trailingYield !== null && trailingYield > 0);
+    if (hasPayingEvidence) {
+      return {
+        state: "paying",
+        label: trailingYield !== null
+          ? `${trailingYield.toFixed(2)}%`
+          : (trailingCash !== null ? `${trailingCash.toFixed(4)} 元` : "已配息"),
+        tone: "is-ok",
+        yieldPct: trailingYield,
+        cashTwd: trailingCash,
+      };
+    }
+    return {
+      state: "missing",
+      label: "配息資料待補",
+      tone: "is-warn",
+      yieldPct: null,
+      cashTwd: null,
+    };
+  }
+
+  if (hasTrailing === false && (trailingCash === 0 || events === 0)) {
+    return {
+      state: "zero",
+      label: "近 12 月無現金配息",
+      tone: "is-muted",
+      yieldPct: trailingYield ?? 0,
+      cashTwd: trailingCash ?? 0,
+    };
+  }
+
+  if (trailingYield !== null && trailingYield > 0) {
+    return {
+      state: "paying",
+      label: `${trailingYield.toFixed(2)}%`,
+      tone: "is-ok",
+      yieldPct: trailingYield,
+      cashTwd: trailingCash,
+    };
+  }
+
+  return {
+    state: "missing",
+    label: "配息資料待補",
+    tone: "is-warn",
+    yieldPct: null,
+    cashTwd: null,
+  };
+}
+
+export function formatDistributionFrequency(freq, item = null) {
+  const map = {
+    monthly: "月配",
+    quarterly: "季配",
+    semiannual: "半年配",
+    annual: "年配",
+    bimonthly_or_irregular: "雙月／不定期",
+    irregular: "不定期",
+  };
+  const key = String(freq || "").trim();
+  if (key && Object.hasOwn(map, key)) return map[key];
+  if (item && classifyDividendStatus(item).state === "zero") return "無配息";
+  return "—";
+}
+
+export function filterAndSortDividends(items = [], options = {}) {
+  const {
+    query = "",
+    range = "upcoming",
+    type = "all",
+    frequency = "all",
+    frequencyByEtf = null,
+    activeByEtf = null,
+    now = new Date(),
+    today,
+  } = options && typeof options === "object" ? options : {};
+  const parsedToday = resolveTaipeiToday(now, today);
+  const todayIso = parsedToday ? parsedToday.iso : null;
+  if (!todayIso && range !== "all") return [];
+  const recentStartIso = todayIso ? shiftIsoDate(todayIso, -90) : null;
+  const yearStartIso = todayIso ? shiftIsoDate(todayIso, -365) : null;
   const normalizedQuery = String(query || "").trim().toLocaleLowerCase("zh-Hant");
+
+  const resolveActive = (item) => {
+    if (typeof item?.is_active === "boolean") return item.is_active;
+    const etfId = String(item?.etf_id || "").trim();
+    if (activeByEtf && typeof activeByEtf.get === "function" && activeByEtf.has(etfId)) {
+      return Boolean(activeByEtf.get(etfId));
+    }
+    return null;
+  };
+  const resolveFrequency = (item) => {
+    const direct = String(item?.distribution_frequency || "").trim();
+    if (direct) return direct;
+    const etfId = String(item?.etf_id || "").trim();
+    if (frequencyByEtf && typeof frequencyByEtf.get === "function") {
+      return String(frequencyByEtf.get(etfId) || "").trim();
+    }
+    return "";
+  };
+
   const filtered = (Array.isArray(items) ? items : [])
     .filter((item) => !normalizedQuery || [item?.etf_id, item?.etf_name, item?.name]
       .some((value) => String(value || "").toLocaleLowerCase("zh-Hant").includes(normalizedQuery)))
     .filter((item) => {
-      const exDate = String(item?.ex_date || "").slice(0, 10);
-      if (!/^\d{4}-\d{2}-\d{2}$/.test(exDate)) return false;
+      if (type === "all") return true;
+      const isActive = resolveActive(item);
+      if (isActive === null) return false;
+      return type === "active" ? isActive === true : isActive === false;
+    })
+    .filter((item) => {
+      if (frequency === "all") return true;
+      const itemFreq = resolveFrequency(item);
+      if (frequency === "irregular") {
+        return itemFreq === "irregular" || itemFreq === "bimonthly_or_irregular";
+      }
+      return itemFreq === frequency;
+    })
+    .map((item) => ({ item, exDateIso: parseValidIsoDate(item?.ex_date)?.iso || null }))
+    .filter(({ exDateIso }) => {
+      if (!exDateIso) return false;
       if (range === "all") return true;
-      if (range === "upcoming") return exDate >= todayIso;
-      return exDate >= recentStartIso && exDate < todayIso;
+      if (range === "upcoming") return exDateIso >= todayIso;
+      if (range === "year") return exDateIso >= yearStartIso && exDateIso < todayIso;
+      return exDateIso >= recentStartIso && exDateIso < todayIso;
     });
-  return filtered.sort((a, b) => (
-    range === "upcoming"
-      ? String(a.ex_date).localeCompare(String(b.ex_date))
-      : String(b.ex_date).localeCompare(String(a.ex_date))
-  ) || String(a.etf_id || "").localeCompare(String(b.etf_id || ""), "zh-Hant", { numeric: true }));
+
+  return filtered
+    .sort((a, b) => (
+      range === "upcoming"
+        ? a.exDateIso.localeCompare(b.exDateIso)
+        : b.exDateIso.localeCompare(a.exDateIso)
+    ) || String(a.item?.etf_id || "").trim().localeCompare(String(b.item?.etf_id || "").trim(), "zh-Hant", { numeric: true }))
+    .map(({ item }) => item);
 }
 
 export function calculateRetirementProjection(input = {}) {
-  const initialCapital = Math.max(0, finiteNumber(input.initialCapital, 0));
-  const monthlyContribution = Math.max(0, finiteNumber(input.monthlyContribution, 0));
-  const years = Math.round(clamp(finiteNumber(input.years, 20), 1, 60));
-  const annualReturnPct = clamp(finiteNumber(input.annualReturnPct, 6), -95, 100);
-  const annualFeePct = clamp(finiteNumber(input.annualFeePct, 0.3), 0, 10);
-  const inflationPct = clamp(finiteNumber(input.inflationPct, 2), -5, 20);
-  const withdrawalRatePct = clamp(finiteNumber(input.withdrawalRatePct, 4), 0, 20);
+  const safeInput = input && typeof input === "object" ? input : {};
+  const initialCapital = Math.max(0, finiteNumber(safeInput.initialCapital, 0));
+  const contributionFrequency = Object.hasOwn(CONTRIBUTION_PERIODS, safeInput.contributionFrequency)
+    ? safeInput.contributionFrequency
+    : "monthly";
+  const periodsPerYear = CONTRIBUTION_PERIODS[contributionFrequency];
+  const periodicContribution = Math.max(
+    0,
+    finiteNumber(safeInput.periodicContribution ?? safeInput.monthlyContribution, 0),
+  );
+  const years = Math.round(clamp(finiteNumber(safeInput.years, 20), 1, 60));
+  const annualReturnPct = clamp(finiteNumber(safeInput.annualReturnPct, 6), -95, 100);
+  const annualFeePct = clamp(finiteNumber(safeInput.annualFeePct, 0.3), 0, 10);
+  const inflationPct = clamp(finiteNumber(safeInput.inflationPct, 2), -5, 20);
+  const withdrawalRatePct = clamp(finiteNumber(safeInput.withdrawalRatePct, 4), 0, 20);
   const netAnnualRate = clamp((annualReturnPct - annualFeePct) / 100, -0.95, 10);
-  const monthlyRate = Math.pow(1 + netAnnualRate, 1 / 12) - 1;
-  const months = years * 12;
+  const periodRate = Math.pow(1 + netAnnualRate, 1 / periodsPerYear) - 1;
+  const totalPeriods = years * periodsPerYear;
 
   let balance = initialCapital;
   let contributed = initialCapital;
-  const yearly = [{ year: 0, balance, contributed }];
-  for (let month = 1; month <= months; month += 1) {
-    balance = balance * (1 + monthlyRate) + monthlyContribution;
-    contributed += monthlyContribution;
-    if (month % 12 === 0) yearly.push({ year: month / 12, balance, contributed });
+  const yearly = [{ year: 0, balance, contributed, gain: 0, realBalance: initialCapital }];
+  for (let period = 1; period <= totalPeriods; period += 1) {
+    balance = balance * (1 + periodRate) + periodicContribution;
+    contributed += periodicContribution;
+    if (period % periodsPerYear === 0) {
+      const yr = period / periodsPerYear;
+      const yrInflation = Math.pow(1 + inflationPct / 100, yr);
+      yearly.push({
+        year: yr,
+        balance,
+        contributed,
+        gain: balance - contributed,
+        realBalance: yrInflation > 0 ? balance / yrInflation : balance,
+      });
+    }
   }
 
   const inflationFactor = Math.pow(1 + inflationPct / 100, years);
   const realValue = inflationFactor > 0 ? balance / inflationFactor : balance;
+  const annualContribution = periodicContribution * periodsPerYear;
+  const monthlyWithdrawal = balance * (withdrawalRatePct / 100) / 12;
+  const realMonthlyWithdrawal = realValue * (withdrawalRatePct / 100) / 12;
+
   return {
     initialCapital,
-    monthlyContribution,
+    monthlyContribution: contributionFrequency === "monthly" ? periodicContribution : annualContribution / 12,
+    periodicContribution,
+    contributionFrequency,
+    periodsPerYear,
+    annualContribution,
     years,
     annualReturnPct,
     annualFeePct,
@@ -166,9 +543,42 @@ export function calculateRetirementProjection(input = {}) {
     projectedValue: balance,
     projectedGain: balance - contributed,
     realValue,
-    monthlyWithdrawal: balance * (withdrawalRatePct / 100) / 12,
+    monthlyWithdrawal,
+    realMonthlyWithdrawal,
     yearly,
   };
+}
+
+export function calculateRetirementSensitivity(input = {}, deltaPct = 2) {
+  const safeInput = input && typeof input === "object" ? input : {};
+  const delta = Math.abs(finiteNumber(deltaPct, 2));
+  const negDelta = delta === 0 ? 0 : -delta;
+  const baseReturn = clamp(finiteNumber(safeInput.annualReturnPct, 6), -95, 100);
+  const specs = [
+    { key: "conservative", label: `保守 (-${delta}%)`, deltaPct: negDelta, annualReturnPct: clamp(baseReturn - delta, -95, 100) },
+    { key: "base", label: "基準", deltaPct: 0, annualReturnPct: baseReturn },
+    { key: "optimistic", label: `樂觀 (+${delta}%)`, deltaPct: delta, annualReturnPct: clamp(baseReturn + delta, -95, 100) },
+  ];
+  return specs.map((spec) => ({
+    key: spec.key,
+    label: spec.label,
+    deltaPct: spec.deltaPct,
+    ...calculateRetirementProjection({ ...safeInput, annualReturnPct: spec.annualReturnPct }),
+  }));
+}
+
+export function retirementBarSegments(point = {}, maxBalance = 1) {
+  const scaleMax = Math.max(1, finiteNumber(maxBalance, 1));
+  const balance = Math.max(0, finiteNumber(point?.balance, 0));
+  const contributed = Math.max(0, finiteNumber(point?.contributed, 0));
+  const gain = finiteNumber(point?.gain, balance - contributed);
+  const totalPct = balance > 0 ? clamp((balance / scaleMax) * 100, 3, 100) : 0;
+  if (gain >= 0 && balance > 0) {
+    const principalPct = totalPct * clamp(contributed / balance, 0, 1);
+    const gainPct = Math.max(0, totalPct - principalPct);
+    return { totalPct, principalPct, gainPct, isLoss: false };
+  }
+  return { totalPct, principalPct: totalPct, gainPct: 0, isLoss: gain < 0 };
 }
 
 function holdingRows(diff) {
@@ -191,29 +601,47 @@ function holdingRows(diff) {
   };
 }
 
-export function calculateHoldingSimilarity(leftDiff, rightDiff, { minWeightCoveragePct = 60 } = {}) {
-  const unavailable = {
+export function calculateHoldingSimilarity(
+  leftDiff,
+  rightDiff,
+  options = {},
+) {
+  const { minWeightCoveragePct = 60, allowDateMismatch = false } = options && typeof options === "object" ? options : {};
+  const leftDate = String(leftDiff?.as_of || leftDiff?.latest_date || "").trim() || null;
+  const rightDate = String(rightDiff?.as_of || rightDiff?.latest_date || "").trim() || null;
+  const leftParsed = holdingRows(leftDiff);
+  const rightParsed = holdingRows(rightDiff);
+  const left = leftParsed.rows;
+  const right = rightParsed.rows;
+
+  const makeUnavailable = (unavailableReason) => ({
     available: false,
+    unavailableReason,
     weightedOverlapPct: null,
     cosineSimilarityPct: null,
     holdingJaccardPct: null,
     commonHoldingCount: 0,
     topCommonHoldings: [],
-  };
-  const leftDate = String(leftDiff?.as_of || leftDiff?.latest_date || "").trim();
-  const rightDate = String(rightDiff?.as_of || rightDiff?.latest_date || "").trim();
-  if (leftDate && rightDate && leftDate !== rightDate) {
-    return unavailable;
-  }
+    leftOnlyHoldings: [],
+    rightOnlyHoldings: [],
+    leftOnlyCount: 0,
+    rightOnlyCount: 0,
+    leftDate,
+    rightDate,
+    leftCoveragePct: leftParsed.totalWeightPct,
+    rightCoveragePct: rightParsed.totalWeightPct,
+    crossDateWarning: false,
+  });
 
-  const leftParsed = holdingRows(leftDiff);
-  const rightParsed = holdingRows(rightDiff);
-  const left = leftParsed.rows;
-  const right = rightParsed.rows;
-  if (!left.size || !right.size
-      || leftParsed.totalWeightPct < minWeightCoveragePct
-      || rightParsed.totalWeightPct < minWeightCoveragePct) {
-    return unavailable;
+  if (!left.size || !right.size) {
+    return makeUnavailable("missing_holdings");
+  }
+  if (leftParsed.totalWeightPct < minWeightCoveragePct || rightParsed.totalWeightPct < minWeightCoveragePct) {
+    return makeUnavailable("low_coverage");
+  }
+  const dateMismatch = Boolean(leftDate && rightDate && leftDate !== rightDate);
+  if (dateMismatch && !allowDateMismatch) {
+    return makeUnavailable("date_mismatch");
   }
 
   const union = new Set([...left.keys(), ...right.keys()]);
@@ -243,24 +671,497 @@ export function calculateHoldingSimilarity(leftDiff, rightDiff, { minWeightCover
         shared_weight_pct: Math.min(leftRow.normalizedWeight, rightRow.normalizedWeight) * 100,
       };
     })
-    .sort((a, b) => b.shared_weight_pct - a.shared_weight_pct);
+    .sort((a, b) => (
+      b.shared_weight_pct - a.shared_weight_pct
+      || a.stock_id.localeCompare(b.stock_id, "zh-Hant", { numeric: true })
+    ));
+
+  const leftOnlyHoldings = [...left.entries()]
+    .filter(([id]) => !right.has(id))
+    .map(([id, row]) => ({
+      stock_id: id,
+      stock_name: row.stockName || id,
+      weight_pct: row.normalizedWeight * 100,
+      raw_weight_pct: row.weight,
+    }))
+    .sort((a, b) => (
+      b.weight_pct - a.weight_pct
+      || a.stock_id.localeCompare(b.stock_id, "zh-Hant", { numeric: true })
+    ));
+
+  const rightOnlyHoldings = [...right.entries()]
+    .filter(([id]) => !left.has(id))
+    .map(([id, row]) => ({
+      stock_id: id,
+      stock_name: row.stockName || id,
+      weight_pct: row.normalizedWeight * 100,
+      raw_weight_pct: row.weight,
+    }))
+    .sort((a, b) => (
+      b.weight_pct - a.weight_pct
+      || a.stock_id.localeCompare(b.stock_id, "zh-Hant", { numeric: true })
+    ));
 
   const cosine = leftSquares > 0 && rightSquares > 0 ? dot / Math.sqrt(leftSquares * rightSquares) : null;
   return {
     available: true,
+    unavailableReason: null,
     weightedOverlapPct: weightedOverlap * 100,
     cosineSimilarityPct: cosine === null ? null : cosine * 100,
     holdingJaccardPct: union.size ? (commonIds.length / union.size) * 100 : null,
     commonHoldingCount: commonIds.length,
     topCommonHoldings,
+    leftOnlyHoldings,
+    rightOnlyHoldings,
+    leftOnlyCount: leftOnlyHoldings.length,
+    rightOnlyCount: rightOnlyHoldings.length,
+    leftDate,
+    rightDate,
+    leftCoveragePct: leftParsed.totalWeightPct,
+    rightCoveragePct: rightParsed.totalWeightPct,
+    crossDateWarning: dateMismatch,
   };
 }
 
+export function diagnoseSimilarityPair(
+  alignedPair = null,
+  diffResult = null,
+  options = {},
+) {
+  const { minWeightCoveragePct = 60, allowDateMismatch = false } = options && typeof options === "object" ? options : {};
+  const leftDate = String(
+    alignedPair?.left_holding_date ?? alignedPair?.left_as_of ?? diffResult?.leftDate ?? "",
+  ).trim() || null;
+  const rightDate = String(
+    alignedPair?.right_holding_date ?? alignedPair?.right_as_of ?? diffResult?.rightDate ?? "",
+  ).trim() || null;
+  const leftCoverage = finiteNumber(alignedPair?.left_weight_coverage_pct ?? diffResult?.leftCoveragePct);
+  const rightCoverage = finiteNumber(alignedPair?.right_weight_coverage_pct ?? diffResult?.rightCoveragePct);
+  const rawLag = leftDate && rightDate ? daysBetweenIsoDates(leftDate, rightDate) : null;
+  const dateLagDays = rawLag === null ? null : Math.abs(rawLag);
+
+  if (!alignedPair && (!diffResult || diffResult.unavailableReason === "missing_holdings")) {
+    return {
+      status: "missing_holdings",
+      leftDate,
+      rightDate,
+      leftCoverage,
+      rightCoverage,
+      dateLagDays,
+      canPreviewCrossDate: false,
+    };
+  }
+
+  const pairQualityBad = Boolean(alignedPair?.quality && alignedPair.quality !== "ready");
+  if (
+    pairQualityBad
+    || leftCoverage === null
+    || rightCoverage === null
+    || leftCoverage < minWeightCoveragePct
+    || rightCoverage < minWeightCoveragePct
+  ) {
+    return {
+      status: "low_coverage",
+      leftDate,
+      rightDate,
+      leftCoverage,
+      rightCoverage,
+      dateLagDays,
+      canPreviewCrossDate: false,
+    };
+  }
+
+  if (leftDate && rightDate && leftDate !== rightDate) {
+    return {
+      status: allowDateMismatch ? "cross_date_preview" : "date_mismatch",
+      leftDate,
+      rightDate,
+      leftCoverage,
+      rightCoverage,
+      dateLagDays,
+      canPreviewCrossDate: true,
+    };
+  }
+
+  return {
+    status: "ready",
+    leftDate,
+    rightDate,
+    leftCoverage,
+    rightCoverage,
+    dateLagDays,
+    canPreviewCrossDate: false,
+  };
+}
+
+export function isToolkitPairReady(pair, minWeightCoveragePct = 60) {
+  if (!pair || typeof pair !== "object") return false;
+  if (pair.quality && pair.quality !== "ready") return false;
+  const leftCov = finiteNumber(pair.left_weight_coverage_pct);
+  const rightCov = finiteNumber(pair.right_weight_coverage_pct);
+  if (
+    (leftCov !== null && leftCov < minWeightCoveragePct)
+    || (rightCov !== null && rightCov < minWeightCoveragePct)
+  ) {
+    return false;
+  }
+  return true;
+}
+
+export function isToolkitPairSameDate(pair) {
+  if (!pair || typeof pair !== "object") return false;
+  const leftDate = String(pair.left_holding_date ?? pair.left_as_of ?? "").trim();
+  const rightDate = String(pair.right_holding_date ?? pair.right_as_of ?? "").trim();
+  return Boolean(leftDate && rightDate && leftDate === rightDate);
+}
+
+export function similarityPairRank(pair, minWeightCoveragePct = 60) {
+  if (!pair || typeof pair !== "object") return 0;
+  if (!isToolkitPairReady(pair, minWeightCoveragePct)) return 1;
+  return isToolkitPairSameDate(pair) ? 3 : 2;
+}
+
 export function performanceValue(item, horizon = "1y", basis = "total_return") {
-  const bucket = item?.returns?.[horizon];
+  const returns = item?.returns;
+  const bucket = returns && typeof returns === "object" && Object.hasOwn(returns, horizon) ? returns[horizon] : null;
   if (!bucket) return null;
   const preferred = basis === "price" ? bucket.price_pct : bucket.total_return_pct;
   return finiteNumber(preferred);
+}
+
+export function buildPerformanceSeries(items = [], options = {}) {
+  const { horizon = "1y", basis = "total_return" } = options && typeof options === "object" ? options : {};
+  const safeBasis = basis === "price" ? "price" : "total_return";
+  const safeItems = Array.isArray(items) ? items : [];
+  const excluded = [];
+  const extracted = [];
+  const seenEtfIds = new Set();
+  let colorIndex = 0;
+
+  for (const item of safeItems) {
+    const etfId = String(item?.etf_id || "").trim();
+    if (!etfId || seenEtfIds.has(etfId)) continue;
+    seenEtfIds.add(etfId);
+    const color = PERFORMANCE_PALETTE[colorIndex % PERFORMANCE_PALETTE.length];
+    colorIndex += 1;
+    const rawSeries = Array.isArray(item?.weekly_series) ? item.weekly_series : [];
+    const dedup = new Map();
+    const validPriceDates = new Set();
+    for (const point of rawSeries) {
+      if (!Array.isArray(point) || point.length < 2) continue;
+      const parsedDate = parseValidIsoDate(point[0]);
+      if (!parsedDate) continue;
+      const priceVal = finiteNumber(point[1]);
+      if (priceVal !== null && priceVal > 0) validPriceDates.add(parsedDate.iso);
+      const value = safeBasis === "price" ? priceVal : finiteNumber(point[2]);
+      if (value === null || value <= 0) continue;
+      dedup.set(parsedDate.iso, { date: parsedDate.iso, utc: parsedDate.utc, value });
+    }
+    const points = [...dedup.values()].sort((a, b) => a.utc - b.utc);
+    if (points.length < 2) {
+      excluded.push({
+        etf_id: etfId,
+        name: item?.name || "",
+        reason: safeBasis === "total_return" && validPriceDates.size >= 2
+          ? "missing_total_return"
+          : "insufficient_points",
+      });
+      continue;
+    }
+    extracted.push({
+      etf_id: etfId,
+      name: item?.name || "",
+      color,
+      points,
+    });
+  }
+
+  if (!extracted.length) {
+    return {
+      basis: safeBasis,
+      horizon,
+      commonStartDate: null,
+      endDate: null,
+      trimmedByOverlap: false,
+      limitingEtfIds: [],
+      allDates: [],
+      minPct: -5,
+      maxPct: 5,
+      series: [],
+      excluded,
+    };
+  }
+
+  const globalEndDate = extracted
+    .map((entry) => entry.points[entry.points.length - 1].date)
+    .sort()
+    .slice(-1)[0];
+
+  const horizonMonths = { "1m": 1, "3m": 3, "6m": 6, "1y": 12, "3y": 36, "5y": 60 };
+  let horizonFloorDate = null;
+  if (horizon === "ytd") {
+    horizonFloorDate = `${globalEndDate.slice(0, 4)}-01-01`;
+  } else if (Object.hasOwn(horizonMonths, horizon)) {
+    horizonFloorDate = subtractCalendarMonths(globalEndDate, horizonMonths[horizon]);
+  }
+
+  const targetYear = horizon === "ytd" ? Number(globalEndDate.slice(0, 4)) : null;
+  const windowed = [];
+  for (const entry of extracted) {
+    let windowPoints = entry.points;
+    if (horizon === "ytd" && horizonFloorDate) {
+      let anchor = null;
+      const inYear = [];
+      for (const pt of entry.points) {
+        if (pt.date < horizonFloorDate) {
+          const ptYear = Number(pt.date.slice(0, 4));
+          const lag = daysBetweenIsoDates(pt.date, horizonFloorDate);
+          if (ptYear === targetYear - 1 && lag !== null && lag <= 14) {
+            anchor = pt;
+          }
+        } else {
+          inYear.push(pt);
+        }
+      }
+      windowPoints = anchor ? [anchor, ...inYear] : inYear;
+    } else if (horizonFloorDate) {
+      let anchor = null;
+      const inRange = [];
+      for (const pt of entry.points) {
+        if (pt.date <= horizonFloorDate) {
+          const lag = daysBetweenIsoDates(pt.date, horizonFloorDate);
+          if (lag !== null && lag <= 14) anchor = pt;
+        } else {
+          inRange.push(pt);
+        }
+      }
+      windowPoints = anchor ? [anchor, ...inRange] : inRange;
+    }
+    if (windowPoints.length < 2) {
+      excluded.push({ etf_id: entry.etf_id, name: entry.name, reason: "insufficient_horizon_points" });
+      continue;
+    }
+    windowed.push({ ...entry, windowPoints });
+  }
+
+  if (!windowed.length) {
+    return {
+      basis: safeBasis,
+      horizon,
+      commonStartDate: null,
+      endDate: globalEndDate,
+      trimmedByOverlap: false,
+      limitingEtfIds: [],
+      allDates: [],
+      minPct: -5,
+      maxPct: 5,
+      series: [],
+      excluded,
+    };
+  }
+
+  let active = [...windowed];
+  let commonStartDate = null;
+  let plotted = [];
+
+  while (active.length) {
+    const startDates = active.map((entry) => entry.windowPoints[0].date).sort();
+    commonStartDate = startDates[startDates.length - 1];
+    const overflowExcluded = [];
+    const surviving = [];
+    const candidatePlotted = [];
+    const noOverlapExcluded = [];
+
+    for (const entry of active) {
+      const overlapped = entry.windowPoints.filter((pt) => pt.date >= commonStartDate);
+      if (overlapped.length < 2) {
+        noOverlapExcluded.push({ etf_id: entry.etf_id, name: entry.name, reason: "no_overlap" });
+        surviving.push(entry);
+        continue;
+      }
+      const base = overlapped[0].value;
+      const rebased = overlapped.map((pt) => ({
+        date: pt.date,
+        utc: pt.utc,
+        rawValue: pt.value,
+        indexedValue: (pt.value / base) * 100,
+        returnPct: ((pt.value / base) - 1) * 100,
+      }));
+      const hasOverflow = rebased.some((pt) => (
+        !Number.isFinite(pt.indexedValue)
+        || !Number.isFinite(pt.returnPct)
+        || Math.abs(pt.returnPct) > 1e300
+      ));
+      if (hasOverflow) {
+        overflowExcluded.push({ etf_id: entry.etf_id, name: entry.name, reason: "numeric_overflow" });
+        continue;
+      }
+      surviving.push(entry);
+      candidatePlotted.push({
+        etf_id: entry.etf_id,
+        name: entry.name,
+        color: entry.color,
+        startDate: rebased[0].date,
+        endDate: rebased[rebased.length - 1].date,
+        latestReturnPct: rebased[rebased.length - 1].returnPct,
+        points: rebased,
+        windowStartDate: entry.windowPoints[0].date,
+      });
+    }
+
+    if (overflowExcluded.length) {
+      excluded.push(...overflowExcluded);
+      active = surviving;
+      plotted = [];
+      continue;
+    }
+
+    excluded.push(...noOverlapExcluded);
+    plotted = candidatePlotted;
+    break;
+  }
+
+  if (!plotted.length) {
+    return {
+      basis: safeBasis,
+      horizon,
+      commonStartDate: null,
+      endDate: globalEndDate,
+      trimmedByOverlap: false,
+      limitingEtfIds: [],
+      allDates: [],
+      minPct: -5,
+      maxPct: 5,
+      series: [],
+      excluded,
+    };
+  }
+
+  const allDates = [...new Set(plotted.flatMap((entry) => entry.points.map((pt) => pt.date)))].sort();
+  const endDate = allDates[allDates.length - 1] || globalEndDate;
+  const allReturns = plotted.flatMap((entry) => entry.points.map((pt) => pt.returnPct));
+  const rawMin = Math.min(0, ...allReturns);
+  const rawMax = Math.max(0, ...allReturns);
+  const span = Math.max(4, rawMax - rawMin);
+  const pad = span * 0.1;
+  const minPct = rawMin - pad;
+  const maxPct = rawMax + pad;
+
+  const earliestPlottedStart = plotted
+    .map((entry) => entry.windowStartDate)
+    .sort()[0];
+  const missingYtdAnchor = Boolean(horizon === "ytd" && horizonFloorDate && commonStartDate >= horizonFloorDate);
+  const isTrimmed = (plotted.length > 1 && commonStartDate > earliestPlottedStart)
+    || missingYtdAnchor
+    || Boolean(horizonFloorDate && commonStartDate > horizonFloorDate && daysBetweenIsoDates(horizonFloorDate, commonStartDate) > 14);
+  const limitingEtfIds = isTrimmed
+    ? plotted.filter((entry) => entry.windowStartDate === commonStartDate).map((entry) => entry.etf_id)
+    : [];
+
+  return {
+    basis: safeBasis,
+    horizon,
+    commonStartDate,
+    endDate,
+    trimmedByOverlap: limitingEtfIds.length > 0,
+    limitingEtfIds,
+    allDates,
+    minPct,
+    maxPct,
+    series: plotted.map(({ windowStartDate, ...rest }) => rest),
+    excluded,
+  };
+}
+
+export function divergingBarLayout(value, values = []) {
+  const parsed = finiteNumber(value);
+  if (parsed === null) return { direction: "none", leftPct: 50, widthPct: 0 };
+  if (parsed === 0) return { direction: "zero", leftPct: 50, widthPct: 0 };
+  const safeValues = Array.isArray(values) ? values : [];
+  const maxAbs = Math.max(1, ...safeValues.map((candidate) => Math.abs(finiteNumber(candidate, 0))));
+  const halfWidth = clamp((Math.abs(parsed) / maxAbs) * 50, 1.5, 50);
+  if (parsed > 0) {
+    return { direction: "positive", leftPct: 50, widthPct: halfWidth };
+  }
+  return { direction: "negative", leftPct: 50 - halfWidth, widthPct: halfWidth };
+}
+
+export function computeReturnVolRatio(annualizedReturnPct, volatilityPct) {
+  const ret = finiteNumber(annualizedReturnPct);
+  const vol = finiteNumber(volatilityPct);
+  if (ret === null || vol === null || vol <= 0) return null;
+  const ratio = ret / vol;
+  return Number.isFinite(ratio) ? ratio : null;
+}
+
+export function computeCalmarRatio(annualizedReturnPct, maxDrawdownPct) {
+  const ret = finiteNumber(annualizedReturnPct);
+  const dd = finiteNumber(maxDrawdownPct);
+  if (ret === null || dd === null || dd >= 0) return null;
+  const ratio = ret / Math.abs(dd);
+  return Number.isFinite(ratio) ? ratio : null;
+}
+
+export function resolvePerformancePreset(presetKey, performanceItems = [], recommendationItems = []) {
+  const seenReady = new Set();
+  const ready = [];
+  for (const item of Array.isArray(performanceItems) ? performanceItems : []) {
+    const etfId = String(item?.etf_id || "").trim();
+    if (!etfId || item?.status !== "ready" || seenReady.has(etfId)) continue;
+    seenReady.add(etfId);
+    ready.push({ ...item, etf_id: etfId });
+  }
+  if (!ready.length) return [];
+
+  const recById = new Map(
+    (Array.isArray(recommendationItems) ? recommendationItems : [])
+      .filter((item) => String(item?.etf_id || "").trim())
+      .map((item) => [String(item.etf_id).trim(), item]),
+  );
+  const readyById = new Map(ready.map((item) => [item.etf_id, item]));
+  const scoreOf = (id) => finiteNumber(recById.get(id)?.score, Number.NEGATIVE_INFINITY);
+  const scaleOf = (item) => finiteNumber(item?.estimated_units_market_value_twd, Number.NEGATIVE_INFINITY);
+  const themeOf = (id) => String(recById.get(id)?.theme || "");
+
+  const pickUnique = (ids, limit) => [...new Set(ids.filter((id) => readyById.has(id)))].slice(0, limit);
+
+  if (presetKey === "top_score") {
+    return [...ready]
+      .sort((a, b) => scoreOf(b.etf_id) - scoreOf(a.etf_id) || scaleOf(b) - scaleOf(a))
+      .slice(0, 3)
+      .map((item) => item.etf_id);
+  }
+
+  if (presetKey === "high_dividend") {
+    const preferred = ["0056", "00878", "00919", "00713", "00929"];
+    const themeMatches = ready
+      .filter((item) => themeOf(item.etf_id).includes("高股息"))
+      .sort((a, b) => scaleOf(b) - scaleOf(a))
+      .map((item) => String(item.etf_id).trim());
+    return pickUnique([...preferred, ...themeMatches], 4);
+  }
+
+  if (presetKey === "market_cap") {
+    const preferred = ["0050", "006208", "0052", "00881"];
+    const themeMatches = ready
+      .filter((item) => {
+        const theme = themeOf(item.etf_id);
+        return theme.includes("權值") || theme.includes("市值") || theme.includes("科技") || theme.includes("半導體");
+      })
+      .sort((a, b) => scaleOf(b) - scaleOf(a))
+      .map((item) => String(item.etf_id).trim());
+    return pickUnique([...preferred, ...themeMatches], 4);
+  }
+
+  if (presetKey === "active_top") {
+    return ready
+      .filter((item) => Boolean(item?.is_active ?? recById.get(item.etf_id)?.is_active))
+      .sort((a, b) => scoreOf(b.etf_id) - scoreOf(a.etf_id) || scaleOf(b) - scaleOf(a))
+      .slice(0, 3)
+      .map((item) => String(item.etf_id).trim());
+  }
+
+  return [];
 }
 
 function hasPerformanceReturn(item = {}) {
@@ -305,23 +1206,30 @@ export function defaultPerformanceSelectionIds(items = [], limit = 3) {
     .map((item) => String(item.etf_id).trim());
 }
 
-export function formatMoney(value, { compact = false } = {}) {
+export function formatMoney(value, options = {}) {
+  const { compact = false } = options && typeof options === "object" ? options : {};
   const parsed = finiteNumber(value);
   if (parsed === null) return "—";
   if (compact && Math.abs(parsed) >= 100_000_000) return `${(parsed / 100_000_000).toFixed(1)} 億`;
   if (compact && Math.abs(parsed) >= 10_000) return `${(parsed / 10_000).toFixed(1)} 萬`;
-  return Math.round(parsed).toLocaleString("zh-TW");
+  const rounded = Math.round(parsed);
+  const normalized = Object.is(rounded, -0) || rounded === 0 ? 0 : rounded;
+  return normalized.toLocaleString("zh-TW");
 }
 
 export function formatMetricPercent(value, digits = 1) {
   const parsed = finiteNumber(value);
   if (parsed === null) return "—";
-  return `${parsed > 0 ? "+" : ""}${parsed.toFixed(digits)}%`;
+  const fixed = parsed.toFixed(digits);
+  if (Number(fixed) === 0) return `${(0).toFixed(digits)}%`;
+  return `${parsed > 0 ? "+" : ""}${fixed}%`;
 }
 
 export function normalizedBarWidth(value, values = []) {
   const parsed = finiteNumber(value);
   if (parsed === null) return 0;
-  const maximum = Math.max(1, ...values.map((candidate) => Math.abs(finiteNumber(candidate, 0))));
+  const safeValues = Array.isArray(values) ? values : [];
+  const maximum = Math.max(1, ...safeValues.map((candidate) => Math.abs(finiteNumber(candidate, 0))));
   return Math.max(2, Math.abs(parsed) / maximum * 100);
 }
+

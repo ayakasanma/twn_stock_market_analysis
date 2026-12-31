@@ -244,7 +244,9 @@ def patch_stock_etf_exposure(db, static_dir: Path, manifest: dict[str, Any]) -> 
         if entry.get("source") == "fallback":
             continue
         if preloaded_etf is not None:
-            exposure = preloaded_etf.get(stock_id) or empty_etf_exposure(stock_id)
+            exposure = preloaded_etf.get(stock_id)
+            if exposure is None:
+                exposure = empty_etf_exposure(stock_id)
         else:
             exposure = stock_etf_exposure(db, stock_id)
         if str(exposure.get("stock_id") or "") != stock_id:

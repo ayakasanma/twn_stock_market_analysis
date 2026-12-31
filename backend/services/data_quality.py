@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import math
+import re
 import statistics
 import uuid
 from datetime import date, datetime, timedelta
@@ -26,13 +27,26 @@ MAINFORCE_HISTORY_DEFAULT_ROW_FLOOR = 8
 
 
 def _finite_number(value: Any) -> float | None:
-    if value is None:
+    if value is None or isinstance(value, bool):
         return None
     try:
         out = float(value)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return None
     return out if math.isfinite(out) else None
+
+
+def _sanitize_json_finite(obj: Any) -> Any:
+    """Recursively replace non-finite floats with None so strict JSON (allow_nan=False) always succeeds."""
+    if obj is None or isinstance(obj, bool):
+        return obj
+    if isinstance(obj, float):
+        return obj if math.isfinite(obj) else None
+    if isinstance(obj, dict):
+        return {k: _sanitize_json_finite(v) for k, v in obj.items()}
+    if isinstance(obj, (list, tuple)):
+        return [_sanitize_json_finite(v) for v in obj]
+    return obj
 
 
 def is_thousand_scale_volume_outlier(volume: int | float | None, neighbors: Iterable[int | float]) -> bool:
@@ -97,7 +111,12 @@ def _record_audit(db: Session, payload: dict[str, Any], *, check_type: str = "kl
             "rows_checked": int(payload.get("rows_checked") or 0),
             "affected_count": int(payload.get("affected_count") or 0),
             "fixed_count": int(payload.get("fixed_count") or 0),
-            "details_json": json.dumps(payload, ensure_ascii=False, default=str),
+            "details_json": json.dumps(
+                _sanitize_json_finite(payload),
+                ensure_ascii=False,
+                default=str,
+                allow_nan=False,
+            ),
         },
     )
 
@@ -639,6 +658,572 @@ def latest_mainforce_history_audit(db: Session) -> dict[str, Any] | None:
                 SELECT run_at, rows_checked, affected_count, fixed_count, details_json
                 FROM data_quality_audit
                 WHERE check_type = 'mainforce_history'
+                ORDER BY run_at DESC
+                LIMIT 1
+                """
+            )
+        ).fetchone()
+    except Exception:
+        return None
+    if not row:
+        return None
+    try:
+        details = json.loads(row[4] or "{}")
+    except Exception:
+        details = {}
+    return {
+        **details,
+        "run_at": str(row[0]),
+        "rows_checked": int(row[1] or 0),
+        "affected_count": int(row[2] or 0),
+        "fixed_count": int(row[3] or 0),
+    }
+
+
+_RAW_INDUSTRY_REASON_RE = re.compile(r"改用\d{1,2}前瞻PE")
+
+
+def audit_valuation_data(
+    db: Session,
+    *,
+    as_of: date | None = None,
+    record_audit: bool = False,
+) -> dict[str, Any]:
+    """Read-only valuation data-quality audit (safe under PRAGMA query_only=ON unless record_audit=True)."""
+    run_at = datetime.now().isoformat(timespec="seconds")
+    anchor = _as_date(as_of) if as_of is not None else None
+
+    basic_cols = table_columns(db, "stock_basic")
+    kline_cols = table_columns(db, "kline_technical")
+    eps_cols = table_columns(db, "quarterly_eps")
+    rev_cols = table_columns(db, "monthly_revenue")
+    mpe_cols = table_columns(db, "monthly_pe")
+    dmv_cols = table_columns(db, "daily_market_valuation")
+    snap_cols = table_columns(db, "valuation_snapshot")
+    cap_cols = table_columns(db, "stock_capital_snapshot")
+
+    tradable_sids: set[str] = set()
+    if basic_cols:
+        four_digit = _four_digit_stock_sql(db, "s")
+        s_rows = db.execute(
+            text(
+                f"""
+                SELECT s.stock_id
+                FROM stock_basic s
+                WHERE {four_digit} AND s.stock_id NOT LIKE '91%'
+                """
+            )
+        ).fetchall()
+        tradable_sids = {str(r[0]).strip() for r in s_rows if r and r[0]}
+
+    if anchor is None and kline_cols:
+        k_filter = _valid_kline_sql("k") if {"open", "high", "low", "close", "volume"} <= kline_cols else "k.close IS NOT NULL AND k.close > 0"
+        latest_k = db.execute(
+            text(f"SELECT MAX(k.date) FROM kline_technical k WHERE {k_filter}")
+        ).scalar()
+        anchor = _as_date(latest_k)
+
+    # 1. quarterly_eps integrity
+    eps_rows_total = 0
+    eps_source_counts: dict[str, int] = {}
+    pe_implied_row_count = 0
+    pe_implied_sids: set[str] = set()
+    real_quarters_by_sid: dict[str, dict[tuple[int, int], float]] = {}
+    cumulative_eps_spikes: list[dict[str, Any]] = []
+    all_eps_sids: set[str] = set()
+
+    if eps_cols:
+        src_expr = "source" if "source" in eps_cols else "NULL"
+        yr_expr = "year" if "year" in eps_cols else "NULL"
+        q_expr = "quarter" if "quarter" in eps_cols else "NULL"
+        eps_rows = db.execute(
+            text(
+                f"""
+                SELECT stock_id, date, eps_basic, {src_expr}, {yr_expr}, {q_expr}
+                FROM quarterly_eps
+                ORDER BY stock_id, date
+                """
+            )
+        ).fetchall()
+        eps_rows_total = len(eps_rows)
+        for row in eps_rows:
+            if not row or not row[0]:
+                continue
+            sid = str(row[0]).strip()
+            all_eps_sids.add(sid)
+            src = str(row[3] or "unknown").strip() or "unknown"
+            eps_source_counts[src] = eps_source_counts.get(src, 0) + 1
+            if src.lower() == "pe_implied":
+                pe_implied_row_count += 1
+                pe_implied_sids.add(sid)
+                continue
+            eps_val = _finite_number(row[2])
+            d_obj = _as_date(row[1])
+            if eps_val is None:
+                if row[2] is not None:
+                    cumulative_eps_spikes.append(
+                        {"stock_id": sid, "date": str(row[1])[:10], "reason": "non_finite_eps"}
+                    )
+                continue
+            if abs(eps_val) > 500.0:
+                cumulative_eps_spikes.append(
+                    {"stock_id": sid, "date": str(row[1])[:10], "eps": eps_val, "reason": "extreme_eps_outlier"}
+                )
+            y_val: int | None = None
+            q_val: int | None = None
+            if (
+                row[4] is not None
+                and row[5] is not None
+                and not isinstance(row[4], bool)
+                and not isinstance(row[5], bool)
+            ):
+                try:
+                    y_cand = int(row[4])
+                    q_cand = int(row[5])
+                    if 1900 <= y_cand <= 2200 and 1 <= q_cand <= 4:
+                        y_val, q_val = y_cand, q_cand
+                except (TypeError, ValueError, OverflowError):
+                    y_val = None
+                    q_val = None
+            if (y_val is None or q_val is None) and d_obj is not None:
+                y_val = d_obj.year
+                q_val = (d_obj.month - 1) // 3 + 1
+            if y_val is not None and q_val is not None and 1 <= q_val <= 4:
+                real_quarters_by_sid.setdefault(sid, {})[(y_val, q_val)] = eps_val
+
+    eps_stocks_total = len(all_eps_sids)
+    target_universe = tradable_sids if tradable_sids else set(real_quarters_by_sid) | pe_implied_sids
+    under_4q_stock_count = sum(1 for sid in target_universe if len(real_quarters_by_sid.get(sid, {})) < 4)
+    shallow_eps_stock_count = sum(1 for sid in target_universe if len(real_quarters_by_sid.get(sid, {})) < 16)
+
+    eps_quarter_gap_sample: list[dict[str, Any]] = []
+    eps_quarter_gap_stock_count = 0
+    for sid, qmap in sorted(real_quarters_by_sid.items()):
+        if len(qmap) >= 4:
+            q_indices = sorted(y * 4 + (q - 1) for y, q in qmap)
+            latest_q_idx = q_indices[-1]
+            expected = {latest_q_idx - 3, latest_q_idx - 2, latest_q_idx - 1, latest_q_idx}
+            if not expected.issubset(set(q_indices)):
+                eps_quarter_gap_stock_count += 1
+                if len(eps_quarter_gap_sample) < 50:
+                    eps_quarter_gap_sample.append(
+                        {
+                            "stock_id": sid,
+                            "latest_quarter": f"{latest_q_idx // 4}Q{(latest_q_idx % 4) + 1}",
+                            "quarters_count": len(qmap),
+                        }
+                    )
+        by_year: dict[int, dict[int, float]] = {}
+        for (y, q), val in qmap.items():
+            by_year.setdefault(y, {})[q] = val
+        for y, y_qs in sorted(by_year.items()):
+            for q in (2, 3, 4):
+                if q not in y_qs:
+                    continue
+                if not all(pq in y_qs for pq in range(1, q)):
+                    continue
+                prior_vals = [y_qs[pq] for pq in range(1, q)]
+                prior_sum = sum(prior_vals)
+                prior_max = max(prior_vals)
+                cur_val = y_qs[q]
+                if (
+                    math.isfinite(prior_sum)
+                    and math.isfinite(prior_max)
+                    and math.isfinite(cur_val)
+                    and prior_sum >= 0.5
+                    and cur_val > 1.0
+                    and cur_val >= 0.9 * prior_sum
+                    and cur_val >= 2.5 * max(prior_max, 0.01)
+                ):
+                    cumulative_eps_spikes.append(
+                        {
+                            "stock_id": sid,
+                            "year": y,
+                            "quarter": q,
+                            "eps": round(cur_val, 4),
+                            "prior_sum": round(prior_sum, 4),
+                            "reason": "suspected_unsubtracted_cumulative_ytd",
+                        }
+                    )
+
+    # 2. monthly_revenue integrity
+    revenue_rows_total = 0
+    revenue_stocks_total = 0
+    revenue_latest_date: str | None = None
+    revenue_null_yoy_recent_3m_stocks = 0
+    revenue_gap_stock_count = 0
+    if rev_cols:
+        ry_expr = "revenue_year" if "revenue_year" in rev_cols else "NULL"
+        rm_expr = "revenue_month" if "revenue_month" in rev_cols else "NULL"
+        yoy_expr = "yoy_pct" if "yoy_pct" in rev_cols else "NULL"
+        rev_rows = db.execute(
+            text(
+                f"""
+                SELECT stock_id, date, {ry_expr}, {rm_expr}, {yoy_expr}
+                FROM monthly_revenue
+                ORDER BY stock_id, date
+                """
+            )
+        ).fetchall()
+        revenue_rows_total = len(rev_rows)
+        rev_by_sid: dict[str, dict[int, float | None]] = {}
+        max_rev_date: str | None = None
+        for row in rev_rows:
+            if not row or not row[0]:
+                continue
+            sid = str(row[0]).strip()
+            d_obj = _as_date(row[1])
+            if d_obj is None:
+                continue
+            d_iso = d_obj.isoformat()
+            if max_rev_date is None or d_iso > max_rev_date:
+                max_rev_date = d_iso
+            y_val: int | None = None
+            m_val: int | None = None
+            if (
+                row[2] is not None
+                and row[3] is not None
+                and not isinstance(row[2], bool)
+                and not isinstance(row[3], bool)
+            ):
+                try:
+                    y_cand = int(row[2])
+                    m_cand = int(row[3])
+                    if 1900 <= y_cand <= 2200 and 1 <= m_cand <= 12:
+                        y_val, m_val = y_cand, m_cand
+                except (TypeError, ValueError, OverflowError):
+                    y_val = None
+                    m_val = None
+            if y_val is None or m_val is None:
+                y_val, m_val = d_obj.year, d_obj.month
+            ym_idx = y_val * 12 + (m_val - 1)
+            rev_by_sid.setdefault(sid, {})[ym_idx] = _finite_number(row[4])
+        revenue_stocks_total = len(rev_by_sid)
+        revenue_latest_date = max_rev_date
+        for sid, ym_map in rev_by_sid.items():
+            ordered_yms = sorted(ym_map.keys())
+            if len(ordered_yms) >= 13:
+                recent3 = ordered_yms[-3:]
+                if any(ym_map[idx] is None for idx in recent3):
+                    revenue_null_yoy_recent_3m_stocks += 1
+            if len(ordered_yms) >= 12:
+                latest_ym = ordered_yms[-1]
+                expected_12 = {latest_ym - off for off in range(12)}
+                if not expected_12.issubset(set(ordered_yms)):
+                    revenue_gap_stock_count += 1
+
+    # 3. monthly_pe & >35% raw K-line split discontinuity
+    monthly_pe_rows_total = 0
+    monthly_pe_valid_stocks = 0
+    monthly_pe_ge_20m_stocks = 0
+    monthly_pe_outlier_rows = 0
+    if mpe_cols:
+        mpe_stats = db.execute(
+            text(
+                """
+                SELECT
+                  COUNT(*) AS total_rows,
+                  SUM(CASE WHEN pe IS NOT NULL AND (pe <= 0 OR pe >= 200) THEN 1 ELSE 0 END) AS outlier_rows
+                FROM monthly_pe
+                """
+            )
+        ).fetchone()
+        if mpe_stats:
+            monthly_pe_rows_total = int(mpe_stats[0] or 0)
+            monthly_pe_outlier_rows = int(mpe_stats[1] or 0)
+        mpe_cov = db.execute(
+            text(
+                """
+                SELECT stock_id, COUNT(*) AS valid_n
+                FROM monthly_pe
+                WHERE pe IS NOT NULL AND pe > 0 AND pe < 200
+                GROUP BY stock_id
+                """
+            )
+        ).fetchall()
+        monthly_pe_valid_stocks = len(mpe_cov)
+        monthly_pe_ge_20m_stocks = sum(1 for r in mpe_cov if int(r[1] or 0) >= 20)
+
+    split_discontinuity_sample: list[dict[str, Any]] = []
+    split_discontinuity_stock_count = 0
+    if kline_cols and anchor is not None:
+        sd_iso = (anchor - timedelta(days=365 * 5 + 60)).isoformat()
+        ed_iso = anchor.isoformat()
+        finite_k_sql = "AND k.close < 9e999" if not is_postgres(db) else ""
+        finite_ord_sql = "AND prev_close < 9e999 AND close < 9e999" if not is_postgres(db) else ""
+        k_valid = (
+            _valid_kline_sql("k")
+            if {"open", "high", "low", "close", "volume"} <= kline_cols
+            else "k.close IS NOT NULL AND k.close > 0"
+        )
+        four_digit_k = _four_digit_stock_sql(db, "k")
+        jump_rows = db.execute(
+            text(
+                f"""
+                WITH ordered AS (
+                  SELECT k.stock_id, k.date, k.close,
+                         LAG(k.close) OVER (PARTITION BY k.stock_id ORDER BY k.date) AS prev_close
+                  FROM kline_technical k
+                  WHERE k.date >= :sd AND k.date <= :ed
+                    AND {four_digit_k}
+                    AND k.stock_id NOT LIKE '91%'
+                    AND {k_valid}
+                    AND k.close > 0 {finite_k_sql}
+                )
+                SELECT stock_id, MAX(date) AS last_jump_date,
+                       MAX(ABS((CAST(close AS REAL) - CAST(prev_close AS REAL)) / CAST(prev_close AS REAL))) AS max_abs_jump
+                FROM ordered
+                WHERE prev_close IS NOT NULL AND prev_close > 0 {finite_ord_sql}
+                  AND ABS((CAST(close AS REAL) - CAST(prev_close AS REAL)) / CAST(prev_close AS REAL)) > 0.35
+                GROUP BY stock_id
+                ORDER BY stock_id
+                """
+            ),
+            {"sd": sd_iso, "ed": ed_iso},
+        ).fetchall()
+        split_discontinuity_stock_count = len(jump_rows)
+        for row in jump_rows[:50]:
+            jump_num = _finite_number(row[2])
+            jump_pct_raw = (jump_num * 100.0) if jump_num is not None else None
+            jump_pct = (
+                round(jump_pct_raw, 2)
+                if (jump_pct_raw is not None and math.isfinite(jump_pct_raw))
+                else None
+            )
+            split_discontinuity_sample.append(
+                {
+                    "stock_id": str(row[0]),
+                    "last_jump_date": str(row[1])[:10],
+                    "max_abs_jump_pct": jump_pct,
+                }
+            )
+
+    # 4. daily_market_valuation coverage & official-PE divergence
+    market_valuation_rows_total = 0
+    market_valuation_stocks_total = 0
+    market_valuation_latest_date: str | None = None
+    pb_covered_stocks = 0
+    yield_covered_stocks = 0
+    official_pe_covered_stocks = 0
+    latest_official_pe_by_sid: dict[str, float] = {}
+    if dmv_cols and {"date", "stock_id"} <= dmv_cols:
+        dmv_date_filter = "AND date <= :ed" if anchor is not None else ""
+        dmv_params: dict[str, Any] = {"ed": anchor.isoformat()} if anchor is not None else {}
+        dmv_tot = db.execute(
+            text(f"SELECT COUNT(*), MAX(date) FROM daily_market_valuation WHERE 1=1 {dmv_date_filter}"),
+            dmv_params,
+        ).fetchone()
+        if dmv_tot:
+            market_valuation_rows_total = int(dmv_tot[0] or 0)
+            market_valuation_latest_date = str(dmv_tot[1])[:10] if dmv_tot[1] else None
+        dmv_latest_rows = db.execute(
+            text(
+                f"""
+                SELECT d.stock_id, d.official_pe, d.pb_ratio, d.dividend_yield
+                FROM daily_market_valuation d
+                JOIN (
+                  SELECT stock_id, MAX(date) AS max_date
+                  FROM daily_market_valuation
+                  WHERE 1=1 {dmv_date_filter}
+                  GROUP BY stock_id
+                ) latest ON latest.stock_id = d.stock_id AND latest.max_date = d.date
+                """
+            ),
+            dmv_params,
+        ).fetchall()
+        market_valuation_stocks_total = len(dmv_latest_rows)
+        for row in dmv_latest_rows:
+            if not row or not row[0]:
+                continue
+            sid = str(row[0]).strip()
+            ope = _finite_number(row[1])
+            pb = _finite_number(row[2])
+            yld = _finite_number(row[3])
+            if ope is not None and ope > 0:
+                official_pe_covered_stocks += 1
+                latest_official_pe_by_sid[sid] = ope
+            if pb is not None and pb > 0:
+                pb_covered_stocks += 1
+            if yld is not None and yld >= 0:
+                yield_covered_stocks += 1
+
+    # 5. valuation_snapshot & stock_capital_snapshot integrity
+    snapshot_stocks_total = 0
+    snapshot_as_of: str | None = None
+    snapshot_status_counts: dict[str, int] = {}
+    invalid_price_bounds_count = 0
+    invalid_price_bounds_sample: list[dict[str, Any]] = []
+    raw_industry_code_reason_count = 0
+    official_pe_divergence_count = 0
+    official_pe_divergence_sample: list[dict[str, Any]] = []
+
+    if snap_cols and "stock_id" in snap_cols:
+        reason_expr = "status_reason" if "status_reason" in snap_cols else "NULL"
+        snap_rows = db.execute(
+            text(
+                f"""
+                SELECT stock_id, as_of, status, current_close, ttm_eps,
+                       price_b1, price_b2, price_b3, price_b4, price_b5, {reason_expr}
+                FROM valuation_snapshot
+                ORDER BY stock_id
+                """
+            )
+        ).fetchall()
+        snapshot_stocks_total = len(snap_rows)
+        for row in snap_rows:
+            sid = str(row[0] or "").strip()
+            as_of_s = str(row[1])[:10] if row[1] else None
+            if as_of_s and (snapshot_as_of is None or as_of_s > snapshot_as_of):
+                snapshot_as_of = as_of_s
+            st = str(row[2] or "unknown")
+            snapshot_status_counts[st] = snapshot_status_counts.get(st, 0) + 1
+            if st.startswith("ok_"):
+                bounds = [_finite_number(row[i]) for i in range(5, 10)]
+                if any(b is None or b <= 0.0 for b in bounds) or not all(
+                    bounds[i] < bounds[i + 1] for i in range(4)  # type: ignore[operator]
+                ):
+                    invalid_price_bounds_count += 1
+                    if len(invalid_price_bounds_sample) < 50:
+                        invalid_price_bounds_sample.append(
+                            {"stock_id": sid, "status": st, "price_bounds": bounds}
+                        )
+            reason_text = str(row[10] or "")
+            if reason_text and _RAW_INDUSTRY_REASON_RE.search(reason_text):
+                raw_industry_code_reason_count += 1
+            close_v = _finite_number(row[3])
+            ttm_v = _finite_number(row[4])
+            off_pe = latest_official_pe_by_sid.get(sid)
+            if (
+                close_v is not None
+                and close_v > 0
+                and ttm_v is not None
+                and ttm_v > 0
+                and off_pe is not None
+                and 0 < off_pe < 200
+            ):
+                comp_pe = close_v / ttm_v
+                if math.isfinite(comp_pe) and 0 < comp_pe < 200:
+                    rel_diff = abs(comp_pe - off_pe) / off_pe
+                    if rel_diff > 0.30:
+                        official_pe_divergence_count += 1
+                        if len(official_pe_divergence_sample) < 50:
+                            rel_pct = (rel_diff * 100.0) if math.isfinite(rel_diff) else None
+                            official_pe_divergence_sample.append(
+                                {
+                                    "stock_id": sid,
+                                    "computed_ttm_pe": round(comp_pe, 2),
+                                    "official_pe": round(off_pe, 2),
+                                    "relative_diff_pct": (
+                                        round(rel_pct, 2)
+                                        if (rel_pct is not None and math.isfinite(rel_pct))
+                                        else None
+                                    ),
+                                }
+                            )
+
+    tdr_in_capital_snapshot_count = 0
+    if cap_cols and "stock_id" in cap_cols:
+        tdr_in_capital_snapshot_count = int(
+            db.execute(
+                text(
+                    """
+                    SELECT COUNT(*)
+                    FROM stock_capital_snapshot
+                    WHERE stock_id LIKE '91%' OR length(stock_id) != 4
+                    """
+                )
+            ).scalar()
+            or 0
+        )
+
+    is_empty = len(tradable_sids) == 0 and eps_rows_total == 0 and snapshot_stocks_total == 0
+    affected_count = (
+        len(pe_implied_sids)
+        + len(cumulative_eps_spikes)
+        + invalid_price_bounds_count
+        + tdr_in_capital_snapshot_count
+        + official_pe_divergence_count
+    )
+    has_warnings = (
+        eps_quarter_gap_stock_count > 0
+        or revenue_gap_stock_count > 0
+        or revenue_null_yoy_recent_3m_stocks > 0
+        or raw_industry_code_reason_count > 0
+        or monthly_pe_outlier_rows > 0
+    )
+    if is_empty:
+        status = "empty_db"
+    elif affected_count > 0:
+        status = "degraded"
+    elif has_warnings:
+        status = "warning"
+    else:
+        status = "ok"
+
+    rows_checked = eps_rows_total + revenue_rows_total + monthly_pe_rows_total + snapshot_stocks_total
+    payload: dict[str, Any] = {
+        "run_at": run_at,
+        "as_of": anchor.isoformat() if anchor is not None else snapshot_as_of,
+        "status": status,
+        "ok": affected_count == 0,
+        "rows_checked": rows_checked,
+        "affected_count": affected_count,
+        "fixed_count": 0,
+        "tradable_stocks": len(tradable_sids),
+        "eps_rows_total": eps_rows_total,
+        "eps_stocks_total": eps_stocks_total,
+        "eps_source_counts": eps_source_counts,
+        "pe_implied_row_count": pe_implied_row_count,
+        "pe_implied_stock_count": len(pe_implied_sids),
+        "pe_implied_sample": sorted(pe_implied_sids)[:50],
+        "under_4q_stock_count": under_4q_stock_count,
+        "shallow_eps_stock_count": shallow_eps_stock_count,
+        "eps_quarter_gap_stock_count": eps_quarter_gap_stock_count,
+        "eps_quarter_gap_sample": eps_quarter_gap_sample,
+        "cumulative_eps_spike_count": len(cumulative_eps_spikes),
+        "cumulative_eps_spike_sample": cumulative_eps_spikes[:50],
+        "revenue_rows_total": revenue_rows_total,
+        "revenue_stocks_total": revenue_stocks_total,
+        "revenue_latest_date": revenue_latest_date,
+        "revenue_null_yoy_recent_3m_stocks": revenue_null_yoy_recent_3m_stocks,
+        "revenue_gap_stock_count": revenue_gap_stock_count,
+        "monthly_pe_rows_total": monthly_pe_rows_total,
+        "monthly_pe_valid_stocks": monthly_pe_valid_stocks,
+        "monthly_pe_ge_20m_stocks": monthly_pe_ge_20m_stocks,
+        "monthly_pe_outlier_rows": monthly_pe_outlier_rows,
+        "split_discontinuity_stock_count": split_discontinuity_stock_count,
+        "split_discontinuity_sample": split_discontinuity_sample,
+        "market_valuation_rows_total": market_valuation_rows_total,
+        "market_valuation_stocks_total": market_valuation_stocks_total,
+        "market_valuation_latest_date": market_valuation_latest_date,
+        "pb_covered_stocks": pb_covered_stocks,
+        "yield_covered_stocks": yield_covered_stocks,
+        "official_pe_covered_stocks": official_pe_covered_stocks,
+        "official_pe_divergence_count": official_pe_divergence_count,
+        "official_pe_divergence_sample": official_pe_divergence_sample,
+        "snapshot_stocks_total": snapshot_stocks_total,
+        "snapshot_as_of": snapshot_as_of,
+        "snapshot_status_counts": snapshot_status_counts,
+        "invalid_price_bounds_count": invalid_price_bounds_count,
+        "invalid_price_bounds_sample": invalid_price_bounds_sample,
+        "raw_industry_code_reason_count": raw_industry_code_reason_count,
+        "tdr_in_capital_snapshot_count": tdr_in_capital_snapshot_count,
+    }
+    payload = _sanitize_json_finite(payload)
+    if record_audit and table_columns(db, "data_quality_audit"):
+        _record_audit(db, payload, check_type="valuation")
+        db.commit()
+    return payload
+
+
+def latest_valuation_quality_audit(db: Session) -> dict[str, Any] | None:
+    try:
+        row = db.execute(
+            text(
+                """
+                SELECT run_at, rows_checked, affected_count, fixed_count, details_json
+                FROM data_quality_audit
+                WHERE check_type = 'valuation'
                 ORDER BY run_at DESC
                 LIMIT 1
                 """

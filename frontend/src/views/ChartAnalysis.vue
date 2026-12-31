@@ -67,8 +67,11 @@
       <div v-if="!isGlobal">
         <span>目前估值</span>
         <strong :class="valuationTierClass">{{ valuationSnapshot?.tier || "資料不足" }}</strong>
-        <em v-if="valuationIsPs">同業 P/S 替代估值</em>
-        <em v-else-if="valuationSnapshot?.current_pe" class="num">PE {{ fmtNumber(valuationSnapshot.current_pe, 1) }}x</em>
+        <em v-if="valuationIsPs" class="num">{{ valuationMultipleDisplay }}</em>
+        <em v-else-if="valuationCurrentPe != null" class="num">
+          PE {{ formatPe(valuationCurrentPe, 1) }}<template v-if="valuationUpsidePct != null"> · {{ formatSignedPercent(valuationUpsidePct, 1) }}</template>
+        </em>
+        <em v-else-if="valuationUpsidePct != null" class="num">合理空間 {{ formatSignedPercent(valuationUpsidePct, 1) }}</em>
       </div>
       <div v-else>
         <span>報價幣別</span>
@@ -93,9 +96,17 @@
               · <span class="warn">盤後分析 {{ analysis?.as_of || chip?.as_of }}</span>
             </template>
           </p>
+          <p v-if="!isGlobal && showValuation && valuationOverlayPlan.available" class="valuation-mode-caption">
+            估值疊層：<strong>{{ valuationOverlayPlan.label }}</strong>
+          </p>
         </div>
-        <div v-if="showValuation && valuationBounds.length" class="valuation-legend num">
-          <span v-for="(value, i) in valuationBounds" :key="i"><i :class="'vline-' + i"></i>{{ tierBoundaryNames[i] }} {{ fmtNumber(value, 0) }}</span>
+        <div v-if="!isGlobal && showValuation && valuationOverlayPlan.available" class="valuation-legend num">
+          <span class="valuation-mode-tag">{{ valuationOverlayPlan.label }}</span>
+          <span
+            v-for="(value, i) in valuationOverlayPlan.legendBounds"
+            :key="i"
+            :title="valuationOverlayPlan.peMultiples[i] != null ? `${tierBoundaryNames[i]} ${formatPe(valuationOverlayPlan.peMultiples[i], 1)}` : undefined"
+          ><i :class="['vline-' + i, { 'is-dashed': !valuationOverlayPlan.isTimeVarying }]"></i>{{ tierBoundaryNames[i] }} {{ formatDynamicPrice(value) }}</span>
         </div>
       </div>
 
@@ -392,20 +403,61 @@
             <h3>基本面與估值</h3>
             <span class="ui-pill muted">{{ forecastMethodText }}</span>
           </div>
-          <router-link :to="`/valuation?stock_id=${stockId}`">完整估值卡 →</router-link>
+          <router-link :to="{ path: '/valuation', query: { stock_id: stockId } }">完整估值卡 →</router-link>
+        </div>
+        <div class="valuation-provenance num">
+          <span>基準日 {{ valuationAsOf || EM_DASH }}</span>
+          <span>財報 {{ valuationLatestEpsQuarter || EM_DASH }}</span>
+          <span>深度 {{ valuationMonthsCovered != null ? `${valuationMonthsCovered} 月` : EM_DASH }} / {{ valuationEpsQuartersCount != null ? `${valuationEpsQuartersCount} 季` : EM_DASH }}</span>
+          <span>依據 {{ valuationBandSourceText }}</span>
+        </div>
+        <p v-if="valuationFreshness.hasKlineLag" class="valuation-lag-note" role="status">
+          {{ valuationFreshness.lagNotice }}
+        </p>
+        <div v-if="valuationQualityFlags.length" class="valuation-flag-list">
+          <span
+            v-for="flag in valuationQualityFlags"
+            :key="flag.key"
+            class="val-flag-pill"
+            :class="`is-${flag.tone}`"
+            :title="flag.detail || flag.label"
+          >{{ flag.shortLabel || flag.label }}</span>
         </div>
         <div class="fundamental-metrics">
-          <div><span>估值水位</span><strong :class="valuationTierClass">{{ valuationSnapshot?.tier || "-" }}</strong></div>
-          <div><span>{{ valuationIsPs ? "估值方法" : "前瞻 EPS" }}</span><strong class="num">{{ valuationIsPs ? "同業 P/S" : fmtNumber(valuationSnapshot?.forecast_eps, 2) }}</strong></div>
-          <div><span>TTM EPS</span><strong class="num">{{ fmtNumber(valuation?.estimates?.ttm, 2) }}</strong></div>
-          <div><span>月營收 YoY</span><strong class="num" :class="metricTone(valuation?.estimates?.revenue_avg_yoy, true)">{{ fmtPct(valuation?.estimates?.revenue_avg_yoy) }}</strong></div>
+          <div>
+            <span>估值水位</span>
+            <strong :class="valuationTierClass">{{ valuationSnapshot?.tier || EM_DASH }}</strong>
+          </div>
+          <div>
+            <span>{{ valuationIsPs ? "目前 P/S" : "目前 PE" }}</span>
+            <strong class="num">{{ valuationMultipleDisplay }}</strong>
+            <small v-if="valuationPercentileMeta" class="metric-sub num">{{ valuationPercentileMeta.label }} {{ valuationPercentileMeta.value }}</small>
+          </div>
+          <div>
+            <span>合理價 / 空間</span>
+            <strong class="num">{{ formatDynamicPrice(valuationFairPrice) }}</strong>
+            <small v-if="valuationUpsidePct != null" class="metric-sub num" :class="metricTone(valuationUpsidePct, true)">{{ formatSignedPercent(valuationUpsidePct, 1) }}</small>
+          </div>
+          <div>
+            <span>{{ valuationIsPs ? "TTM EPS" : "前瞻 EPS" }}</span>
+            <strong class="num">{{ formatFixed(valuationIsPs ? valuationTtmEps : valuationSnapshot?.forecast_eps, 2) }}</strong>
+            <small v-if="!valuationIsPs" class="metric-sub num">TTM {{ formatFixed(valuationTtmEps, 2) }}</small>
+          </div>
+          <div>
+            <span>月營收 YoY</span>
+            <strong class="num" :class="metricTone(valuationRevenueAvgYoy, true)">{{ formatSignedPercent(valuationRevenueAvgYoy, 1) }}</strong>
+          </div>
+          <div>
+            <span>P/B · 殖利率</span>
+            <strong class="num">{{ formatPb(valuationPbRatio) }} / {{ formatPercent(valuationDividendYield, 2) }}</strong>
+          </div>
         </div>
         <div class="valuation-mini-band" v-if="valuationBounds.length === 5">
           <span v-for="(tier, i) in tierNames" :key="tier" :class="['mini-tier-' + i, { active: valuationSnapshot?.tier === tier }]">{{ tier }}</span>
         </div>
-        <div v-if="valuationBounds.length === 5" class="card-footer-action">
-          <button type="button" class="secondary mini-btn" @click="showValuation = !showValuation; redrawOverlays()">
-            {{ showValuation ? "隱藏 K 線估值線" : "將估值帶疊到 K 線" }}
+        <div v-if="valuationOverlayPlan.available" class="card-footer-action">
+          <button type="button" class="secondary mini-btn" @click="toggleValuationOverlay">
+            {{ valuationToggleButtonText }}
           </button>
         </div>
       </div>
@@ -413,21 +465,75 @@
       <div class="card etf-block">
         <div class="section-head">
           <h3>ETF 持倉與進出</h3>
-          <router-link to="/etf-flow">ETF 全市場 →</router-link>
+          <router-link :to="etfLookupLink">ETF 反查 →</router-link>
         </div>
-        <div v-if="etfExposure?.holder_count" class="etf-summary num">
-          <div><span>持有 ETF</span><strong>{{ etfExposure.holder_count }} 檔</strong></div>
-          <div><span>合計權重</span><strong>{{ fmtNumber(etfExposure.total_weight_pct, 2) }}%</strong></div>
-          <div><span>最新淨增減</span><strong :class="metricTone(etfExposure.net_change_shares, true)">{{ signedInteger(etfExposure.net_change_shares) }} 股</strong></div>
-        </div>
-        <div v-if="etfExposure?.items?.length" class="etf-list">
-          <div v-for="row in etfExposure.items.slice(0, 6)" :key="row.etf_id">
-            <div><strong class="num">{{ row.etf_id }}</strong><span>{{ row.etf_name }}</span></div>
-            <span class="num">{{ fmtNumber(row.weight_pct, 2) }}%</span>
-            <strong class="num" :class="metricTone(row.change_shares, true)">{{ signedInteger(row.change_shares) }}</strong>
+        <template v-if="hasEtfActivity">
+          <div class="etf-summary num">
+            <div><span>持有 ETF</span><strong>{{ etfHolderCount }} 檔</strong></div>
+            <div><span>合計權重</span><strong>{{ valuationFinite(etfExposure?.total_weight_pct) !== null ? formatPercent(etfExposure.total_weight_pct, 2) : (etfHolderCount === 0 ? "0.00%" : EM_DASH) }}</strong></div>
+            <div>
+              <span>最新淨增減</span>
+              <strong :class="etfNetChangeTone" :title="etfNetChangeTooltip || undefined">{{ etfNetChangeText }}</strong>
+            </div>
+          </div>
+          <div class="etf-meta-pills">
+            <span :class="['ui-pill', etfBuyingCount > 0 ? 'pos' : 'muted', 'num']">{{ etfBuyingCount }} 買</span>
+            <span :class="['ui-pill', etfSellingCount > 0 ? 'neg' : 'muted', 'num']" :title="etfExitedCount > 0 ? '賣出家數已含近期清倉退場' : undefined">{{ etfSellingCount }} 賣</span>
+            <span v-if="etfExitedCount > 0" class="ui-pill warn num">近期清倉 {{ etfExitedCount }} 檔</span>
+            <span v-if="etfLatestAsOf" class="ui-pill muted num">揭露 {{ etfLatestAsOf }}</span>
+          </div>
+        </template>
+        <div v-if="visibleEtfHolders.length" class="etf-list">
+          <div v-for="row in visibleEtfHolders" :key="row.etf_id">
+            <div class="etf-holder-meta">
+              <router-link :to="{ path: '/etf-flow', query: { etf: row.etf_id } }" class="etf-row-link">
+                <strong class="num">{{ row.etf_id }}</strong>
+                <span class="etf-kind-badge" :class="row.is_active ? 'is-active' : 'is-passive'">{{ row.is_active ? "主動" : "被動" }}</span>
+                <span class="etf-name-text">{{ row.etf_name }}</span>
+              </router-link>
+              <span v-if="row.as_of" class="etf-asof num">{{ row.as_of }}</span>
+            </div>
+            <span class="num etf-weight-col">{{ formatPercent(row.weight_pct, 2) }}</span>
+            <strong
+              class="num etf-change-col"
+              :class="metricTone(row.change_shares, true)"
+              :title="formatExactSharesTooltip(row.change_shares, { signed: true }) || undefined"
+            >{{ formatEtfRowChange(row.change_shares) }}</strong>
           </div>
         </div>
-        <p v-else class="muted empty-state">目前追蹤 ETF 未持有此股，或持股快照尚未完成。</p>
+        <button
+          v-if="etfHolders.length > 6"
+          type="button"
+          class="secondary mini-btn etf-expand-btn"
+          @click="etfExpanded = !etfExpanded"
+        >
+          {{ etfExpanded ? "收合" : `展開全部 ${etfHolders.length} 檔` }}
+        </button>
+        <p v-else-if="!visibleEtfHolders.length && etfRecentExits.length" class="muted empty-state">
+          目前無追蹤 ETF 持有，但最新一期有清倉退場紀錄。
+        </p>
+        <div v-if="etfRecentExits.length" class="etf-exits-box">
+          <div class="etf-exits-head">近期清倉退場（{{ etfRecentExits.length }} 檔）</div>
+          <div v-for="exit in etfRecentExits" :key="`${exit.etf_id}-${exit.cur_date || ''}`" class="etf-exit-row">
+            <div class="etf-exit-top">
+              <router-link :to="{ path: '/etf-flow', query: { etf: exit.etf_id } }" class="etf-row-link">
+                <strong class="num">{{ exit.etf_id }}</strong>
+                <span class="etf-kind-badge" :class="exit.is_active ? 'is-active' : 'is-passive'">{{ exit.is_active ? "主動" : "被動" }}</span>
+                <span class="etf-name-text">{{ exit.etf_name }}</span>
+              </router-link>
+              <strong
+                class="num etf-change-col"
+                :class="metricTone(etfExitChangeShares(exit), true)"
+                :title="formatExactSharesTooltip(etfExitChangeShares(exit), { signed: true }) || undefined"
+              >{{ formatEtfRowChange(etfExitChangeShares(exit)) }}</strong>
+            </div>
+            <div class="etf-exit-sub num">
+              <span>{{ exit.prev_date || EM_DASH }} → {{ exit.cur_date || EM_DASH }}</span>
+              <span>{{ valuationFinite(exit.prev_weight_pct) !== null ? `原 ${formatPercent(exit.prev_weight_pct, 2)} → 0%` : "原權重 — → 0%" }}</span>
+            </div>
+          </div>
+        </div>
+        <p v-if="!hasEtfActivity" class="muted empty-state">目前追蹤 ETF 未持有此股，或持股快照尚未完成。</p>
         <p v-if="etfExposure?.signal" class="ui-note card-note">{{ etfSignalLabel(etfExposure.signal) }}</p>
       </div>
 
@@ -916,7 +1022,32 @@ import {
   marketDriverLabel,
   selectMarketViewDrivers,
 } from "../models/strategyEvidenceModel.js";
-import { isPsValuation } from "../models/valuationModel.js";
+import {
+  buildStockEtfExitRows,
+  formatExactSharesTooltip,
+  formatLots,
+} from "../components/etf/etfToolModel.js";
+import {
+  EM_DASH,
+  bandSourceLabel,
+  buildValuationFreshness,
+  computeFairPrice,
+  computeRowPe,
+  computeUpsidePct,
+  describeQualityFlags,
+  extractValidPriceBounds,
+  formatDynamicPrice,
+  formatFixed,
+  formatPb,
+  formatPe,
+  formatPercent,
+  formatRowMultiple,
+  formatSignedPercent,
+  isPsValuation,
+  parseMetricAnchors,
+  parseNumberList,
+  valuationFinite,
+} from "../models/valuationModel.js";
 import StockSearch from "../components/StockSearch.vue";
 import FactorStateBadges from "../components/FactorStateBadges.vue";
 
@@ -956,6 +1087,7 @@ const valuation = shallowRef(null);
 const derivatives = shallowRef(null);
 const institutional = shallowRef(null);
 const etfExposure = shallowRef(null);
+const etfExpanded = ref(false);
 const warrants = shallowRef(null);
 const supplyChain = shallowRef(null);
 const selectedSegmentId = ref("");
@@ -1292,6 +1424,7 @@ function etfSignalLabel(value) {
     net_outflow: "最新可比快照：持有此股的 ETF 合計減碼。",
     mixed: "ETF 加減碼方向分歧。",
     insufficient_history: "ETF 快照不足兩期，目前只顯示持倉，不判定進出。",
+    none: "近期無追蹤 ETF 持有或進出變動。",
   }, value, "ETF 進出資料待更新。");
 }
 
@@ -1329,9 +1462,8 @@ function cbSignalLabel(value) {
 }
 
 function metricTone(v, positiveGood = true) {
-  if (v == null || Number.isNaN(Number(v))) return "tone-na";
-  const n = Number(v);
-  if (n === 0) return "tone-na";
+  const n = valuationFinite(v);
+  if (n === null || n === 0) return "tone-na";
   const isPos = n > 0;
   if (positiveGood) return isPos ? "tone-good" : "tone-bad";
   return isPos ? "tone-bad" : "tone-good";
@@ -1478,14 +1610,17 @@ const technicalSummary = computed(() => {
 const valuationSnapshot = computed(() => {
   const snapshot = valuation.value?.snapshot;
   if (!snapshot) return null;
-  const base = (valuation.value?.scenario_valuations || []).find((row) => row.id === "base");
+  const scenarios = Array.isArray(valuation.value?.scenario_valuations)
+    ? valuation.value.scenario_valuations
+    : [];
+  const base = scenarios.find((row) => row && typeof row === "object" && row.id === "base");
   if (!base) return snapshot;
-  const bounds = base.price_bounds || [];
+  const bounds = Array.isArray(base.price_bounds) ? base.price_bounds : [];
   return {
     ...snapshot,
     band_metric: base.band_metric || snapshot.band_metric,
     forecast_eps: base.eps,
-    forecast_method: base.method,
+    forecast_method: base.method || snapshot.forecast_method,
     current_pe: base.current_pe,
     tier: base.tier,
     price_b1: bounds[0],
@@ -1495,27 +1630,341 @@ const valuationSnapshot = computed(() => {
     price_b5: bounds[4],
   };
 });
-const valuationIsPs = computed(() => (
-  isPsValuation(valuationSnapshot.value) || isPsValuation(valuation.value?.primary_valuation)
+const valuationIsNonOk = computed(() => {
+  const status = String(
+    valuationSnapshot.value?.status
+    || valuation.value?.primary_valuation?.status
+    || valuation.value?.status
+    || "",
+  ).trim();
+  return Boolean(status && !status.startsWith("ok_"));
+});
+const valuationIsPs = computed(() => {
+  if (valuationIsNonOk.value) return false;
+  return isPsValuation(valuationSnapshot.value) || isPsValuation(valuation.value?.primary_valuation);
+});
+const valuationSummaryRow = computed(() => {
+  const val = valuation.value;
+  const snap = valuationSnapshot.value;
+  if (!val && !snap) return null;
+  const isPs = valuationIsPs.value;
+  const currentClose = valuationFinite(snap?.current_close)
+    ?? valuationFinite(val?.current_close)
+    ?? valuationFinite(latestBar.value?.close);
+  return {
+    ...(snap || {}),
+    status: snap?.status ?? val?.primary_valuation?.status ?? null,
+    band_metric: isPs ? "ps" : (snap?.band_metric || val?.primary_valuation?.band_metric || "pe"),
+    valuation_method: snap?.valuation_method || val?.primary_valuation?.method || null,
+    current_close: currentClose,
+    current_pe: isPs ? null : (valuationFinite(snap?.current_pe) ?? valuationFinite(val?.current_pe)),
+    current_ps: valuationFinite(val?.current_ps) ?? valuationFinite(snap?.current_ps),
+    fair_price: valuationFinite(val?.fair_price) ?? valuationFinite(snap?.fair_price),
+    upside_to_fair_pct: valuationFinite(val?.upside_to_fair_pct) ?? valuationFinite(snap?.upside_to_fair_pct),
+    pe_percentile: isPs ? null : (valuationFinite(val?.pe_percentile) ?? valuationFinite(snap?.pe_percentile)),
+    peer_pe_percentile: isPs ? null : (valuationFinite(val?.peer_pe_percentile) ?? valuationFinite(snap?.peer_pe_percentile)),
+    pb_ratio: valuationFinite(val?.pb_ratio) ?? valuationFinite(snap?.pb_ratio) ?? valuationFinite(val?.pb_reference?.pb_ratio),
+    dividend_yield: valuationFinite(val?.dividend_yield) ?? valuationFinite(snap?.dividend_yield),
+    official_pe: valuationFinite(val?.official_pe) ?? valuationFinite(snap?.official_pe),
+    revenue_avg_yoy: valuationFinite(val?.revenue_avg_yoy) ?? valuationFinite(snap?.revenue_avg_yoy) ?? valuationFinite(val?.estimates?.revenue_avg_yoy),
+    band_source: val?.band_source || snap?.band_source || val?.primary_valuation?.band_source || "",
+    peer_count: valuationFinite(val?.peer_count) ?? valuationFinite(snap?.peer_count) ?? valuationFinite(val?.primary_valuation?.peer_count),
+    as_of: val?.as_of || snap?.as_of || "",
+    latest_eps_quarter: val?.latest_eps_quarter || snap?.latest_eps_quarter || "",
+    months_covered: valuationFinite(val?.months_covered) ?? valuationFinite(snap?.months_covered) ?? valuationFinite(val?.primary_valuation?.months_covered),
+    eps_quarters_count: valuationFinite(val?.eps_quarters_count) ?? valuationFinite(snap?.eps_quarters_count),
+    quality_flags: Array.isArray(val?.quality_flags) ? val.quality_flags : (Array.isArray(snap?.quality_flags) ? snap.quality_flags : []),
+  };
+});
+const valuationBounds = computed(() => {
+  if (valuationIsNonOk.value) return [];
+  const s = valuationSnapshot.value || {};
+  const bounds = extractValidPriceBounds([s.price_b1, s.price_b2, s.price_b3, s.price_b4, s.price_b5]);
+  return bounds.length === 5 && bounds.every((v, i) => v > 0 && (i === 0 || v > bounds[i - 1])) ? bounds : [];
+});
+const valuationCurrentPe = computed(() => (
+  valuationIsPs.value || valuationIsNonOk.value ? null : computeRowPe(valuationSummaryRow.value)
 ));
+const valuationMultipleDisplay = computed(() => (
+  valuationIsNonOk.value ? EM_DASH : formatRowMultiple(valuationSummaryRow.value)
+));
+const valuationFairPrice = computed(() => (
+  valuationIsNonOk.value ? null : computeFairPrice(valuationSummaryRow.value)
+));
+const valuationUpsidePct = computed(() => (
+  valuationIsNonOk.value ? null : computeUpsidePct(valuationSummaryRow.value)
+));
+const valuationPercentileMeta = computed(() => {
+  if (valuationIsPs.value || valuationIsNonOk.value) return null;
+  const row = valuationSummaryRow.value;
+  const ownPct = valuationFinite(row?.pe_percentile);
+  if (ownPct !== null) return { label: "歷史分位", value: formatPercent(ownPct, 0) };
+  const peerPct = valuationFinite(row?.peer_pe_percentile);
+  if (peerPct !== null) return { label: "同業分位", value: formatPercent(peerPct, 0) };
+  return null;
+});
+const valuationTtmEps = computed(() => (
+  valuationFinite(valuation.value?.estimates?.ttm) ?? valuationFinite(valuationSnapshot.value?.ttm_eps)
+));
+const valuationRevenueAvgYoy = computed(() => valuationFinite(valuationSummaryRow.value?.revenue_avg_yoy));
+const valuationPbRatio = computed(() => valuationFinite(valuationSummaryRow.value?.pb_ratio));
+const valuationDividendYield = computed(() => valuationFinite(valuationSummaryRow.value?.dividend_yield));
+const valuationAsOf = computed(() => String(valuationSummaryRow.value?.as_of || "").trim());
+const valuationLatestEpsQuarter = computed(() => {
+  const direct = String(valuationSummaryRow.value?.latest_eps_quarter || "").trim();
+  if (direct) return direct;
+  const hist = Array.isArray(valuation.value?.eps_history) ? valuation.value.eps_history : [];
+  if (!hist.length) return "";
+  const sorted = hist
+    .filter((item) => item && valuationFinite(item.year) !== null && valuationFinite(item.quarter) !== null)
+    .slice()
+    .sort((a, b) => (Number(b.year) - Number(a.year)) || (Number(b.quarter) - Number(a.quarter)));
+  return sorted.length ? `${sorted[0].year}Q${sorted[0].quarter}` : "";
+});
+const valuationMonthsCovered = computed(() => valuationFinite(valuationSummaryRow.value?.months_covered));
+const valuationEpsQuartersCount = computed(() => {
+  const direct = valuationFinite(valuationSummaryRow.value?.eps_quarters_count);
+  if (direct !== null) return direct;
+  const hist = valuation.value?.eps_history;
+  return Array.isArray(hist) && hist.length ? hist.length : null;
+});
+const valuationBandSourceText = computed(() => {
+  const src = valuationSummaryRow.value?.band_source || "";
+  const baseLabel = bandSourceLabel(src);
+  const peers = valuationFinite(valuationSummaryRow.value?.peer_count);
+  if (peers !== null && peers > 0 && src && src !== "own_history") {
+    return `${baseLabel}（同業 ${Math.round(peers)} 檔）`;
+  }
+  return baseLabel;
+});
+const valuationFreshness = computed(() => buildValuationFreshness(valuationAsOf.value, manifest.value));
+const valuationQualityFlags = computed(() => describeQualityFlags(valuationSummaryRow.value?.quality_flags));
+
+function nextCalendarYm(ym) {
+  const match = /^(\d{4})-(0[1-9]|1[0-2])$/.exec(String(ym || ""));
+  if (!match) return null;
+  let year = Number(match[1]);
+  let month = Number(match[2]) + 1;
+  if (month > 12) {
+    month = 1;
+    year += 1;
+  }
+  return `${String(year).padStart(4, "0")}-${String(month).padStart(2, "0")}`;
+}
+
+function extractStrictPeMultiples(val, snap) {
+  const scenarios = Array.isArray(val?.scenario_valuations) ? val.scenario_valuations : [];
+  const baseScenario = scenarios.find((row) => row && typeof row === "object" && row.id === "base");
+  const candidates = [];
+  const fromAnchors = parseMetricAnchors(baseScenario?.metric_anchors, val?.primary_valuation?.metric_anchors);
+  if (fromAnchors.length === 6) candidates.push(fromAnchors.slice(1, 6));
+  const snapAnchors = parseNumberList(snap?.anchor_values_json);
+  if (snapAnchors.length === 6) candidates.push(snapAnchors.slice(1, 6));
+  if (snap) candidates.push([snap.pe_q1, snap.pe_q2, snap.pe_q3, snap.pe_q4, snap.pe_q5]);
+  if (Array.isArray(val?.pe_quantiles) && val.pe_quantiles.length === 5) candidates.push(val.pe_quantiles);
+  for (const candidate of candidates) {
+    if (!Array.isArray(candidate) || candidate.length !== 5) continue;
+    const parsed = candidate.map(valuationFinite);
+    if (parsed.some((v) => v === null || v <= 0)) continue;
+    let ascending = true;
+    for (let i = 1; i < 5; i += 1) {
+      if (!(parsed[i] > parsed[i - 1])) {
+        ascending = false;
+        break;
+      }
+    }
+    if (ascending) return parsed;
+  }
+  return [];
+}
+
+const valuationOverlayPlan = computed(() => {
+  const empty = {
+    available: false,
+    mode: "none",
+    isTimeVarying: false,
+    label: "",
+    series: [],
+    legendBounds: [],
+    peMultiples: [],
+  };
+  const val = valuation.value;
+  const snap = valuationSnapshot.value;
+  const { candles } = normalizeChartBars(bars.value);
+  if (isGlobal.value || !val || valuationIsNonOk.value || candles.length < 2) return empty;
+  const flatBounds = valuationBounds.value;
+  const start = candles[0].time;
+  const end = candles[candles.length - 1].time;
+
+  if (valuationIsPs.value) {
+    if (flatBounds.length !== 5) return empty;
+    return {
+      available: true,
+      mode: "flat_ps",
+      isTimeVarying: false,
+      label: "同業前瞻 P/S 估值帶",
+      legendBounds: flatBounds,
+      peMultiples: [],
+      series: flatBounds.map((v) => [{ time: start, value: v }, { time: end, value: v }]),
+    };
+  }
+
+  const peMultiples = extractStrictPeMultiples(val, snap);
+  const bandSource = snap?.band_source || val?.band_source || val?.primary_valuation?.band_source || "";
+  const isPeerPeFallback = (
+    snap?.status === "ok_peer_pe"
+    || val?.primary_valuation?.status === "ok_peer_pe"
+    || ["precise_group", "industry", "spot_only"].includes(bandSource)
+  );
+
+  if (!isPeerPeFallback && peMultiples.length === 5 && Array.isArray(val.pe_history) && val.pe_history.length >= 2) {
+    const peByYm = new Map();
+    let latestValidYm = "";
+    for (const row of val.pe_history) {
+      const ym = String(row?.ym || "").trim();
+      if (!/^\d{4}-(0[1-9]|1[0-2])$/.test(ym)) continue;
+      const ttmEps = valuationFinite(row?.ttm_eps);
+      const pe = valuationFinite(row?.pe);
+      if (ttmEps === null || ttmEps <= 0 || pe === null || pe <= 0 || pe >= 200) continue;
+      if (!peMultiples.every((m) => Number.isFinite(m * ttmEps) && (m * ttmEps) > 0)) continue;
+      peByYm.set(ym, ttmEps);
+      if (!latestValidYm || ym > latestValidYm) latestValidYm = ym;
+    }
+
+    const valAsOfYm = String(val?.as_of || snap?.as_of || "").slice(0, 7);
+    const allowNextMonthYm = latestValidYm && latestValidYm === valAsOfYm
+      ? nextCalendarYm(latestValidYm)
+      : null;
+
+    const bands = [[], [], [], [], []];
+    const matchedMonths = new Set();
+    let latestPointBounds = null;
+
+    for (const bar of candles) {
+      const ym = String(bar.time || "").slice(0, 7);
+      let ttmEps = peByYm.has(ym) ? peByYm.get(ym) : null;
+      let isCarry = false;
+      if (ttmEps === null && allowNextMonthYm && ym === allowNextMonthYm && peByYm.has(latestValidYm)) {
+        ttmEps = peByYm.get(latestValidYm);
+        isCarry = true;
+      }
+      if (ttmEps === null) continue;
+      const vals = peMultiples.map((m) => m * ttmEps);
+      if (!vals.every((v) => Number.isFinite(v) && v > 0)) continue;
+      if (!isCarry) matchedMonths.add(ym);
+      for (let i = 0; i < 5; i += 1) {
+        bands[i].push({ time: bar.time, value: vals[i] });
+      }
+      latestPointBounds = vals;
+    }
+
+    if (matchedMonths.size >= 2 && bands[0].length >= 2 && latestPointBounds) {
+      return {
+        available: true,
+        mode: "river",
+        isTimeVarying: true,
+        label: "本益比歷史河流",
+        legendBounds: latestPointBounds,
+        peMultiples,
+        series: bands,
+      };
+    }
+  }
+
+  if (flatBounds.length === 5) {
+    return {
+      available: true,
+      mode: "flat_pe",
+      isTimeVarying: false,
+      label: "現行前瞻估值帶（穩健六錨點）",
+      legendBounds: flatBounds,
+      peMultiples,
+      series: flatBounds.map((v) => [{ time: start, value: v }, { time: end, value: v }]),
+    };
+  }
+  return empty;
+});
+
+const valuationToggleButtonText = computed(() => {
+  if (showValuation.value) return "隱藏 K 線估值線";
+  if (valuationOverlayPlan.value.mode === "river") return "將本益比歷史河流疊到 K 線";
+  if (valuationOverlayPlan.value.mode === "flat_ps") return "將同業前瞻 P/S 估值帶疊到 K 線";
+  return "將現行前瞻估值帶疊到 K 線";
+});
+
+function toggleValuationOverlay() {
+  showValuation.value = !showValuation.value;
+  redrawOverlays();
+}
+
+const etfHolders = computed(() => (Array.isArray(etfExposure.value?.items) ? etfExposure.value.items : []));
+const etfRecentExits = computed(() => buildStockEtfExitRows(etfExposure.value));
+const etfHolderCount = computed(() => valuationFinite(etfExposure.value?.holder_count) ?? etfHolders.value.length);
+const etfBuyingCount = computed(() => Math.max(0, Math.round(valuationFinite(etfExposure.value?.buying_etf_count) ?? 0)));
+const etfSellingCount = computed(() => Math.max(0, Math.round(valuationFinite(etfExposure.value?.selling_etf_count) ?? 0)));
+const etfExitedCount = computed(() => Math.max(0, Math.round(valuationFinite(etfExposure.value?.exited_etf_count) ?? etfRecentExits.value.length)));
+const hasEtfActivity = computed(() => (
+  etfHolderCount.value > 0 || etfHolders.value.length > 0 || etfRecentExits.value.length > 0
+));
+const visibleEtfHolders = computed(() => (
+  etfExpanded.value ? etfHolders.value : etfHolders.value.slice(0, 6)
+));
+const etfLatestAsOf = computed(() => {
+  const dates = [];
+  for (const item of etfHolders.value) {
+    if (typeof item?.as_of === "string" && item.as_of.trim()) dates.push(item.as_of.trim());
+  }
+  for (const exit of etfRecentExits.value) {
+    if (typeof exit?.cur_date === "string" && exit.cur_date.trim()) dates.push(exit.cur_date.trim());
+  }
+  dates.sort();
+  return dates.length ? dates[dates.length - 1] : "";
+});
+const etfNetChangeText = computed(() => {
+  const sig = etfExposure.value?.signal;
+  if (sig === "insufficient_history") return "歷史不足";
+  const net = valuationFinite(etfExposure.value?.net_change_shares);
+  if (net === null || sig === "none") return EM_DASH;
+  return formatLots(net, { signed: true, emptyText: EM_DASH });
+});
+const etfNetChangeTooltip = computed(() => {
+  const sig = etfExposure.value?.signal;
+  if (sig === "insufficient_history") return "僅有單期持股快照，尚無前期資料可比較";
+  const net = valuationFinite(etfExposure.value?.net_change_shares);
+  if (net === null || sig === "none") return "";
+  return formatExactSharesTooltip(net, { signed: true });
+});
+const etfNetChangeTone = computed(() => {
+  const sig = etfExposure.value?.signal;
+  if (sig === "insufficient_history" || sig === "none") return "tone-na";
+  return metricTone(etfExposure.value?.net_change_shares, true);
+});
+const etfLookupLink = computed(() => (
+  /^\d{4}$/.test(stockId.value)
+    ? { path: "/etf-flow", query: { tab: "stock-lookup", stock_id: stockId.value } }
+    : "/etf-flow"
+));
+function formatEtfRowChange(shares) {
+  return formatLots(shares, { signed: true, emptyText: EM_DASH });
+}
+function etfExitChangeShares(exit) {
+  const direct = valuationFinite(exit?.change_shares);
+  if (direct !== null) return direct;
+  const prev = valuationFinite(exit?.prev_shares);
+  return prev !== null ? -Math.abs(prev) : null;
+}
+
 const chartSubtitle = computed(() => {
   if (isGlobal.value) return "紅漲綠跌；資料由每日海外指標更新流程建檔。";
   const base = valuationIsPs.value
-    ? "紅漲綠跌；估值線依同業 P/S 與近 12 月營收替代估算。"
-    : "紅漲綠跌；估值線依目前選用的前瞻 EPS 與近五年 PE 分位數計算。";
+    ? "紅漲綠跌；估值線依同業前瞻 P/S 估值帶與近 12 月營收替代估算。"
+    : "紅漲綠跌；估值線依本益比歷史河流或現行前瞻估值帶（穩健六錨點）計算。";
   const kDate = latestBar.value?.date;
   const aDate = analysis.value?.as_of || chip.value?.as_of;
   if (kDate && aDate && kDate !== aDate) {
     return `${base}（K 線最新 ${kDate}；完整分析基準 ${aDate}）`;
   }
   return base;
-});
-const valuationBounds = computed(() => {
-  const s = valuationSnapshot.value || {};
-  return [s.price_b1, s.price_b2, s.price_b3, s.price_b4, s.price_b5]
-    .filter((value) => value != null && value !== "")
-    .map(Number)
-    .filter(Number.isFinite);
 });
 const valuationTierClass = computed(() => {
   const tier = valuationSnapshot.value?.tier;
@@ -1531,7 +1980,10 @@ const forecastMethodText = computed(() => ownLookup({
   revenue_adjusted: "月營收動能校正",
   revenue_run_rate: "營收與 EPS 聯合校正",
   cyclical_revenue_run_rate: "景氣循環營收動能校正",
-  analyst_consensus: "經覆核次年度法人共識",
+  downward_revenue_run_rate: "營收轉弱下修",
+  deteriorating_run_rate: "獲利轉弱下修",
+  cycle_high: "景氣高檔推估",
+  analyst_consensus: "經覆核法人共識",
   peer_ps: "同業 P/S 替代估值",
 }, valuationSnapshot.value?.forecast_method, "前瞻 EPS 模型"));
 
@@ -1541,6 +1993,7 @@ function applyStockAnalysisPayload(payload, targetTf) {
   derivatives.value = payload?.derivatives || null;
   institutional.value = payload?.institutional || null;
   etfExposure.value = payload?.etf || null;
+  etfExpanded.value = false;
   warrants.value = payload?.warrants || null;
   supplyChain.value = payload?.supply_chain || null;
   selectedSegmentId.value =
@@ -1562,6 +2015,7 @@ function clearStockAnalysisState() {
   derivatives.value = null;
   institutional.value = null;
   etfExposure.value = null;
+  etfExpanded.value = false;
   warrants.value = null;
   supplyChain.value = null;
   selectedSegmentId.value = "";
@@ -1814,8 +2268,13 @@ function addLine(data, color, opts = {}) {
   if (!chart || !data || !data.length) return;
   // 排序 + 去除同一時間點的重複值，避免 lightweight-charts 的 ASC 斷言
   const sorted = data
-    .filter((p) => p && p.time && p.value != null && !Number.isNaN(Number(p.value)))
-    .slice()
+    .map((p) => {
+      if (!p || !p.time) return null;
+      const value = valuationFinite(p.value);
+      if (value === null) return null;
+      return { time: p.time, value };
+    })
+    .filter(Boolean)
     .sort((a, b) => (a.time < b.time ? -1 : a.time > b.time ? 1 : 0));
   const dedup = [];
   for (const p of sorted) {
@@ -1825,7 +2284,7 @@ function addLine(data, color, opts = {}) {
   const s = chart.addLineSeries({
     color,
     lineWidth: opts.width || 2,
-    lineStyle: opts.style || LineStyle.Solid,
+    lineStyle: opts.style ?? LineStyle.Solid,
     priceLineVisible: false,
     lastValueVisible: false,
     crosshairMarkerVisible: false,
@@ -2054,16 +2513,11 @@ function redrawOverlays() {
       ], "#34c759");
     }
   }
-  if (showValuation.value && valuationBounds.value.length === 5 && data.length >= 2) {
+  if (!isGlobal.value && showValuation.value && valuationOverlayPlan.value.available) {
     const colors = ["#1f8a4c", "#55a95e", "#798b3d", "#b7791f", "#b4535a"];
-    const start = data[0].date;
-    const end = data[data.length - 1].date;
-    valuationBounds.value.forEach((value, index) => {
-      addLine(
-        [{ time: start, value }, { time: end, value }],
-        colors[index],
-        { style: LineStyle.Dashed, width: index === 2 ? 2 : 1 }
-      );
+    const lineStyle = valuationOverlayPlan.value.isTimeVarying ? LineStyle.Solid : LineStyle.Dashed;
+    valuationOverlayPlan.value.series.forEach((points, index) => {
+      addLine(points, colors[index], { style: lineStyle, width: index === 2 ? 2 : 1 });
     });
   }
 }
@@ -2236,6 +2690,7 @@ async function loadKline(forceOrItem = false, options = {}) {
     derivatives.value = null;
     institutional.value = null;
     etfExposure.value = null;
+    etfExpanded.value = false;
     warrants.value = null;
     supplyChain.value = null;
     selectedSegmentId.value = "";
@@ -2684,6 +3139,9 @@ async function applyQuery() {
 onMounted(applyQuery);
 watch(() => route.query, applyQuery);
 watch([selectedBranchId, showBranchTrades], refreshBranchMarkers);
+watch(valuation, () => {
+  if (chart && bars.value.length && showValuation.value) redrawOverlays();
+});
 onMounted(() => { if (!isStaticApiMode) loadAiAvailability(false); });
 
 onUnmounted(() => {
@@ -3082,14 +3540,23 @@ onUnmounted(() => {
 .strategy-exit-alert { margin-top: 0.7rem; padding: 0.6rem 0.75rem; border-radius: 8px; background: var(--negative-weak); color: var(--negative); }
 .strategy-exit-alert strong { display: block; margin-bottom: 0.4rem; font-size: 0.84rem; }
 
-.valuation-legend { display: flex; justify-content: flex-end; gap: 0.4rem 0.7rem; flex-wrap: wrap; max-width: 60%; }
+.valuation-mode-caption { display: none; margin: 0.2rem 0 0; font-size: 0.76rem; color: var(--muted); }
+.valuation-mode-caption strong { color: var(--text-2); font-weight: 700; }
+.valuation-legend { display: flex; justify-content: flex-end; align-items: center; gap: 0.4rem 0.7rem; flex-wrap: wrap; max-width: 66%; }
 .valuation-legend span { display: inline-flex; align-items: center; gap: 0.28rem; color: var(--muted); font-size: 0.76rem; }
+.valuation-legend .valuation-mode-tag { padding: 0.12rem 0.48rem; border-radius: 999px; background: var(--accent-weak); color: var(--accent); font-weight: 700; font-size: 0.73rem; }
 .valuation-legend i { width: 13px; height: 2px; background: var(--accent); }
+.valuation-legend i.is-dashed { height: 0; background: transparent; border-top: 2px dashed var(--accent); }
 .valuation-legend .vline-0 { background: #1f8a4c; }
 .valuation-legend .vline-1 { background: #55a95e; }
 .valuation-legend .vline-2 { background: #798b3d; }
 .valuation-legend .vline-3 { background: #b7791f; }
 .valuation-legend .vline-4 { background: #b4535a; }
+.valuation-legend .vline-0.is-dashed { border-top-color: #1f8a4c; }
+.valuation-legend .vline-1.is-dashed { border-top-color: #55a95e; }
+.valuation-legend .vline-2.is-dashed { border-top-color: #798b3d; }
+.valuation-legend .vline-3.is-dashed { border-top-color: #b7791f; }
+.valuation-legend .vline-4.is-dashed { border-top-color: #b4535a; }
 
 .analysis-grid { display: grid; grid-template-columns: repeat(12, minmax(0, 1fr)); gap: 0.9rem; }
 .analysis-grid > .card { margin: 0; min-width: 0; }
@@ -3149,13 +3616,22 @@ onUnmounted(() => {
 .data-note { margin: 0.65rem 0 0; padding: 0.5rem 0.65rem; border-radius: 6px; border-left: 3px solid var(--warn); background: var(--warn-weak); color: var(--text-2); font-size: 0.82rem; line-height: 1.48; }
 .data-note.error { border-left-color: var(--negative); background: var(--negative-weak); color: var(--negative); }
 
+.valuation-provenance { display: flex; flex-wrap: wrap; gap: 0.25rem 0.65rem; margin: 0 0 0.55rem; color: var(--muted); font-size: 0.75rem; line-height: 1.45; min-width: 0; }
+.valuation-provenance span { overflow-wrap: anywhere; }
+.valuation-lag-note { margin: 0 0 0.55rem; padding: 0.45rem 0.6rem; border-radius: 6px; border-left: 3px solid var(--warn); background: var(--warn-weak); color: var(--text-2); font-size: 0.77rem; line-height: 1.45; }
+.valuation-flag-list { display: flex; flex-wrap: wrap; gap: 0.3rem; margin: 0 0 0.55rem; min-width: 0; }
+.val-flag-pill { display: inline-flex; align-items: center; padding: 0.16rem 0.5rem; border-radius: 999px; font-size: 0.73rem; font-weight: 600; line-height: 1.35; white-space: normal; background: var(--panel); color: var(--text-2); border: 1px solid var(--border); }
+.val-flag-pill.is-info { background: var(--accent-weak); color: var(--accent); border-color: transparent; }
+.val-flag-pill.is-warn { background: var(--warn-weak); color: var(--warn); border-color: transparent; }
+.val-flag-pill.is-neg { background: var(--negative-weak); color: var(--negative); border-color: transparent; }
 .fundamental-metrics { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); border: 1px solid var(--border); border-radius: var(--radius-sm); overflow: hidden; }
-.fundamental-metrics > div { padding: 0.65rem; border-right: 1px solid var(--border); border-bottom: 1px solid var(--border); }
+.fundamental-metrics > div { min-width: 0; padding: 0.6rem 0.65rem; border-right: 1px solid var(--border); border-bottom: 1px solid var(--border); }
 .fundamental-metrics > div:nth-child(2n) { border-right: 0; }
 .fundamental-metrics > div:nth-last-child(-n+2) { border-bottom: 0; }
 .fundamental-metrics span,
 .derivative-row span { display: block; color: var(--muted); font-size: 0.76rem; }
-.fundamental-metrics strong { display: block; margin-top: 0.18rem; font-size: 1rem; }
+.fundamental-metrics strong { display: block; margin-top: 0.18rem; font-size: 0.96rem; overflow-wrap: anywhere; }
+.fundamental-metrics .metric-sub { display: block; margin-top: 0.14rem; font-size: 0.73rem; color: var(--muted); overflow-wrap: anywhere; }
 .valuation-mini-band { display: grid; grid-template-columns: repeat(6, 1fr); gap: 2px; margin-top: 0.65rem; }
 .valuation-mini-band span { padding: 0.35rem 0.15rem; color: #fff; text-align: center; font-size: 0.74rem; opacity: 0.62; border-radius: 3px; }
 .valuation-mini-band span.active { opacity: 1; outline: 2px solid var(--text); outline-offset: 1px; font-weight: 700; }
@@ -3177,16 +3653,33 @@ onUnmounted(() => {
 .warrant-head { display: flex; justify-content: space-between; align-items: baseline; gap: 0.5rem; font-size: 0.86rem; }
 .warrant-head span { color: var(--muted); font-size: 0.76rem; }
 .warrant-metrics, .etf-summary { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); margin-top: 0.5rem; border: 1px solid var(--border); border-radius: var(--radius-sm); overflow: hidden; }
-.warrant-metrics > div, .etf-summary > div { padding: 0.5rem; border-right: 1px solid var(--border); }
+.warrant-metrics > div, .etf-summary > div { min-width: 0; padding: 0.5rem; border-right: 1px solid var(--border); }
 .warrant-metrics > div:last-child, .etf-summary > div:last-child { border-right: 0; }
 .warrant-metrics span, .etf-summary span { display: block; color: var(--muted); font-size: 0.75rem; }
 .warrant-metrics strong, .etf-summary strong { display: block; margin-top: 0.15rem; font-size: 0.88rem; overflow-wrap: anywhere; }
 .warrant-signal { margin: 0.5rem 0 0; padding: 0.45rem 0.6rem; border-radius: 6px; background: var(--panel); color: var(--text-2); font-size: 0.8rem; }
 .warrant-signal.material { border-left: 3px solid var(--warn); }
 .warrant-signal.notable { border-left: 3px solid var(--accent); }
+.etf-meta-pills { display: flex; flex-wrap: wrap; gap: 0.35rem; margin-top: 0.5rem; min-width: 0; }
 .etf-list { margin-top: 0.55rem; }
-.etf-list > div { display: grid; grid-template-columns: minmax(110px, 1fr) auto minmax(80px, auto); gap: 0.45rem; align-items: center; padding: 0.45rem 0; border-bottom: 1px solid var(--border); font-size: 0.8rem; }
-.etf-list > div > div span { display: block; color: var(--muted); font-size: 0.74rem; }
+.etf-list > div { display: grid; grid-template-columns: minmax(0, 1fr) auto auto; gap: 0.45rem; align-items: center; padding: 0.45rem 0; border-bottom: 1px solid var(--border); font-size: 0.8rem; min-width: 0; }
+.etf-holder-meta { min-width: 0; }
+.etf-row-link { display: inline-flex; flex-wrap: wrap; align-items: center; gap: 0.25rem 0.35rem; color: var(--text); text-decoration: none; max-width: 100%; min-width: 0; }
+.etf-row-link:hover strong { text-decoration: underline; }
+.etf-row-link strong { color: var(--accent); font-size: 0.82rem; }
+.etf-kind-badge { display: inline-flex; align-items: center; padding: 0.06rem 0.32rem; border-radius: 4px; font-size: 0.68rem; font-weight: 700; line-height: 1.3; }
+.etf-kind-badge.is-active { background: var(--accent-weak); color: var(--accent); }
+.etf-kind-badge.is-passive { background: var(--panel-2); color: var(--muted); }
+.etf-name-text { color: var(--text-2); font-size: 0.75rem; overflow-wrap: anywhere; }
+.etf-asof { display: block; margin-top: 0.1rem; color: var(--muted); font-size: 0.71rem; }
+.etf-weight-col, .etf-change-col { white-space: nowrap; text-align: right; }
+.etf-expand-btn { margin-top: 0.55rem; width: 100%; }
+.etf-exits-box { margin-top: 0.6rem; padding: 0.55rem 0.65rem; border-radius: var(--radius-sm); border-left: 3px solid var(--warn); background: var(--warn-weak); }
+.etf-exits-head { font-size: 0.78rem; font-weight: 700; color: var(--warn); margin-bottom: 0.35rem; }
+.etf-exit-row { display: flex; flex-direction: column; gap: 0.18rem; padding: 0.35rem 0; border-top: 1px solid color-mix(in srgb, var(--warn) 25%, transparent); min-width: 0; }
+.etf-exit-row:first-of-type { border-top: 0; padding-top: 0; }
+.etf-exit-top { display: flex; justify-content: space-between; align-items: flex-start; gap: 0.45rem; min-width: 0; }
+.etf-exit-sub { display: flex; justify-content: space-between; flex-wrap: wrap; gap: 0.2rem 0.5rem; color: var(--muted); font-size: 0.72rem; }
 
 .position-line { display: grid; grid-template-columns: 2fr 1fr; margin-top: 0.65rem; border: 1px solid var(--border); border-radius: var(--radius-sm); overflow: hidden; }
 .position-line > div { padding: 0.65rem 0.75rem; border-right: 1px solid var(--border); }
@@ -3280,6 +3773,7 @@ onUnmounted(() => {
   .analysis-strip > div { border-right: 0; }
   .chart-el { min-height: 360px; }
   .valuation-legend { display: none; }
+  .valuation-mode-caption { display: block; }
   .derivative-row { grid-template-columns: 1fr 1fr; }
   .institution-row { grid-template-columns: 1fr 1fr; }
   .chain-flow { grid-template-columns: 1fr; gap: 0.4rem; }

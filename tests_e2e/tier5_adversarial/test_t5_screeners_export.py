@@ -114,7 +114,9 @@ class TestTier5ScreenersAndExportAdversarial(unittest.TestCase):
             json.dumps(payload, allow_nan=False)
             by_id = {it["etf_id"]: it for it in payload["items"]}
             self.assertEqual(by_id["0050"]["momentum_coverage_pct"], 0.0)
-            self.assertEqual(by_id["0050"]["weighted_return_20d_pct"], 0.0)
+            self.assertIsNone(by_id["0050"]["weighted_return_20d_pct"])
+            self.assertFalse(by_id["0050"]["score_breakdown"]["momentum"]["available"])
+            self.assertEqual(by_id["0056"]["weighted_return_20d_pct"], 0.0)
             # Score of poisoned 0050 must NOT be inflated above neutral 0%-return 0056!
             self.assertLessEqual(by_id["0050"]["score"], by_id["0056"]["score"])
 

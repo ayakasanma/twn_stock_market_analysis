@@ -408,27 +408,27 @@ class TestTier5Iter5DomainAHardening(unittest.TestCase):
             # 6 full years of monthly_revenue (2019-01..2024-12) ensures 12m revenue is ready by 2020-01-10
             # (strictly earlier than real_cap_start = days_5y[-45] = 2024-10-24).
             days_5y = _trading_days(date(2020, 1, 2), 1300)
-            sids_12 = [f"{2300 + i:04d}" for i in range(12)]
+            sids_13 = [f"{2300 + i:04d}" for i in range(13)]
             real_cap_start = days_5y[-45]
 
             clean_val_db = create_empty_schema_db(tmp, filename="t5_c5_a06_val_clean.db")
             with closing(sqlite3.connect(clean_val_db)) as conn:
                 conn.executemany(
                     "INSERT INTO stock_basic(stock_id,name,industry,type) VALUES (?,?,?,?)",
-                    [(s, f"S{s}", "Semi", "TWSE") for s in sids_12],
+                    [(s, f"S{s}", "Semi", "TWSE") for s in sids_13],
                 )
-                prices_12 = [40.0, 45.0, 50.0, 55.0, 60.0, 100.0, 105.0, 110.0, 150.0, 160.0, 170.0, 180.0]
+                prices_13 = [40.0, 45.0, 50.0, 55.0, 60.0, 100.0, 105.0, 110.0, 150.0, 160.0, 170.0, 180.0, 190.0]
                 conn.executemany(
                     "INSERT INTO kline_technical(stock_id,date,open,high,low,close,volume) VALUES (?,?,?,?,?,?,?)",
                     [
                         (s, d.isoformat(), px, px * 1.01, px * 0.99, px, 2000)
-                        for s, px in zip(sids_12, prices_12)
+                        for s, px in zip(sids_13, prices_13)
                         for d in days_5y
                     ],
                 )
                 rev_rows = [
                     (s, date(yr, mo, 28).isoformat(), yr, mo, 500_000_000.0)
-                    for s in sids_12
+                    for s in sids_13
                     for yr in range(2019, 2025)
                     for mo in range(1, 13)
                 ]
@@ -438,7 +438,7 @@ class TestTier5Iter5DomainAHardening(unittest.TestCase):
                 )
                 cap_rows = [
                     (s, real_cap_start.isoformat(), 100_000_000.0, 100_000_000.0, "finmind", "https://example.test/cap", "2025-01-01T00:00:00Z")
-                    for s in sids_12
+                    for s in sids_13
                 ]
                 conn.executemany(
                     "INSERT INTO stock_capital_snapshot(stock_id,date,issued_common_shares,diluted_shares,source_name,source_url,updated_at) VALUES (?,?,?,?,?,?,?)",
@@ -452,10 +452,10 @@ class TestTier5Iter5DomainAHardening(unittest.TestCase):
                 conn.executemany(
                     "INSERT INTO stock_capital_snapshot(stock_id,date,issued_common_shares,diluted_shares,source_name,source_url,updated_at) VALUES (?,?,?,?,?,?,?)",
                     [
-                        (sids_12[0], "2020-01-02", 0.0, None, "finmind", "https://example.test/cap", "2025-01-01T00:00:00Z"),
-                        (sids_12[1], "2020-01-02", 0.0, float("inf"), "finmind", "https://example.test/cap", "2025-01-01T00:00:00Z"),
-                        (sids_12[2], "2020-01-02", float("inf"), 0.0, "finmind", "https://example.test/cap", "2025-01-01T00:00:00Z"),
-                        (sids_12[3], "2020-01-02", -100.0, "not_a_num", "finmind", "https://example.test/cap", "2025-01-01T00:00:00Z"),
+                        (sids_13[0], "2020-01-02", 0.0, None, "finmind", "https://example.test/cap", "2025-01-01T00:00:00Z"),
+                        (sids_13[1], "2020-01-02", 0.0, float("inf"), "finmind", "https://example.test/cap", "2025-01-01T00:00:00Z"),
+                        (sids_13[2], "2020-01-02", float("inf"), 0.0, "finmind", "https://example.test/cap", "2025-01-01T00:00:00Z"),
+                        (sids_13[3], "2020-01-02", -100.0, "not_a_num", "finmind", "https://example.test/cap", "2025-01-01T00:00:00Z"),
                     ],
                 )
                 conn.commit()
@@ -464,7 +464,7 @@ class TestTier5Iter5DomainAHardening(unittest.TestCase):
             shutil.copy2(clean_val_db, corrupt_dates_db)
             with closing(sqlite3.connect(corrupt_dates_db)) as conn:
                 corrupt_rows = []
-                for s in sids_12:
+                for s in sids_13:
                     corrupt_rows.append((s, "", 100_000_000.0, 100_000_000.0, "finmind", "https://example.test/cap", "2025-01-01T00:00:00Z"))
                     corrupt_rows.append((s, "2020-02-30", 100_000_000.0, 100_000_000.0, "finmind", "https://example.test/cap", "2025-01-01T00:00:00Z"))
                 conn.executemany(

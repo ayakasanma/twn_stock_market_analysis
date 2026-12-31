@@ -8,10 +8,12 @@ no data is copied from third-party ETF comparison sites.
 """
 from __future__ import annotations
 
+import calendar
 import json
 import math
 import re
 import time
+from bisect import bisect_right
 from collections import defaultdict
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import date, datetime, timedelta
@@ -23,7 +25,7 @@ from sqlalchemy import bindparam, text
 from sqlalchemy.orm import Session
 
 from backend.services.bulk_write import upsert_many
-from backend.services.etf_holdings_loader import select_tracked_etf_ids
+from backend.services.etf_holdings_loader import _scoped_etf_ids, select_tracked_etf_ids
 
 
 TWSE_ETF_DIVIDEND_URL = "https://wwwc.twse.com.tw/zh/ETFortune-institute/dividendList"
@@ -39,6 +41,16 @@ DIVIDEND_SOURCE_MIN_ETFS = 50
 DIVIDEND_SOURCE_MIN_RETAIN_RATIO = 0.80
 DIVIDEND_FETCH_MAX_ATTEMPTS = 4
 DIVIDEND_FETCH_RETRY_BACKOFF_SECONDS = 30.0
+HISTORY_CUTOFF_BUFFER_DAYS = 45
+MAX_ANCHOR_LAG_DAYS = 14
+_RETURN_HORIZONS: tuple[tuple[str, int, int], ...] = (
+    ("1m", 0, 1),
+    ("3m", 0, 3),
+    ("6m", 0, 6),
+    ("1y", 1, 0),
+    ("3y", 3, 0),
+    ("5y", 5, 0),
+)
 
 _HEADERS = {
     "User-Agent": (
@@ -142,14 +154,33 @@ def _roc_text_date(value: str) -> str | None:
 
 
 def _float_or_none(value: Any) -> float | None:
-    raw = str(value or "").strip().replace(",", "")
+    if value is None or isinstance(value, bool):
+        return None
+    if isinstance(value, (int, float)):
+        try:
+            out = float(value)
+        except (TypeError, ValueError, OverflowError):
+            return None
+        return out if math.isfinite(out) else None
+    raw = str(value).strip().replace(",", "")
     if not raw or raw in {"--", "-", "N/A"}:
         return None
     try:
         out = float(raw)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return None
     return out if math.isfinite(out) else None
+
+
+def _valid_kline_ohlcv_sql(alias: str = "") -> str:
+    prefix = f"{alias}." if alias else ""
+    return " AND ".join(
+        (
+            f"{prefix}{col} IS NOT NULL AND typeof({prefix}{col}) IN ('integer', 'real') "
+            f"AND {prefix}{col} > 0 AND {prefix}{col} < 9e999"
+        )
+        for col in ("open", "high", "low", "close", "volume")
+    )
 
 
 def parse_twse_etf_dividend_html(page: str) -> list[dict[str, Any]]:
@@ -171,6 +202,8 @@ def parse_twse_etf_dividend_html(page: str) -> list[dict[str, Any]]:
         if announced_raw:
             year = int(announced_raw)
             announced_year = year + 1911 if year < 1911 else year
+        raw_cash = _float_or_none(cells[5])
+        cash_distribution = raw_cash if (raw_cash is not None and raw_cash >= 0) else None
         rows.append(
             {
                 "etf_id": etf_id,
@@ -178,7 +211,7 @@ def parse_twse_etf_dividend_html(page: str) -> list[dict[str, Any]]:
                 "ex_date": ex_date,
                 "record_date": _roc_text_date(cells[3]),
                 "payment_date": _roc_text_date(cells[4]),
-                "cash_distribution": _float_or_none(cells[5]),
+                "cash_distribution": cash_distribution,
                 "announced_year": announced_year,
             }
         )
@@ -364,7 +397,9 @@ def load_etf_dividend_calendar(
         } if previous_state else set()
     except (TypeError, ValueError, json.JSONDecodeError):
         previous_ids = set()
-    start_year = target.year - max(1, min(int(history_years), 10))
+    clamped_years = max(1, min(int(history_years), 10))
+    buffered_start = target - timedelta(days=366 * clamped_years + HISTORY_CUTOFF_BUFFER_DAYS)
+    start_year = min(target.year - clamped_years, buffered_start.year)
     end_year = target.year + 1
     params = {"startDate": str(start_year), "endDate": str(end_year)}
     parsed, fetch_report = _fetch_twse_etf_dividend_rows(
@@ -526,12 +561,11 @@ def etf_price_freshness_report(
         if str(row[0]) in set(ids)
     }
     latest_stmt = text(
-        """
+        f"""
         SELECT stock_id, MAX(date)
         FROM kline_technical
         WHERE stock_id IN :ids
-          AND open IS NOT NULL AND high IS NOT NULL AND low IS NOT NULL AND close IS NOT NULL
-          AND open>0 AND high>0 AND low>0 AND close>0 AND volume>0
+          AND {_valid_kline_ohlcv_sql()}
         GROUP BY stock_id
         """
     ).bindparams(bindparam("ids", expanding=True))
@@ -667,7 +701,11 @@ def refresh_etf_price_history(
         info = basic.get(etf_id, {})
         count = int(existing.get(etf_id, {}).get("count") or 0)
         if count < 20:
-            days = 366 * max(1, min(int(bootstrap_years), 5)) if info.get("is_active") else 400
+            days = (
+                366 * max(1, min(int(bootstrap_years), 5)) + HISTORY_CUTOFF_BUFFER_DAYS
+                if info.get("is_active")
+                else 400
+            )
             start = target - timedelta(days=days)
             listed = _iso_date(info.get("listed_date"))
             if listed:
@@ -691,7 +729,7 @@ def refresh_etf_price_history(
         for row in rows:
             values = [_float_or_none(row.get(key)) for key in ("open", "high", "low", "close")]
             volume = _float_or_none(row.get("volume"))
-            if any(value is None or value <= 0 for value in values) or volume is None or volume <= 0:
+            if any(value is None or value <= 0 for value in values) or volume is None or volume < 1 or int(volume) <= 0:
                 continue
             row_date = _iso_date(row.get("date"))
             if not row_date or row_date < start.isoformat() or row_date > end.isoformat():
@@ -888,30 +926,60 @@ def _round(value: float | None, digits: int = 2) -> float | None:
 
 
 def _pct_change(start: float | None, end: float | None) -> float | None:
-    if start is None or end is None or start <= 0 or end <= 0:
+    if start is None or end is None:
         return None
-    return (end / start - 1.0) * 100.0
+    if not (math.isfinite(start) and math.isfinite(end)) or start <= 0 or end <= 0:
+        return None
+    try:
+        result = (end / start - 1.0) * 100.0
+    except OverflowError:
+        return None
+    return result if math.isfinite(result) else None
 
 
 def _max_drawdown(values: list[float]) -> float | None:
-    if len(values) < 2:
+    clean_values = [v for v in values if v is not None and math.isfinite(v)]
+    if len(clean_values) < 2:
         return None
-    peak = values[0]
+    peak = clean_values[0]
     worst = 0.0
-    for value in values:
+    for value in clean_values:
         peak = max(peak, value)
         if peak > 0:
-            worst = min(worst, value / peak - 1.0)
-    return worst * 100.0
+            ratio = value / peak - 1.0
+            if math.isfinite(ratio):
+                worst = min(worst, ratio)
+    result = worst * 100.0
+    return result if math.isfinite(result) else None
 
 
 def _annualized_volatility(values: list[float]) -> float | None:
-    returns = [values[i] / values[i - 1] - 1.0 for i in range(1, len(values)) if values[i - 1] > 0]
+    returns: list[float] = []
+    for i in range(1, len(values)):
+        prev = values[i - 1]
+        cur = values[i]
+        if prev is None or cur is None or not (math.isfinite(prev) and math.isfinite(cur)) or prev <= 0:
+            continue
+        try:
+            daily_return = cur / prev - 1.0
+        except OverflowError:
+            return None
+        if not math.isfinite(daily_return):
+            return None
+        returns.append(daily_return)
     if len(returns) < 20:
         return None
-    mean = sum(returns) / len(returns)
-    variance = sum((value - mean) ** 2 for value in returns) / (len(returns) - 1)
-    return math.sqrt(max(variance, 0.0)) * math.sqrt(252.0) * 100.0
+    try:
+        mean = sum(returns) / len(returns)
+        if not math.isfinite(mean):
+            return None
+        variance = sum((value - mean) ** 2 for value in returns) / (len(returns) - 1)
+        if not math.isfinite(variance):
+            return None
+        annualized = math.sqrt(max(variance, 0.0)) * math.sqrt(252.0) * 100.0
+    except OverflowError:
+        return None
+    return annualized if math.isfinite(annualized) else None
 
 
 def _cagr(start_value: float, end_value: float, start_date: str, end_date: str) -> float | None:
@@ -919,14 +987,50 @@ def _cagr(start_value: float, end_value: float, start_date: str, end_date: str) 
         days = (date.fromisoformat(end_date) - date.fromisoformat(start_date)).days
     except ValueError:
         return None
-    if days < 180 or start_value <= 0 or end_value <= 0:
+    if (
+        days < 180
+        or not (math.isfinite(start_value) and math.isfinite(end_value))
+        or start_value <= 0
+        or end_value <= 0
+    ):
         return None
-    return ((end_value / start_value) ** (365.25 / days) - 1.0) * 100.0
+    try:
+        result = ((end_value / start_value) ** (365.25 / days) - 1.0) * 100.0
+    except OverflowError:
+        return None
+    return result if math.isfinite(result) else None
+
+
+def _subtract_calendar_horizon(anchor: date, *, years: int = 0, months: int = 0) -> date:
+    """Subtract exact calendar years/months, clamping day to the target month's length."""
+    total_months = anchor.year * 12 + (anchor.month - 1) - (years * 12 + months)
+    target_year, zero_based_month = divmod(total_months, 12)
+    target_month = zero_based_month + 1
+    max_day = calendar.monthrange(target_year, target_month)[1]
+    return date(target_year, target_month, min(anchor.day, max_day))
+
+
+def _find_anchor_bar_index(
+    bar_dates: list[str],
+    anchor_date: date,
+    *,
+    max_lag_days: int = MAX_ANCHOR_LAG_DAYS,
+) -> int | None:
+    """Return index of the latest bar <= anchor_date within max_lag_days, else None."""
+    if len(bar_dates) < 2:
+        return None
+    idx = bisect_right(bar_dates, anchor_date.isoformat()) - 1
+    if idx < 0 or idx >= len(bar_dates) - 1:
+        return None
+    lag_days = (anchor_date - date.fromisoformat(bar_dates[idx])).days
+    if lag_days < 0 or lag_days > max_lag_days:
+        return None
+    return idx
 
 
 def _performance_payload(
     bars: list[tuple[str, float]],
-    dividends: dict[str, float],
+    dividends: dict[str, float | None],
     *,
     dividend_coverage_start: str | None,
     dividend_coverage_end: str | None,
@@ -940,6 +1044,9 @@ def _performance_payload(
             "trading_days": 0,
             "weekly_series": [],
             "returns": {},
+            "has_missing_cash_distribution": False,
+            "missing_cash_ex_dates": [],
+            "total_return_unavailable_reason": None,
         }
 
     bars = sorted(bars)
@@ -952,18 +1059,37 @@ def _performance_payload(
         raw_return = current_close / prev_close - 1.0 if prev_close > 0 else 0.0
         if gap > 14 or abs(raw_return) > 0.35:
             last_boundary = index
-            boundary_reasons.append("calendar_gap" if gap > 14 else "raw_price_discontinuity")
+            if gap > 14:
+                boundary_reasons.append("calendar_gap")
+            if abs(raw_return) > 0.35:
+                boundary_reasons.append("raw_price_discontinuity")
     continuous = bars[last_boundary:]
 
-    coverage_ready = bool(
+    first_date = continuous[0][0]
+    last_date = continuous[-1][0]
+    missing_cash_ex_dates: list[str] = []
+    sorted_dividends: list[tuple[str, float]] = []
+    for ex_d, cash in dividends.items():
+        parsed_cash = _float_or_none(cash)
+        if parsed_cash is None or parsed_cash < 0:
+            if first_date <= ex_d <= last_date:
+                missing_cash_ex_dates.append(ex_d)
+        else:
+            sorted_dividends.append((ex_d, parsed_cash))
+    missing_cash_ex_dates.sort()
+    sorted_dividends.sort()
+    has_missing_cash_distribution = bool(missing_cash_ex_dates)
+
+    range_covered = bool(
         dividend_coverage_start
         and dividend_coverage_end
-        and dividend_coverage_start <= continuous[0][0]
-        and dividend_coverage_end >= continuous[-1][0]
+        and dividend_coverage_start <= first_date
+        and dividend_coverage_end >= last_date
     )
-    sorted_dividends = sorted((ex_d, max(0.0, float(cash))) for ex_d, cash in dividends.items())
+    coverage_ready = range_covered and not has_missing_cash_distribution
     div_idx = 0
     div_len = len(sorted_dividends)
+    total_return_overflowed = False
     total_indices: list[float | None] = []
     running_total: float | None = 100.0 if coverage_ready else None
     for index, (bar_date, close) in enumerate(continuous):
@@ -978,30 +1104,44 @@ def _performance_payload(
             period_div += sorted_dividends[div_idx][1]
             div_idx += 1
         if running_total is not None and prev_close > 0:
-            running_total *= (close + period_div) / prev_close
+            try:
+                next_total = running_total * ((close + period_div) / prev_close)
+            except OverflowError:
+                next_total = float("inf")
+            if math.isfinite(next_total):
+                running_total = next_total
+            else:
+                running_total = None
+                total_return_overflowed = True
         total_indices.append(running_total)
+
+    if total_return_overflowed:
+        coverage_ready = False
+        total_indices = [None] * len(continuous)
 
     weekly: dict[tuple[int, int], list[Any]] = {}
     for (bar_date, close), total_index in zip(continuous, total_indices):
         iso = date.fromisoformat(bar_date).isocalendar()
         weekly[(iso.year, iso.week)] = [bar_date, round(close, 4), _round(total_index, 6)]
 
-    offsets = {"1m": 21, "3m": 63, "6m": 126, "1y": 252, "3y": 756, "5y": 1260}
+    bar_dates = [bar_date for bar_date, _close in continuous]
+    last_bar_date = date.fromisoformat(last_date)
     returns: dict[str, dict[str, float | None]] = {}
-    for key, offset in offsets.items():
-        if len(continuous) <= offset:
+    for key, years, months in _RETURN_HORIZONS:
+        anchor_date = _subtract_calendar_horizon(last_bar_date, years=years, months=months)
+        start_index = _find_anchor_bar_index(bar_dates, anchor_date)
+        if start_index is None:
             returns[key] = {"price_pct": None, "total_return_pct": None}
             continue
-        start_index = len(continuous) - 1 - offset
         price_pct = _pct_change(continuous[start_index][1], continuous[-1][1])
         total_pct = _pct_change(total_indices[start_index], total_indices[-1])
         returns[key] = {
             "price_pct": _round(price_pct),
             "total_return_pct": _round(total_pct),
         }
-    current_year = date.fromisoformat(continuous[-1][0]).year
+    current_year = last_bar_date.year
     first_current_year_index = next(
-        (idx for idx, (bar_date, _close) in enumerate(continuous) if date.fromisoformat(bar_date).year == current_year),
+        (idx for idx, bar_date in enumerate(bar_dates) if date.fromisoformat(bar_date).year == current_year),
         len(continuous) - 1,
     )
     if first_current_year_index <= 0:
@@ -1025,29 +1165,44 @@ def _performance_payload(
     price_drawdown = _max_drawdown(price_values)
     total_drawdown = _max_drawdown(total_values) if coverage_ready else None
     cagr_price = _cagr(
-        continuous[0][1], continuous[-1][1], continuous[0][0], continuous[-1][0]
+        continuous[0][1], continuous[-1][1], first_date, last_date
     )
     cagr_total = (
-        _cagr(total_indices[0], total_indices[-1], continuous[0][0], continuous[-1][0])
+        _cagr(total_indices[0], total_indices[-1], first_date, last_date)
         if coverage_ready and total_indices[0] is not None and total_indices[-1] is not None
         else None
     )
     history_span_days = (
-        date.fromisoformat(continuous[-1][0]) - date.fromisoformat(continuous[0][0])
+        date.fromisoformat(last_date) - date.fromisoformat(first_date)
     ).days
     return {
         "status": "ready" if len(continuous) >= 21 else "limited",
         "reason": None if len(continuous) >= 21 else "fewer_than_21_trading_days",
-        "first_date": continuous[0][0],
-        "last_date": continuous[-1][0],
+        "first_date": first_date,
+        "last_date": last_date,
         "trading_days": len(continuous),
         "history_span_days": history_span_days,
         "history_span_years": _round(history_span_days / 365.25, 3),
-        "continuity_start": continuous[0][0],
+        "continuity_start": first_date,
         "discontinuity_detected": bool(last_boundary),
         "discontinuity_reasons": sorted(set(boundary_reasons)),
         "basis": "cash_distribution_total_return" if coverage_ready else "unadjusted_price_return",
         "cash_distribution_adjusted": coverage_ready,
+        "has_missing_cash_distribution": has_missing_cash_distribution,
+        "missing_cash_ex_dates": missing_cash_ex_dates,
+        "total_return_unavailable_reason": (
+            None
+            if coverage_ready
+            else (
+                "numeric_overflow"
+                if total_return_overflowed
+                else (
+                    "missing_cash_distribution"
+                    if (range_covered and has_missing_cash_distribution)
+                    else "incomplete_dividend_coverage"
+                )
+            )
+        ),
         "split_adjusted": False,
         "latest_close": round(continuous[-1][1], 4),
         "weekly_series": list(weekly.values()),
@@ -1086,12 +1241,12 @@ def _toolkit_expected_price_date(db: Session, explicit: date | None) -> date:
     try:
         row = db.execute(
             text(
-                """
+                f"""
                 SELECT MAX(k.date)
                 FROM kline_technical k
                 JOIN stock_basic s ON s.stock_id=k.stock_id
                 WHERE LENGTH(k.stock_id)=4 AND k.stock_id GLOB '[0-9][0-9][0-9][0-9]'
-                  AND k.open>0 AND k.high>0 AND k.low>0 AND k.close>0 AND k.volume>0
+                  AND {_valid_kline_ohlcv_sql("k")}
                 """
             )
         ).fetchone()
@@ -1102,9 +1257,9 @@ def _toolkit_expected_price_date(db: Session, explicit: date | None) -> date:
         pass
     row = db.execute(
         text(
-            """
+            f"""
             SELECT MAX(date) FROM kline_technical
-            WHERE open>0 AND high>0 AND low>0 AND close>0 AND volume>0
+            WHERE {_valid_kline_ohlcv_sql()}
             """
         )
     ).fetchone()
@@ -1115,15 +1270,25 @@ def _toolkit_expected_price_date(db: Session, explicit: date | None) -> date:
 def etf_toolkit_payload(db: Session, *, as_of: date | None = None, max_years: int = 5) -> dict[str, Any]:
     """Build the one-asset ETF comparison workbench contract."""
     target = _toolkit_expected_price_date(db, as_of)
-    tracked_ids = select_tracked_etf_ids(db, include_passive=True, passive_limit=30)
-    holding_ids = [
-        str(row[0])
-        for row in db.execute(text("SELECT DISTINCT etf_id FROM etf_holdings ORDER BY etf_id")).fetchall()
-    ]
-    # The current ETF master selection is the product/release universe.  Old
-    # holdings snapshots may contain retired or formerly top-30 funds and must
-    # not silently expand the dividend/freshness denominator.
-    ids = list(dict.fromkeys(tracked_ids or holding_ids))
+    scoped_ids = _scoped_etf_ids(db, include_passive=True, passive_limit=30)
+    if scoped_ids is None:
+        holding_ids = [
+            str(row[0])
+            for row in db.execute(text("SELECT DISTINCT etf_id FROM etf_holdings ORDER BY etf_id")).fetchall()
+        ]
+        ids = list(dict.fromkeys(holding_ids))
+    elif scoped_ids:
+        # The current ETF master selection is the product/release universe.  Old
+        # holdings snapshots may contain retired or formerly top-30 funds and must
+        # not silently expand the dividend/freshness denominator.  Preserve
+        # select_tracked_etf_ids() active-first ordering for pair orientation stability.
+        tracked_ids = select_tracked_etf_ids(db, include_passive=True, passive_limit=30)
+        scoped_set = set(scoped_ids)
+        ids = list(dict.fromkeys(eid for eid in tracked_ids if eid in scoped_set))
+    else:
+        # TWSE metadata is present with zero tracked domestic equity ETFs:
+        # keep ids empty so untracked inverse/overseas ETFs never leak into toolkit.
+        ids = []
     if not ids:
         return {
             "version": TOOLKIT_VERSION,
@@ -1186,14 +1351,14 @@ def etf_toolkit_payload(db: Session, *, as_of: date | None = None, max_years: in
         holdings[eid]["weights"][str(stock_id)] = weight
         holdings[eid]["names"][str(stock_id)] = str(stock_name or "")
 
-    cutoff = target - timedelta(days=366 * max(1, min(int(max_years), 10)))
+    clamped_years = max(1, min(int(max_years), 10))
+    cutoff = target - timedelta(days=366 * clamped_years + HISTORY_CUTOFF_BUFFER_DAYS)
     price_stmt = text(
-        """
+        f"""
         SELECT stock_id, date, close
         FROM kline_technical
         WHERE stock_id IN :ids AND date>=:cutoff
-          AND open IS NOT NULL AND high IS NOT NULL AND low IS NOT NULL AND close IS NOT NULL
-          AND open>0 AND high>0 AND low>0 AND close>0 AND volume>0
+          AND {_valid_kline_ohlcv_sql()}
         ORDER BY stock_id, date
         """
     ).bindparams(bindparam("ids", expanding=True))
@@ -1298,13 +1463,20 @@ def etf_toolkit_payload(db: Session, *, as_of: date | None = None, max_years: in
             },
         )
     dividends_by_etf: dict[str, list[dict[str, Any]]] = defaultdict(list)
-    dividend_cash_by_date: dict[str, dict[str, float]] = defaultdict(dict)
+    dividend_cash_by_date: dict[str, dict[str, float | None]] = defaultdict(dict)
     for row in dividend_rows:
         ex_date = _iso_date(row[0])
         eid = str(row[1])
         if not ex_date:
             continue
-        cash = _float_or_none(row[5])
+        raw_cash = _float_or_none(row[5])
+        cash = raw_cash if (raw_cash is not None and raw_cash >= 0) else None
+        announced_year_val: int | None = None
+        if row[6] is not None and not isinstance(row[6], bool):
+            try:
+                announced_year_val = int(row[6])
+            except (TypeError, ValueError, OverflowError):
+                announced_year_val = None
         event = {
             "ex_date": ex_date,
             "etf_id": eid,
@@ -1312,18 +1484,17 @@ def etf_toolkit_payload(db: Session, *, as_of: date | None = None, max_years: in
             "record_date": _iso_date(row[3]),
             "payment_date": _iso_date(row[4]),
             "cash_distribution": cash,
-            "announced_year": int(row[6]) if row[6] is not None else None,
+            "announced_year": announced_year_val,
             "source_url": str(row[7] or TWSE_ETF_DIVIDEND_URL),
         }
         dividends_by_etf[eid].append(event)
-        if cash is not None and cash >= 0:
-            dividend_cash_by_date[eid][ex_date] = cash
+        dividend_cash_by_date[eid][ex_date] = cash
 
     performance_items: list[dict[str, Any]] = []
     performance_by_id: dict[str, dict[str, Any]] = {}
     calculator_items: list[dict[str, Any]] = []
     calendar_items: list[dict[str, Any]] = []
-    calendar_floor = target - timedelta(days=90)
+    seen_calendar_keys: set[tuple[str, str]] = set()
     price_freshness = etf_price_freshness_report(
         db,
         etf_ids=ids,
@@ -1353,6 +1524,11 @@ def etf_toolkit_payload(db: Session, *, as_of: date | None = None, max_years: in
             dividend_coverage_start=dividend_coverage.get("coverage_start"),
             dividend_coverage_end=dividend_coverage.get("coverage_end"),
         )
+        perf_dividend_coverage = {
+            **dividend_coverage,
+            "has_missing_cash_distribution": bool(perf.get("has_missing_cash_distribution")),
+            "missing_cash_ex_dates": list(perf.get("missing_cash_ex_dates") or []),
+        }
         series_status = str(perf.get("status") or "unavailable")
         series_reason = perf.get("reason")
         freshness = freshness_by_etf.get(
@@ -1383,28 +1559,16 @@ def etf_toolkit_payload(db: Session, *, as_of: date | None = None, max_years: in
             data_reason = f"price_{freshness_status}"
             data_label = "資料待補"
         holding = holdings.get(etf_id, {"date": None, "weights": {}, "names": {}})
-        perf.update(
-            {
-                **basic,
-                "status": data_status,
-                "reason": data_reason,
-                "data_label": data_label,
-                "series_status": series_status,
-                "series_reason": series_reason,
-                "freshness": freshness,
-                "dividend_coverage": dividend_coverage,
-                "holding_date": holding.get("date"),
-                "holding_count": len(holding.get("weights") or {}),
-                "holding_weight_coverage_pct": _round(sum((holding.get("weights") or {}).values())),
-            }
-        )
         latest_close = _float_or_none(perf.get("latest_close"))
         units = _float_or_none(basic.get("units_outstanding"))
-        perf["estimated_units_market_value_twd"] = (
-            round(units * latest_close) if units and latest_close else None
+        raw_units_mv = (
+            units * latest_close
+            if units is not None and units > 0 and latest_close is not None and latest_close > 0
+            else None
         )
-        performance_items.append(perf)
-        performance_by_id[etf_id] = perf
+        estimated_units_mv = (
+            round(raw_units_mv) if raw_units_mv is not None and math.isfinite(raw_units_mv) else None
+        )
 
         calculation_as_of = date.fromisoformat(perf["last_date"]) if perf.get("last_date") else target
         one_year_ago = calculation_as_of - timedelta(days=365)
@@ -1415,15 +1579,70 @@ def etf_toolkit_payload(db: Session, *, as_of: date | None = None, max_years: in
             and dividend_coverage["coverage_start"] <= one_year_ago.isoformat()
             and dividend_coverage["coverage_end"] >= calculation_as_of.isoformat()
         )
-        known_past_year_events = [
+        past_year_all_events = [
             event
             for event in dividends_by_etf.get(etf_id, [])
             if one_year_ago.isoformat() < event["ex_date"] <= calculation_as_of.isoformat()
-            and event.get("cash_distribution") is not None
         ]
-        past_year_events = known_past_year_events if dividend_ttm_covered else []
-        trailing_cash = sum(float(event["cash_distribution"]) for event in past_year_events)
-        trailing_yield = trailing_cash / latest_close * 100.0 if trailing_cash > 0 and latest_close else None
+        past_year_missing_cash_events = [
+            event
+            for event in past_year_all_events
+            if event.get("cash_distribution") is None
+            or not math.isfinite(float(event["cash_distribution"]))
+            or float(event["cash_distribution"]) < 0
+        ]
+        dividend_ttm_complete = dividend_ttm_covered and not past_year_missing_cash_events
+        past_year_events = past_year_all_events if dividend_ttm_complete else []
+        paid_past_year_events = [
+            event for event in past_year_events if float(event["cash_distribution"]) > 0
+        ]
+        trailing_cash = sum(
+            (float(event["cash_distribution"]) for event in paid_past_year_events),
+            0.0,
+        )
+        if dividend_ttm_complete and math.isfinite(trailing_cash):
+            trailing_cash_value: float | None = _round(float(trailing_cash), 4)
+            trailing_yield_value: float | None = (
+                _round(float(trailing_cash) / latest_close * 100.0)
+                if latest_close is not None and latest_close > 0
+                else None
+            )
+            has_trailing_distribution: bool | None = bool(paid_past_year_events and trailing_cash > 0)
+            dividend_data_status = "ready"
+        else:
+            paid_past_year_events = []
+            trailing_cash_value = None
+            trailing_yield_value = None
+            has_trailing_distribution = None
+            dividend_data_status = "資料待補"
+        distribution_events_365d = len(paid_past_year_events)
+        distribution_frequency = _distribution_frequency(distribution_events_365d)
+
+        perf.update(
+            {
+                **basic,
+                "status": data_status,
+                "reason": data_reason,
+                "data_label": data_label,
+                "series_status": series_status,
+                "series_reason": series_reason,
+                "freshness": freshness,
+                "dividend_coverage": perf_dividend_coverage,
+                "holding_date": holding.get("date"),
+                "holding_count": len(holding.get("weights") or {}),
+                "holding_weight_coverage_pct": _round(sum((holding.get("weights") or {}).values())),
+                "estimated_units_market_value_twd": estimated_units_mv,
+                "trailing_cash_distribution_twd": trailing_cash_value,
+                "trailing_cash_distribution_yield_pct": trailing_yield_value,
+                "distribution_events_365d": distribution_events_365d,
+                "distribution_frequency": distribution_frequency,
+                "dividend_data_status": dividend_data_status,
+                "has_trailing_distribution": has_trailing_distribution,
+            }
+        )
+        performance_items.append(perf)
+        performance_by_id[etf_id] = perf
+
         annual_price_return = _float_or_none(perf.get("annualized_price_return_pct"))
         annual_total_return = _float_or_none(perf.get("annualized_total_return_pct"))
         history_span_days = int(perf.get("history_span_days") or 0)
@@ -1456,24 +1675,41 @@ def etf_toolkit_payload(db: Session, *, as_of: date | None = None, max_years: in
                 "reference_annual_return_pct": _round(reference_return),
                 "reference_basis": reference_basis,
                 "annual_price_return_pct": _round(annual_price_return),
-                "trailing_cash_distribution_twd": _round(trailing_cash, 4) if past_year_events else None,
-                "trailing_cash_distribution_yield_pct": _round(trailing_yield),
-                "distribution_events_365d": len(past_year_events),
-                "distribution_frequency": _distribution_frequency(len(past_year_events)),
-                "dividend_data_status": "ready" if dividend_ttm_covered else "資料待補",
-                "dividend_coverage": dividend_coverage,
+                "trailing_cash_distribution_twd": trailing_cash_value,
+                "trailing_cash_distribution_yield_pct": trailing_yield_value,
+                "distribution_events_365d": distribution_events_365d,
+                "distribution_frequency": distribution_frequency,
+                "dividend_data_status": dividend_data_status,
+                "has_trailing_distribution": has_trailing_distribution,
+                "dividend_coverage": perf_dividend_coverage,
                 "inputs_editable": True,
             }
         )
 
+        etf_cov_start = dividend_coverage.get("coverage_start") or coverage_start
+        etf_cov_end = dividend_coverage.get("coverage_end") or coverage_end
         for event in dividends_by_etf.get(etf_id, []):
-            if event["ex_date"] < calendar_floor.isoformat():
+            if etf_cov_start and event["ex_date"] < etf_cov_start:
                 continue
+            if etf_cov_end and event["ex_date"] > etf_cov_end:
+                continue
+            cal_key = (event["ex_date"], etf_id)
+            if cal_key in seen_calendar_keys:
+                continue
+            seen_calendar_keys.add(cal_key)
             event_cash = _float_or_none(event.get("cash_distribution"))
-            event_yield = event_cash / latest_close * 100.0 if event_cash is not None and latest_close else None
+            event_yield = (
+                event_cash / latest_close * 100.0
+                if event_cash is not None
+                and event_cash >= 0
+                and latest_close is not None
+                and latest_close > 0
+                else None
+            )
             calendar_items.append(
                 {
                     **event,
+                    "is_active": bool(basic.get("is_active")),
                     "days_until_ex_date": (date.fromisoformat(event["ex_date"]) - target).days,
                     "cash_distribution_to_latest_close_pct": _round(event_yield),
                 }
@@ -1481,12 +1717,28 @@ def etf_toolkit_payload(db: Session, *, as_of: date | None = None, max_years: in
 
     normalized_holdings: dict[str, tuple[dict[str, float], dict[str, float], float, float]] = {}
     for etf_id in ids:
-        raw_weights = holdings.get(etf_id, {}).get("weights") or {}
+        raw_weights = {
+            key: value
+            for key, value in (holdings.get(etf_id, {}).get("weights") or {}).items()
+            if isinstance(value, (int, float))
+            and not isinstance(value, bool)
+            and math.isfinite(value)
+            and value > 0
+        }
+        if not raw_weights:
+            continue
         total_w = sum(raw_weights.values())
-        if total_w <= 0:
+        if total_w <= 0 or not math.isfinite(total_w):
             continue
         norm_w = {key: value / total_w for key, value in raw_weights.items()}
-        l2_norm = math.sqrt(sum(value * value for value in norm_w.values()))
+        if not all(math.isfinite(value) and value >= 0 for value in norm_w.values()):
+            continue
+        sq_sum = sum(value * value for value in norm_w.values())
+        if not math.isfinite(sq_sum) or sq_sum <= 0:
+            continue
+        l2_norm = math.sqrt(sq_sum)
+        if not math.isfinite(l2_norm) or l2_norm <= 0:
+            continue
         normalized_holdings[etf_id] = (raw_weights, norm_w, total_w, l2_norm)
 
     pairs: list[dict[str, Any]] = []
@@ -1504,7 +1756,16 @@ def etf_toolkit_payload(db: Session, *, as_of: date | None = None, max_years: in
             union = set(left) | set(right)
             weighted_overlap = sum(min(left[key], right[key]) for key in common) * 100.0
             dot = sum(left[key] * right[key] for key in common)
-            cosine = dot / (left_norm * right_norm) * 100.0 if left_norm and right_norm else None
+            denom = left_norm * right_norm
+            cosine = (
+                dot / denom * 100.0
+                if math.isfinite(dot) and math.isfinite(denom) and denom > 0
+                else None
+            )
+            if not math.isfinite(weighted_overlap):
+                weighted_overlap = None
+            if cosine is not None and not math.isfinite(cosine):
+                cosine = None
             common_rows = sorted(
                 (
                     {
@@ -1524,13 +1785,20 @@ def etf_toolkit_payload(db: Session, *, as_of: date | None = None, max_years: in
                 ),
                 key=lambda row: -(row["overlap_weight_pct"] or 0.0),
             )
+            quality_ready = (
+                math.isfinite(left_total)
+                and math.isfinite(right_total)
+                and min(left_total, right_total) >= 60.0
+                and weighted_overlap is not None
+                and cosine is not None
+            )
             pairs.append(
                 {
                     "left_etf_id": left_id,
                     "right_etf_id": right_id,
                     "left_holding_date": holdings[left_id].get("date"),
                     "right_holding_date": holdings[right_id].get("date"),
-                    "quality": "ready" if min(left_total, right_total) >= 60.0 else "low_weight_coverage",
+                    "quality": "ready" if quality_ready else "low_weight_coverage",
                     "left_weight_coverage_pct": _round(left_total),
                     "right_weight_coverage_pct": _round(right_total),
                     "weighted_overlap_pct": _round(weighted_overlap),
@@ -1545,17 +1813,40 @@ def etf_toolkit_payload(db: Session, *, as_of: date | None = None, max_years: in
 
     best_matches: dict[str, list[dict[str, Any]]] = defaultdict(list)
     for pair in pairs:
+        if pair.get("quality") != "ready":
+            continue
+        overlap = _float_or_none(pair.get("weighted_overlap_pct"))
+        if overlap is None:
+            continue
+        left_d = pair.get("left_holding_date")
+        right_d = pair.get("right_holding_date")
+        same_date = bool(left_d and right_d and left_d == right_d)
         best_matches[pair["left_etf_id"]].append(
-            {"etf_id": pair["right_etf_id"], "weighted_overlap_pct": pair["weighted_overlap_pct"]}
+            {
+                "etf_id": pair["right_etf_id"],
+                "weighted_overlap_pct": overlap,
+                "_same_date": same_date,
+            }
         )
         best_matches[pair["right_etf_id"]].append(
-            {"etf_id": pair["left_etf_id"], "weighted_overlap_pct": pair["weighted_overlap_pct"]}
+            {
+                "etf_id": pair["left_etf_id"],
+                "weighted_overlap_pct": overlap,
+                "_same_date": same_date,
+            }
         )
     for item in performance_items:
-        item["best_similarity_matches"] = sorted(
+        ranked_matches = sorted(
             best_matches.get(item["etf_id"], []),
-            key=lambda row: (-(row["weighted_overlap_pct"] or 0.0), row["etf_id"]),
+            key=lambda row: (not row["_same_date"], -(row["weighted_overlap_pct"] or 0.0), row["etf_id"]),
         )[:3]
+        item["best_similarity_matches"] = [
+            {
+                "etf_id": row["etf_id"],
+                "weighted_overlap_pct": row["weighted_overlap_pct"],
+            }
+            for row in ranked_matches
+        ]
 
     performance_items.sort(key=lambda row: (not row.get("is_active"), row.get("etf_id") or ""))
     calculator_items.sort(key=lambda row: row["etf_id"])

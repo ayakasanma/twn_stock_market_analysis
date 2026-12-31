@@ -14,7 +14,7 @@ from datetime import date, datetime, timezone
 from pathlib import Path
 from typing import Any, Callable
 
-from sqlalchemy import inspect, text
+from sqlalchemy import bindparam, inspect, text
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
 if str(PROJECT_ROOT) not in sys.path:
@@ -28,7 +28,10 @@ from backend.services.branch_classifier import (
 )
 from backend.services.data_status import database_status, stock_data_coverage
 from backend.services.etf_holdings_loader import (
+    _scoped_etf_ids,
+    build_stock_etf_exposure,
     daily_etf_changes,
+    empty_etf_exposure_payload,
     etf_data_status,
     etf_holdings_diff,
     etf_overview,
@@ -423,6 +426,7 @@ def write_json(path: Path, payload: Any) -> None:
             ensure_ascii=False,
             separators=(",", ":"),
             sort_keys=True,
+            allow_nan=False,
         )
     path.write_text(rendered, encoding="utf-8")
 
@@ -511,6 +515,7 @@ def export_etf_static_assets(
             db,
             strategy_decisions=strategy_decisions,
             strategy_as_of=strategy_as_of,
+            limit=0,
         ),
         fallback={"count": 0, "items": [], "market_context": {"label": "資料不足"}},
     )
@@ -587,6 +592,11 @@ def export_etf_static_assets(
         lambda: etf_top_holdings_ranking(db, only_active=True, limit=50),
         fallback={"items": []},
     )
+    exporter.safe(
+        "/api/etf/top-holdings?only_active=false",
+        lambda: etf_top_holdings_ranking(db, only_active=False, limit=50),
+        fallback={"items": []},
+    )
     for only_active in (True, False):
         active_text = str(only_active).lower()
         exporter.safe(
@@ -617,25 +627,11 @@ def latest_as_of(db) -> date:
 
 
 def empty_etf_exposure(stock_id: str) -> dict[str, Any]:
-    return {
-        "stock_id": stock_id,
-        "holder_count": 0,
-        "items": [],
-        "total_weight_pct": 0.0,
-        "net_change_shares": 0,
-        "buying_etf_count": 0,
-        "selling_etf_count": 0,
-        "signal": "insufficient_history",
-        "top_holdings": [],
-        "top_buying": [],
-        "top_selling": [],
-    }
+    return empty_etf_exposure_payload(stock_id)
 
 
 def _optional_finite_float(value: Any) -> float | None:
-    if value is None or isinstance(value, bool):
-        return None
-    if type(value).__module__ == "numpy" and type(value).__name__ in ("bool", "bool_"):
+    if value is None or _is_bool_like(value):
         return None
     try:
         fv = float(value)
@@ -650,139 +646,155 @@ def _finite_float(value: Any, default: float = 0.0) -> float:
 
 
 def preload_etf_exposure_by_stock(db) -> dict[str, dict[str, Any]] | None:
-    """Preload reverse ETF exposure for every held stock in two bulk queries.
+    """Preload reverse ETF exposure for every held or recently exited stock in one bulk CTE.
 
-    Matches `backend.services.etf_holdings_loader.stock_etf_exposure` exactly
-    while reducing tens of thousands of per-stock queries down to two queries.
-    Returns None when `etf_holdings` has no snapshots so callers preserve the
-    empty-database shape of `stock_etf_exposure`.
+    Matches `backend.services.etf_holdings_loader.stock_etf_exposure` 1-to-1
+    while reducing tens of thousands of per-stock queries down to a single bulk
+    query. Returns None when `etf_holdings` has no snapshots or is unavailable
+    so callers preserve the empty-database shape of `stock_etf_exposure`.
     """
     try:
-        date_rows = db.execute(
-            text(
-                """
-                SELECT etf_id, date
-                FROM (
-                  SELECT DISTINCT etf_id, date FROM etf_holdings
-                )
-                ORDER BY etf_id, date DESC
-                """
-            )
-        ).fetchall()
+        has_rows = db.execute(text("SELECT 1 FROM etf_holdings LIMIT 1")).fetchone()
     except Exception:
         db.rollback()
         return None
-    if not date_rows:
+    if has_rows is None:
         return None
 
-    latest_date_by_etf: dict[str, str] = {}
-    prev_date_by_etf: dict[str, str | None] = {}
-    for etf_id, d in date_rows:
-        eid = str(etf_id)
-        ds = str(d)
-        if eid not in latest_date_by_etf:
-            latest_date_by_etf[eid] = ds
-            prev_date_by_etf[eid] = None
-        elif prev_date_by_etf[eid] is None and ds < latest_date_by_etf[eid]:
-            prev_date_by_etf[eid] = ds
+    scoped_ids = _scoped_etf_ids(db)
+    if scoped_ids == []:
+        return {}
+    scoped_where = "WHERE etf_id IN :scoped_ids" if scoped_ids is not None else ""
+    params: dict[str, Any] = {"scoped_ids": scoped_ids} if scoped_ids is not None else {}
 
-    cur_rows = db.execute(
-        text(
-            """
-            SELECT h.stock_id, h.etf_id, b.name, b.is_active, h.date, h.weight_pct, h.shares
-            FROM etf_holdings h
-            JOIN etf_basic b ON b.etf_id = h.etf_id
-            JOIN (
-              SELECT etf_id, MAX(date) AS max_date
-              FROM etf_holdings
+    try:
+        stmt = text(
+            f"""
+            WITH etf_dates AS (
+              SELECT etf_id, date,
+                     ROW_NUMBER() OVER (PARTITION BY etf_id ORDER BY date DESC) AS rn
+              FROM (SELECT DISTINCT etf_id, date FROM etf_holdings {scoped_where}) d
+            ), latest_pair AS (
+              SELECT etf_id,
+                     MAX(CASE WHEN rn = 1 THEN date END) AS cur_date,
+                     MAX(CASE WHEN rn = 2 THEN date END) AS prev_date
+              FROM etf_dates
+              WHERE rn <= 2
               GROUP BY etf_id
-            ) m ON m.etf_id = h.etf_id AND m.max_date = h.date
-            ORDER BY h.stock_id, h.weight_pct DESC, h.etf_id
+            )
+            SELECT 'current' AS row_kind,
+                   h.stock_id, h.etf_id, b.name, b.is_active, lp.cur_date, lp.prev_date,
+                   h.weight_pct AS cur_weight_pct, h.shares AS cur_shares,
+                   p.weight_pct AS prev_weight_pct, p.shares AS prev_shares
+            FROM latest_pair lp
+            JOIN etf_holdings h
+              ON h.etf_id = lp.etf_id AND h.date = lp.cur_date
+            JOIN etf_basic b ON b.etf_id = h.etf_id
+            LEFT JOIN etf_holdings p
+              ON p.etf_id = lp.etf_id AND p.date = lp.prev_date AND p.stock_id = h.stock_id
+
+            UNION ALL
+
+            SELECT 'exit' AS row_kind,
+                   p.stock_id, p.etf_id, b.name, b.is_active, lp.cur_date, lp.prev_date,
+                   NULL AS cur_weight_pct, NULL AS cur_shares,
+                   p.weight_pct AS prev_weight_pct, p.shares AS prev_shares
+            FROM latest_pair lp
+            JOIN etf_holdings p
+              ON p.etf_id = lp.etf_id AND p.date = lp.prev_date
+            JOIN etf_basic b ON b.etf_id = p.etf_id
+            LEFT JOIN etf_holdings h
+              ON h.etf_id = lp.etf_id AND h.date = lp.cur_date AND h.stock_id = p.stock_id
+            WHERE lp.prev_date IS NOT NULL
+              AND lp.prev_date < lp.cur_date
+              AND h.stock_id IS NULL
             """
         )
-    ).fetchall()
-
-    prev_shares: dict[tuple[str, str], float] = {}
-    prev_pairs = [(eid, pd_s) for eid, pd_s in prev_date_by_etf.items() if pd_s is not None]
-    if prev_pairs:
-        prev_rows = db.execute(
-            text(
-                """
-                SELECT h.etf_id, h.date, h.stock_id, h.shares
-                FROM etf_holdings h
-                JOIN (
-                  SELECT etf_id, MAX(date) AS prev_date
-                  FROM etf_holdings h1
-                  WHERE date < (SELECT MAX(date) FROM etf_holdings h2 WHERE h2.etf_id = h1.etf_id)
-                  GROUP BY etf_id
-                ) p ON p.etf_id = h.etf_id AND p.prev_date = h.date
-                """
-            )
-        ).fetchall()
-        for eid, _d, sid, shares in prev_rows:
-            prev_val = _optional_finite_float(shares)
-            if prev_val is not None:
-                prev_shares[(str(eid), str(sid))] = prev_val
+        if scoped_ids is not None:
+            stmt = stmt.bindparams(bindparam("scoped_ids", expanding=True))
+        rows = db.execute(stmt, params).fetchall()
+    except Exception:
+        db.rollback()
+        return None
 
     items_by_stock: dict[str, list[dict[str, Any]]] = {}
-    for sid, eid, name, is_active, d, weight, shares in cur_rows:
+    exits_by_stock: dict[str, list[dict[str, Any]]] = {}
+    for (
+        row_kind,
+        sid,
+        eid,
+        name,
+        is_active,
+        cur_d,
+        prev_d,
+        cur_wt_raw,
+        cur_sh_raw,
+        prev_wt_raw,
+        prev_sh_raw,
+    ) in rows:
+        if sid is None:
+            continue
         sid_s = str(sid)
-        eid_s = str(eid)
-        cur_sh = _finite_float(shares, 0.0)
-        weight_clean = _optional_finite_float(weight)
-        prev_d = prev_date_by_etf.get(eid_s)
-        if prev_d is not None:
-            prev_sh = prev_shares.get((eid_s, sid_s), 0.0)
-            raw_diff = cur_sh - prev_sh
-            change_shares: float | None = raw_diff if math.isfinite(raw_diff) else None
+        if row_kind == "current":
+            cur_sh = _finite_float(cur_sh_raw, 0.0)
+            weight_clean = _optional_finite_float(cur_wt_raw)
+            if prev_d is not None:
+                prev_sh = _finite_float(prev_sh_raw, 0.0)
+                raw_diff = cur_sh - prev_sh
+                change_shares: float | None = raw_diff if math.isfinite(raw_diff) else None
+            else:
+                change_shares = None
+            items_by_stock.setdefault(sid_s, []).append(
+                {
+                    "etf_id": str(eid),
+                    "etf_name": name,
+                    "is_active": bool(is_active),
+                    "as_of": str(cur_d),
+                    "weight_pct": weight_clean,
+                    "shares": cur_sh,
+                    "change_shares": change_shares,
+                }
+            )
         else:
-            change_shares = None
-        items_by_stock.setdefault(sid_s, []).append(
-            {
-                "etf_id": eid_s,
-                "etf_name": name,
-                "is_active": bool(is_active),
-                "as_of": str(d),
-                "weight_pct": weight_clean,
-                "shares": cur_sh,
-                "change_shares": change_shares,
-            }
-        )
+            raw_prev_wt = _optional_finite_float(prev_wt_raw)
+            raw_prev_sh = _optional_finite_float(prev_sh_raw)
+            prev_wt_clean = (
+                raw_prev_wt if (raw_prev_wt is not None and raw_prev_wt >= 0.0) else None
+            )
+            prev_sh_clean = (
+                raw_prev_sh if (raw_prev_sh is not None and raw_prev_sh >= 0.0) else None
+            )
+            change_sh: float | None = (
+                (0.0 if prev_sh_clean == 0.0 else -prev_sh_clean)
+                if prev_sh_clean is not None and math.isfinite(-prev_sh_clean)
+                else None
+            )
+            change_wt: float | None = (
+                (0.0 if prev_wt_clean == 0.0 else -prev_wt_clean)
+                if prev_wt_clean is not None and math.isfinite(-prev_wt_clean)
+                else None
+            )
+            exits_by_stock.setdefault(sid_s, []).append(
+                {
+                    "etf_id": str(eid),
+                    "etf_name": name,
+                    "is_active": bool(is_active),
+                    "prev_date": str(prev_d),
+                    "cur_date": str(cur_d),
+                    "prev_weight_pct": prev_wt_clean,
+                    "prev_shares": prev_sh_clean,
+                    "change_shares": change_sh,
+                    "change_weight_pct": change_wt,
+                }
+            )
 
     out: dict[str, dict[str, Any]] = {}
-    for sid_s, items in items_by_stock.items():
-        items.sort(key=lambda row: (-_finite_float(row.get("weight_pct"), 0.0), str(row.get("etf_id") or "")))
-        comparable = [row for row in items if _optional_finite_float(row.get("change_shares")) is not None]
-        raw_net_change = sum(_finite_float(row.get("change_shares"), 0.0) for row in comparable)
-        net_change_fin = raw_net_change if math.isfinite(raw_net_change) else None
-        buying = [row for row in comparable if _finite_float(row.get("change_shares"), 0.0) > 0.0]
-        selling = [row for row in comparable if _finite_float(row.get("change_shares"), 0.0) < 0.0]
-        ranked = sorted(items, key=lambda row: (-_finite_float(row.get("weight_pct"), 0.0), str(row.get("etf_id") or "")))
-        top_buying = sorted(buying, key=lambda row: _finite_float(row.get("change_shares"), 0.0), reverse=True)[:5]
-        top_selling = sorted(selling, key=lambda row: _finite_float(row.get("change_shares"), 0.0))[:5]
-        if not comparable:
-            signal = "insufficient_history"
-        elif net_change_fin is not None and net_change_fin > 0 and len(buying) >= len(selling):
-            signal = "net_inflow"
-        elif net_change_fin is not None and net_change_fin < 0 and len(selling) > len(buying):
-            signal = "net_outflow"
-        else:
-            signal = "mixed"
-        raw_total_weight = sum(_finite_float(row.get("weight_pct"), 0.0) for row in items)
-        total_weight_pct = round(raw_total_weight, 2) if math.isfinite(raw_total_weight) else None
-        out[sid_s] = {
-            "stock_id": sid_s,
-            "holder_count": len(items),
-            "items": items,
-            "total_weight_pct": total_weight_pct,
-            "net_change_shares": round(net_change_fin) if net_change_fin is not None else None,
-            "buying_etf_count": len(buying),
-            "selling_etf_count": len(selling),
-            "signal": signal,
-            "top_holdings": ranked[:8],
-            "top_buying": top_buying,
-            "top_selling": top_selling,
-        }
+    for sid_s in sorted(set(items_by_stock) | set(exits_by_stock)):
+        out[sid_s] = build_stock_etf_exposure(
+            sid_s,
+            items_by_stock.get(sid_s, []),
+            exits_by_stock.get(sid_s, []),
+        )
     return out
 
 
@@ -799,13 +811,22 @@ def prepare_taiwan_export_context(db) -> dict[str, Any]:
             stock_names[sid] = str(row[1]) if row[1] else None
 
     valuation_tiers: dict[str, str | None] = {}
+    valuation_as_of_by_stock: dict[str, str | None] = {}
     try:
-        for row in db.execute(text("SELECT stock_id, tier FROM valuation_snapshot")).fetchall():
+        for row in db.execute(text("SELECT stock_id, tier, as_of FROM valuation_snapshot")).fetchall():
             sid = str(row[0] or "").strip()
             if sid:
                 valuation_tiers[sid] = str(row[1]) if row[1] else None
+                valuation_as_of_by_stock[sid] = str(row[2]) if row[2] else None
     except Exception:
         db.rollback()
+        try:
+            for row in db.execute(text("SELECT stock_id, tier FROM valuation_snapshot")).fetchall():
+                sid = str(row[0] or "").strip()
+                if sid:
+                    valuation_tiers[sid] = str(row[1]) if row[1] else None
+        except Exception:
+            db.rollback()
 
     daily_chip_stock_ids: set[str] = set()
     try:
@@ -818,6 +839,7 @@ def prepare_taiwan_export_context(db) -> dict[str, Any]:
     return {
         "stock_names": stock_names,
         "valuation_tiers": valuation_tiers,
+        "valuation_as_of_by_stock": valuation_as_of_by_stock,
         "stock_themes": preload_stock_themes(db),
         "daily_chip_stock_ids": daily_chip_stock_ids,
         "derivatives_cache": preload_derivatives_cache(db),
@@ -1372,7 +1394,31 @@ def stock_analysis_fallback_payload(
     return {
         "stock_id": stock_id,
         "name": name,
-        "valuation": {},
+        "valuation": {
+            "stock_id": stock_id,
+            "snapshot": {},
+            "estimates": {},
+            "fair_price": None,
+            "upside_to_fair_pct": None,
+            "current_ps": None,
+            "pb_ratio": None,
+            "dividend_yield": None,
+            "official_pe": None,
+            "market_cap_billion": None,
+            "peer_pe_percentile": None,
+            "revenue_avg_yoy": None,
+            "latest_eps_quarter": None,
+            "eps_quarters_count": 0,
+            "eps_source": None,
+            "has_consensus": False,
+            "has_catalyst": False,
+            "quality_flags": [],
+            "pb_reference": None,
+            "pe_history": [],
+            "revenue_history": [],
+            "scenario_valuations": [],
+            "catalyst_scenarios": [],
+        },
         "chip": {},
         "chip_series": {"items": []},
         "patterns": {"patterns": []},
@@ -1380,7 +1426,7 @@ def stock_analysis_fallback_payload(
         "institutional": {"institutions": [], "signals": []},
         "chip_conclusion": {},
         "strategy_decision": strategy_decision,
-        "etf": {"stock_id": stock_id, "holder_count": 0, "items": []},
+        "etf": empty_etf_exposure_payload(stock_id),
         "derivatives": {"convertible_bonds": [], "stock_futures": [], "interpretation": {}},
         "warrants": {"signal": "no_data"},
         "supply_chain": {

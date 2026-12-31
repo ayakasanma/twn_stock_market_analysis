@@ -245,10 +245,20 @@ class TestIter4WhiteBoxHardening(unittest.TestCase):
     def test_c4_a02_valuation_overflow_resets_status_and_consensus_no_shadow(self) -> None:
         pe_hist = [10.0 + i * 0.5 for i in range(24)]
         eps_df_ext = pd.DataFrame(
-            [{"date": pd.Timestamp("2024-12-31"), "eps": 1e308, "year": 2024, "quarter": 4, "source": "mops"}]
+            [
+                {"date": pd.Timestamp("2024-03-31"), "eps": 2.5e307, "year": 2024, "quarter": 1, "source": "mops"},
+                {"date": pd.Timestamp("2024-06-30"), "eps": 2.5e307, "year": 2024, "quarter": 2, "source": "mops"},
+                {"date": pd.Timestamp("2024-09-30"), "eps": 2.5e307, "year": 2024, "quarter": 3, "source": "mops"},
+                {"date": pd.Timestamp("2024-12-31"), "eps": 2.5e307, "year": 2024, "quarter": 4, "source": "mops"},
+            ]
         )
         eps_df_ok = pd.DataFrame(
-            [{"date": pd.Timestamp("2024-12-31"), "eps": 10.0, "year": 2024, "quarter": 4, "source": "mops"}]
+            [
+                {"date": pd.Timestamp("2024-03-31"), "eps": 2.5, "year": 2024, "quarter": 1, "source": "mops"},
+                {"date": pd.Timestamp("2024-06-30"), "eps": 2.5, "year": 2024, "quarter": 2, "source": "mops"},
+                {"date": pd.Timestamp("2024-09-30"), "eps": 2.5, "year": 2024, "quarter": 3, "source": "mops"},
+                {"date": pd.Timestamp("2024-12-31"), "eps": 2.5, "year": 2024, "quarter": 4, "source": "mops"},
+            ]
         )
         raw_recs = valuation_engine._compute_valuation_records(
             all_sids={"2317", "2330"},

@@ -2,6 +2,8 @@
 # 免費資料管線：TWSE/TPEx OpenAPI 股票清單 + 永豐(DJ) K 線 / 季 EPS 爬蟲
 from __future__ import annotations
 
+import logging
+import math
 import re
 import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
@@ -16,6 +18,8 @@ from sqlalchemy.orm import Session
 from backend.services.bulk_write import upsert_many
 from backend.services.data_quality import normalize_mixed_volume_units
 from backend.services.sql_compat import FOUR_DIGIT_STOCK_SQL
+
+logger = logging.getLogger(__name__)
 
 _HEADERS = {
     "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36",
@@ -43,29 +47,49 @@ INSERT INTO quarterly_eps(date, stock_id, eps_basic, eps_diluted, source, year, 
 VALUES(:date, :stock_id, :eps_basic, :eps_diluted, :source, :year, :quarter, :updated_at)
 ON CONFLICT(date, stock_id) DO UPDATE SET
   eps_basic=CASE
-    WHEN quarterly_eps.source='pe_implied' OR quarterly_eps.source IS NULL THEN excluded.eps_basic
-    WHEN excluded.source='pe_implied' THEN quarterly_eps.eps_basic
+    WHEN excluded.source='pe_implied' AND COALESCE(quarterly_eps.source, 'pe_implied') <> 'pe_implied'
+      THEN quarterly_eps.eps_basic
     ELSE excluded.eps_basic
   END,
+  eps_diluted=CASE
+    WHEN excluded.source='pe_implied' AND COALESCE(quarterly_eps.source, 'pe_implied') <> 'pe_implied'
+      THEN quarterly_eps.eps_diluted
+    ELSE COALESCE(excluded.eps_diluted, quarterly_eps.eps_diluted)
+  END,
   source=CASE
-    WHEN quarterly_eps.source='pe_implied' OR quarterly_eps.source IS NULL THEN excluded.source
-    WHEN excluded.source='pe_implied' THEN quarterly_eps.source
+    WHEN excluded.source='pe_implied' AND COALESCE(quarterly_eps.source, 'pe_implied') <> 'pe_implied'
+      THEN quarterly_eps.source
     ELSE excluded.source
   END,
-  year=excluded.year,
-  quarter=excluded.quarter,
-  updated_at=excluded.updated_at
+  year=CASE
+    WHEN excluded.source='pe_implied' AND COALESCE(quarterly_eps.source, 'pe_implied') <> 'pe_implied'
+      THEN quarterly_eps.year
+    ELSE excluded.year
+  END,
+  quarter=CASE
+    WHEN excluded.source='pe_implied' AND COALESCE(quarterly_eps.source, 'pe_implied') <> 'pe_implied'
+      THEN quarterly_eps.quarter
+    ELSE excluded.quarter
+  END,
+  updated_at=CASE
+    WHEN excluded.source='pe_implied' AND COALESCE(quarterly_eps.source, 'pe_implied') <> 'pe_implied'
+      THEN quarterly_eps.updated_at
+    ELSE excluded.updated_at
+  END
 """
 
 _QUARTER_END = {1: (3, 31), 2: (6, 30), 3: (9, 30), 4: (12, 31)}
 
 
 def _to_float(v: Any) -> float | None:
+    if v is None or isinstance(v, bool):
+        return None
     try:
         s = str(v).strip().replace(",", "")
-        if s in {"", "-", "--", "N/A", "nan", "None"}:
+        if s.lower() in {"", "-", "--", "n/a", "na", "nan", "none", "null"}:
             return None
-        return float(s)
+        fv = float(s)
+        return fv if math.isfinite(fv) else None
     except Exception:
         return None
 
@@ -76,13 +100,13 @@ _HTTP_LOCAL = __import__("threading").local()
 
 def _dj_http_get(url: str, *, timeout: int = 30) -> requests.Response:
     if requests.get is not _ORIGINAL_REQUESTS_GET:
-        return requests.get(url, timeout=timeout, verify=False, headers=_HEADERS)
+        return requests.get(url, timeout=timeout, verify=True, headers=_HEADERS)
     sess = getattr(_HTTP_LOCAL, "session", None)
     if sess is None:
         sess = requests.Session()
         sess.headers.update(_HEADERS)
         _HTTP_LOCAL.session = sess
-    return sess.get(url, timeout=timeout, verify=False)
+    return sess.get(url, timeout=timeout, verify=True)
 
 
 def _parse_listing_date(raw: Any) -> str | None:
@@ -91,18 +115,34 @@ def _parse_listing_date(raw: Any) -> str | None:
         return None
     normalized = text_val.replace("/", "-").replace(".", "-")
     try:
-        if len(normalized) == 8 and normalized.isdigit():
-            return datetime.strptime(normalized, "%Y%m%d").date().isoformat()
-        if len(normalized) == 7 and normalized.isdigit():
-            ad_y = int(normalized[:3]) + 1911
-            return date(ad_y, int(normalized[3:5]), int(normalized[5:7])).isoformat()
+        if len(normalized) == 8 and normalized.isascii() and normalized.isdigit():
+            y = int(normalized[:4])
+            if 1900 <= y <= 2200:
+                return date(y, int(normalized[4:6]), int(normalized[6:8])).isoformat()
+            return None
+        if len(normalized) == 7 and normalized.isascii() and normalized.isdigit():
+            roc_y = int(normalized[:3])
+            if roc_y <= 0:
+                return None
+            ad_y = roc_y + 1911
+            if 1900 <= ad_y <= 2200:
+                return date(ad_y, int(normalized[3:5]), int(normalized[5:7])).isoformat()
+            return None
         parts = normalized.split("-")
-        if len(parts) == 3 and all(p.isdigit() for p in parts):
+        if len(parts) == 3 and all(p.isascii() and p.isdigit() and len(p) <= 4 for p in parts):
             y = int(parts[0])
+            if y <= 0:
+                return None
             if y < 1911:
                 y += 1911
-            return date(y, int(parts[1]), int(parts[2])).isoformat()
-        return date.fromisoformat(normalized[:10]).isoformat()
+            if 1900 <= y <= 2200:
+                return date(y, int(parts[1]), int(parts[2])).isoformat()
+            return None
+        if normalized[:10].isascii():
+            parsed = date.fromisoformat(normalized[:10])
+            if 1900 <= parsed.year <= 2200:
+                return parsed.isoformat()
+        return None
     except ValueError:
         return None
 
@@ -115,7 +155,7 @@ def _fetch_stock_list_rows(url: str) -> list[dict[str, Any]]:
     """Bound transient exchange failures; never accept an empty universe."""
     for attempt in range(3):
         try:
-            response = requests.get(url, timeout=45, verify=False, headers=_HEADERS)
+            response = requests.get(url, timeout=45, verify=True, headers=_HEADERS)
             response.raise_for_status()
             rows = response.json()
             if not isinstance(rows, list) or not rows or not all(isinstance(r, dict) for r in rows):
@@ -145,7 +185,7 @@ def load_stock_list_free(
         )
         for r in arr if isinstance(arr, list) else []:
             sid = str(r.get("公司代號") or "").strip()
-            if not (sid.isdigit() and len(sid) == 4):
+            if not (sid.isascii() and sid.isdigit() and len(sid) == 4):
                 continue
             rows.append({
                 "stock_id": sid,
@@ -164,7 +204,7 @@ def load_stock_list_free(
         )
         for r in arr if isinstance(arr, list) else []:
             sid = str(r.get("SecuritiesCompanyCode") or r.get("公司代號") or "").strip()
-            if not (sid.isdigit() and len(sid) == 4):
+            if not (sid.isascii() and sid.isdigit() and len(sid) == 4):
                 continue
             rows.append({
                 "stock_id": sid,
@@ -311,39 +351,179 @@ def load_sinotrade_kline(
 # 3) 季 EPS：永豐 DJ zcd 頁（20 季單季稅後 EPS ≈ 5 年）
 # ---------------------------------------------------------------------------
 
+def _parse_dj_quarterly_eps_html(text_html: str, stock_id: str) -> list[dict[str, Any]]:
+    """Parse Sinotrade DJ zcd quarterly EPS table with strict column-header validation."""
+    if not text_html or not text_html.strip():
+        return []
+    try:
+        tree = lxml_html.fromstring(text_html)
+    except Exception:
+        return []
+
+    candidate_tables = tree.xpath("//table[.//tr[td[@class='t3n0']]]")
+    if not candidate_tables:
+        return []
+
+    # Inspect all inner tables directly owning t3n0 data rows and pick the one
+    # whose header row validates both period and after-tax basic EPS columns.
+    inner_tables = [
+        tbl
+        for tbl in candidate_tables
+        if tbl.xpath("./tr[td[@class='t3n0']] | ./tbody/tr[td[@class='t3n0']]")
+    ]
+    tables_to_check = inner_tables if inner_tables else list(reversed(candidate_tables))
+
+    _DISALLOWED_EPS_TOKENS = ("稅前", "稀釋", "停業")
+
+    def _is_valid_basic_eps_header(h_text: str, span: int, needle: str) -> bool:
+        return (
+            span == 1
+            and needle in h_text
+            and not any(bad in h_text for bad in _DISALLOWED_EPS_TOKENS)
+        )
+
+    def _has_non_unit_colspan(tds: list[Any]) -> bool:
+        for td in tds:
+            raw_cs = td.get("colspan")
+            if raw_cs is None:
+                continue
+            cs_text = str(raw_cs).strip()
+            if not cs_text:
+                continue
+            if not (cs_text.isascii() and cs_text.isdigit() and len(cs_text) <= 4):
+                return True
+            try:
+                if int(cs_text) != 1:
+                    return True
+            except ValueError:
+                return True
+        return False
+
+    now_s = datetime.now().isoformat(timespec="seconds")
+    saw_validated_header = False
+
+    for tbl in tables_to_check:
+        header_rows = tbl.xpath(
+            "./tr[td[@class='t2'] or th] | ./thead/tr[td[@class='t2'] or th] | ./tbody/tr[td[@class='t2'] or th]"
+        )
+        matched_header: tuple[int, int, int] | None = None
+        for htr in header_rows:
+            cells = htr.xpath("./th | ./td")
+            if not cells:
+                continue
+            visual_cols: list[tuple[str, int]] = []
+            for c in cells:
+                raw_cs = str(c.get("colspan") or "1").strip()
+                if raw_cs.isascii() and raw_cs.isdigit() and len(raw_cs) <= 4:
+                    try:
+                        span = int(raw_cs)
+                    except ValueError:
+                        span = 1
+                else:
+                    span = 1
+                if span < 1 or span > 50:
+                    span = 1
+                txt = re.sub(r"\s+", "", (c.text_content() or "").strip())
+                for _ in range(span):
+                    visual_cols.append((txt, span))
+            if len(visual_cols) < 3:
+                continue
+
+            cand_period = next(
+                (i for i, (h, span) in enumerate(visual_cols) if span == 1 and "季別" in h),
+                None,
+            )
+            if (
+                cand_period is None
+                and visual_cols[0][1] == 1
+                and ("季" in visual_cols[0][0] or "期" in visual_cols[0][0])
+            ):
+                cand_period = 0
+
+            cand_eps = next(
+                (
+                    i
+                    for i, (h, span) in enumerate(visual_cols)
+                    if _is_valid_basic_eps_header(h, span, "稅後每股盈餘")
+                ),
+                None,
+            )
+            if cand_eps is None:
+                cand_eps = next(
+                    (
+                        i
+                        for i, (h, span) in enumerate(visual_cols)
+                        if _is_valid_basic_eps_header(h, span, "基本每股盈餘")
+                    ),
+                    None,
+                )
+            if cand_eps is None:
+                cand_eps = next(
+                    (
+                        i
+                        for i, (h, span) in enumerate(visual_cols)
+                        if _is_valid_basic_eps_header(h, span, "每股盈餘")
+                    ),
+                    None,
+                )
+
+            if cand_period is not None and cand_eps is not None and cand_period != cand_eps:
+                matched_header = (cand_period, cand_eps, len(visual_cols))
+                break
+
+        if matched_header is None:
+            continue
+
+        saw_validated_header = True
+        period_idx, eps_idx, total_header_span = matched_header
+        out: list[dict[str, Any]] = []
+        data_rows = tbl.xpath("./tr[td[@class='t3n0']] | ./tbody/tr[td[@class='t3n0']]")
+        req_len = max(period_idx, eps_idx) + 1
+        for tr in data_rows:
+            tds = tr.xpath("./td")
+            if len(tds) < req_len or len(tds) != total_header_span or _has_non_unit_colspan(tds):
+                continue
+            period = (tds[period_idx].text_content() or "").strip()
+            m = re.match(r"^(\d{2,3})\.([1-4])Q$", period, flags=re.ASCII)
+            if not m:
+                continue
+            roc_y, q = int(m.group(1)), int(m.group(2))
+            if roc_y <= 0:
+                continue
+            ad_y = roc_y + 1911
+            if not (1900 <= ad_y <= 2200):
+                continue
+            eps = _to_float(tds[eps_idx].text_content())
+            if eps is None or not math.isfinite(eps):
+                continue
+            mm, dd = _QUARTER_END[q]
+            out.append({
+                "date": date(ad_y, mm, dd).isoformat(),
+                "stock_id": stock_id,
+                "eps_basic": eps,
+                "eps_diluted": None,
+                "source": "sinotrade",
+                "year": ad_y,
+                "quarter": q,
+                "updated_at": now_s,
+            })
+        if out:
+            return out
+
+    if not saw_validated_header:
+        logger.warning(
+            "Skipping Sinotrade DJ EPS parse for %s: missing validated after-tax EPS header",
+            stock_id,
+        )
+    return []
+
+
 def _fetch_dj_quarterly_eps(stock_id: str) -> list[dict[str, Any]]:
     url = SINO_ZCD_EPS_URL.format(stock_id=stock_id)
     r = _dj_http_get(url, timeout=30)
     r.raise_for_status()
     text_html = r.content.decode("big5", errors="ignore")
-    tree = lxml_html.fromstring(text_html)
-    now_s = datetime.now().isoformat(timespec="seconds")
-    out: list[dict[str, Any]] = []
-    for tr in tree.xpath("//tr[td[@class='t3n0']]"):
-        tds = tr.xpath("./td")
-        if len(tds) < 3:
-            continue
-        period = (tds[0].text_content() or "").strip()
-        m = re.match(r"^(\d{2,3})\.([1-4])Q$", period)
-        if not m:
-            continue
-        roc_y, q = int(m.group(1)), int(m.group(2))
-        ad_y = roc_y + 1911
-        eps = _to_float(tds[-1].text_content())  # 最後一欄 = 稅後每股盈餘(元)
-        if eps is None:
-            continue
-        mm, dd = _QUARTER_END[q]
-        out.append({
-            "date": date(ad_y, mm, dd).isoformat(),
-            "stock_id": stock_id,
-            "eps_basic": eps,
-            "eps_diluted": None,
-            "source": "sinotrade",
-            "year": ad_y,
-            "quarter": q,
-            "updated_at": now_s,
-        })
-    return out
+    return _parse_dj_quarterly_eps_html(text_html, stock_id)
 
 
 def load_real_eps_sinotrade(
@@ -461,10 +641,10 @@ def bootstrap_free_data(
 
     _report("計算月均 PE", 85)
     from backend.services.valuation_engine import build_monthly_pe, rebuild_valuation_snapshot
-    pe_res = build_monthly_pe(db, years=5)
+    pe_res = build_monthly_pe(db, years=5, as_of=latest_d)
 
     _report("重建估值快照", 93)
-    snap_res = rebuild_valuation_snapshot(db)
+    snap_res = rebuild_valuation_snapshot(db, as_of=latest_d)
 
     try:
         from backend.services.screen_cache import invalidate_range
