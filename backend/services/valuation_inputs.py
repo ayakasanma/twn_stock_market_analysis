@@ -1101,6 +1101,78 @@ def approved_consensus(db: Session, stock_id: str, as_of: date | None = None) ->
     return _select_consensus_horizon(as_of, by_year_rows)
 
 
+def _build_capital_payload(
+    row: Any,
+    cb_info: dict[str, Any] | None,
+) -> dict[str, Any] | None:
+    issued = _safe_pos_float(row[1])
+    diluted = _safe_pos_float(row[2])
+    if diluted is None:
+        diluted = issued
+    if issued is None and diluted is None:
+        return None
+    issued_val = issued if issued is not None else diluted
+    diluted_val = diluted if diluted is not None else issued
+    est_cb_shares = float(cb_info["estimated_cb_conversion_shares"]) if cb_info else 0.0
+    est_cb_pct: float | None = None
+    if issued_val and issued_val > 0 and est_cb_shares > 0:
+        raw_pct = (est_cb_shares / issued_val) * 100.0
+        if math.isfinite(raw_pct):
+            est_cb_pct = round(raw_pct, 2)
+    return {
+        "date": row[0],
+        "issued_common_shares": issued_val,
+        "diluted_shares": diluted_val,
+        "source_name": row[3],
+        "source_url": row[4],
+        "convertible_dilution_possible": bool(cb_info and cb_info.get("convertible_dilution_possible")),
+        "active_convertible_bonds": int(cb_info["active_convertible_bonds"]) if cb_info else 0,
+        "convertible_bonds_outstanding_ntd": float(cb_info["convertible_bonds_outstanding_ntd"]) if cb_info else 0.0,
+        "estimated_cb_conversion_shares": est_cb_shares,
+        "estimated_cb_dilution_pct": est_cb_pct,
+        "convertible_bonds": list(cb_info["convertible_bonds"]) if cb_info else [],
+    }
+
+
+def latest_capital_map(db: Session, as_of: date | None = None) -> dict[str, dict[str, Any]]:
+    """Preload latest capital + convertible bond dilution payload for all stocks in one pass."""
+    if not table_columns(db, "stock_capital_snapshot"):
+        return {}
+    date_filter = "AND substr(date, 1, 10) <= :d" if as_of is not None else ""
+    params: dict[str, Any] = {}
+    if as_of is not None:
+        params["d"] = as_of.isoformat()
+    rows = db.execute(
+        text(
+            f"""
+            SELECT stock_id, date, issued_common_shares, diluted_shares, source_name, source_url
+            FROM stock_capital_snapshot
+            WHERE date IS NOT NULL
+              AND date GLOB '[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]*'
+              {date_filter}
+              AND (
+                (typeof(diluted_shares) IN ('integer', 'real') AND diluted_shares > 0 AND diluted_shares < 9e999)
+                OR (typeof(issued_common_shares) IN ('integer', 'real') AND issued_common_shares > 0 AND issued_common_shares < 9e999)
+              )
+            ORDER BY stock_id, date DESC
+            """
+        ),
+        params,
+    ).fetchall()
+    cb_map = convertible_dilution_map(db, as_of=as_of)
+    out: dict[str, dict[str, Any]] = {}
+    for row in rows:
+        if not row or not row[0]:
+            continue
+        sid = str(row[0]).strip()
+        if not sid or sid in out:
+            continue
+        payload = _build_capital_payload(row[1:], cb_map.get(sid))
+        if payload is not None:
+            out[sid] = payload
+    return out
+
+
 def latest_capital(db: Session, stock_id: str, as_of: date | None = None) -> dict[str, Any] | None:
     if not table_columns(db, "stock_capital_snapshot"):
         return None
@@ -1128,33 +1200,9 @@ def latest_capital(db: Session, stock_id: str, as_of: date | None = None) -> dic
     ).fetchall()
     cb_info = convertible_dilution_map(db, as_of=as_of, stock_id=stock_id).get(str(stock_id))
     for row in rows:
-        issued = _safe_pos_float(row[1])
-        diluted = _safe_pos_float(row[2])
-        if diluted is None:
-            diluted = issued
-        if issued is None and diluted is None:
-            continue
-        issued_val = issued if issued is not None else diluted
-        diluted_val = diluted if diluted is not None else issued
-        est_cb_shares = float(cb_info["estimated_cb_conversion_shares"]) if cb_info else 0.0
-        est_cb_pct: float | None = None
-        if issued_val and issued_val > 0 and est_cb_shares > 0:
-            raw_pct = (est_cb_shares / issued_val) * 100.0
-            if math.isfinite(raw_pct):
-                est_cb_pct = round(raw_pct, 2)
-        return {
-            "date": row[0],
-            "issued_common_shares": issued_val,
-            "diluted_shares": diluted_val,
-            "source_name": row[3],
-            "source_url": row[4],
-            "convertible_dilution_possible": bool(cb_info and cb_info.get("convertible_dilution_possible")),
-            "active_convertible_bonds": int(cb_info["active_convertible_bonds"]) if cb_info else 0,
-            "convertible_bonds_outstanding_ntd": float(cb_info["convertible_bonds_outstanding_ntd"]) if cb_info else 0.0,
-            "estimated_cb_conversion_shares": est_cb_shares,
-            "estimated_cb_dilution_pct": est_cb_pct,
-            "convertible_bonds": list(cb_info["convertible_bonds"]) if cb_info else [],
-        }
+        payload = _build_capital_payload(row, cb_info)
+        if payload is not None:
+            return payload
     return None
 
 
@@ -1168,6 +1216,103 @@ def _safe_finite_float(value: Any) -> float | None:
     except (TypeError, ValueError, OverflowError):
         return None
     return out if math.isfinite(out) else None
+
+
+def _format_catalyst_scenario_row(row: Any) -> dict[str, Any]:
+    item = dict(row._mapping)
+    shares = _safe_finite_float(item.get("diluted_shares")) or 0.0
+    asp = _safe_finite_float(item.get("asp")) or 0.0
+    fx_rate = _safe_finite_float(item.get("fx_rate")) or 0.0
+    attribution = _safe_finite_float(item.get("attribution_ratio")) or 0.0
+    net_margin = _safe_finite_float(item.get("net_margin")) or 0.0
+    for num_key in (
+        "diluted_shares",
+        "asp",
+        "fx_rate",
+        "attribution_ratio",
+        "net_margin",
+        "units_low",
+        "units_base",
+        "units_high",
+    ):
+        if num_key in item:
+            item[num_key] = _safe_finite_float(item.get(num_key))
+    raw_mult = asp * fx_rate * attribution * net_margin
+    multiplier = raw_mult if math.isfinite(raw_mult) else None
+    cases = {}
+    for case in ("low", "base", "high"):
+        units = _safe_finite_float(item.get(f"units_{case}")) or 0.0
+        raw_rev = units * asp * fx_rate * attribution
+        rev_val = round(raw_rev, 2) if math.isfinite(raw_rev) else None
+        eps_val: float | None = None
+        if shares > 0.0 and multiplier is not None:
+            raw_eps = (units * multiplier) / shares
+            if math.isfinite(raw_eps):
+                eps_val = round(raw_eps, 4)
+        cases[case] = {
+            "units": units,
+            "incremental_revenue": rev_val,
+            "incremental_eps": eps_val,
+        }
+    item["cases"] = cases
+    item["warning"] = "研究情境，非公司財測；不影響自動推薦估值。"
+    return item
+
+
+def approved_catalysts_map(
+    db: Session,
+    as_of: date | None = None,
+) -> dict[str, list[dict[str, Any]]]:
+    """Preload all approved catalyst scenario payloads grouped by stock_id."""
+    cols = table_columns(db, "catalyst_scenario")
+    if not {"stock_id", "review_status"} <= cols:
+        return {}
+    has_pub = "published_at" in cols
+    order_clause = (
+        "ORDER BY stock_id, published_at DESC, scenario_id"
+        if has_pub and "scenario_id" in cols
+        else ("ORDER BY stock_id, published_at DESC" if has_pub else "ORDER BY stock_id")
+    )
+    params: dict[str, Any] = {}
+    if as_of is not None and has_pub:
+        as_of_d = as_of.date() if isinstance(as_of, datetime) else as_of
+        params["as_of"] = as_of_d.isoformat()
+        rows = db.execute(
+            text(
+                f"""
+                SELECT * FROM catalyst_scenario
+                WHERE review_status='approved'
+                  AND (
+                    published_at IS NULL
+                    OR TRIM(published_at) = ''
+                    OR (
+                      substr(published_at, 1, 10) GLOB '[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]'
+                      AND substr(published_at, 1, 10) <= :as_of
+                    )
+                  )
+                {order_clause}
+                """
+            ),
+            params,
+        ).fetchall()
+    else:
+        rows = db.execute(
+            text(
+                f"""
+                SELECT * FROM catalyst_scenario
+                WHERE review_status='approved'
+                {order_clause}
+                """
+            ),
+            params,
+        ).fetchall()
+    out: dict[str, list[dict[str, Any]]] = {}
+    for row in rows:
+        item = _format_catalyst_scenario_row(row)
+        sid = str(item.get("stock_id") or "").strip()
+        if sid:
+            out.setdefault(sid, []).append(item)
+    return out
 
 
 def catalyst_scenarios(
@@ -1217,47 +1362,7 @@ def catalyst_scenarios(
             ),
             params,
         ).fetchall()
-    out: list[dict[str, Any]] = []
-    for row in rows:
-        item = dict(row._mapping)
-        shares = _safe_finite_float(item.get("diluted_shares")) or 0.0
-        asp = _safe_finite_float(item.get("asp")) or 0.0
-        fx_rate = _safe_finite_float(item.get("fx_rate")) or 0.0
-        attribution = _safe_finite_float(item.get("attribution_ratio")) or 0.0
-        net_margin = _safe_finite_float(item.get("net_margin")) or 0.0
-        for num_key in (
-            "diluted_shares",
-            "asp",
-            "fx_rate",
-            "attribution_ratio",
-            "net_margin",
-            "units_low",
-            "units_base",
-            "units_high",
-        ):
-            if num_key in item:
-                item[num_key] = _safe_finite_float(item.get(num_key))
-        raw_mult = asp * fx_rate * attribution * net_margin
-        multiplier = raw_mult if math.isfinite(raw_mult) else None
-        cases = {}
-        for case in ("low", "base", "high"):
-            units = _safe_finite_float(item.get(f"units_{case}")) or 0.0
-            raw_rev = units * asp * fx_rate * attribution
-            rev_val = round(raw_rev, 2) if math.isfinite(raw_rev) else None
-            eps_val: float | None = None
-            if shares > 0.0 and multiplier is not None:
-                raw_eps = (units * multiplier) / shares
-                if math.isfinite(raw_eps):
-                    eps_val = round(raw_eps, 4)
-            cases[case] = {
-                "units": units,
-                "incremental_revenue": rev_val,
-                "incremental_eps": eps_val,
-            }
-        item["cases"] = cases
-        item["warning"] = "研究情境，非公司財測；不影響自動推薦估值。"
-        out.append(item)
-    return out
+    return [_format_catalyst_scenario_row(row) for row in rows]
 
 
 def valuation_review_queue(db: Session) -> dict[str, Any]:

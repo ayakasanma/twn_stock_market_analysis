@@ -7,6 +7,7 @@ import math
 import re
 import shutil
 import sys
+import threading
 import time
 from collections import deque
 from concurrent.futures import Future, ThreadPoolExecutor
@@ -23,6 +24,7 @@ if str(PROJECT_ROOT) not in sys.path:
 from backend.database import SessionLocal, init_database_schema
 from backend.services.branch_classifier import (
     key_branch_stocks,
+    load_branch_nature_cache,
     next_day_pressure_stocks,
     swing_main_stocks,
 )
@@ -59,7 +61,11 @@ from backend.services.stock_analysis import stock_analysis_payload
 from backend.services.supply_chain_intelligence import prepare_supply_chain_export_cache
 from backend.services.industry_taxonomy import listed_global_leader_symbols, stock_search_index, supply_chain_map_payload
 from backend.services.sql_compat import FOUR_DIGIT_STOCK_SQL
-from backend.services.valuation_engine import list_valuations, valuation_detail_index
+from backend.services.valuation_engine import (
+    list_valuations,
+    prepare_valuation_export_cache,
+    valuation_detail_index,
+)
 from backend.services.valuation_inputs import valuation_review_queue
 from backend.services.watchlist_store import list_watchlist
 
@@ -845,6 +851,10 @@ def prepare_taiwan_export_context(db) -> dict[str, Any]:
         "derivatives_cache": preload_derivatives_cache(db),
         "warrant_cache": preload_warrant_flow_cache(db),
         "etf_exposure_by_stock": preload_etf_exposure_by_stock(db),
+        "branch_nature_base_cache": load_branch_nature_cache(db),
+        "branch_nature_cache_by_as_of": {},
+        "branch_nature_cache_lock": threading.Lock(),
+        "valuation_export_cache": prepare_valuation_export_cache(db),
     }
 
 
@@ -1485,6 +1495,7 @@ def build_taiwan_stock_export_bundle(
         "analysis_fallback": None,
         "prefetch_error": None,
         "timings": {},
+        "analysis_subphases": {},
     }
 
     def _build_fallback() -> dict[str, Any]:
@@ -1551,6 +1562,7 @@ def build_taiwan_stock_export_bundle(
         result["timings"]["klines"] = time.perf_counter() - kline_started
 
         analysis_started = time.perf_counter()
+        analysis_subphases: dict[str, float] = {}
         try:
             integrated_decision = integrate_strategy_decision(strategy_decision, entry_signal)
             result["analysis"] = stock_analysis_payload(
@@ -1560,6 +1572,7 @@ def build_taiwan_stock_export_bundle(
                 bars=source_daily_bars[-360:],
                 supply_chain_export_cache=supply_chain_export_cache,
                 export_context=export_context,
+                timings_out=analysis_subphases,
             )
         except Exception as exc:
             try:
@@ -1569,6 +1582,7 @@ def build_taiwan_stock_export_bundle(
             result["analysis_error"] = str(exc)
             result["analysis_fallback"] = _build_fallback()
         result["timings"]["analysis"] = time.perf_counter() - analysis_started
+        result["analysis_subphases"] = analysis_subphases
         return result
     finally:
         result["timings"]["total"] = time.perf_counter() - worker_started
@@ -2016,12 +2030,26 @@ def export_static_api(
         )
         exported_stocks = 0
         normalized_stock_workers = max(1, min(int(stock_workers), 8))
+        context_started = time.perf_counter()
         supply_chain_export_cache = prepare_supply_chain_export_cache(db)
         taiwan_export_context = prepare_taiwan_export_context(db)
         # Publish schema preparation and the strategy snapshot before worker
         # sessions enter the read-only hot path.
         db.commit()
+        context_preload_seconds = time.perf_counter() - context_started
+        print(
+            f"[static-export] Taiwan context preloaded in {context_preload_seconds:.2f}s",
+            flush=True,
+        )
         phase_seconds = {"prefetch": 0.0, "klines": 0.0, "analysis": 0.0, "total": 0.0}
+        analysis_subphase_seconds = {
+            "patterns": 0.0,
+            "chip": 0.0,
+            "key_branches": 0.0,
+            "institutional": 0.0,
+            "valuation": 0.0,
+            "other": 0.0,
+        }
 
         def produce_stock_bundle(sid: str) -> dict[str, Any]:
             return build_taiwan_stock_export_bundle(
@@ -2044,6 +2072,9 @@ def export_static_api(
             for phase, value in (bundle.get("timings") or {}).items():
                 if phase in phase_seconds:
                     phase_seconds[phase] += float(value or 0)
+            for subphase, value in (bundle.get("analysis_subphases") or {}).items():
+                if subphase in analysis_subphase_seconds:
+                    analysis_subphase_seconds[subphase] += float(value or 0)
 
             if bundle.get("prefetch_error"):
                 exc = bundle["prefetch_error"]
@@ -2089,7 +2120,11 @@ def export_static_api(
                     f"[static-export] Taiwan stocks {exported_stocks}/{len(stock_ids)} "
                     f"elapsed={elapsed:.1f}s avg={elapsed / exported_stocks:.3f}s/stock "
                     f"workers={normalized_stock_workers} "
-                    f"analysis_cpu={phase_seconds['analysis'] / exported_stocks:.3f}s/stock",
+                    f"analysis_cpu={phase_seconds['analysis'] / exported_stocks:.3f}s/stock "
+                    f"(branches={analysis_subphase_seconds['key_branches'] / exported_stocks:.3f}s "
+                    f"val={analysis_subphase_seconds['valuation'] / exported_stocks:.3f}s "
+                    f"chip={analysis_subphase_seconds['chip'] / exported_stocks:.3f}s "
+                    f"pat={analysis_subphase_seconds['patterns'] / exported_stocks:.3f}s)",
                     flush=True,
                 )
                 # Fail as soon as a wide analysis regression is already over
@@ -2168,7 +2203,14 @@ def export_static_api(
         elapsed_total = time.perf_counter() - export_started
         print(
             f"[static-export] complete urls={len(exporter.urls)} stocks={exported_stocks} "
-            f"taiwan_stock_loop={taiwan_loop_seconds:.1f}s total={elapsed_total:.1f}s",
+            f"taiwan_stock_loop={taiwan_loop_seconds:.1f}s "
+            f"subphases=(branches={analysis_subphase_seconds['key_branches']:.1f}s "
+            f"val={analysis_subphase_seconds['valuation']:.1f}s "
+            f"chip={analysis_subphase_seconds['chip']:.1f}s "
+            f"pat={analysis_subphase_seconds['patterns']:.1f}s "
+            f"inst={analysis_subphase_seconds['institutional']:.1f}s "
+            f"other={analysis_subphase_seconds['other']:.1f}s) "
+            f"total={elapsed_total:.1f}s",
             flush=True,
         )
 
@@ -2188,6 +2230,9 @@ def export_static_api(
                 "static_export_stock_workers": normalized_stock_workers,
                 "static_export_stock_phase_seconds": {
                     key: round(value, 3) for key, value in phase_seconds.items()
+                },
+                "static_export_analysis_subphase_seconds": {
+                    key: round(value, 3) for key, value in analysis_subphase_seconds.items()
                 },
                 "static_export_total_seconds": round(elapsed_total, 3),
                 **universe_quality,
