@@ -136,6 +136,35 @@
         </div>
       </div>
 
+      <div v-if="showTrend && bars.length" class="trendline-strip num" aria-label="標準趨勢線判讀">
+        <template v-if="trendlineAnalysis.lines.length">
+          <div
+            v-for="line in trendlineAnalysis.lines"
+            :key="line.type"
+            :class="['trendline-chip', line.type, line.status]"
+            :title="`錨點 ${line.anchorA.date} (${formatDynamicPrice(line.anchorA.price)}) → ${line.anchorB.date} (${formatDynamicPrice(line.anchorB.price)}) · 跨越 ${line.spanBars} 根 · 共 ${line.touches} 次有效觸及${line.breakDate ? ` · 轉折日 ${line.breakDate}` : ''}`"
+          >
+            <i
+              :class="[
+                'tline-swatch',
+                line.type,
+                {
+                  'is-dashed': line.status === 'broken_up' || line.status === 'broken_down',
+                  'is-tentative': !line.confirmed,
+                },
+              ]"
+            ></i>
+            <strong class="tline-name">{{ line.shortLabel }}</strong>
+            <span class="tline-confirm">{{ line.confirmed ? `${line.touches}點確認` : "2點暫定" }}</span>
+            <span class="tline-val">現值 <b>{{ formatDynamicPrice(line.currentValue) }}</b> ({{ formatSignedPercent(line.distancePct) }})</span>
+            <span :class="['tline-status', line.status]">{{ line.statusLabel }}</span>
+          </div>
+        </template>
+        <span v-else class="trendline-empty">
+          目前區間尚無符合標準定義的有效趨勢線（需至少 2 個同向擺動高低點、不切穿實體且符合趨勢結構）
+        </span>
+      </div>
+
       <div ref="chartEl" class="chart-el"></div>
 
       <div v-if="selectedBranch" class="branch-chart-footer">
@@ -1011,6 +1040,7 @@ import { createChart, ColorType, LineStyle } from "lightweight-charts";
 import { cachedFetch, fetchJson, fetchStaticManifest, isStaticApiMode } from "../stores/apiCache";
 import {
   assessStrategyDecisionDate,
+  detectStandardTrendlines,
   isStrategyDecisionExecutable,
   mergeChartMarkers,
   normalizeChartBars,
@@ -1159,6 +1189,7 @@ const showSR = ref(true);
 const showTrend = ref(false);
 const showValuation = ref(false);
 const srLookback = ref(60);
+const trendlineAnalysis = computed(() => detectStandardTrendlines(bars.value, { tf: tf.value }));
 
 let chart = null;
 let series = null;
@@ -2480,37 +2511,17 @@ function redrawOverlays() {
     for (const z of sr.supports) drawSRZone(recent, z, sr.tolerancePct);
   }
   if (showTrend.value) {
-    // 連接最近兩個擺動高點 / 擺動低點，簡易趨勢線
-    const N = data.length;
-    const W = 3; // 左右幾根做為擺動判定
-    const highs = [], lows = [];
-    for (let i = W; i < N - W; i++) {
-      const h = Number(data[i].high);
-      let isHigh = true;
-      for (let k = 1; k <= W; k++) {
-        if (Number(data[i - k].high) > h || Number(data[i + k].high) > h) { isHigh = false; break; }
-      }
-      if (isHigh) highs.push(i);
-      const l = Number(data[i].low);
-      let isLow = true;
-      for (let k = 1; k <= W; k++) {
-        if (Number(data[i - k].low) < l || Number(data[i + k].low) < l) { isLow = false; break; }
-      }
-      if (isLow) lows.push(i);
-    }
-    if (highs.length >= 2) {
-      const a = highs[highs.length - 2], b = highs[highs.length - 1];
-      addLine([
-        { time: data[a].date, value: Number(data[a].high) },
-        { time: data[b].date, value: Number(data[b].high) },
-      ], "#ff3b30");
-    }
-    if (lows.length >= 2) {
-      const a = lows[lows.length - 2], b = lows[lows.length - 1];
-      addLine([
-        { time: data[a].date, value: Number(data[a].low) },
-        { time: data[b].date, value: Number(data[b].low) },
-      ], "#34c759");
+    // 依標準技術分析定義繪製上升支撐線（低點墊高）與下降壓力線（高點遞減）並延伸至最新 K 棒
+    for (const line of trendlineAnalysis.value.lines) {
+      const isUp = line.type === "uptrend";
+      const isBroken = line.status === "broken_up" || line.status === "broken_down";
+      const color = isUp
+        ? (line.confirmed ? "#0284c7" : "rgba(2, 132, 199, 0.72)")
+        : (line.confirmed ? "#be123c" : "rgba(190, 18, 60, 0.72)");
+      addLine(line.points, color, {
+        style: isBroken ? LineStyle.Dashed : LineStyle.Solid,
+        width: 2,
+      });
     }
   }
   if (!isGlobal.value && showValuation.value && valuationOverlayPlan.value.available) {
@@ -3246,6 +3257,70 @@ onUnmounted(() => {
 .branch-picker { display: flex; flex-wrap: wrap; align-items: center; gap: 0.5rem 0.75rem; }
 .branch-select-label { display: inline-flex; align-items: center; gap: 0.4rem; color: var(--muted); font-size: 0.8rem; }
 .branch-select-label select { width: min(320px, 55vw); padding: 0.28rem 0.5rem; font-size: 0.8rem; }
+.trendline-strip {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.45rem 0.65rem;
+  padding: 0.45rem 1rem;
+  border-bottom: 1px solid var(--border);
+  background: var(--card);
+  font-size: 0.78rem;
+  line-height: 1.35;
+}
+.trendline-chip {
+  display: inline-flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.3rem 0.45rem;
+  max-width: 100%;
+  padding: 0.22rem 0.55rem;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  background: var(--panel);
+  color: var(--text-2);
+}
+.trendline-chip.uptrend { border-left: 3px solid #0284c7; }
+.trendline-chip.downtrend { border-left: 3px solid #be123c; }
+.tline-swatch {
+  display: inline-block;
+  width: 20px;
+  height: 2px;
+  border-radius: 1px;
+  flex: 0 0 auto;
+}
+.tline-swatch.uptrend { background: #0284c7; }
+.tline-swatch.downtrend { background: #be123c; }
+.tline-swatch.is-tentative { opacity: 0.72; }
+.tline-swatch.uptrend.is-dashed {
+  background: repeating-linear-gradient(to right, #0284c7 0 4px, transparent 4px 7px);
+}
+.tline-swatch.downtrend.is-dashed {
+  background: repeating-linear-gradient(to right, #be123c 0 4px, transparent 4px 7px);
+}
+.tline-name { color: var(--text); font-weight: 700; }
+.tline-confirm {
+  padding: 0.06rem 0.36rem;
+  border-radius: 4px;
+  background: var(--panel-2);
+  color: var(--muted);
+  font-size: 0.72rem;
+  font-weight: 600;
+}
+.tline-val { color: var(--text-2); }
+.tline-val b { color: var(--text); font-weight: 700; }
+.tline-status {
+  padding: 0.08rem 0.42rem;
+  border-radius: 999px;
+  font-size: 0.72rem;
+  font-weight: 700;
+  white-space: nowrap;
+}
+.tline-status.intact { background: var(--accent-weak); color: var(--accent); }
+.tline-status.testing { background: var(--warn-weak); color: var(--warn); }
+.tline-status.broken_up { background: var(--positive-weak); color: var(--positive); }
+.tline-status.broken_down { background: var(--negative-weak); color: var(--negative); }
+.trendline-empty { color: var(--muted); font-size: 0.78rem; }
 .chart-el {
   width: 100%;
   min-height: 440px;
@@ -3772,6 +3847,8 @@ onUnmounted(() => {
   .analysis-strip { grid-template-columns: 1fr; }
   .analysis-strip > div { border-right: 0; }
   .chart-el { min-height: 360px; }
+  .trendline-strip { padding: 0.45rem 0.75rem; }
+  .trendline-chip { width: 100%; justify-content: flex-start; }
   .valuation-legend { display: none; }
   .valuation-mode-caption { display: block; }
   .derivative-row { grid-template-columns: 1fr 1fr; }

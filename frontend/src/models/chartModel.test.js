@@ -3,6 +3,7 @@ import test from "node:test";
 import {
   assessStrategyDecisionDate,
   assessWatchlistRowDate,
+  detectStandardTrendlines,
   isStrategyDecisionExecutable,
   isWatchlistPlanExecutable,
   latestIsoDate,
@@ -322,4 +323,295 @@ test("normalizeChartBars drops non-positive OHLC, inverted high/low envelopes, a
   assert.equal(volumes[0].value, 1200);
   assert.equal(volumes[1].value, 0);
 });
+
+function makeTradingDates(count, startIso = "2026-01-05") {
+  const dates = [];
+  const cursor = new Date(`${startIso}T00:00:00Z`);
+  while (dates.length < count) {
+    const day = cursor.getUTCDay();
+    if (day !== 0 && day !== 6) {
+      dates.push(cursor.toISOString().slice(0, 10));
+    }
+    cursor.setUTCDate(cursor.getUTCDate() + 1);
+  }
+  return dates;
+}
+
+function buildLinearWaveBars(keyframes, totalBars, { spread = 2.0, startIso = "2026-01-05" } = {}) {
+  const dates = makeTradingDates(totalBars, startIso);
+  const sortedKeys = keyframes.slice().sort((a, b) => a[0] - b[0]);
+  const bars = [];
+  for (let i = 0; i < totalBars; i++) {
+    let mid = sortedKeys[0][1];
+    if (i >= sortedKeys[sortedKeys.length - 1][0]) {
+      mid = sortedKeys[sortedKeys.length - 1][1];
+    } else {
+      for (let k = 0; k < sortedKeys.length - 1; k++) {
+        const [x0, y0] = sortedKeys[k];
+        const [x1, y1] = sortedKeys[k + 1];
+        if (i >= x0 && i <= x1) {
+          const t = x1 === x0 ? 0 : (i - x0) / (x1 - x0);
+          mid = y0 + (y1 - y0) * t;
+          break;
+        }
+      }
+    }
+    const open = Number((mid - spread * 0.25).toFixed(2));
+    const close = Number((mid + spread * 0.25).toFixed(2));
+    const low = Number((mid - spread).toFixed(2));
+    const high = Number((mid + spread).toFixed(2));
+    bars.push({ date: dates[i], open, high, low, close, volume: 1000 });
+  }
+  return bars;
+}
+
+test("detectStandardTrendlines identifies a 3-touch confirmed uptrend support line and extends to latest bar", () => {
+  // Rising lows along y = 100 + 0.5 * (i - 10) at i=10 (100), i=35 (112.5), i=60 (125)
+  // with higher highs in between and after (122 -> 136 -> 150).
+  const bars = buildLinearWaveBars([
+    [0, 114],
+    [10, 102],
+    [22, 122],
+    [35, 114.5],
+    [48, 136],
+    [60, 127],
+    [74, 150],
+  ], 75, { spread: 2.0 });
+
+  const result = detectStandardTrendlines(bars, { tf: "D" });
+  assert.ok(result.uptrend, "expected confirmed uptrend support line");
+  assert.equal(result.downtrend, null, "pure uptrend must not fabricate a downtrend resistance line");
+  assert.equal(result.lines.length, 1);
+  assert.equal(result.uptrend.type, "uptrend");
+  assert.equal(result.uptrend.confirmed, true);
+  assert.ok(result.uptrend.touches >= 3);
+  assert.equal(result.uptrend.traderVicConfirmed, true);
+  assert.equal(result.uptrend.status, "intact");
+  assert.equal(result.uptrend.statusLabel, "有效守穩");
+  assert.ok(result.uptrend.slopePerBar > 0);
+  // Must extend continuously through the latest bar
+  assert.equal(result.uptrend.points[0].time, result.uptrend.anchorA.date);
+  assert.equal(result.uptrend.points[result.uptrend.points.length - 1].time, bars[bars.length - 1].date);
+  assert.ok(result.uptrend.currentValue > 130 && result.uptrend.currentValue < 135);
+  assert.ok(result.uptrend.distancePct > 0);
+});
+
+test("detectStandardTrendlines flags an active pullback near support as testing", () => {
+  // Rising lows along y = 100 + 0.5 * (i - 10): i=10 -> 100, i=35 -> 112.5, i=60 -> 125, i=74 -> 132.
+  const bars = buildLinearWaveBars([
+    [0, 114],
+    [10, 102],
+    [22, 122],
+    [35, 114.5],
+    [48, 136],
+    [60, 127],
+    [68, 146],
+    [74, 134.2], // low = 132.2, right on projected support ~132
+  ], 75, { spread: 2.0 });
+
+  const result = detectStandardTrendlines(bars, { tf: "D" });
+  assert.ok(result.uptrend);
+  assert.equal(result.uptrend.status, "testing");
+  assert.equal(result.uptrend.statusLabel, "貼近測試");
+});
+
+test("detectStandardTrendlines identifies a 3-touch confirmed downtrend resistance line and forbids rising support", () => {
+  // Falling highs along y = 200 - 0.8 * (i - 10): i=10 (200), i=35 (180), i=60 (160)
+  // with lower lows (168 -> 148 -> 128).
+  const bars = buildLinearWaveBars([
+    [0, 184],
+    [10, 198],
+    [22, 168],
+    [35, 178],
+    [48, 148],
+    [60, 158],
+    [74, 132],
+  ], 75, { spread: 2.0 });
+
+  const result = detectStandardTrendlines(bars, { tf: "D" });
+  assert.ok(result.downtrend, "expected confirmed downtrend resistance line");
+  assert.equal(result.uptrend, null, "pure downtrend must not draw a bogus uptrend support line");
+  assert.equal(result.downtrend.confirmed, true);
+  assert.ok(result.downtrend.touches >= 3);
+  assert.equal(result.downtrend.traderVicConfirmed, true);
+  assert.equal(result.downtrend.status, "intact");
+  assert.equal(result.downtrend.statusLabel, "有效承壓");
+  assert.ok(result.downtrend.slopePerBar < 0);
+  assert.equal(result.downtrend.points[result.downtrend.points.length - 1].time, bars[bars.length - 1].date);
+});
+
+test("detectStandardTrendlines rejects lines that slice through intervening candle closes", () => {
+  // Two rising swing lows at i=10 (100) and i=50 (120), but price crashes to 92 at i=30 right through the line.
+  const bars = buildLinearWaveBars([
+    [0, 118],
+    [10, 102],
+    [20, 118],
+    [30, 94],  // slices far below the line connecting (10, 100) -> (50, 120)
+    [40, 132],
+    [50, 122],
+    [65, 140],
+  ], 66, { spread: 2.0 });
+
+  const result = detectStandardTrendlines(bars, { tf: "D" });
+  if (result.uptrend) {
+    assert.notEqual(
+      result.uptrend.anchorA.date,
+      bars[10].date,
+      "line starting at i=10 slices through i=30 close and must be rejected",
+    );
+  }
+});
+
+test("detectStandardTrendlines detects recent decisive breakout and rejects stale or whipsawed breaks", () => {
+  // Confirmed downtrend highs at i=10 (200), i=30 (184), i=50 (168), slope=-0.8/bar -> i=64 line=156.8
+  // Decisive breakout on i=62..64 (2 bars ago).
+  const freshBreakBars = buildLinearWaveBars([
+    [0, 184],
+    [10, 198],
+    [20, 170],
+    [30, 182],
+    [40, 152],
+    [50, 166],
+    [57, 144],
+    [62, 166],
+    [64, 172],
+  ], 65, { spread: 2.0 });
+
+  const fresh = detectStandardTrendlines(freshBreakBars, { tf: "D" });
+  assert.ok(fresh.downtrend, "recent decisive breakout should remain visible as broken_up");
+  assert.equal(fresh.downtrend.status, "broken_up");
+  assert.ok(fresh.downtrend.breakAgeBars != null && fresh.downtrend.breakAgeBars <= 10);
+  assert.ok(fresh.downtrend.breakDate);
+  assert.ok(fresh.downtrend.distancePct > 0);
+
+  // Failed breakout / whipsaw: broke above on i=60..61, then dumped back below the line at i=64.
+  const whipsawBars = buildLinearWaveBars([
+    [0, 184],
+    [10, 198],
+    [20, 170],
+    [30, 182],
+    [40, 152],
+    [50, 166],
+    [56, 146],
+    [60, 168],
+    [64, 142], // back below projected resistance (~156.8)
+  ], 65, { spread: 2.0 });
+  const whipsaw = detectStandardTrendlines(whipsawBars, { tf: "D" });
+  assert.notEqual(
+    whipsaw.downtrend?.status,
+    "broken_up",
+    "whipsawed failed breakout must not be labeled broken_up when close fell back below the line",
+  );
+
+  // Stale break: broke above > 15 bars ago (beyond maxBreakAge=10) -> should be dropped.
+  const staleBreakBars = buildLinearWaveBars([
+    [0, 184],
+    [10, 198],
+    [20, 170],
+    [30, 182],
+    [40, 152],
+    [50, 166],
+    [56, 176],
+    [76, 182],
+  ], 77, { spread: 2.0 });
+  const stale = detectStandardTrendlines(staleBreakBars, { tf: "D" });
+  assert.equal(stale.downtrend, null, "breakout older than maxBreakAge must be dropped");
+});
+
+test("detectStandardTrendlines enforces Trader Vic anti-crash law and avoids fake left-edge window pivots", () => {
+  // Inverted-V bubble & crash: 100 (i=10) -> 200 (i=40) -> crashes to 108 (i=80) -> weak bounce to 118 (i=90).
+  // Retracement = (200 - 108) / (200 - 100) = 92% > 78.6% with no new high after i=80.
+  const crashBars = buildLinearWaveBars([
+    [0, 120],
+    [10, 102],
+    [40, 198],
+    [80, 110],
+    [90, 118],
+  ], 91, { spread: 2.0 });
+  const crashRes = detectStandardTrendlines(crashBars, { tf: "D" });
+  assert.equal(crashRes.uptrend, null, "inverted-V crash retracing >78.6% without new high must not form an uptrend line");
+
+  // Full 260-bar history where bar 80 (start of last-180 lookback) is merely mid-rally (NOT a swing low).
+  // Price rose smoothly from 60 at i=60 through 100 at i=80 to 180 at i=130, then pulled back to 112 at i=240.
+  const longHistory = buildLinearWaveBars([
+    [0, 90],
+    [60, 62],
+    [80, 100],  // exact offsetInFull for lookback=180 — mid-rally, NOT a real swing low!
+    [130, 180],
+    [240, 114],
+    [259, 124],
+  ], 260, { spread: 2.0 });
+  const longRes = detectStandardTrendlines(longHistory, { tf: "D" });
+  if (longRes.uptrend) {
+    assert.notEqual(
+      longRes.uptrend.anchorA.date,
+      longHistory[80].date,
+      "mid-rally bar at the 180-bar lookback cutoff must never be treated as a real swing pivot",
+    );
+  }
+});
+
+test("detectStandardTrendlines detects both rising support and falling resistance in a symmetrical triangle", () => {
+  // Converging highs: i=10 (160), i=34 (150), i=58 (140)
+  // Converging lows:  i=22 (100), i=46 (112), i=70 (124)
+  const triBars = buildLinearWaveBars([
+    [0, 130],
+    [10, 158],
+    [22, 102],
+    [34, 148],
+    [46, 114],
+    [58, 138],
+    [70, 126],
+    [76, 131],
+  ], 77, { spread: 2.0 });
+
+  const res = detectStandardTrendlines(triBars, { tf: "D" });
+  assert.ok(res.uptrend, "expected rising support of symmetrical triangle");
+  assert.ok(res.downtrend, "expected falling resistance of symmetrical triangle");
+  assert.equal(res.lines.length, 2);
+  assert.ok(res.uptrend.slopePerBar > 0);
+  assert.ok(res.downtrend.slopePerBar < 0);
+  assert.ok(res.downtrend.currentValue > res.uptrend.currentValue);
+});
+
+test("detectStandardTrendlines stays empty on flat sideways chop and handles W/M timeframes and short inputs", () => {
+  const flatBars = makeTradingDates(80).map((date, i) => {
+    const mid = 100 + Math.sin(i * 0.5) * 0.4;
+    return { date, open: mid - 0.2, high: mid + 0.5, low: mid - 0.5, close: mid + 0.2, volume: 500 };
+  });
+  const flatRes = detectStandardTrendlines(flatBars, { tf: "D" });
+  assert.deepEqual(flatRes.lines, []);
+
+  assert.deepEqual(detectStandardTrendlines([], { tf: "D" }).lines, []);
+  assert.deepEqual(detectStandardTrendlines(flatBars.slice(0, 10), { tf: "D" }).lines, []);
+
+  // Weekly 3-touch uptrend on shorter 40-week series
+  const weeklyBars = buildLinearWaveBars([
+    [0, 116],
+    [5, 102],
+    [12, 128],
+    [19, 116],
+    [26, 145],
+    [33, 130],
+    [39, 156],
+  ], 40, { spread: 2.0 });
+  const wRes = detectStandardTrendlines(weeklyBars, { tf: "W" });
+  assert.ok(wRes.uptrend, "expected valid weekly uptrend support line");
+  assert.equal(wRes.meta.tf, "W");
+
+  // Monthly 3-touch downtrend on 30-month series
+  const monthlyBars = buildLinearWaveBars([
+    [0, 180],
+    [4, 200],
+    [10, 160],
+    [15, 178],
+    [21, 136],
+    [25, 158],
+    [29, 128],
+  ], 30, { spread: 2.0 });
+  const mRes = detectStandardTrendlines(monthlyBars, { tf: "M" });
+  assert.ok(mRes.downtrend, "expected valid monthly downtrend resistance line");
+  assert.equal(mRes.meta.tf, "M");
+});
+
 
