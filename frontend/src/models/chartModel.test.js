@@ -614,4 +614,142 @@ test("detectStandardTrendlines stays empty on flat sideways chop and handles W/M
   assert.equal(mRes.meta.tf, "M");
 });
 
+test("detectStandardTrendlines classifies breakout and testing volume ratios and protects partial W/M bars", () => {
+  // Breakout on last bars with 2.0x expanded volume -> 帶量突破
+  const highVolBreak = buildLinearWaveBars([
+    [0, 184],
+    [10, 198],
+    [20, 170],
+    [30, 182],
+    [40, 152],
+    [50, 166],
+    [57, 144],
+    [62, 166],
+    [64, 172],
+  ], 65, { spread: 2.0 });
+  for (let i = 60; i < highVolBreak.length; i++) highVolBreak[i].volume = 2000;
+  const hvRes = detectStandardTrendlines(highVolBreak, { tf: "D" });
+  assert.ok(hvRes.downtrend);
+  assert.equal(hvRes.downtrend.status, "broken_up");
+  assert.equal(hvRes.downtrend.volumeConfirmed, true);
+  assert.equal(hvRes.downtrend.volumeTag, "帶量");
+  assert.ok(hvRes.downtrend.breakVolumeRatio >= 1.5);
+  assert.match(hvRes.downtrend.statusLabel, /帶量突破 \(\d+\.\dx\)/);
+
+  // Weak-volume breakout (0.6x) -> 縮量突破
+  const lowVolBreak = highVolBreak.map((b, idx) => ({ ...b, volume: idx >= 60 ? 600 : 1000 }));
+  const lvRes = detectStandardTrendlines(lowVolBreak, { tf: "D" });
+  assert.ok(lvRes.downtrend);
+  assert.equal(lvRes.downtrend.status, "broken_up");
+  assert.equal(lvRes.downtrend.volumeConfirmed, false);
+  assert.equal(lvRes.downtrend.volumeTag, "縮量");
+  assert.match(lvRes.downtrend.statusLabel, /縮量突破 \(\d+\.\dx\)/);
+
+  // Zero-volume global index -> no fabricated ratio or NaN label
+  const noVolBreak = highVolBreak.map((b) => ({ ...b, volume: 0 }));
+  const nvRes = detectStandardTrendlines(noVolBreak, { tf: "D" });
+  assert.ok(nvRes.downtrend);
+  assert.equal(nvRes.downtrend.breakVolumeRatio, null);
+  assert.equal(nvRes.downtrend.volumeTag, null);
+  assert.doesNotMatch(nvRes.downtrend.statusLabel, /x\)|NaN/);
+
+  // Daily testing bar with shrinking volume (0.6x) -> 縮量測試
+  const testBars = buildLinearWaveBars([
+    [0, 114],
+    [10, 102],
+    [22, 122],
+    [35, 114.5],
+    [48, 136],
+    [60, 127],
+    [68, 146],
+    [74, 134.2],
+  ], 75, { spread: 2.0 });
+  testBars[74].volume = 600;
+  const shrinkTest = detectStandardTrendlines(testBars, { tf: "D" });
+  assert.ok(shrinkTest.uptrend);
+  assert.equal(shrinkTest.uptrend.status, "testing");
+  assert.equal(shrinkTest.uptrend.volumeTag, "縮量");
+  assert.match(shrinkTest.uptrend.statusLabel, /縮量測試 \(0\.6x\)/);
+
+  // Weekly latest testing bar with low volume (incomplete week) must NOT warn 縮量測試
+  const weeklyTest = buildLinearWaveBars([
+    [0, 116],
+    [5, 102],
+    [12, 128],
+    [19, 116],
+    [26, 145],
+    [33, 130],
+    [37, 152],
+    [39, 138], // low = 136, right on projected support (~136)
+  ], 40, { spread: 2.0 });
+  weeklyTest[39].volume = 350;
+  const wTestRes = detectStandardTrendlines(weeklyTest, { tf: "W" });
+  assert.ok(wTestRes.uptrend);
+  assert.equal(wTestRes.uptrend.status, "testing");
+  assert.equal(wTestRes.uptrend.statusLabel, "貼近測試");
+});
+
+test("detectStandardTrendlines rejects far-drifted linear lines and tags >15% daily lines as far reference", () => {
+  // Multi-year parabolic run on Monthly: lows 100 -> 110 -> projected ~125 while close rockets to 260 (+108% above line)
+  const parabolicMonthly = buildLinearWaveBars([
+    [0, 112],
+    [4, 102],
+    [10, 135],
+    [15, 112],
+    [20, 170],
+    [25, 220],
+    [29, 260],
+  ], 30, { spread: 2.0 });
+  const mFar = detectStandardTrendlines(parabolicMonthly, { tf: "M" });
+  assert.equal(mFar.uptrend, null, "line >45% below current close on monthly must be filtered out");
+
+  // Valid daily uptrend ~18% below current close (within 25% cap, above 15% farThresholdPct) -> 遠距參考
+  const farDaily = buildLinearWaveBars([
+    [0, 114],
+    [10, 102],
+    [22, 122],
+    [35, 114.5],
+    [48, 136],
+    [60, 127],
+    [74, 156], // projected support ~132 -> +18.2% away
+  ], 75, { spread: 2.0 });
+  const dFar = detectStandardTrendlines(farDaily, { tf: "D" });
+  assert.ok(dFar.uptrend);
+  assert.equal(dFar.uptrend.actionability, "far");
+  assert.equal(dFar.uptrend.proximityTag, "遠距參考");
+});
+
+test("detectStandardTrendlines detects MA20/MA60 and horizontal S/R confluences near projected trendline value", () => {
+  const bars = buildLinearWaveBars([
+    [0, 114],
+    [10, 102],
+    [22, 122],
+    [35, 114.5],
+    [48, 136],
+    [60, 127],
+    [68, 146],
+    [74, 134.2], // projected uptrend support ~132.0
+  ], 75, { spread: 2.0 });
+
+  const withConfluence = detectStandardTrendlines(bars, {
+    tf: "D",
+    srLevels: {
+      supports: [132.3, 95.0], // 132.3 is within 0.23% of 132.0; 95.0 is far away
+      resistances: [160.0],
+    },
+  });
+  assert.ok(withConfluence.uptrend);
+  assert.ok(
+    withConfluence.uptrend.confluences.some((c) => c.key === "sr_support" && c.label === "水平支撐"),
+    "expected horizontal support confluence near projected support line",
+  );
+  assert.ok(
+    !withConfluence.uptrend.confluences.some((c) => c.key === "sr_resistance"),
+    "distant resistance level must not appear as confluence",
+  );
+  assert.ok(withConfluence.uptrend.confluenceSummary.includes("水平支撐"));
+  assert.ok(withConfluence.uptrend.confluences.length <= 2);
+});
+
+
 

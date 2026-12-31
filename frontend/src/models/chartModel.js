@@ -381,7 +381,9 @@ const TRENDLINE_CONFIG_BY_TF = {
     minTouchGap: 5,
     maxBreakAge: 10,
     maxSlopePctPerBar: 0.035,
-    maxDistancePct: 0.35,
+    maxDistancePct: 0.25,
+    farThresholdPct: 15,
+    volLookback: 20,
     minWaveExcursionPct: 0.03,
     minAnchorMovePct: 0.015,
   },
@@ -395,7 +397,9 @@ const TRENDLINE_CONFIG_BY_TF = {
     minTouchGap: 3,
     maxBreakAge: 6,
     maxSlopePctPerBar: 0.07,
-    maxDistancePct: 0.45,
+    maxDistancePct: 0.35,
+    farThresholdPct: 22,
+    volLookback: 12,
     minWaveExcursionPct: 0.04,
     minAnchorMovePct: 0.02,
   },
@@ -409,7 +413,9 @@ const TRENDLINE_CONFIG_BY_TF = {
     minTouchGap: 2,
     maxBreakAge: 4,
     maxSlopePctPerBar: 0.14,
-    maxDistancePct: 0.55,
+    maxDistancePct: 0.45,
+    farThresholdPct: 28,
+    volLookback: 6,
     minWaveExcursionPct: 0.05,
     minAnchorMovePct: 0.025,
   },
@@ -428,6 +434,92 @@ function medianPositive(values) {
 
 function roundPrice2(value) {
   return Math.round(value * 100) / 100;
+}
+
+function computeSimpleMA(candles, period) {
+  if (!Array.isArray(candles) || candles.length < period || period <= 0) return null;
+  let sum = 0;
+  for (let i = candles.length - period; i < candles.length; i++) {
+    const c = candles[i]?.close;
+    if (!Number.isFinite(c) || c <= 0) return null;
+    sum += c;
+  }
+  return sum / period;
+}
+
+function computeVolumeRatioAt(fullVolumes, fullIdx, lookback) {
+  if (!Array.isArray(fullVolumes) || fullIdx < 1 || fullIdx >= fullVolumes.length) return null;
+  const cur = Number(fullVolumes[fullIdx]?.value);
+  if (!Number.isFinite(cur) || cur <= 0) return null;
+  const start = Math.max(0, fullIdx - lookback);
+  let sum = 0;
+  let count = 0;
+  for (let i = start; i < fullIdx; i++) {
+    const v = Number(fullVolumes[i]?.value);
+    if (Number.isFinite(v) && v > 0) {
+      sum += v;
+      count += 1;
+    }
+  }
+  const minPriorBars = Math.min(5, Math.max(3, Math.floor(lookback * 0.5)));
+  if (count < minPriorBars || sum <= 0) return null;
+  return Number((cur / (sum / count)).toFixed(2));
+}
+
+function formatVolRatioTag(ratio) {
+  if (!Number.isFinite(ratio) || ratio <= 0) return "";
+  return `${ratio.toFixed(1)}x`;
+}
+
+function detectLineConfluences(yNow, tfKey, tols, indicators) {
+  if (!Number.isFinite(yNow) || yNow <= 0 || !indicators) return [];
+  const confTolPct = clampNumber(tols.touchTolPct * 1.35, 0.015, 0.025);
+  const found = [];
+
+  const maybeAdd = (key, label, price) => {
+    const lv = Number(price);
+    if (!Number.isFinite(lv) || lv <= 0) return;
+    const diffRatio = (lv - yNow) / yNow;
+    if (Math.abs(diffRatio) <= confTolPct) {
+      found.push({
+        key,
+        label,
+        price: roundPrice2(lv),
+        diffPct: Number((diffRatio * 100).toFixed(2)),
+      });
+    }
+  };
+
+  if (indicators.ma20 != null) {
+    maybeAdd("ma20", tfKey === "D" ? "月線(MA20)" : "MA20", indicators.ma20);
+  }
+  if (tfKey === "D" && indicators.ma60 != null) {
+    maybeAdd("ma60", "季線(MA60)", indicators.ma60);
+  }
+
+  const pickNearestLevel = (levels) => {
+    if (!Array.isArray(levels)) return null;
+    let bestLv = null;
+    let bestErr = Infinity;
+    for (const raw of levels) {
+      const lv = Number(raw);
+      if (!Number.isFinite(lv) || lv <= 0) continue;
+      const err = Math.abs(lv - yNow) / yNow;
+      if (err <= confTolPct && err < bestErr) {
+        bestErr = err;
+        bestLv = lv;
+      }
+    }
+    return bestLv;
+  };
+
+  const nearSupport = pickNearestLevel(indicators.srSupports);
+  if (nearSupport != null) maybeAdd("sr_support", "水平支撐", nearSupport);
+  const nearResistance = pickNearestLevel(indicators.srResistances);
+  if (nearResistance != null) maybeAdd("sr_resistance", "水平壓力", nearResistance);
+
+  found.sort((a, b) => Math.abs(a.diffPct) - Math.abs(b.diffPct));
+  return found.slice(0, 2);
 }
 
 function findSwingPivots(fullCandles, offsetInFull, side, win) {
@@ -520,7 +612,16 @@ function collectCandidatePivots(fullCandles, winBars, offsetInFull, side, cfg) {
   return [...majors, ...keepMinors].sort((a, b) => a.idx - b.idx);
 }
 
-function evaluateTrendlineCandidate(winBars, pivotA, pivotB, direction, cfg, tols, offsetInFull) {
+function evaluateTrendlineCandidate(
+  fullVolumes,
+  winBars,
+  pivotA,
+  pivotB,
+  direction,
+  cfg,
+  tols,
+  offsetInFull,
+) {
   const n = winBars.length;
   const a = pivotA.idx;
   const b = pivotB.idx;
@@ -548,7 +649,9 @@ function evaluateTrendlineCandidate(winBars, pivotA, pivotB, direction, cfg, tol
   const yNow = pa + slope * (lastIdx - a);
   const latestClose = winBars[lastIdx].close;
   if (!Number.isFinite(yNow) || yNow <= 0) return null;
-  if (Math.abs(yNow - latestClose) / latestClose > cfg.maxDistancePct) return null;
+  // Symmetric distance check prevents deep linear-scale drift (e.g. +108% above a multi-year base line).
+  const symmetricDistRatio = Math.abs(latestClose - yNow) / Math.min(latestClose, yNow);
+  if (symmetricDistRatio > cfg.maxDistancePct) return null;
 
   const { touchTolPct, bodyTolPct, breakCloseTolPct } = tols;
   const maxWickPierceFactor = 2.2;
@@ -653,9 +756,12 @@ function evaluateTrendlineCandidate(winBars, pivotA, pivotB, direction, cfg, tol
     breakDate = winBars[breakIdx].time;
   } else {
     const latestBar = winBars[lastIdx];
+    const maxTestCloseGap = Math.max(0.04, touchTolPct * 3.5);
     const isTesting = isUp
-      ? (latestBar.low <= yNow * (1 + touchTolPct * 1.4) || latestClose <= yNow * (1 + touchTolPct * 1.8))
-      : (latestBar.high >= yNow * (1 - touchTolPct * 1.4) || latestClose >= yNow * (1 - touchTolPct * 1.8));
+      ? ((latestBar.low <= yNow * (1 + touchTolPct * 1.4) && latestClose <= yNow * (1 + maxTestCloseGap))
+        || latestClose <= yNow * (1 + touchTolPct * 1.8))
+      : ((latestBar.high >= yNow * (1 - touchTolPct * 1.4) && latestClose >= yNow * (1 - maxTestCloseGap))
+        || latestClose >= yNow * (1 - touchTolPct * 1.8));
     status = isTesting ? "testing" : "intact";
   }
 
@@ -735,12 +841,59 @@ function evaluateTrendlineCandidate(winBars, pivotA, pivotB, direction, cfg, tol
     }
   }
 
-  // 5) Objective composite score (prefers 3+ touches, active/testing, clean, recent, structural).
+  // 5) Volume confirmation at breakout/breakdown or latest testing bar.
+  //    On W/M charts, the latest bar may be an incomplete partial week/month, so never emit
+  //    false "low volume" warnings on lastIdx when tf !== "D" (still allow genuine >=1.35x surge).
+  const isPartialLatestTf = cfg.volLookback < 20;
+  const breakVolumeRatio = breakIdx !== -1
+    ? computeVolumeRatioAt(fullVolumes, offsetInFull + breakIdx, cfg.volLookback)
+    : null;
+  const latestVolumeRatio = computeVolumeRatioAt(fullVolumes, offsetInFull + lastIdx, cfg.volLookback);
+  let volumeConfirmed = null;
+  let volumeTag = null;
+  let eventVolumeRatio = null;
+  if (breakIdx !== -1) {
+    const suppressLowVol = isPartialLatestTf && breakIdx === lastIdx;
+    if (breakVolumeRatio != null) {
+      if (breakVolumeRatio >= 1.35) {
+        volumeConfirmed = true;
+        volumeTag = "帶量";
+        eventVolumeRatio = breakVolumeRatio;
+      } else if (!suppressLowVol && breakVolumeRatio <= 0.85) {
+        volumeConfirmed = false;
+        volumeTag = "縮量";
+        eventVolumeRatio = breakVolumeRatio;
+      } else if (!suppressLowVol) {
+        volumeTag = "平量";
+        eventVolumeRatio = breakVolumeRatio;
+      }
+    }
+  } else if (status === "testing") {
+    if (latestVolumeRatio != null) {
+      if (!isPartialLatestTf && latestVolumeRatio <= 0.8) {
+        volumeConfirmed = true;
+        volumeTag = "縮量";
+        eventVolumeRatio = latestVolumeRatio;
+      } else if (latestVolumeRatio >= 1.35) {
+        volumeConfirmed = false;
+        volumeTag = "放量";
+        eventVolumeRatio = latestVolumeRatio;
+      } else if (!isPartialLatestTf) {
+        volumeTag = "平量";
+        eventVolumeRatio = latestVolumeRatio;
+      }
+    }
+  }
+
+  // 6) Objective composite score (prefers 3+ touches, active/testing, proximity, volume, clean structure).
   let score = 0;
   score += Math.min(touches, 5) * 36;
-  if (status === "testing") score += 24;
+  if (status === "testing") score += 26;
   else if (status === "intact") score += 18;
   else score += Math.max(0, 8 - (breakAgeBars || 0));
+
+  if (breakIdx !== -1 && volumeConfirmed === true) score += 6;
+  else if (breakIdx !== -1 && volumeConfirmed === false) score -= 4;
 
   score += (lastTouchIdx / Math.max(lastIdx, 1)) * 20;
   if (pivotA.isMajor) score += 8;
@@ -749,7 +902,10 @@ function evaluateTrendlineCandidate(winBars, pivotA, pivotB, direction, cfg, tol
 
   score += Math.min(18, ((validEnd - a) / cfg.lookback) * 24);
   const distPctRatio = Math.abs(latestClose - yNow) / Math.max(yNow, 1e-9);
-  score += Math.max(0, 1 - distPctRatio / 0.22) * 14;
+  score += Math.max(0, 1 - distPctRatio / 0.18) * 22;
+  if (distPctRatio * 100 > cfg.farThresholdPct) {
+    score -= ((distPctRatio * 100 - cfg.farThresholdPct) / 10) * 8;
+  }
   score -= falseBreakCount * 8;
   score -= wickPierces * 2.5;
   if (slopePctPerBar > cfg.maxSlopePctPerBar * 0.65) {
@@ -757,6 +913,16 @@ function evaluateTrendlineCandidate(winBars, pivotA, pivotB, direction, cfg, tol
   }
 
   const distancePct = ((latestClose - yNow) / yNow) * 100;
+  const absDistPct = Math.abs(distancePct);
+  let actionability = "medium";
+  let proximityTag = "";
+  if (status === "testing" || status === "broken_up" || status === "broken_down" || absDistPct <= 6) {
+    actionability = "high";
+  } else if (absDistPct > cfg.farThresholdPct) {
+    actionability = "far";
+    proximityTag = "遠距參考";
+  }
+
   const points = [];
   for (let i = a; i <= lastIdx; i++) {
     const y = pa + slope * (i - a);
@@ -766,15 +932,22 @@ function evaluateTrendlineCandidate(winBars, pivotA, pivotB, direction, cfg, tol
   }
   if (points.length < 2) return null;
 
+  const volSuffix = eventVolumeRatio != null ? ` (${formatVolRatioTag(eventVolumeRatio)})` : "";
   let statusLabel = "";
   if (status === "testing") {
-    statusLabel = "貼近測試";
+    if (volumeTag === "縮量") statusLabel = `縮量測試${volSuffix}`;
+    else if (volumeTag === "放量") statusLabel = `放量測試${volSuffix}`;
+    else statusLabel = "貼近測試";
   } else if (status === "intact") {
     statusLabel = isUp ? "有效守穩" : "有效承壓";
   } else if (status === "broken_up") {
-    statusLabel = breakAgeBars === 0 ? "當日突破" : `近 ${breakAgeBars} 根突破`;
+    const prefix = breakAgeBars === 0 ? "當日" : `近 ${breakAgeBars} 根`;
+    const volPrefix = volumeTag === "帶量" || volumeTag === "縮量" ? volumeTag : "";
+    statusLabel = `${prefix}${volPrefix}突破${volSuffix}`;
   } else {
-    statusLabel = breakAgeBars === 0 ? "當日跌破" : `近 ${breakAgeBars} 根跌破`;
+    const prefix = breakAgeBars === 0 ? "當日" : `近 ${breakAgeBars} 根`;
+    const volPrefix = volumeTag === "帶量" || volumeTag === "縮量" ? volumeTag : "";
+    statusLabel = `${prefix}${volPrefix}跌破${volSuffix}`;
   }
 
   return {
@@ -793,17 +966,25 @@ function evaluateTrendlineCandidate(winBars, pivotA, pivotB, direction, cfg, tol
     statusLabel,
     breakDate,
     breakAgeBars,
+    breakVolumeRatio,
+    latestVolumeRatio,
+    volumeConfirmed,
+    volumeTag,
+    actionability,
+    proximityTag,
     spanBars: validEnd - a,
     slopePerBar: Number(slope.toFixed(4)),
     slopePctPerBar: Number((slopePctPerBar * 100).toFixed(3)),
     currentValue: roundPrice2(yNow),
     distancePct: Number(distancePct.toFixed(2)),
+    confluences: [],
+    confluenceSummary: "",
     score: Number(score.toFixed(2)),
     points,
   };
 }
 
-function selectBestTrendline(fullCandles, winBars, direction, cfg, tols, offsetInFull) {
+function selectBestTrendline(fullCandles, fullVolumes, winBars, direction, cfg, tols, offsetInFull) {
   const side = direction === "uptrend" ? "low" : "high";
   const pivots = collectCandidatePivots(fullCandles, winBars, offsetInFull, side, cfg);
   if (pivots.length < 2) return null;
@@ -812,6 +993,7 @@ function selectBestTrendline(fullCandles, winBars, direction, cfg, tols, offsetI
   for (let i = 0; i < pivots.length - 1; i++) {
     for (let j = i + 1; j < pivots.length; j++) {
       const cand = evaluateTrendlineCandidate(
+        fullVolumes,
         winBars,
         pivots[i],
         pivots[j],
@@ -840,7 +1022,7 @@ export function detectStandardTrendlines(bars, options = {}) {
     ? TRENDLINE_CONFIG_BY_TF[tfKey]
     : TRENDLINE_CONFIG_BY_TF.D;
 
-  const { candles } = normalizeChartBars(bars);
+  const { candles, volumes } = normalizeChartBars(bars);
   if (candles.length < cfg.minBars) {
     return {
       uptrend: null,
@@ -863,8 +1045,29 @@ export function detectStandardTrendlines(bars, options = {}) {
   const breakCloseTolPct = clampNumber(medRange * 0.55, 0.008, 0.022);
   const tols = { touchTolPct, bodyTolPct, breakCloseTolPct };
 
-  const uptrend = selectBestTrendline(candles, winBars, "uptrend", cfg, tols, offsetInFull);
-  const downtrend = selectBestTrendline(candles, winBars, "downtrend", cfg, tols, offsetInFull);
+  const indicators = {
+    ma20: computeSimpleMA(candles, 20),
+    ma60: computeSimpleMA(candles, 60),
+    srSupports: options?.srLevels?.supports || [],
+    srResistances: options?.srLevels?.resistances || [],
+  };
+
+  const attachConfluences = (line) => {
+    if (!line) return null;
+    const confluences = detectLineConfluences(line.currentValue, tfKey, tols, indicators);
+    return {
+      ...line,
+      confluences,
+      confluenceSummary: confluences.map((c) => c.label).join("・"),
+    };
+  };
+
+  const uptrend = attachConfluences(
+    selectBestTrendline(candles, volumes, winBars, "uptrend", cfg, tols, offsetInFull),
+  );
+  const downtrend = attachConfluences(
+    selectBestTrendline(candles, volumes, winBars, "downtrend", cfg, tols, offsetInFull),
+  );
   const lines = [uptrend, downtrend].filter(Boolean);
 
   return {

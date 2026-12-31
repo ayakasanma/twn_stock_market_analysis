@@ -141,8 +141,8 @@
           <div
             v-for="line in trendlineAnalysis.lines"
             :key="line.type"
-            :class="['trendline-chip', line.type, line.status]"
-            :title="`錨點 ${line.anchorA.date} (${formatDynamicPrice(line.anchorA.price)}) → ${line.anchorB.date} (${formatDynamicPrice(line.anchorB.price)}) · 跨越 ${line.spanBars} 根 · 共 ${line.touches} 次有效觸及${line.breakDate ? ` · 轉折日 ${line.breakDate}` : ''}`"
+            :class="['trendline-chip', line.type, line.status, { 'is-far': line.actionability === 'far' }]"
+            :title="trendlineTooltip(line)"
           >
             <i
               :class="[
@@ -157,11 +157,22 @@
             <strong class="tline-name">{{ line.shortLabel }}</strong>
             <span class="tline-confirm">{{ line.confirmed ? `${line.touches}點確認` : "2點暫定" }}</span>
             <span class="tline-val">現值 <b>{{ formatDynamicPrice(line.currentValue) }}</b> ({{ formatSignedPercent(line.distancePct) }})</span>
-            <span :class="['tline-status', line.status]">{{ line.statusLabel }}</span>
+            <span
+              :class="[
+                'tline-status',
+                line.status,
+                {
+                  'is-weak-vol': (line.status === 'broken_up' || line.status === 'broken_down') && line.volumeConfirmed === false,
+                  'is-strong-vol': (line.status === 'broken_up' || line.status === 'broken_down') && line.volumeConfirmed === true,
+                },
+              ]"
+            >{{ line.statusLabel }}</span>
+            <span v-if="line.confluenceSummary" class="tline-confluence">共振：{{ line.confluenceSummary }}</span>
+            <span v-if="line.proximityTag" class="tline-far">{{ line.proximityTag }}</span>
           </div>
         </template>
         <span v-else class="trendline-empty">
-          目前區間尚無符合標準定義的有效趨勢線（需至少 2 個同向擺動高低點、不切穿實體且符合趨勢結構）
+          目前區間尚無具實戰參考距離的標準趨勢線（需至少 2 個同向擺動高低點、不切穿實體且符合趨勢結構）
         </span>
       </div>
 
@@ -1189,7 +1200,40 @@ const showSR = ref(true);
 const showTrend = ref(false);
 const showValuation = ref(false);
 const srLookback = ref(60);
-const trendlineAnalysis = computed(() => detectStandardTrendlines(bars.value, { tf: tf.value }));
+const srAnalysis = computed(() => {
+  const data = bars.value;
+  if (data.length < 2) return { supports: [], resistances: [], tolerancePct: 0.008 };
+  const win = Math.max(20, Math.min(srLookback.value || 60, data.length));
+  return detectSRZones(data, win);
+});
+const trendlineAnalysis = computed(() => detectStandardTrendlines(bars.value, {
+  tf: tf.value,
+  srLevels: {
+    supports: srAnalysis.value.supports.map((z) => z.level),
+    resistances: srAnalysis.value.resistances.map((z) => z.level),
+  },
+}));
+
+function trendlineTooltip(line) {
+  const parts = [
+    `錨點 ${line.anchorA.date} (${formatDynamicPrice(line.anchorA.price)}) → ${line.anchorB.date} (${formatDynamicPrice(line.anchorB.price)})`,
+    `跨越 ${line.spanBars} 根 · 共 ${line.touches} 次有效觸及`,
+  ];
+  if (line.breakDate) {
+    const volText = line.breakVolumeRatio != null ? `（量比 ${line.breakVolumeRatio.toFixed(1)}x）` : "";
+    parts.push(`轉折日 ${line.breakDate}${volText}`);
+  }
+  if (line.confluences?.length) {
+    const confDetail = line.confluences
+      .map((c) => `${c.label} ${formatDynamicPrice(c.price)}`)
+      .join("、");
+    parts.push(`共振位：${confDetail}`);
+  }
+  if (line.proximityTag) {
+    parts.push("距現價較遠，僅作大格局趨勢參考");
+  }
+  return parts.join(" · ");
+}
 
 let chart = null;
 let series = null;
@@ -2506,7 +2550,7 @@ function redrawOverlays() {
   if (showSR.value && data.length >= 2) {
     const win = Math.max(20, Math.min(srLookback.value || 60, data.length));
     const recent = data.slice(-win);
-    const sr = detectSRZones(data, win);
+    const sr = srAnalysis.value;
     for (const z of sr.resistances) drawSRZone(recent, z, sr.tolerancePct);
     for (const z of sr.supports) drawSRZone(recent, z, sr.tolerancePct);
   }
@@ -3320,6 +3364,27 @@ onUnmounted(() => {
 .tline-status.testing { background: var(--warn-weak); color: var(--warn); }
 .tline-status.broken_up { background: var(--positive-weak); color: var(--positive); }
 .tline-status.broken_down { background: var(--negative-weak); color: var(--negative); }
+.tline-status.is-weak-vol { background: var(--warn-weak); color: var(--warn); }
+.tline-status.is-strong-vol { box-shadow: inset 0 0 0 1px currentColor; }
+.tline-confluence {
+  padding: 0.08rem 0.42rem;
+  border-radius: 4px;
+  background: color-mix(in srgb, #7c3aed 12%, transparent);
+  color: #6d28d9;
+  font-size: 0.72rem;
+  font-weight: 700;
+  white-space: nowrap;
+}
+.tline-far {
+  padding: 0.06rem 0.36rem;
+  border-radius: 4px;
+  border: 1px dashed var(--border-strong);
+  color: var(--muted);
+  font-size: 0.71rem;
+  font-weight: 600;
+  white-space: nowrap;
+}
+.trendline-chip.is-far { opacity: 0.88; }
 .trendline-empty { color: var(--muted); font-size: 0.78rem; }
 .chart-el {
   width: 100%;
