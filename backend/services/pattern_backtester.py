@@ -409,6 +409,156 @@ def _mfe_mae(direction: str, entry: float, bars: list[dict[str, Any]]) -> tuple[
     return best, worst
 
 
+def _parse_pattern_meta(raw_json: Any) -> tuple[bool | None, str | None, bool | None]:
+    if not raw_json:
+        return None, None, None
+    try:
+        parsed = json.loads(raw_json) if isinstance(raw_json, str) else raw_json
+    except Exception:
+        return None, None, None
+    if not isinstance(parsed, dict):
+        return None, None, None
+    conf_raw = parsed.get("confirmed")
+    confirmed = bool(conf_raw) if conf_raw is not None else None
+    status_raw = parsed.get("signal_status")
+    signal_status = str(status_raw) if status_raw else None
+    trend_raw = parsed.get("trend_aligned")
+    trend_aligned = bool(trend_raw) if trend_raw is not None else None
+    return confirmed, signal_status, trend_aligned
+
+
+def _is_confirmed_row(row: Any) -> bool:
+    confirmed, signal_status, _ = _parse_pattern_meta(row.get("pattern_json") if hasattr(row, "get") else None)
+    if confirmed is True:
+        return True
+    if signal_status in {"confirmed_breakout", "confirmed_momentum"}:
+        return True
+    return False
+
+
+def _evaluate_target_stop_hit(
+    direction: str,
+    entry: float,
+    target_price: float | None,
+    stop_loss: float | None,
+    bars: list[dict[str, Any]],
+) -> str | None:
+    tgt = _safe_float(target_price)
+    stp = _safe_float(stop_loss)
+    if tgt is None or stp is None or tgt <= 0.0 or stp <= 0.0:
+        return None
+    if direction == "bullish":
+        if not (stp < entry < tgt):
+            return None
+        for b in bars:
+            lo = _safe_float(b.get("low"))
+            hi = _safe_float(b.get("high"))
+            if lo is not None and lo <= stp:
+                return "stop_first"
+            if hi is not None and hi >= tgt:
+                return "target_first"
+        return "neither"
+    if direction == "bearish":
+        if not (tgt < entry < stp):
+            return None
+        for b in bars:
+            hi = _safe_float(b.get("high"))
+            lo = _safe_float(b.get("low"))
+            if hi is not None and hi >= stp:
+                return "stop_first"
+            if lo is not None and lo <= tgt:
+                return "target_first"
+        return "neither"
+    return None
+
+
+def _market_benchmark_by_pair(
+    db: Session,
+    pairs: set[tuple[str, str]],
+) -> dict[tuple[str, str], float]:
+    """計算每個 (entry_date, exit_date) 全市場等權重 O2C 基準報酬，供計算超額報酬（Alpha）。"""
+    if not pairs:
+        return {}
+    entry_dates = sorted({d_in for d_in, _ in pairs if d_in})
+    exit_dates = sorted({d_out for _, d_out in pairs if d_out})
+    if not entry_dates or not exit_dates:
+        return {}
+
+    opens_by_date: dict[str, dict[str, float]] = {}
+    closes_by_date: dict[str, dict[str, float]] = {}
+
+    open_stmt = text(
+        f"""
+        SELECT stock_id, substr(date, 1, 10) AS d_iso, open
+        FROM kline_technical
+        WHERE substr(date, 1, 10) IN :dates
+          AND {_SQL_VALID_ISO_DATE_CLAUSE}
+          AND open IS NOT NULL AND typeof(open) IN ('integer', 'real') AND open > 0 AND open < 9e999
+          AND volume IS NOT NULL AND typeof(volume) IN ('integer', 'real') AND volume > 0 AND volume < 9e999
+        """
+    ).bindparams(bindparam("dates", expanding=True))
+    close_stmt = text(
+        f"""
+        SELECT stock_id, substr(date, 1, 10) AS d_iso, close
+        FROM kline_technical
+        WHERE substr(date, 1, 10) IN :dates
+          AND {_SQL_VALID_ISO_DATE_CLAUSE}
+          AND close IS NOT NULL AND typeof(close) IN ('integer', 'real') AND close > 0 AND close < 9e999
+          AND volume IS NOT NULL AND typeof(volume) IN ('integer', 'real') AND volume > 0 AND volume < 9e999
+        """
+    ).bindparams(bindparam("dates", expanding=True))
+
+    try:
+        for i in range(0, len(entry_dates), 200):
+            chunk = entry_dates[i : i + 200]
+            for r in db.execute(open_stmt, {"dates": chunk}).fetchall():
+                op = _safe_float(r[2])
+                if r[0] and r[1] and op is not None and op > 0.0:
+                    opens_by_date.setdefault(str(r[1]), {})[str(r[0])] = op
+        for i in range(0, len(exit_dates), 200):
+            chunk = exit_dates[i : i + 200]
+            for r in db.execute(close_stmt, {"dates": chunk}).fetchall():
+                cl = _safe_float(r[2])
+                if r[0] and r[1] and cl is not None and cl > 0.0:
+                    closes_by_date.setdefault(str(r[1]), {})[str(r[0])] = cl
+    except Exception:
+        return {}
+
+    bench: dict[tuple[str, str], float] = {}
+    for d_in, d_out in pairs:
+        o_map = opens_by_date.get(d_in)
+        c_map = closes_by_date.get(d_out)
+        if not o_map or not c_map:
+            continue
+        rets: list[float] = []
+        for sid, op in o_map.items():
+            cl = c_map.get(sid)
+            if cl is None or op <= 0.0:
+                continue
+            r_pct = (cl / op - 1.0) * 100.0
+            if math.isfinite(r_pct) and -50.0 <= r_pct <= 100.0:
+                rets.append(r_pct)
+        if len(rets) >= 5:
+            avg_r = _avg(rets)
+            if avg_r is not None:
+                bench[(d_in, d_out)] = avg_r
+    return bench
+
+
+def _attach_market_excess(
+    trades: list[dict[str, Any]],
+    bench_map: dict[tuple[str, str], float],
+) -> None:
+    for t in trades:
+        ret = _safe_float(t.get("return_pct"))
+        mkt = bench_map.get((str(t.get("entry_date") or ""), str(t.get("exit_date") or "")))
+        if ret is None or mkt is None:
+            t["excess_return_pct"] = None
+            continue
+        ex = (ret + mkt) if str(t.get("direction")) == "bearish" else (ret - mkt)
+        t["excess_return_pct"] = ex if math.isfinite(ex) else None
+
+
 def _group_key(t: dict[str, Any]) -> tuple[str, str, str]:
     return (str(t["timeframe"]), str(t["direction"]), str(t["pattern_id"]))
 
@@ -417,7 +567,12 @@ def _summarize(trades: list[dict[str, Any]]) -> dict[str, Any]:
     returns = [float(t["return_pct"]) for t in trades if t.get("return_pct") is not None]
     mfes = [float(t["mfe_pct"]) for t in trades if t.get("mfe_pct") is not None]
     maes = [float(t["mae_pct"]) for t in trades if t.get("mae_pct") is not None]
+    excess = [float(t["excess_return_pct"]) for t in trades if t.get("excess_return_pct") is not None]
+    ts_outcomes = [str(t["target_stop_outcome"]) for t in trades if t.get("target_stop_outcome") in {"target_first", "stop_first", "neither"}]
     wins = [r for r in returns if r > 0]
+    ex_wins = [e for e in excess if e > 0]
+    t_hits = [o for o in ts_outcomes if o == "target_first"]
+    s_hits = [o for o in ts_outcomes if o == "stop_first"]
     return {
         "trade_count": len(returns),
         "win_rate": (len(wins) / len(returns)) if returns else None,
@@ -425,6 +580,11 @@ def _summarize(trades: list[dict[str, Any]]) -> dict[str, Any]:
         "median_return_pct": _median(returns),
         "avg_mfe_pct": _avg(mfes),
         "avg_mae_pct": _avg(maes),
+        "avg_excess_return_pct": _avg(excess),
+        "excess_win_rate": (len(ex_wins) / len(excess)) if excess else None,
+        "target_first_rate": (len(t_hits) / len(ts_outcomes)) if ts_outcomes else None,
+        "stop_first_rate": (len(s_hits) / len(ts_outcomes)) if ts_outcomes else None,
+        "target_stop_evaluable_count": len(ts_outcomes),
     }
 
 
@@ -439,6 +599,8 @@ def _evaluate_candidate_trade(
     apply_costs: bool,
     avoidance_for_bearish: bool,
     skipped_breakdown: dict[str, int],
+    target_price: float | None = None,
+    stop_loss: float | None = None,
 ) -> tuple[str, dict[str, Any] | None]:
     entry_idx = kline_index.get(stock_id)
     if not entry_idx:
@@ -479,6 +641,7 @@ def _evaluate_candidate_trade(
     if not (math.isfinite(ret) and math.isfinite(mfe) and math.isfinite(mae)):
         skipped_breakdown["invalid_entry"] += 1
         return "skipped", None
+    ts_outcome = _evaluate_target_stop_hit(direction, entry, target_price, stop_loss, bars)
     return (
         "ok",
         {
@@ -489,6 +652,7 @@ def _evaluate_candidate_trade(
             "return_pct": ret,
             "mfe_pct": mfe,
             "mae_pct": mae,
+            "target_stop_outcome": ts_outcome,
         },
     )
 
@@ -535,6 +699,7 @@ def run_pattern_rank_backtest(
     apply_costs: bool = False,
     include_weighted: bool = False,
     avoidance_for_bearish: bool = False,
+    confirmed_only: bool = False,
     persist: bool = True,
 ) -> dict[str, Any]:
     start_d = _coerce_date(start_date)
@@ -572,6 +737,7 @@ def run_pattern_rank_backtest(
                     "apply_costs": bool(apply_costs),
                     "include_weighted": bool(include_weighted),
                     "avoidance_for_bearish": bool(avoidance_for_bearish),
+                    "confirmed_only": bool(confirmed_only),
                 },
                 "source_rows": 0,
                 "pending_no_future_data": 0,
@@ -581,6 +747,10 @@ def run_pattern_rank_backtest(
                 "direction_summaries": {
                     "bullish": dict(empty_summary),
                     "bearish": dict(empty_summary),
+                },
+                "status_summaries": {
+                    "confirmed": dict(empty_summary),
+                    "forming": dict(empty_summary),
                 },
                 "groups": [],
                 "top_trades": [],
@@ -625,7 +795,12 @@ def run_pattern_rank_backtest(
         ),
         params,
     ).mappings().all()
-    rows = [r for r in raw_rows if _parse_iso_date(r.get("as_of")) is not None]
+    rows = [
+        r
+        for r in raw_rows
+        if _parse_iso_date(r.get("as_of")) is not None
+        and (not confirmed_only or _is_confirmed_row(r))
+    ]
 
     weighted_candidates: list[dict[str, Any]] = []
     if include_weighted:
@@ -664,6 +839,8 @@ def run_pattern_rank_backtest(
         for wr in weighted_source_rows:
             parsed_as_of = _parse_iso_date(wr.get("as_of"))
             if parsed_as_of is None:
+                continue
+            if confirmed_only and not _is_confirmed_row(wr):
                 continue
             d_key = parsed_as_of.isoformat()
             rows_by_date.setdefault(d_key, []).append(wr)
@@ -726,6 +903,7 @@ def run_pattern_rank_backtest(
         if parsed_d is None:
             continue
         as_of_s = parsed_d.isoformat()
+        confirmed_flag, signal_status, trend_aligned = _parse_pattern_meta(r.get("pattern_json"))
         status, outcome = _evaluate_candidate_trade(
             kline_index,
             stock_id=stock_id,
@@ -736,6 +914,8 @@ def run_pattern_rank_backtest(
             apply_costs=apply_costs,
             avoidance_for_bearish=avoidance_for_bearish,
             skipped_breakdown=skipped_breakdown,
+            target_price=_safe_float(r.get("target_price")),
+            stop_loss=_safe_float(r.get("stop_loss")),
         )
         if status == "pending":
             pending += 1
@@ -759,6 +939,10 @@ def run_pattern_rank_backtest(
                 "return_pct": outcome["return_pct"],
                 "mfe_pct": outcome["mfe_pct"],
                 "mae_pct": outcome["mae_pct"],
+                "target_stop_outcome": outcome["target_stop_outcome"],
+                "confirmed": confirmed_flag,
+                "signal_status": signal_status,
+                "trend_aligned": trend_aligned,
                 "score": _safe_float(r.get("score")),
                 "confidence": _safe_float(r.get("confidence")),
                 "evaluation_mode": _evaluation_mode(direction, apply_costs, avoidance_for_bearish),
@@ -808,6 +992,7 @@ def run_pattern_rank_backtest(
                     "return_pct": outcome["return_pct"],
                     "mfe_pct": outcome["mfe_pct"],
                     "mae_pct": outcome["mae_pct"],
+                    "target_stop_outcome": None,
                     "score": cand["score"],
                     "confidence": cand["confidence"],
                     "evaluation_mode": _evaluation_mode(
@@ -815,6 +1000,15 @@ def run_pattern_rank_backtest(
                     ),
                 }
             )
+
+    date_pairs = {
+        (str(t["entry_date"]), str(t["exit_date"]))
+        for t in (trades + weighted_trades)
+        if t.get("entry_date") and t.get("exit_date")
+    }
+    bench_map = _market_benchmark_by_pair(db, date_pairs)
+    _attach_market_excess(trades, bench_map)
+    _attach_market_excess(weighted_trades, bench_map)
 
     summary = _summarize(trades)
     group_summaries = _build_group_summaries(
@@ -825,6 +1019,28 @@ def run_pattern_rank_backtest(
     direction_summaries = {
         d: _round_summary(_summarize([t for t in trades if t["direction"] == d]))
         for d in ("bullish", "bearish")
+    }
+    status_summaries = {
+        "confirmed": _round_summary(
+            _summarize(
+                [
+                    t
+                    for t in trades
+                    if t.get("confirmed") is True
+                    or t.get("signal_status") in {"confirmed_breakout", "confirmed_momentum"}
+                ]
+            )
+        ),
+        "forming": _round_summary(
+            _summarize(
+                [
+                    t
+                    for t in trades
+                    if t.get("confirmed") is False
+                    and t.get("signal_status") not in {"confirmed_breakout", "confirmed_momentum"}
+                ]
+            )
+        ),
     }
     weighted_summary = _round_summary(_summarize(weighted_trades)) if include_weighted else None
     weighted_groups = (
@@ -846,9 +1062,11 @@ def run_pattern_rank_backtest(
             "skipped": skipped,
             "skipped_breakdown": skipped_breakdown,
             "direction_summaries": direction_summaries,
+            "status_summaries": status_summaries,
             "apply_costs": bool(apply_costs),
             "include_weighted": bool(include_weighted),
             "avoidance_for_bearish": bool(avoidance_for_bearish),
+            "confirmed_only": bool(confirmed_only),
         }
         if include_weighted:
             summary_payload["weighted_summary"] = weighted_summary
@@ -941,6 +1159,7 @@ def run_pattern_rank_backtest(
             "apply_costs": bool(apply_costs),
             "include_weighted": bool(include_weighted),
             "avoidance_for_bearish": bool(avoidance_for_bearish),
+            "confirmed_only": bool(confirmed_only),
         },
         "source_rows": len(rows),
         "pending_no_future_data": pending,
@@ -948,11 +1167,13 @@ def run_pattern_rank_backtest(
         "skipped_breakdown": skipped_breakdown,
         "summary": _round_summary(summary),
         "direction_summaries": direction_summaries,
+        "status_summaries": status_summaries,
         "groups": group_summaries[:100],
         "top_trades": [
             {
                 **t,
                 "return_pct": _round(t.get("return_pct"), 4),
+                "excess_return_pct": _round(t.get("excess_return_pct"), 4),
                 "mfe_pct": _round(t.get("mfe_pct"), 4),
                 "mae_pct": _round(t.get("mae_pct"), 4),
             }
@@ -967,6 +1188,7 @@ def run_pattern_rank_backtest(
             {
                 **t,
                 "return_pct": _round(t.get("return_pct"), 4),
+                "excess_return_pct": _round(t.get("excess_return_pct"), 4),
                 "mfe_pct": _round(t.get("mfe_pct"), 4),
                 "mae_pct": _round(t.get("mae_pct"), 4),
             }
