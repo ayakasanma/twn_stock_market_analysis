@@ -5,7 +5,7 @@
         <div class="hero-title-wrap">
           <h2>策略實驗室</h2>
           <p class="hero-sub">
-            收盤後成立、隔日開盤進場，依扣成本後樣本外表現篩選
+            收盤後成立，隔日開盤或轉強觸價確認進場，依扣成本後樣本外表現篩選
             <span v-if="ready && payload.as_of" class="asof-inline num"> · 基準日 {{ payload.as_of }}</span>
           </p>
         </div>
@@ -35,7 +35,7 @@
           <span>{{ isSnapshotHistorical ? "歷史有效訊號" : "今日有效訊號" }}</span>
           <strong class="num">{{ integer(payload.current_count) }} <em class="kpi-sub">（{{ integer(uniqueSignalStocksCount) }} 檔）</em></strong>
           <small class="num">
-            可執行計畫 {{ integer(signalCounts.tradePlan) }} · 避開 {{ integer(signalCounts.avoid) }} · 觀察 {{ integer(signalCounts.researchOnly) }}
+            可執行計畫 {{ integer(signalCounts.tradePlan) }}<template v-if="signalCounts.confirmationOrder > 0"> · 觸價買單 {{ integer(signalCounts.confirmationOrder) }}</template> · 避開 {{ integer(signalCounts.avoid) }} · 觀察 {{ integer(signalCounts.researchOnly) }}
           </small>
         </div>
         <div>
@@ -305,6 +305,45 @@
               </small>
             </div>
 
+            <!-- Verified Next-Day Confirmation Conditional Order (Buy-Stop-Limit +1%..+3%) -->
+            <div v-if="hasConfirmationOrder(item)" class="confirmation-order-block">
+              <div class="co-head">
+                <strong>{{ item.confirmation_order.label || "隔日轉強確認觸價買單（停損限價 +1%～+3%）" }}</strong>
+                <span class="co-pill num">{{ item.confirmation_order.valid_sessions || 1 }} 日有效 · 智慧條件單</span>
+              </div>
+              <div class="trade-plan co-grid num">
+                <div>
+                  <span>觸價啟動 → 最高限價</span>
+                  <strong>{{ money(item.confirmation_order.trigger_price) }} → {{ money(item.confirmation_order.limit_cap_price) }}</strong>
+                  <small>突破昨收 +{{ number(item.confirmation_order.trigger_pct ?? 1, 0) }}% 啟動，不追逾 +{{ number(item.confirmation_order.limit_cap_pct ?? 3, 0) }}%</small>
+                </div>
+                <div>
+                  <span>對應災難停損</span>
+                  <strong>{{ confirmationStopLabel(item.confirmation_order) }}</strong>
+                  <small>-{{ number(item.confirmation_order.stop_pct, 0) }}% · {{ item.confirmation_order.time_stop_days || "-" }} 日時間出場</small>
+                </div>
+                <div>
+                  <span>樣本外觸價表現</span>
+                  <strong :class="metricTone(item.confirmation_order.oos_comparison?.avg_return_pct)">
+                    {{ signedPct(item.confirmation_order.oos_comparison?.avg_return_pct) }}
+                  </strong>
+                  <small>
+                    成交率 {{ pct(item.confirmation_order.oos_comparison?.fill_rate_pct, 1) }}
+                    · PF {{ number(item.confirmation_order.oos_comparison?.profit_factor, 2) }}
+                  </small>
+                </div>
+              </div>
+              <p class="co-footnote num">
+                <span v-if="finite(item.confirmation_order.oos_comparison?.slip30_avg_return_pct) != null">
+                  30bps 重滑價壓力 <b :class="metricTone(item.confirmation_order.oos_comparison.slip30_avg_return_pct)">{{ signedPct(item.confirmation_order.oos_comparison.slip30_avg_return_pct) }}</b> ·
+                </span>
+                <span v-if="finite(item.confirmation_order.oos_comparison?.missed_signals_open_avg_pct) != null">
+                  濾除弱勢未成交均報 <b :class="metricTone(item.confirmation_order.oos_comparison.missed_signals_open_avg_pct)">{{ signedPct(item.confirmation_order.oos_comparison.missed_signals_open_avg_pct) }}</b> ·
+                </span>
+                須券商條件單執行且具觸價滑價風險；未達觸價或跳空逾上限未回落則不成交。
+              </p>
+            </div>
+
             <div v-if="item.exit_alert?.triggered" class="exit-alert">
               <strong>{{ itemDateStatus(item).isHistorical ? `歷史出場警戒（${itemDateStatus(item).strategyDate}）：主力與投信同步轉賣` : "主力與投信同步轉賣：持股應檢查減碼／出場" }}</strong>
               <FactorStateBadges :items="item.exit_alert.factors" polarity="risk" />
@@ -561,6 +600,71 @@
                 {{ focusedFamilyRow.metrics.sleeveMaxDrawdownPct != null ? pct(focusedFamilyRow.metrics.sleeveMaxDrawdownPct) : pct(focusedFamilyRow.metrics.p10ReturnPct) }}
               </strong>
               <small>尾端 P10 {{ pct(focusedFamilyRow.metrics.p10ReturnPct) }} · 最差單筆 {{ pct(focusedFamilyRow.metrics.worstReturnPct) }}</small>
+            </div>
+          </div>
+
+          <!-- Side-by-Side Execution Mode Comparison (T+1 Open vs Buy-Stop-Limit +1%..+3%) -->
+          <div v-if="focusedFamilyRow.confirmationOrder" class="confirmation-compare-card">
+            <div class="co-compare-head">
+              <div>
+                <strong>進場執行模式樣本外對照：隔日開盤 vs 隔日轉強確認觸價買單（停損限價 +1%～+3%）</strong>
+                <small>沿用同家族逐年 Walk-Forward 選出版本，計入 15bps 買方觸價滑價、升降單位取整與盤中當日保守停損</small>
+              </div>
+              <span :class="['gate-pill', focusedFamilyRow.confirmationOrder.actionable === true ? 'pass' : 'fail']">
+                {{ focusedFamilyRow.confirmationOrder.actionable === true ? "觸價門檻通過" : "觸價門檻未過" }}
+              </span>
+            </div>
+            <div class="table-wrap">
+              <table class="compact-table num">
+                <thead>
+                  <tr>
+                    <th>進場方式</th>
+                    <th>成交率</th>
+                    <th>OOS 樣本</th>
+                    <th>單筆淨均</th>
+                    <th>PF</th>
+                    <th>群聚 t 值</th>
+                    <th>分槽回落</th>
+                    <th>30bps 重滑價</th>
+                    <th>每訊號總 EV</th>
+                    <th>未成交開盤均報</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  <tr>
+                    <td><b>T+1 開盤（現行基線）</b></td>
+                    <td>100.0%</td>
+                    <td>{{ integer(focusedFamilyRow.metrics.sampleCount) }}</td>
+                    <td :class="metricTone(focusedFamilyRow.metrics.avgReturnPct)"><b>{{ signedPct(focusedFamilyRow.metrics.avgReturnPct) }}</b></td>
+                    <td>{{ cleanPf(focusedFamilyRow.metrics.profitFactorLabel) }}</td>
+                    <td>{{ focusedFamilyRow.metrics.dailyTStat != null ? `${focusedFamilyRow.metrics.dailyTStat > 0 ? "+" : ""}${number(focusedFamilyRow.metrics.dailyTStat, 2)}` : "-" }}</td>
+                    <td class="negative">{{ pct(focusedFamilyRow.metrics.sleeveMaxDrawdownPct) }}</td>
+                    <td class="muted">-</td>
+                    <td :class="metricTone(focusedFamilyRow.metrics.avgReturnPct)">{{ signedPct(focusedFamilyRow.metrics.avgReturnPct) }}</td>
+                    <td class="muted">-</td>
+                  </tr>
+                  <tr class="co-highlight-row">
+                    <td><b>觸價停損限價 +1%～+3%</b></td>
+                    <td>{{ pct(focusedFamilyRow.confirmationOrder.executionStats.fillRatePct, 1) }}</td>
+                    <td>{{ integer(focusedFamilyRow.confirmationOrder.metrics.sampleCount) }}</td>
+                    <td :class="metricTone(focusedFamilyRow.confirmationOrder.metrics.avgReturnPct)"><b>{{ signedPct(focusedFamilyRow.confirmationOrder.metrics.avgReturnPct) }}</b></td>
+                    <td>{{ cleanPf(focusedFamilyRow.confirmationOrder.metrics.profitFactorLabel) }}</td>
+                    <td :class="metricTone(focusedFamilyRow.confirmationOrder.metrics.dailyTStat)">
+                      {{ focusedFamilyRow.confirmationOrder.metrics.dailyTStat != null ? `${focusedFamilyRow.confirmationOrder.metrics.dailyTStat > 0 ? "+" : ""}${number(focusedFamilyRow.confirmationOrder.metrics.dailyTStat, 2)}` : "-" }}
+                    </td>
+                    <td class="negative">{{ pct(focusedFamilyRow.confirmationOrder.metrics.sleeveMaxDrawdownPct) }}</td>
+                    <td :class="metricTone(focusedFamilyRow.confirmationOrder.executionStats.slip30AvgReturnPct)">
+                      {{ signedPct(focusedFamilyRow.confirmationOrder.executionStats.slip30AvgReturnPct) }}
+                    </td>
+                    <td :class="metricTone(focusedFamilyRow.confirmationOrder.executionStats.evPerSignalPct)">
+                      {{ signedPct(focusedFamilyRow.confirmationOrder.executionStats.evPerSignalPct) }}
+                    </td>
+                    <td :class="metricTone(focusedFamilyRow.confirmationOrder.executionStats.missedSignalsOpenAvgPct)">
+                      {{ signedPct(focusedFamilyRow.confirmationOrder.executionStats.missedSignalsOpenAvgPct) }}
+                    </td>
+                  </tr>
+                </tbody>
+              </table>
             </div>
           </div>
 
@@ -1095,6 +1199,14 @@
               <p>{{ pol.description }}</p>
             </div>
           </div>
+
+          <div v-if="payload.methodology?.confirmation_order" class="confirmation-method-box">
+            <strong>隔日轉強確認觸價買單（停損限價 +1%～+3%）與為何不提供低接限價單</strong>
+            <p>
+              經 10 年全市場 Point-in-Time 回測驗證，被動低接限價單（掛平盤、-1%／-2%、MA5 或 3 日拉回）在所有順勢家族皆因逆向選擇（漏掉大漲贏家、100% 承接轉弱股）顯著落後隔日開盤，因此系統不提供低接掛單價。
+              反之，針對已驗證具正面過濾效益之家族（年度高點附近、月線回檔、Signed-volume 量價延續），系統並列提供預先宣告之「隔日停損限價單」：以官方升降單位取整，觸價啟動為昨收 +1% 無條件進位、最高限價為昨收 +3% 無條件捨去，限次一交易日有效，回測計入買方 15 bps（另附 30 bps 重滑價壓力測試）與賣方 10 bps 滑價，且盤中成交當日仍保守計停損、不偷看當日高點。
+            </p>
+          </div>
         </div>
 
         <div class="card cost-card">
@@ -1201,6 +1313,7 @@ import {
   filterAndSortSignals,
   formatGateReason,
   formatProfitFactor,
+  hasExecutableConfirmationOrder,
   hasExecutableTradePlan,
   isStressFragile,
   isStressThin,
@@ -1289,6 +1402,7 @@ const tabs = computed(() => [
 const signalCounts = computed(() => {
   let actionable = 0;
   let tradePlan = 0;
+  let confirmationOrder = 0;
   let watchOpen = 0;
   let chipWait = 0;
   let integratedWait = 0;
@@ -1302,6 +1416,7 @@ const signalCounts = computed(() => {
     if (isAct) actionable += 1;
     else researchOnly += 1;
     if (hasExecutableTradePlan(item, ctx)) tradePlan += 1;
+    if (hasExecutableConfirmationOrder(item, ctx)) confirmationOrder += 1;
     if (isAct && effDecision === "wait_entry_open") watchOpen += 1;
     if (isAct && effDecision === "wait_chip_confirmation") chipWait += 1;
     if (isAct && effDecision === "wait_integrated_confirmation") integratedWait += 1;
@@ -1316,6 +1431,7 @@ const signalCounts = computed(() => {
     all: allSignals.value.length,
     actionable,
     tradePlan,
+    confirmationOrder,
     watchOpen,
     chipWait,
     integratedWait,
@@ -1340,10 +1456,15 @@ const signalBuckets = computed(() => {
   const list = [
     { id: "all", label: "全部", count: c.all, tone: "" },
     { id: "trade_plan", label: "可執行計畫", count: c.tradePlan, tone: "tone-pass" },
+  ];
+  if (c.confirmationOrder > 0 || signalBucket.value === "confirmation_order") {
+    list.push({ id: "confirmation_order", label: "可掛觸價買單", count: c.confirmationOrder, tone: "tone-pass" });
+  }
+  list.push(
     { id: "actionable", label: "門檻通過", count: c.actionable, tone: "tone-pass" },
     { id: "avoid", label: "出貨避開", count: c.avoid, tone: "tone-avoid" },
     { id: "research_only", label: "僅研究觀察", count: c.researchOnly, tone: "tone-muted" },
-  ];
+  );
   if (c.watchOpen > 0 || signalBucket.value === "watch_open") {
     list.push({ id: "watch_open", label: "待隔日開盤", count: c.watchOpen, tone: "tone-accent" });
   }
@@ -1512,6 +1633,19 @@ function itemDateStatus(item) {
 }
 function hasStrategyTradePlan(item) {
   return hasExecutableTradePlan(item, signalDateContext.value);
+}
+function hasConfirmationOrder(item) {
+  return hasExecutableConfirmationOrder(item, signalDateContext.value);
+}
+function confirmationStopLabel(co) {
+  const low = finite(co?.stop_price_at_trigger);
+  const high = finite(co?.stop_price_at_cap);
+  if (low != null && high != null) {
+    return low === high ? money(low) : `${money(low)}–${money(high)}`;
+  }
+  if (low != null) return money(low);
+  if (high != null) return money(high);
+  return "-";
 }
 function marketViewMeta(view) {
   return describeMarketView(view);
@@ -2063,6 +2197,56 @@ onMounted(() => load(false));
 .source-list { display: flex; flex-wrap: wrap; gap: .45rem; }
 .source-list a { padding: .36rem .7rem; border-radius: 999px; background: var(--accent-weak); color: var(--accent); text-decoration: none; font-size: .78rem; font-weight: 700; }
 .source-list a:hover { text-decoration: underline; }
+
+/* Confirmation Conditional Order (Buy-Stop-Limit +1%..+3%) */
+.confirmation-order-block {
+  margin-top: .55rem;
+  padding: .62rem .75rem;
+  border: 1px solid rgba(23, 92, 115, .32);
+  border-left: 3px solid var(--lab-teal);
+  border-radius: 10px;
+  background: rgba(23, 92, 115, .04);
+  display: flex;
+  flex-direction: column;
+  gap: .45rem;
+}
+.co-head { display: flex; align-items: center; justify-content: space-between; gap: .5rem; flex-wrap: wrap; }
+.co-head strong { font-size: .8rem; color: var(--lab-teal); }
+.co-pill {
+  padding: .12rem .48rem;
+  border-radius: 999px;
+  background: rgba(23, 92, 115, .12);
+  color: var(--lab-teal);
+  font-size: .72rem;
+  font-weight: 700;
+  white-space: nowrap;
+}
+.co-grid { background: var(--card, #fff); }
+.co-footnote { margin: 0; font-size: .73rem; color: var(--muted); line-height: 1.48; }
+.confirmation-compare-card {
+  margin-top: .85rem;
+  padding: .78rem .88rem;
+  border: 1px solid rgba(23, 92, 115, .26);
+  border-radius: 10px;
+  background: rgba(23, 92, 115, .03);
+  display: flex;
+  flex-direction: column;
+  gap: .6rem;
+}
+.co-compare-head { display: flex; align-items: flex-start; justify-content: space-between; gap: .75rem; flex-wrap: wrap; }
+.co-compare-head strong { display: block; font-size: .86rem; color: var(--lab-teal); }
+.co-compare-head small { display: block; margin-top: .16rem; font-size: .76rem; color: var(--muted); }
+.co-highlight-row { background: rgba(23, 92, 115, .06); }
+.confirmation-method-box {
+  margin-top: .85rem;
+  padding: .72rem .85rem;
+  border: 1px solid rgba(23, 92, 115, .26);
+  border-left: 3px solid var(--lab-teal);
+  border-radius: 10px;
+  background: rgba(23, 92, 115, .035);
+}
+.confirmation-method-box strong { display: block; font-size: .84rem; color: var(--lab-teal); margin-bottom: .3rem; }
+.confirmation-method-box p { margin: 0; font-size: .79rem; color: var(--text-2); line-height: 1.58; }
 
 @media (max-width: 1020px) {
   .detail-metrics-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }

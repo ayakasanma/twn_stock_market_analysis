@@ -38,6 +38,19 @@ ROUND_TRIP_COST_PCT = BUY_COMMISSION_PCT + SELL_COMMISSION_PCT + SELL_TAX_PCT
 ADDITIONAL_STRESS_COST_PCT = 0.20
 NEXT_OPEN_RESEARCH_FAMILIES = {"trend_filtered_reversion", "annual_high_proximity"}
 NEXT_OPEN_HOLD_FAMILIES = {"persistent_momentum", "signed_volume_continuation"}
+CONFIRMATION_ORDER_VERSION = "buy_stop_limit_p1_p3_v1"
+CONFIRMATION_ORDER_FAMILIES = frozenset(
+    {
+        "annual_high_proximity",
+        "ma20_pullback",
+        "signed_volume_continuation",
+    }
+)
+CONFIRMATION_ORDER_TRIGGER_PCT = 1.0
+CONFIRMATION_ORDER_LIMIT_CAP_PCT = 3.0
+CONFIRMATION_ORDER_BUY_SLIPPAGE_BPS = 15.0
+CONFIRMATION_ORDER_STRESS_BUY_SLIPPAGE_BPS = 30.0
+CONFIRMATION_ORDER_VALID_SESSIONS = 1
 
 MARKET_VIEW_CALIBRATION_ID = "mv_ahp_downside_vol_v2"
 ANNUAL_HIGH_PROXIMITY_CENTER = 0.75
@@ -2490,6 +2503,615 @@ def _stock_slices(features: pd.DataFrame) -> tuple[pd.DataFrame, np.ndarray, lis
     return sorted_features, sids_arr, starts, ends
 
 
+def _tw_tick_size(price: float) -> float:
+    """Official TWSE/TPEx price tick size grid (effective since 2015-06-01)."""
+    if price < 10.0:
+        return 0.01
+    if price < 50.0:
+        return 0.05
+    if price < 100.0:
+        return 0.10
+    if price < 500.0:
+        return 0.50
+    if price < 1000.0:
+        return 1.00
+    return 5.00
+
+
+def _floor_tw_tick(price: float) -> float | None:
+    if not math.isfinite(price) or price <= 0.0:
+        return None
+    tick = _tw_tick_size(price)
+    val = round(math.floor(price / tick + 1e-9) * tick, 2)
+    return val if math.isfinite(val) and val > 0.0 else None
+
+
+def _ceil_tw_tick(price: float) -> float | None:
+    if not math.isfinite(price) or price <= 0.0:
+        return None
+    tick = _tw_tick_size(price)
+    val = round(math.ceil(price / tick - 1e-9) * tick, 2)
+    return val if math.isfinite(val) and val > 0.0 else None
+
+
+def _net_long_return_with_buy_slippage(
+    entry_price: float,
+    exit_price: float,
+    buy_slippage_bps: float,
+) -> float:
+    if (
+        not math.isfinite(entry_price)
+        or not math.isfinite(exit_price)
+        or entry_price <= 0.0
+        or exit_price <= 0.0
+    ):
+        return float("nan")
+    slip_buy = 1.0 + buy_slippage_bps / 10000.0
+    slip_sell = 1.0 - SLIPPAGE_BPS_PER_SIDE / 10000.0
+    ratio = exit_price / entry_price
+    if not math.isfinite(ratio):
+        return float("nan")
+    net = (ratio * (slip_sell / slip_buy) - 1.0) * 100.0 - ROUND_TRIP_COST_PCT
+    return net if math.isfinite(net) else float("nan")
+
+
+def _managed_exit_intraday_arrays_core(
+    opens: list[float],
+    highs: list[float],
+    lows: list[float],
+    closes: list[float],
+    date_strs: list[str],
+    start: int,
+    end: int,
+    entry_price: float,
+    definition: StrategyDefinition,
+    *,
+    intraday_fill: bool,
+) -> tuple[float, str, str, float, float, int]:
+    """Conservative exit simulation for intraday-triggered conditional entries.
+
+    When filled at the opening auction (`intraday_fill=False`), semantics match
+    ``_managed_exit_arrays_core`` identically. When filled intraday on bar
+    ``start``, risk stops are still enforced on bar ``start`` while profit
+    targets and trailing-stop peak updates wait until ``start + 1`` so an
+    earlier intraday high can never be credited as post-entry profit.
+    """
+    if not intraday_fill:
+        return _managed_exit_arrays_core(
+            opens, highs, lows, closes, date_strs, start, end, entry_price, definition
+        )
+    stop = entry_price * (1.0 - definition.stop_pct / 100.0)
+    uses_bracket = definition.exit_policy == "bracket_trailing"
+    target = (
+        entry_price * (1.0 + definition.target_pct / 100.0)
+        if uses_bracket and definition.target_pct > 0
+        else None
+    )
+    peak = entry_price
+    trailing_trigger = entry_price * 1.08
+    trailing_floor = entry_price * 1.01
+    trailing_active = False
+    exit_price = closes[end - 1]
+    exit_date = date_strs[end - 1]
+    reason = "time_stop"
+    holding_bars = max(1, end - start)
+    max_high = -math.inf
+    min_low = math.inf
+    seen = False
+    for idx in range(start, end):
+        open_ = opens[idx]
+        high = highs[idx]
+        low = lows[idx]
+        close_ = closes[idx]
+        if idx == start:
+            c_hi = entry_price if entry_price > close_ else close_
+            if c_hi > max_high:
+                max_high = c_hi
+            if low < min_low:
+                min_low = low
+            seen = True
+            if low <= stop:
+                exit_price = stop
+                reason = "risk_stop_fill_bar"
+                exit_date = date_strs[idx]
+                holding_bars = 1
+                break
+            if close_ > peak:
+                peak = close_
+            continue
+        if high > max_high:
+            max_high = high
+        if low < min_low:
+            min_low = low
+        seen = True
+        if open_ <= stop:
+            exit_price, reason = open_, "gap_stop"
+            exit_date = date_strs[idx]
+            holding_bars = idx - start + 1
+            break
+        if target is not None and low <= stop and high >= target:
+            exit_price, reason = stop, "stop_first_same_bar"
+            exit_date = date_strs[idx]
+            holding_bars = idx - start + 1
+            break
+        if low <= stop:
+            exit_price = stop
+            reason = "trailing_stop" if trailing_active else "risk_stop"
+            exit_date = date_strs[idx]
+            holding_bars = idx - start + 1
+            break
+        if target is not None and high >= target:
+            exit_price, reason = target, "target"
+            exit_date = date_strs[idx]
+            holding_bars = idx - start + 1
+            break
+        if high > peak:
+            peak = high
+        if uses_bracket and peak >= trailing_trigger:
+            trailing = peak * 0.93
+            if trailing < trailing_floor:
+                trailing = trailing_floor
+            if trailing > stop:
+                stop = trailing
+                trailing_active = True
+    mfe = (max_high / entry_price - 1.0) * 100.0 if seen else 0.0
+    mae = (min_low / entry_price - 1.0) * 100.0 if seen else 0.0
+    return exit_price, exit_date, reason, mfe, mae, holding_bars
+
+
+def _empty_confirmation_order_family(family: str) -> dict[str, Any]:
+    empty_metrics = summarize_trades(pd.DataFrame())
+    gate = _family_evidence_gate({"status": "insufficient", "metrics": empty_metrics}, "long")
+    return {
+        "order_type": "buy_stop_limit",
+        "version": CONFIRMATION_ORDER_VERSION,
+        "family": family,
+        "status": "insufficient",
+        "trigger_pct": CONFIRMATION_ORDER_TRIGGER_PCT,
+        "limit_cap_pct": CONFIRMATION_ORDER_LIMIT_CAP_PCT,
+        "valid_sessions": CONFIRMATION_ORDER_VALID_SESSIONS,
+        "buy_slippage_bps": CONFIRMATION_ORDER_BUY_SLIPPAGE_BPS,
+        "stress_buy_slippage_bps": CONFIRMATION_ORDER_STRESS_BUY_SLIPPAGE_BPS,
+        "evidence_gate": gate,
+        "metrics": empty_metrics,
+        "robustness": _walk_forward_robustness(pd.DataFrame(), "long"),
+        "execution_stats": {
+            "total_signals": 0,
+            "filled_signals": 0,
+            "unfilled_signals": 0,
+            "fill_rate_pct": None,
+            "open_fill_share_pct": None,
+            "intraday_stop_share_pct": None,
+            "intraday_cap_limit_share_pct": None,
+            "ev_per_signal_pct": None,
+            "baseline_open_avg_return_pct": None,
+            "filled_signals_open_avg_pct": None,
+            "missed_signals_open_avg_pct": None,
+            "slip30_avg_return_pct": None,
+            "slip30_profit_factor": None,
+            "slip30_daily_t_stat": None,
+        },
+    }
+
+
+def evaluate_confirmation_order_families(
+    features: pd.DataFrame,
+    masks: dict[str, pd.Series],
+    family_payloads: dict[str, dict[str, Any]],
+    evaluation_start_iso: str,
+) -> dict[str, dict[str, Any]]:
+    """Evaluate the predeclared next-day Buy-Stop-Limit (+1% to +3%) execution mode
+    strictly out-of-sample on the exact walk-forward-selected variants of
+    ``CONFIRMATION_ORDER_FAMILIES``.
+
+    Zero re-fitting: uses each family's already-selected per-year walk-forward
+    variants from ``family_payloads``, enforces official TWSE/TPEx tick grids,
+    strict queue priority on intraday cap fills, conservative fill-bar
+    stop-first exits, and 15 bps buy slippage (+30 bps stress diagnostic).
+    """
+    results: dict[str, dict[str, Any]] = {
+        family: _empty_confirmation_order_family(family)
+        for family in sorted(CONFIRMATION_ORDER_FAMILIES)
+        if family in family_payloads
+    }
+    if features.empty or not results:
+        return results
+
+    def_by_id = {d.id: d for d in STRATEGIES}
+    selected_by_family_year: dict[str, dict[int, str]] = {}
+    needed_strategy_ids: set[str] = set()
+    for family in results:
+        sel_map: dict[int, str] = {}
+        for fold in (family_payloads.get(family) or {}).get("selections") or []:
+            yr = fold.get("test_year")
+            sid = fold.get("selected_strategy_id")
+            if yr is not None and sid in def_by_id:
+                sel_map[int(yr)] = str(sid)
+                needed_strategy_ids.add(str(sid))
+        selected_by_family_year[family] = sel_map
+
+    if not needed_strategy_ids:
+        return results
+
+    sorted_features, sids_arr, slice_starts, slice_ends = _stock_slices(features)
+    if sorted_features.empty:
+        return results
+
+    dates_ts = _coerce_canonical_dates(sorted_features["date"])
+    unique_ts = pd.Index(dates_ts.unique())
+    date_lookup = {ts: ts.strftime("%Y-%m-%d") for ts in unique_ts}
+    date_strs_all = dates_ts.map(date_lookup).tolist()
+    years_all = dates_ts.dt.year.to_numpy(dtype=np.int32).tolist()
+    opens_all = pd.to_numeric(sorted_features["open"], errors="coerce").to_numpy(dtype=float).tolist()
+    highs_all = pd.to_numeric(sorted_features["high"], errors="coerce").to_numpy(dtype=float).tolist()
+    lows_all = pd.to_numeric(sorted_features["low"], errors="coerce").to_numpy(dtype=float).tolist()
+    closes_all = pd.to_numeric(sorted_features["close"], errors="coerce").to_numpy(dtype=float).tolist()
+    vols_all = pd.to_numeric(sorted_features["volume"], errors="coerce").fillna(0.0).to_numpy(dtype=float).tolist()
+    has_seg = "research_segment_id" in sorted_features.columns
+    has_disc = "research_discontinuity" in sorted_features.columns
+    segs_all = sorted_features["research_segment_id"].to_numpy().tolist() if has_seg else None
+    discs_all = (
+        sorted_features["research_discontinuity"].fillna(False).to_numpy(dtype=bool).tolist()
+        if has_disc
+        else None
+    )
+
+    mask_arrays = {
+        strategy_id: (
+            masks[strategy_id].reindex(sorted_features.index).fillna(False).to_numpy(dtype=bool)
+            if strategy_id in masks
+            else np.zeros(len(sorted_features), dtype=bool)
+        )
+        for strategy_id in needed_strategy_ids
+    }
+
+    max_horizon = max(HORIZONS)
+    trigger_mult = 1.0 + CONFIRMATION_ORDER_TRIGGER_PCT / 100.0
+    cap_mult = 1.0 + CONFIRMATION_ORDER_LIMIT_CAP_PCT / 100.0
+
+    # Per-family accumulators for OOS trades and paired baseline-signal audit
+    trade_cols: dict[str, dict[str, list[Any]]] = {
+        family: {
+            "stock_id": [],
+            "strategy_id": [],
+            "signal_date": [],
+            "entry_date": [],
+            "exit_date": [],
+            "year": [],
+            "return_pct": [],
+            "return_slip30_pct": [],
+            "mfe_pct": [],
+            "mae_pct": [],
+            "exit_reason": [],
+            "holding_bars": [],
+        }
+        for family in results
+    }
+    audit_cols: dict[str, dict[str, list[Any]]] = {
+        family: {
+            "filled": [],
+            "fill_mode": [],
+            "open_cf_ret": [],
+        }
+        for family in results
+    }
+
+    strategies_by_family: dict[str, list[StrategyDefinition]] = {}
+    for sid in sorted(needed_strategy_ids):
+        d = def_by_id[sid]
+        if d.family in results:
+            strategies_by_family.setdefault(d.family, []).append(d)
+
+    for g_start, g_end in zip(slice_starts, slice_ends):
+        stock_id = str(sids_arr[g_start])
+        g_len = g_end - g_start
+        g_opens = opens_all[g_start:g_end]
+        g_highs = highs_all[g_start:g_end]
+        g_lows = lows_all[g_start:g_end]
+        g_closes = closes_all[g_start:g_end]
+        g_vols = vols_all[g_start:g_end]
+        g_dates = date_strs_all[g_start:g_end]
+        g_years = years_all[g_start:g_end]
+        g_segs = segs_all[g_start:g_end] if segs_all is not None else None
+        g_discs = discs_all[g_start:g_end] if discs_all is not None else None
+
+        for family, fam_defs in strategies_by_family.items():
+            sel_map = selected_by_family_year[family]
+            tc = trade_cols[family]
+            ac = audit_cols[family]
+            for definition in fam_defs:
+                strategy_id = definition.id
+                signal_positions = np.flatnonzero(mask_arrays[strategy_id][g_start:g_end])
+                if not len(signal_positions):
+                    continue
+                primary_horizon = definition.primary_horizon
+                cooldown = definition.cooldown_days
+                last_entered_idx = -10_000
+                last_audit_idx = -10_000
+
+                for raw_signal_idx in signal_positions:
+                    signal_idx = int(raw_signal_idx)
+                    sig_date = g_dates[signal_idx]
+                    if sig_date < evaluation_start_iso:
+                        continue
+                    t1_idx = signal_idx + 1
+                    if t1_idx >= g_len or signal_idx + max_horizon >= g_len:
+                        continue
+                    if g_segs is not None:
+                        signal_segment = g_segs[signal_idx]
+                        window_end = signal_idx + max_horizon + 1
+                        if g_segs[window_end - 1] != signal_segment:
+                            continue
+                        if any(seg != signal_segment for seg in g_segs[signal_idx:window_end]):
+                            continue
+                        if g_discs is not None and g_discs[signal_idx]:
+                            continue
+                    raw_t1_open = g_opens[t1_idx]
+                    if not math.isfinite(raw_t1_open) or raw_t1_open <= 0.0 or g_vols[t1_idx] <= 0.0:
+                        continue
+                    t1_open = round(raw_t1_open, 8)
+                    sig_close = g_closes[signal_idx]
+                    if not math.isfinite(sig_close) or sig_close <= 0.0:
+                        continue
+                    t1_high = g_highs[t1_idx]
+                    t1_low = g_lows[t1_idx]
+                    if t1_high == t1_low and t1_open >= sig_close * 1.095:
+                        continue
+
+                    in_cd = (signal_idx - last_entered_idx) <= cooldown
+                    audit_eligible = (signal_idx - last_audit_idx) > cooldown
+                    if audit_eligible:
+                        last_audit_idx = signal_idx
+                    if in_cd and not audit_eligible:
+                        continue
+
+                    trig = _ceil_tw_tick(sig_close * trigger_mult)
+                    cap = _floor_tw_tick(sig_close * cap_mult)
+                    filled = False
+                    fill_price = float("nan")
+                    fill_mode = "unfilled"
+                    intraday_fill = False
+
+                    if trig is not None and cap is not None and 0.0 < trig <= cap:
+                        if trig <= t1_open <= cap:
+                            filled = True
+                            fill_price = t1_open
+                            fill_mode = "open_fill"
+                            intraday_fill = False
+                        elif t1_open > cap:
+                            if t1_low < cap:
+                                filled = True
+                                fill_price = round(cap, 8)
+                                fill_mode = "intraday_cap_limit"
+                                intraday_fill = True
+                        elif t1_high > trig:
+                            filled = True
+                            fill_price = round(trig, 8)
+                            fill_mode = "intraday_stop"
+                            intraday_fill = True
+
+                    sig_year = g_years[signal_idx]
+                    is_selected_oos = sel_map.get(sig_year) == strategy_id
+
+                    if filled and not in_cd:
+                        last_entered_idx = signal_idx
+                        if is_selected_oos:
+                            prim_end = t1_idx + primary_horizon
+                            exit_p, exit_d, exit_r, mfe, mae, h_bars = _managed_exit_intraday_arrays_core(
+                                g_opens,
+                                g_highs,
+                                g_lows,
+                                g_closes,
+                                g_dates,
+                                t1_idx,
+                                prim_end,
+                                fill_price,
+                                definition,
+                                intraday_fill=intraday_fill,
+                            )
+                            ret_std = _net_long_return_with_buy_slippage(
+                                fill_price, exit_p, CONFIRMATION_ORDER_BUY_SLIPPAGE_BPS
+                            )
+                            ret_s30 = _net_long_return_with_buy_slippage(
+                                fill_price, exit_p, CONFIRMATION_ORDER_STRESS_BUY_SLIPPAGE_BPS
+                            )
+                            tc["stock_id"].append(stock_id)
+                            tc["strategy_id"].append(strategy_id)
+                            tc["signal_date"].append(sig_date)
+                            tc["entry_date"].append(g_dates[t1_idx])
+                            tc["exit_date"].append(exit_d)
+                            tc["year"].append(sig_year)
+                            tc["return_pct"].append(ret_std)
+                            tc["return_slip30_pct"].append(ret_s30)
+                            tc["mfe_pct"].append(mfe)
+                            tc["mae_pct"].append(mae)
+                            tc["exit_reason"].append(exit_r)
+                            tc["holding_bars"].append(h_bars)
+
+                    if audit_eligible and is_selected_oos:
+                        prim_end = t1_idx + primary_horizon
+                        cf_exit_p, _, _, _, _, _ = _managed_exit_arrays_core(
+                            g_opens,
+                            g_highs,
+                            g_lows,
+                            g_closes,
+                            g_dates,
+                            t1_idx,
+                            prim_end,
+                            t1_open,
+                            definition,
+                        )
+                        ac["filled"].append(filled)
+                        ac["fill_mode"].append(fill_mode)
+                        ac["open_cf_ret"].append(_net_long_return(t1_open, cf_exit_p))
+
+    for family in results:
+        tdf = pd.DataFrame(trade_cols[family])
+        adf = pd.DataFrame(audit_cols[family])
+        if not tdf.empty:
+            tdf = _attach_summary_codes(tdf)
+            metrics = summarize_trades(tdf, "return_pct")
+            slip30_metrics = summarize_trades(tdf, "return_slip30_pct")
+            robustness = _walk_forward_robustness(tdf, "long")
+        else:
+            metrics = summarize_trades(pd.DataFrame())
+            slip30_metrics = metrics
+            robustness = _walk_forward_robustness(pd.DataFrame(), "long")
+
+        status = "ready" if int(metrics.get("sample_count") or 0) >= 30 else "insufficient"
+        gate = _family_evidence_gate({"status": status, "metrics": metrics}, "long")
+
+        total_sig = int(len(adf))
+        if total_sig > 0:
+            filled_mask = adf["filled"].to_numpy(dtype=bool)
+            filled_n = int(filled_mask.sum())
+            unfilled_n = total_sig - filled_n
+            fill_rate = filled_n / total_sig
+            cf_arr = pd.to_numeric(adf["open_cf_ret"], errors="coerce").to_numpy(dtype=np.float64)
+            all_open_mean = _safe_mean_np(cf_arr[np.isfinite(cf_arr)])
+            filled_cf = cf_arr[filled_mask]
+            filled_cf = filled_cf[np.isfinite(filled_cf)]
+            unfilled_cf = cf_arr[~filled_mask]
+            unfilled_cf = unfilled_cf[np.isfinite(unfilled_cf)]
+            filled_open_mean = _safe_mean_np(filled_cf) if len(filled_cf) else None
+            unfilled_open_mean = _safe_mean_np(unfilled_cf) if len(unfilled_cf) else None
+            modes = adf.loc[filled_mask, "fill_mode"] if filled_n > 0 else pd.Series(dtype=str)
+            open_share = float((modes == "open_fill").mean()) * 100.0 if filled_n > 0 else None
+            stop_share = float((modes == "intraday_stop").mean()) * 100.0 if filled_n > 0 else None
+            cap_share = float((modes == "intraday_cap_limit").mean()) * 100.0 if filled_n > 0 else None
+        else:
+            filled_n = 0
+            unfilled_n = 0
+            fill_rate = 0.0
+            all_open_mean = None
+            filled_open_mean = None
+            unfilled_open_mean = None
+            open_share = None
+            stop_share = None
+            cap_share = None
+
+        avg_ret = _finite(metrics.get("avg_return_pct"), 4)
+        ev_per_sig = (
+            _finite(fill_rate * avg_ret, 4)
+            if (total_sig > 0 and avg_ret is not None)
+            else None
+        )
+        results[family] = {
+            "order_type": "buy_stop_limit",
+            "version": CONFIRMATION_ORDER_VERSION,
+            "family": family,
+            "status": status,
+            "trigger_pct": CONFIRMATION_ORDER_TRIGGER_PCT,
+            "limit_cap_pct": CONFIRMATION_ORDER_LIMIT_CAP_PCT,
+            "valid_sessions": CONFIRMATION_ORDER_VALID_SESSIONS,
+            "buy_slippage_bps": CONFIRMATION_ORDER_BUY_SLIPPAGE_BPS,
+            "stress_buy_slippage_bps": CONFIRMATION_ORDER_STRESS_BUY_SLIPPAGE_BPS,
+            "evidence_gate": gate,
+            "metrics": metrics,
+            "robustness": robustness,
+            "execution_stats": {
+                "total_signals": total_sig,
+                "filled_signals": filled_n,
+                "unfilled_signals": unfilled_n,
+                "fill_rate_pct": _finite(fill_rate * 100.0, 2) if total_sig > 0 else None,
+                "open_fill_share_pct": _finite(open_share, 1),
+                "intraday_stop_share_pct": _finite(stop_share, 1),
+                "intraday_cap_limit_share_pct": _finite(cap_share, 1),
+                "ev_per_signal_pct": ev_per_sig,
+                "baseline_open_avg_return_pct": _finite(all_open_mean, 3),
+                "filled_signals_open_avg_pct": _finite(filled_open_mean, 3),
+                "missed_signals_open_avg_pct": _finite(unfilled_open_mean, 3),
+                "slip30_avg_return_pct": _finite(slip30_metrics.get("avg_return_pct"), 3),
+                "slip30_profit_factor": _finite(slip30_metrics.get("profit_factor"), 3),
+                "slip30_daily_t_stat": _finite(slip30_metrics.get("daily_t_stat"), 3),
+            },
+        }
+    return results
+
+
+def build_confirmation_order_plan(
+    *,
+    close: float,
+    definition: StrategyDefinition,
+    family_confirmation: dict[str, Any] | None,
+    parent_evidence_gate: dict[str, Any] | None,
+    signal_age_bars: int,
+) -> dict[str, Any] | None:
+    """Construct a concrete next-day Buy-Stop-Limit (+1% to +3%) conditional order plan.
+
+    Returns None unless the family is predeclared in ``CONFIRMATION_ORDER_FAMILIES``,
+    the signal is fresh on ``as_of`` (``signal_age_bars == 0``), BOTH the parent
+    family gate and the confirmation-order OOS gate pass, and valid TWSE/TPEx
+    tick prices satisfy ``0 < trigger_price <= limit_cap_price``.
+    """
+    if definition.family not in CONFIRMATION_ORDER_FAMILIES:
+        return None
+    if definition.direction != "long" or signal_age_bars != 0:
+        return None
+    if not (parent_evidence_gate and parent_evidence_gate.get("actionable") is True):
+        return None
+    if not isinstance(family_confirmation, dict):
+        return None
+    conf_gate = family_confirmation.get("evidence_gate")
+    if not (isinstance(conf_gate, dict) and conf_gate.get("actionable") is True):
+        return None
+    if not math.isfinite(close) or close <= 0.0:
+        return None
+
+    trigger_price = _ceil_tw_tick(close * (1.0 + CONFIRMATION_ORDER_TRIGGER_PCT / 100.0))
+    limit_cap_price = _floor_tw_tick(close * (1.0 + CONFIRMATION_ORDER_LIMIT_CAP_PCT / 100.0))
+    if trigger_price is None or limit_cap_price is None or trigger_price > limit_cap_price:
+        return None
+
+    stop_at_trigger = (
+        _floor_tw_tick(trigger_price * (1.0 - definition.stop_pct / 100.0))
+        if definition.stop_pct > 0
+        else None
+    )
+    stop_at_cap = (
+        _floor_tw_tick(limit_cap_price * (1.0 - definition.stop_pct / 100.0))
+        if definition.stop_pct > 0
+        else None
+    )
+    conf_metrics = family_confirmation.get("metrics") or {}
+    conf_rob = family_confirmation.get("robustness") or {}
+    exec_stats = family_confirmation.get("execution_stats") or {}
+    return {
+        "order_type": "buy_stop_limit",
+        "version": CONFIRMATION_ORDER_VERSION,
+        "label": "隔日轉強確認觸價買單（停損限價 +1%～+3%）",
+        "trigger_price": trigger_price,
+        "limit_cap_price": limit_cap_price,
+        "price_range": [trigger_price, limit_cap_price],
+        "trigger_pct": CONFIRMATION_ORDER_TRIGGER_PCT,
+        "limit_cap_pct": CONFIRMATION_ORDER_LIMIT_CAP_PCT,
+        "valid_sessions": CONFIRMATION_ORDER_VALID_SESSIONS,
+        "stop_pct": definition.stop_pct,
+        "stop_price_at_trigger": stop_at_trigger,
+        "stop_price_at_cap": stop_at_cap,
+        "time_stop_days": definition.primary_horizon,
+        "exit_policy": definition.exit_policy,
+        "buy_slippage_bps_assumed": CONFIRMATION_ORDER_BUY_SLIPPAGE_BPS,
+        "evidence_gate": dict(conf_gate),
+        "oos_comparison": {
+            "sample_count": int(conf_metrics.get("sample_count") or 0),
+            "fill_rate_pct": _finite(exec_stats.get("fill_rate_pct"), 2),
+            "avg_return_pct": _finite(conf_metrics.get("avg_return_pct"), 3),
+            "profit_factor": _finite(conf_metrics.get("profit_factor"), 3),
+            "daily_t_stat": _finite(conf_metrics.get("daily_t_stat"), 3),
+            "sleeve_max_drawdown_pct": _finite(conf_metrics.get("sleeve_max_drawdown_pct"), 2),
+            "ev_per_signal_pct": _finite(exec_stats.get("ev_per_signal_pct"), 3),
+            "missed_signals_open_avg_pct": _finite(exec_stats.get("missed_signals_open_avg_pct"), 3),
+            "slip30_avg_return_pct": _finite(exec_stats.get("slip30_avg_return_pct"), 3),
+            "cost_stress_pass": conf_rob.get("cost_stress_pass"),
+        },
+        "execution_note": (
+            "需使用券商智慧條件單（觸價停損限價）：次日盤中站上觸價才啟動委託，最高追價不超過上限；"
+            "未觸及觸價或開盤跳空高於上限且未回落則自動不成交。觸價單具盤中滑價風險，須併同籌碼與估值審視。"
+        ),
+    }
+
+
 def _current_signal_rows(
     features: pd.DataFrame,
     masks: dict[str, pd.Series],
@@ -2667,6 +3289,13 @@ def _current_signal_rows(
                 if is_next_open_plan and definition.stop_pct > 0
                 else None
             )
+            confirmation_order = build_confirmation_order_plan(
+                close=close,
+                definition=definition,
+                family_confirmation=(family_payloads.get(definition.family) or {}).get("confirmation_order"),
+                parent_evidence_gate=evidence_gate,
+                signal_age_bars=age,
+            )
             current.append(
                 {
                     "stock_id": sid,
@@ -2697,6 +3326,7 @@ def _current_signal_rows(
                         "reference_close_stop": ref_close_stop,
                         "live_fill_verified": False,
                     } if is_next_open_plan else None,
+                    "confirmation_order": confirmation_order,
                     "exit": {
                         "stop": _finite(stop, 2),
                         "targets": finite_targets,
@@ -2878,6 +3508,7 @@ def _stock_decision_rows(
                         else definition.description
                     ),
                 },
+                "confirmation_order": None,
                 "exit": {
                     "stop": None,
                     "targets": [],
@@ -3171,6 +3802,7 @@ def _apply_current_chip_confirmations(
                 "range": [],
                 "valid_bars": 0,
             }
+            item["confirmation_order"] = None
             item["exit"] = {
                 **(item.get("exit") or {}),
                 "stop": None,
@@ -3189,6 +3821,7 @@ def _apply_current_chip_confirmations(
                 "range": [],
                 "valid_bars": 0,
             }
+            item["confirmation_order"] = None
             item["exit"] = {
                 **(item.get("exit") or {}),
                 "stop": None,
@@ -3321,6 +3954,15 @@ def build_strategy_lab_payload(db: Session, as_of: date | None = None) -> dict[s
         )
         for family in sorted(families)
     }
+    confirmation_orders_by_family = evaluate_confirmation_order_families(
+        features,
+        masks,
+        family_payloads,
+        evaluation_start.isoformat(),
+    )
+    for family, conf_payload in confirmation_orders_by_family.items():
+        if family in family_payloads:
+            family_payloads[family]["confirmation_order"] = conf_payload
     family_evidence_gates = {
         family: _family_evidence_gate(payload, str(payload.get("direction") or "long"))
         for family, payload in family_payloads.items()
@@ -3501,6 +4143,19 @@ def build_strategy_lab_payload(db: Session, as_of: date | None = None) -> dict[s
                 "max_tdcc_stale_days": int(MAX_TDCC_STALE_DAYS),
                 "history_boundary": "recent overlay only; excluded from long-horizon technical metrics",
             },
+            "confirmation_order": {
+                "version": CONFIRMATION_ORDER_VERSION,
+                "order_type": "buy_stop_limit",
+                "families": sorted(CONFIRMATION_ORDER_FAMILIES),
+                "trigger_pct": CONFIRMATION_ORDER_TRIGGER_PCT,
+                "limit_cap_pct": CONFIRMATION_ORDER_LIMIT_CAP_PCT,
+                "valid_sessions": CONFIRMATION_ORDER_VALID_SESSIONS,
+                "tick_rounding": "twse_tpex_official_ceil_trigger_floor_cap",
+                "buy_slippage_bps": CONFIRMATION_ORDER_BUY_SLIPPAGE_BPS,
+                "stress_buy_slippage_bps": CONFIRMATION_ORDER_STRESS_BUY_SLIPPAGE_BPS,
+                "intraday_fill_bar_policy": "conservative_stop_first_no_day0_target_or_trailing_peak",
+                "passive_dip_limit_policy": "not_offered_due_to_empirical_adverse_selection",
+            },
             "market_view": {
                 "calibration_id": MARKET_VIEW_CALIBRATION_ID,
                 "source_report": "docs/reports/strategy_regression_analysis.md",
@@ -3586,6 +4241,7 @@ def build_strategy_lab_payload(db: Session, as_of: date | None = None) -> dict[s
             "受除權息、漲跌停、停牌與未還原價格影響的交易需再以逐筆或還原資料複核。",
             "策略研究層會在長交易空窗或極端原始價差處分段並隔離當前決策；原始圖表 OHLCV 不會因此被改寫。",
             "調參後表現可能過度擬合；因此同時顯示原始規則、優化版、逐年與 walk-forward 樣本外結果。",
+            "隔日轉強確認觸價買單（停損限價 +1%～+3%）僅提供予經樣本外驗證之特定家族，須透過券商智慧條件單執行且具盤中觸價滑價風險；低接限價單因 10 年實證逆向選擇顯著落後隔日開盤而不予提供。",
             "股票池以目前仍在 stock_basic 的上市櫃股票為主，可能存在下市櫃標的未納入的存活者偏誤。",
         ],
     }
@@ -3683,6 +4339,10 @@ def _strategy_source_watermark(db: Session) -> dict[str, dict[str, Any]]:
     output["market_view_calibration"] = {
         "id": MARKET_VIEW_CALIBRATION_ID,
         "weights": dict(_MARKET_VIEW_WEIGHTS),
+    }
+    output["confirmation_order"] = {
+        "version": CONFIRMATION_ORDER_VERSION,
+        "families": sorted(CONFIRMATION_ORDER_FAMILIES),
     }
     return _json_ready(output)
 

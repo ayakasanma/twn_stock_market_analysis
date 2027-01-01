@@ -12,6 +12,7 @@ import {
   filterAndSortSignals,
   formatGateReason,
   formatProfitFactor,
+  hasExecutableConfirmationOrder,
   hasExecutableTradePlan,
   isStressFragile,
   isStressThin,
@@ -720,3 +721,112 @@ test("buildSignalAlignment passes through backend alignment and computes client 
   assert.equal(aligned.severity, "none");
   assert.equal(aligned.summary, "");
 });
+
+test("hasExecutableConfirmationOrder enforces dual gates, vetoes, tick bounds, and date consistency", () => {
+  const validSignal = {
+    stock_id: "2330",
+    name: "台積電",
+    family: "annual_high_proximity",
+    as_of: "2026-12-24",
+    signal_date: "2026-12-24",
+    signal_age_bars: 0,
+    is_active_signal: true,
+    decision: "wait_entry_open",
+    final_decision: "wait_entry_open",
+    evidence_gate: { actionable: true, direction: "long" },
+    confirmation_order: {
+      order_type: "buy_stop_limit",
+      trigger_price: 1015.0,
+      limit_cap_price: 1030.0,
+      valid_sessions: 1,
+      evidence_gate: { actionable: true, status: "pass" },
+    },
+  };
+  const freshCtx = { latestKlineDate: "2026-12-24", payloadAsOf: "2026-12-24" };
+  const staleCtx = { latestKlineDate: "2026-12-28", payloadAsOf: "2026-12-24" };
+
+  assert.equal(hasExecutableConfirmationOrder(validSignal, freshCtx), true);
+  assert.equal(hasExecutableConfirmationOrder(validSignal, staleCtx), false);
+  assert.equal(
+    hasExecutableConfirmationOrder({ ...validSignal, final_decision: "wait_chip_confirmation" }, freshCtx),
+    false,
+  );
+  assert.equal(
+    hasExecutableConfirmationOrder({ ...validSignal, final_decision: "wait_integrated_confirmation" }, freshCtx),
+    false,
+  );
+  assert.equal(
+    hasExecutableConfirmationOrder({ ...validSignal, exit_alert: { triggered: true } }, freshCtx),
+    false,
+  );
+  assert.equal(
+    hasExecutableConfirmationOrder({ ...validSignal, evidence_gate: { actionable: false } }, freshCtx),
+    false,
+  );
+  assert.equal(
+    hasExecutableConfirmationOrder({
+      ...validSignal,
+      confirmation_order: { ...validSignal.confirmation_order, evidence_gate: { actionable: false } },
+    }, freshCtx),
+    false,
+  );
+  assert.equal(
+    hasExecutableConfirmationOrder({
+      ...validSignal,
+      confirmation_order: { ...validSignal.confirmation_order, trigger_price: 1040.0, limit_cap_price: 1030.0 },
+    }, freshCtx),
+    false,
+  );
+
+  assert.equal(
+    filterAndSortSignals([validSignal], { bucket: "confirmation_order", dateContext: freshCtx }).length,
+    1,
+  );
+  assert.equal(
+    filterAndSortSignals([validSignal], { bucket: "confirmation_order", dateContext: staleCtx }).length,
+    0,
+  );
+
+  const ev = buildStrategyEvidence({
+    families: [
+      family("annual_high_proximity", {
+        confirmation_order: {
+          order_type: "buy_stop_limit",
+          version: "buy_stop_limit_p1_p3_v1",
+          status: "ready",
+          trigger_pct: 1.0,
+          limit_cap_pct: 3.0,
+          valid_sessions: 1,
+          buy_slippage_bps: 15.0,
+          stress_buy_slippage_bps: 30.0,
+          evidence_gate: { actionable: true, status: "pass" },
+          metrics: { sample_count: 11735, avg_return_pct: 1.07, profit_factor: 1.19, daily_t_stat: 3.59 },
+          robustness: { stressed_avg_return_pct: 0.87, stressed_profit_factor: 1.15, cost_stress_pass: true },
+          execution_stats: {
+            total_signals: 13543,
+            filled_signals: 8437,
+            unfilled_signals: 5106,
+            fill_rate_pct: 62.3,
+            ev_per_signal_pct: 0.669,
+            missed_signals_open_avg_pct: -0.35,
+            slip30_avg_return_pct: 0.92,
+          },
+        },
+      }),
+    ],
+    evidence_policy: {
+      family_gates: {
+        annual_high_proximity: { actionable: true, status: "pass" },
+      },
+    },
+  });
+  assert.equal(ev.long.length, 1);
+  const co = ev.long[0].confirmationOrder;
+  assert.ok(co);
+  assert.equal(co.actionable, true);
+  assert.equal(co.executionStats.fillRatePct, 62.3);
+  assert.equal(co.executionStats.missedSignalsOpenAvgPct, -0.35);
+  assert.equal(co.metrics.dailyTStat, 3.59);
+  assert.equal(exitReasonLabel("risk_stop_fill_bar"), "盤中成交當日停損");
+});
+
