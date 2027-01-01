@@ -17,7 +17,12 @@ import numpy as np
 from backend.config import get_settings
 
 settings = get_settings()
-from backend.services.pattern_catalog import find_spec, get_catalog
+from backend.services.pattern_catalog import (
+    LOW_EDGE_REVERSAL_CANDLES,
+    find_spec,
+    get_catalog,
+    get_empirical_profile,
+)
 
 
 # ======================= utilities =======================
@@ -120,14 +125,145 @@ def _last_close(bars: list[dict]) -> float:
     return float(bars[-1]["close"])
 
 
+def _atr(bars: list[dict], end_idx: int | None = None, period: int = 14) -> float:
+    """計算至 end_idx 為止之 ATR；資料不足時以收盤價 2% 保守回退。"""
+    if not bars:
+        return 0.0
+    end = (len(bars) - 1) if end_idx is None else max(0, min(end_idx, len(bars) - 1))
+    start = max(1, end - period + 1)
+    trs: list[float] = []
+    for j in range(start, end + 1):
+        h = float(bars[j]["high"])
+        lo = float(bars[j]["low"])
+        pc = float(bars[j - 1]["close"])
+        tr = max(h - lo, abs(h - pc), abs(lo - pc))
+        if math.isfinite(tr) and tr > 0:
+            trs.append(tr)
+    if trs:
+        return sum(trs) / len(trs)
+    c = float(bars[end]["close"])
+    return max(0.01, c * 0.02) if c > 0 else 0.01
+
+
+def _bar_trend_context(bars: list[dict]) -> dict[str, Any]:
+    """計算最新一根 K 線之均線趨勢結構與波動基準（無前瞻）。"""
+    if not bars:
+        return {
+            "close": 0.0,
+            "ma20": None,
+            "ma60": None,
+            "atr14": 0.0,
+            "uptrend": False,
+            "downtrend": False,
+            "above_ma20": False,
+            "above_ma60": False,
+            "trend_state": "neutral",
+        }
+    closes = [float(b["close"]) for b in bars]
+    c = closes[-1]
+    ma20 = (sum(closes[-20:]) / 20.0) if len(closes) >= 20 else None
+    ma60 = (sum(closes[-60:]) / 60.0) if len(closes) >= 60 else None
+    above_ma20 = bool(ma20 is not None and c > ma20)
+    above_ma60 = bool(ma60 is not None and c > ma60)
+    uptrend = bool(ma20 is not None and ma60 is not None and c > ma20 and ma20 > ma60)
+    downtrend = bool(ma20 is not None and ma60 is not None and c < ma20 and ma20 < ma60)
+    if uptrend:
+        state = "uptrend"
+    elif downtrend:
+        state = "downtrend"
+    else:
+        state = "neutral"
+    return {
+        "close": c,
+        "ma20": ma20,
+        "ma60": ma60,
+        "atr14": _atr(bars, len(bars) - 1, 14),
+        "uptrend": uptrend,
+        "downtrend": downtrend,
+        "above_ma20": above_ma20,
+        "above_ma60": above_ma60,
+        "trend_state": state,
+    }
+
+
+def _is_trend_aligned(direction: str, trend_ctx: dict[str, Any]) -> bool:
+    if direction == "bullish":
+        if trend_ctx.get("ma60") is not None:
+            return bool(trend_ctx.get("uptrend"))
+        return bool(trend_ctx.get("above_ma20"))
+    if direction == "bearish":
+        if trend_ctx.get("ma60") is not None:
+            return bool(trend_ctx.get("downtrend"))
+        return bool(trend_ctx.get("ma20") is not None and not trend_ctx.get("above_ma20"))
+    return False
+
+
+def _ols_r2(xs: np.ndarray, ys: np.ndarray) -> float:
+    """回傳一階線性回歸決定係數 R^2；2 點或水平線回傳 1.0。"""
+    if len(xs) <= 2:
+        return 1.0
+    ss_tot = float(np.sum((ys - np.mean(ys)) ** 2))
+    if ss_tot <= 1e-12:
+        return 1.0
+    slope, intercept = np.polyfit(xs, ys, 1)
+    pred = slope * xs + intercept
+    ss_res = float(np.sum((ys - pred) ** 2))
+    return max(0.0, min(1.0, 1.0 - ss_res / ss_tot))
+
+
+def _is_pattern_alive(
+    direction: str,
+    close_now: float,
+    entry: float | None,
+    target: float | None,
+    stop: float | None,
+    *,
+    confirmed: bool | None = None,
+    neckline: float | None = None,
+) -> bool:
+    """驗證型態幾何合理且當日尚未觸發停損或已耗盡滿足點（清除殭屍型態）。"""
+    if not (math.isfinite(close_now) and close_now > 0.0):
+        return False
+    if direction not in ("bullish", "bearish"):
+        return True
+    if entry is None or target is None or stop is None:
+        return True
+    try:
+        e_f, t_f, s_f = float(entry), float(target), float(stop)
+    except (TypeError, ValueError):
+        return False
+    if not (math.isfinite(e_f) and math.isfinite(t_f) and math.isfinite(s_f)):
+        return False
+    if e_f <= 0.0 or t_f <= 0.0 or s_f <= 0.0:
+        return False
+    if direction == "bullish":
+        if not (s_f < e_f < t_f):
+            return False
+        if close_now <= s_f or close_now >= t_f:
+            return False
+        if confirmed is True and neckline is not None and math.isfinite(neckline) and neckline > 0:
+            if close_now < float(neckline) * 0.97:
+                return False
+    else:
+        if not (t_f < e_f < s_f):
+            return False
+        if close_now >= s_f or close_now <= t_f:
+            return False
+        if confirmed is True and neckline is not None and math.isfinite(neckline) and neckline > 0:
+            if close_now > float(neckline) * 1.03:
+                return False
+    return True
+
+
 # ======================= rule-based candlestick =======================
-def detect_candlesticks(bars: list[dict], recent: int = 30) -> list[dict]:
-    """在最後 `recent` 根偵測單/多根 K 線組合。"""
+def detect_candlesticks(bars: list[dict], recent: int = 3) -> list[dict]:
+    """在最後 `recent` 根偵測單/多根 K 線組合（預設 3 根，杜絕陳舊 15 根雜訊）。"""
     out: list[dict] = []
     n = len(bars)
     if n < 5:
         return out
-    start = max(2, n - recent)
+    start = max(2, n - max(1, int(recent)))
+    close_now = _last_close(bars)
 
     for i in range(start, n):
         b = bars[i]
@@ -137,25 +273,31 @@ def detect_candlesticks(bars: list[dict], recent: int = 30) -> list[dict]:
             continue
         us = _upper_shadow(b)
         ls = _lower_shadow(b)
+        age_bars = (n - 1) - i
+        age_decay = 0.04 * age_bars
         # 近 20 根高低、均量以判斷位階
         slice_prev = bars[max(0, i - 20) : i]
         if not slice_prev:
             continue
         recent_high = max(p["high"] for p in slice_prev)
         recent_low = min(p["low"] for p in slice_prev)
-        at_top = (b["close"] - recent_low) > 0.7 * (recent_high - recent_low)
-        at_bottom = (b["close"] - recent_low) < 0.3 * (recent_high - recent_low)
+        span20 = max(recent_high - recent_low, 1e-9)
+        at_top = (b["close"] - recent_low) > 0.7 * span20
+        at_bottom = (b["close"] - recent_low) < 0.3 * span20
+        atr_i = _atr(bars, i, 14)
 
         vr = _volume_ratio(bars, i, 20)  # 當根量比
         # 十字
         if body < rng * 0.1:
-            conf = 0.5 + (0.1 if vr >= 1.5 else 0.0)
+            conf = max(0.30, 0.48 + (0.08 if vr >= 1.5 else 0.0) - age_decay)
             out.append(
                 {
                     "pattern_id": "doji",
-                    "confidence": conf,
+                    "confidence": round(conf, 2),
                     "anchors": [_anchor(b, b["close"], "Bar")],
                     "direction": "both",
+                    "age_bars": age_bars,
+                    "signal_status": "reference_candle",
                     "volume_ratio": round(vr, 2),
                     "volume_confirmed": vr >= 1.5,
                     "entry_price": round(b["close"], 2),
@@ -167,39 +309,61 @@ def detect_candlesticks(bars: list[dict], recent: int = 30) -> list[dict]:
             pid = "hammer" if at_bottom else ("hanging_man" if at_top else None)
             if pid:
                 vol_ok = vr >= 1.2
-                conf = 0.6 + (0.1 if vol_ok else -0.05)
-                out.append(
-                    {
-                        "pattern_id": pid,
-                        "confidence": conf,
-                        "anchors": [_anchor(b, b["low"] if pid == "hammer" else b["high"], "Bar")],
-                        "direction": "bullish" if pid == "hammer" else "bearish",
-                        "volume_ratio": round(vr, 2),
-                        "volume_confirmed": vol_ok,
-                        "entry_price": round(b["high"] if pid == "hammer" else b["low"], 2),
-                        "target_price": round((recent_high if pid == "hammer" else recent_low), 2),
-                        "stop_loss": round((b["low"] if pid == "hammer" else b["high"]), 2),
-                    }
-                )
+                direction = "bullish" if pid == "hammer" else "bearish"
+                entry = float(b["high"] if pid == "hammer" else b["low"])
+                stop = float(b["low"] if pid == "hammer" else b["high"])
+                raw_tgt = float(recent_high if pid == "hammer" else recent_low)
+                if direction == "bullish":
+                    target = raw_tgt if raw_tgt > entry * 1.01 else (entry + max(2.0 * atr_i, rng))
+                else:
+                    target = raw_tgt if raw_tgt < entry * 0.99 else max(0.01, entry - max(2.0 * atr_i, rng))
+                if _is_pattern_alive(direction, close_now, entry, target, stop):
+                    conf = max(0.30, 0.52 + (0.08 if vol_ok else -0.05) - age_decay)
+                    out.append(
+                        {
+                            "pattern_id": pid,
+                            "confidence": round(conf, 2),
+                            "anchors": [_anchor(b, b["low"] if pid == "hammer" else b["high"], "Bar")],
+                            "direction": direction,
+                            "age_bars": age_bars,
+                            "signal_status": "reference_candle",
+                            "volume_ratio": round(vr, 2),
+                            "volume_confirmed": vol_ok,
+                            "entry_price": round(entry, 2),
+                            "target_price": round(target, 2),
+                            "stop_loss": round(stop, 2),
+                        }
+                    )
         # 流星 / 倒錘子
         if us >= body * 2 and ls <= body * 0.5 and body > 0:
             pid = "shooting_star" if at_top else ("inverted_hammer" if at_bottom else None)
             if pid:
                 vol_ok = vr >= 1.2
-                conf = 0.6 + (0.1 if vol_ok else -0.05)
-                out.append(
-                    {
-                        "pattern_id": pid,
-                        "confidence": conf,
-                        "anchors": [_anchor(b, b["high"], "Bar")],
-                        "direction": "bearish" if pid == "shooting_star" else "bullish",
-                        "volume_ratio": round(vr, 2),
-                        "volume_confirmed": vol_ok,
-                        "entry_price": round(b["low"] if pid == "shooting_star" else b["high"], 2),
-                        "target_price": round((recent_low if pid == "shooting_star" else recent_high), 2),
-                        "stop_loss": round((b["high"] if pid == "shooting_star" else b["low"]), 2),
-                    }
-                )
+                direction = "bearish" if pid == "shooting_star" else "bullish"
+                entry = float(b["low"] if pid == "shooting_star" else b["high"])
+                stop = float(b["high"] if pid == "shooting_star" else b["low"])
+                raw_tgt = float(recent_low if pid == "shooting_star" else recent_high)
+                if direction == "bullish":
+                    target = raw_tgt if raw_tgt > entry * 1.01 else (entry + max(2.0 * atr_i, rng))
+                else:
+                    target = raw_tgt if raw_tgt < entry * 0.99 else max(0.01, entry - max(2.0 * atr_i, rng))
+                if _is_pattern_alive(direction, close_now, entry, target, stop):
+                    conf = max(0.30, 0.52 + (0.08 if vol_ok else -0.05) - age_decay)
+                    out.append(
+                        {
+                            "pattern_id": pid,
+                            "confidence": round(conf, 2),
+                            "anchors": [_anchor(b, b["high"], "Bar")],
+                            "direction": direction,
+                            "age_bars": age_bars,
+                            "signal_status": "reference_candle",
+                            "volume_ratio": round(vr, 2),
+                            "volume_confirmed": vol_ok,
+                            "entry_price": round(entry, 2),
+                            "target_price": round(target, 2),
+                            "stop_loss": round(stop, 2),
+                        }
+                    )
 
         # 兩根組合：吞噬 / 孕線
         if i >= 1:
@@ -212,75 +376,102 @@ def detect_candlesticks(bars: list[dict], recent: int = 30) -> list[dict]:
             if _is_bear(p) and _is_bull(b) and c_body_top >= p_body_top and c_body_bot <= p_body_bot and at_bottom:
                 vr_b = _volume_ratio(bars, i, 20)
                 vol_ok = vr_b >= 1.5  # 吞噬量 >= 1.5 倍均量
-                out.append(
-                    {
-                        "pattern_id": "bullish_engulfing",
-                        "confidence": 0.7 + (0.1 if vol_ok else -0.1),
-                        "anchors": [_anchor(p, p["close"], "Bar_prev"), _anchor(b, b["close"], "Bar")],
-                        "direction": "bullish",
-                        "volume_ratio": round(vr_b, 2),
-                        "volume_confirmed": vol_ok,
-                        "entry_price": round(b["close"], 2),
-                        "target_price": round(recent_high, 2),
-                        "stop_loss": round(min(p["low"], b["low"]), 2),
-                    }
-                )
+                entry = float(b["close"])
+                stop = float(min(p["low"], b["low"]))
+                target = float(recent_high) if recent_high > entry * 1.01 else (entry + max(2.0 * atr_i, rng))
+                if _is_pattern_alive("bullish", close_now, entry, target, stop):
+                    conf = max(0.30, 0.56 + (0.08 if vol_ok else -0.08) - age_decay)
+                    out.append(
+                        {
+                            "pattern_id": "bullish_engulfing",
+                            "confidence": round(conf, 2),
+                            "anchors": [_anchor(p, p["close"], "Bar_prev"), _anchor(b, b["close"], "Bar")],
+                            "direction": "bullish",
+                            "age_bars": age_bars,
+                            "signal_status": "reference_candle",
+                            "volume_ratio": round(vr_b, 2),
+                            "volume_confirmed": vol_ok,
+                            "entry_price": round(entry, 2),
+                            "target_price": round(target, 2),
+                            "stop_loss": round(stop, 2),
+                        }
+                    )
             # 空頭吞噬
             if _is_bull(p) and _is_bear(b) and c_body_top >= p_body_top and c_body_bot <= p_body_bot and at_top:
                 vr_b = _volume_ratio(bars, i, 20)
                 vol_ok = vr_b >= 1.5
-                out.append(
-                    {
-                        "pattern_id": "bearish_engulfing",
-                        "confidence": 0.7 + (0.1 if vol_ok else -0.1),
-                        "anchors": [_anchor(p, p["close"], "Bar_prev"), _anchor(b, b["close"], "Bar")],
-                        "direction": "bearish",
-                        "volume_ratio": round(vr_b, 2),
-                        "volume_confirmed": vol_ok,
-                        "entry_price": round(b["close"], 2),
-                        "target_price": round(recent_low, 2),
-                        "stop_loss": round(max(p["high"], b["high"]), 2),
-                    }
-                )
+                entry = float(b["close"])
+                stop = float(max(p["high"], b["high"]))
+                target = float(recent_low) if recent_low < entry * 0.99 else max(0.01, entry - max(2.0 * atr_i, rng))
+                if _is_pattern_alive("bearish", close_now, entry, target, stop):
+                    conf = max(0.30, 0.56 + (0.08 if vol_ok else -0.08) - age_decay)
+                    out.append(
+                        {
+                            "pattern_id": "bearish_engulfing",
+                            "confidence": round(conf, 2),
+                            "anchors": [_anchor(p, p["close"], "Bar_prev"), _anchor(b, b["close"], "Bar")],
+                            "direction": "bearish",
+                            "age_bars": age_bars,
+                            "signal_status": "reference_candle",
+                            "volume_ratio": round(vr_b, 2),
+                            "volume_confirmed": vol_ok,
+                            "entry_price": round(entry, 2),
+                            "target_price": round(target, 2),
+                            "stop_loss": round(stop, 2),
+                        }
+                    )
             # 多頭孕線
             if _is_bear(p) and _is_bull(b) and c_body_top <= p_body_top and c_body_bot >= p_body_bot and at_bottom:
                 vr_b = _volume_ratio(bars, i, 20)
                 vol_ok = vr_b <= 0.8  # 孕線宜量縮
-                out.append(
-                    {
-                        "pattern_id": "harami_bullish",
-                        "confidence": 0.55 + (0.1 if vol_ok else 0),
-                        "anchors": [_anchor(p, p["close"], "Bar_prev"), _anchor(b, b["close"], "Bar")],
-                        "direction": "bullish",
-                        "volume_ratio": round(vr_b, 2),
-                        "volume_confirmed": vol_ok,
-                        "entry_price": round(max(p["open"], p["close"]), 2),
-                        "target_price": round(recent_high, 2),
-                        "stop_loss": round(p["low"], 2),
-                    }
-                )
+                entry = float(max(p["open"], p["close"]))
+                stop = float(p["low"])
+                target = float(recent_high) if recent_high > entry * 1.01 else (entry + max(2.0 * atr_i, rng))
+                if _is_pattern_alive("bullish", close_now, entry, target, stop):
+                    conf = max(0.28, 0.48 + (0.08 if vol_ok else 0.0) - age_decay)
+                    out.append(
+                        {
+                            "pattern_id": "harami_bullish",
+                            "confidence": round(conf, 2),
+                            "anchors": [_anchor(p, p["close"], "Bar_prev"), _anchor(b, b["close"], "Bar")],
+                            "direction": "bullish",
+                            "age_bars": age_bars,
+                            "signal_status": "reference_candle",
+                            "volume_ratio": round(vr_b, 2),
+                            "volume_confirmed": vol_ok,
+                            "entry_price": round(entry, 2),
+                            "target_price": round(target, 2),
+                            "stop_loss": round(stop, 2),
+                        }
+                    )
             # 空頭孕線
             if _is_bull(p) and _is_bear(b) and c_body_top <= p_body_top and c_body_bot >= p_body_bot and at_top:
                 vr_b = _volume_ratio(bars, i, 20)
                 vol_ok = vr_b <= 0.8
-                out.append(
-                    {
-                        "pattern_id": "harami_bearish",
-                        "confidence": 0.55 + (0.1 if vol_ok else 0),
-                        "anchors": [_anchor(p, p["close"], "Bar_prev"), _anchor(b, b["close"], "Bar")],
-                        "direction": "bearish",
-                        "volume_ratio": round(vr_b, 2),
-                        "volume_confirmed": vol_ok,
-                        "entry_price": round(min(p["open"], p["close"]), 2),
-                        "target_price": round(recent_low, 2),
-                        "stop_loss": round(p["high"], 2),
-                    }
-                )
+                entry = float(min(p["open"], p["close"]))
+                stop = float(p["high"])
+                target = float(recent_low) if recent_low < entry * 0.99 else max(0.01, entry - max(2.0 * atr_i, rng))
+                if _is_pattern_alive("bearish", close_now, entry, target, stop):
+                    conf = max(0.28, 0.48 + (0.08 if vol_ok else 0.0) - age_decay)
+                    out.append(
+                        {
+                            "pattern_id": "harami_bearish",
+                            "confidence": round(conf, 2),
+                            "anchors": [_anchor(p, p["close"], "Bar_prev"), _anchor(b, b["close"], "Bar")],
+                            "direction": "bearish",
+                            "age_bars": age_bars,
+                            "signal_status": "reference_candle",
+                            "volume_ratio": round(vr_b, 2),
+                            "volume_confirmed": vol_ok,
+                            "entry_price": round(entry, 2),
+                            "target_price": round(target, 2),
+                            "stop_loss": round(stop, 2),
+                        }
+                    )
 
         # 三根組合：晨星 / 夜星 / 紅三兵 / 三黑鴉
         if i >= 2:
             b1, b2, b3 = bars[i - 2], bars[i - 1], b
-            # 三根組合通用：看第三根量比
             vr3 = _volume_ratio(bars, i, 20)
             # 晨星
             if (
@@ -292,19 +483,26 @@ def detect_candlesticks(bars: list[dict], recent: int = 30) -> list[dict]:
                 and at_bottom
             ):
                 vol_ok = vr3 >= 1.2
-                out.append(
-                    {
-                        "pattern_id": "morning_star",
-                        "confidence": 0.78 + (0.07 if vol_ok else -0.05),
-                        "anchors": [_anchor(b1, b1["close"], "Bar1"), _anchor(b2, b2["close"], "Bar2"), _anchor(b3, b3["close"], "Bar3")],
-                        "direction": "bullish",
-                        "volume_ratio": round(vr3, 2),
-                        "volume_confirmed": vol_ok,
-                        "entry_price": round(b3["close"], 2),
-                        "target_price": round(recent_high, 2),
-                        "stop_loss": round(min(b1["low"], b2["low"], b3["low"]), 2),
-                    }
-                )
+                entry = float(b3["close"])
+                stop = float(min(b1["low"], b2["low"], b3["low"]))
+                target = float(recent_high) if recent_high > entry * 1.01 else (entry + max(2.0 * atr_i, rng))
+                if _is_pattern_alive("bullish", close_now, entry, target, stop):
+                    conf = max(0.32, 0.58 + (0.06 if vol_ok else -0.05) - age_decay)
+                    out.append(
+                        {
+                            "pattern_id": "morning_star",
+                            "confidence": round(conf, 2),
+                            "anchors": [_anchor(b1, b1["close"], "Bar1"), _anchor(b2, b2["close"], "Bar2"), _anchor(b3, b3["close"], "Bar3")],
+                            "direction": "bullish",
+                            "age_bars": age_bars,
+                            "signal_status": "reference_candle",
+                            "volume_ratio": round(vr3, 2),
+                            "volume_confirmed": vol_ok,
+                            "entry_price": round(entry, 2),
+                            "target_price": round(target, 2),
+                            "stop_loss": round(stop, 2),
+                        }
+                    )
             # 夜星
             if (
                 _is_bull(b1)
@@ -315,45 +513,59 @@ def detect_candlesticks(bars: list[dict], recent: int = 30) -> list[dict]:
                 and at_top
             ):
                 vol_ok = vr3 >= 1.2
-                out.append(
-                    {
-                        "pattern_id": "evening_star",
-                        "confidence": 0.72 + (0.07 if vol_ok else -0.05),
-                        "anchors": [_anchor(b1, b1["close"], "Bar1"), _anchor(b2, b2["close"], "Bar2"), _anchor(b3, b3["close"], "Bar3")],
-                        "direction": "bearish",
-                        "volume_ratio": round(vr3, 2),
-                        "volume_confirmed": vol_ok,
-                        "entry_price": round(b3["close"], 2),
-                        "target_price": round(recent_low, 2),
-                        "stop_loss": round(max(b1["high"], b2["high"], b3["high"]), 2),
-                    }
-                )
-            # 紅三兵
+                entry = float(b3["close"])
+                stop = float(max(b1["high"], b2["high"], b3["high"]))
+                target = float(recent_low) if recent_low < entry * 0.99 else max(0.01, entry - max(2.0 * atr_i, rng))
+                if _is_pattern_alive("bearish", close_now, entry, target, stop):
+                    conf = max(0.32, 0.56 + (0.06 if vol_ok else -0.05) - age_decay)
+                    out.append(
+                        {
+                            "pattern_id": "evening_star",
+                            "confidence": round(conf, 2),
+                            "anchors": [_anchor(b1, b1["close"], "Bar1"), _anchor(b2, b2["close"], "Bar2"), _anchor(b3, b3["close"], "Bar3")],
+                            "direction": "bearish",
+                            "age_bars": age_bars,
+                            "signal_status": "reference_candle",
+                            "volume_ratio": round(vr3, 2),
+                            "volume_confirmed": vol_ok,
+                            "entry_price": round(entry, 2),
+                            "target_price": round(target, 2),
+                            "stop_loss": round(stop, 2),
+                        }
+                    )
+            # 紅三兵（台股實證正動能延續型態）
             if (
                 _is_bull(b1) and _is_bull(b2) and _is_bull(b3)
                 and b2["close"] > b1["close"] and b3["close"] > b2["close"]
                 and b2["open"] >= b1["open"] and b2["open"] <= b1["close"]
                 and b3["open"] >= b2["open"] and b3["open"] <= b2["close"]
             ):
-                # 三根量能逐步放大且不過度（> 1.0 但 < 3.0）
                 vr1 = _volume_ratio(bars, i - 2, 20)
                 vr2 = _volume_ratio(bars, i - 1, 20)
                 vol_ok = vr1 <= vr2 <= vr3 and vr3 >= 1.2 and vr3 <= 3.0
                 length = max(b1["high"], b2["high"], b3["high"]) - min(b1["low"], b2["low"], b3["low"])
-                out.append(
-                    {
-                        "pattern_id": "three_white_soldiers",
-                        "confidence": 0.82 + (0.08 if vol_ok else -0.1),
-                        "anchors": [_anchor(b1, b1["close"], "Bar1"), _anchor(b2, b2["close"], "Bar2"), _anchor(b3, b3["close"], "Bar3")],
-                        "direction": "bullish",
-                        "volume_ratio": round(vr3, 2),
-                        "volume_confirmed": vol_ok,
-                        "entry_price": round(b3["close"], 2),
-                        "target_price": round(b3["close"] + length, 2),
-                        "stop_loss": round(b1["low"], 2),
-                    }
-                )
-            # 三黑鴉
+                entry = float(b3["close"])
+                target = entry + max(length, 1.5 * atr_i)
+                stop = float(b1["low"])
+                if _is_pattern_alive("bullish", close_now, entry, target, stop):
+                    conf = max(0.45, 0.78 + (0.08 if vol_ok else -0.06) - age_decay)
+                    out.append(
+                        {
+                            "pattern_id": "three_white_soldiers",
+                            "confidence": round(min(0.95, conf), 2),
+                            "anchors": [_anchor(b1, b1["close"], "Bar1"), _anchor(b2, b2["close"], "Bar2"), _anchor(b3, b3["close"], "Bar3")],
+                            "direction": "bullish",
+                            "confirmed": True,
+                            "age_bars": age_bars,
+                            "signal_status": "confirmed_momentum",
+                            "volume_ratio": round(vr3, 2),
+                            "volume_confirmed": vol_ok,
+                            "entry_price": round(entry, 2),
+                            "target_price": round(target, 2),
+                            "stop_loss": round(stop, 2),
+                        }
+                    )
+            # 三黑鴉（台股實證有效避跌動能型態）
             if (
                 _is_bear(b1) and _is_bear(b2) and _is_bear(b3)
                 and b2["close"] < b1["close"] and b3["close"] < b2["close"]
@@ -364,19 +576,27 @@ def detect_candlesticks(bars: list[dict], recent: int = 30) -> list[dict]:
                 vr2 = _volume_ratio(bars, i - 1, 20)
                 vol_ok = vr1 <= vr2 <= vr3 and vr3 >= 1.2
                 length = max(b1["high"], b2["high"], b3["high"]) - min(b1["low"], b2["low"], b3["low"])
-                out.append(
-                    {
-                        "pattern_id": "three_black_crows",
-                        "confidence": 0.78 + (0.08 if vol_ok else -0.1),
-                        "anchors": [_anchor(b1, b1["close"], "Bar1"), _anchor(b2, b2["close"], "Bar2"), _anchor(b3, b3["close"], "Bar3")],
-                        "direction": "bearish",
-                        "volume_ratio": round(vr3, 2),
-                        "volume_confirmed": vol_ok,
-                        "entry_price": round(b3["close"], 2),
-                        "target_price": round(max(0.01, b3["close"] - length), 2),
-                        "stop_loss": round(b1["high"], 2),
-                    }
-                )
+                entry = float(b3["close"])
+                target = max(0.01, entry - max(length, 1.5 * atr_i))
+                stop = float(b1["high"])
+                if _is_pattern_alive("bearish", close_now, entry, target, stop):
+                    conf = max(0.45, 0.76 + (0.08 if vol_ok else -0.06) - age_decay)
+                    out.append(
+                        {
+                            "pattern_id": "three_black_crows",
+                            "confidence": round(min(0.95, conf), 2),
+                            "anchors": [_anchor(b1, b1["close"], "Bar1"), _anchor(b2, b2["close"], "Bar2"), _anchor(b3, b3["close"], "Bar3")],
+                            "direction": "bearish",
+                            "confirmed": True,
+                            "age_bars": age_bars,
+                            "signal_status": "confirmed_momentum",
+                            "volume_ratio": round(vr3, 2),
+                            "volume_confirmed": vol_ok,
+                            "entry_price": round(entry, 2),
+                            "target_price": round(target, 2),
+                            "stop_loss": round(stop, 2),
+                        }
+                    )
 
     return out
 
@@ -394,233 +614,433 @@ def _find_breakout_index(bars: list[dict], from_idx: int, level: float, directio
     return -1
 
 
-def detect_double_top_bottom(bars: list[dict], tol: float = 0.03) -> list[dict]:
-    """雙頂 / 雙底：最近兩個 pivot 高 (低) 價差 < tol*price，且中間有明顯 trough(peak)。
+def detect_double_top_bottom(
+    bars: list[dict],
+    tol: float = 0.03,
+    max_break_age: int = 10,
+) -> list[dict]:
+    """雙頂 / 雙底：多尺度 pivot 掃描，驗證結構跨度、最小振幅、突破新鮮度與存活性。
     成交量規則：
     - 雙頂第二頂量能 <= 第一頂；跌破頸線當根量放大
     - 雙底第二底量能 <= 第一底（買方耗盡賣壓）；突破頸線量放大
     """
     out: list[dict] = []
-    peaks, troughs = _find_pivots(bars, win=3)
-    # 雙頂
-    if len(peaks) >= 2 and len(troughs) >= 1:
-        p2, p1 = peaks[-1], peaks[-2]
-        mid = [t for t in troughs if p1 < t < p2]
-        if mid:
-            t_idx = min(mid, key=lambda x: bars[x]["low"])
-            h1, h2 = bars[p1]["high"], bars[p2]["high"]
-            neckline = bars[t_idx]["low"]
-            if abs(h1 - h2) / max(h1, 1e-9) <= tol and neckline < min(h1, h2):
-                break_idx = _find_breakout_index(bars, p2, neckline, "down")
-                broken = break_idx > 0 and (len(bars) - 1 - break_idx) <= 30
-                stale_break = break_idx > 0 and not broken
-                if not stale_break:
+    n = len(bars)
+    if n < 12:
+        return out
+    close_now = _last_close(bars)
+    max_forming_age = max(max_break_age * 2, 18)
+
+    best_top: tuple[tuple[int, int, float, int], dict] | None = None
+    best_bot: tuple[tuple[int, int, float, int], dict] | None = None
+    seen_top_pairs: set[tuple[int, int]] = set()
+    seen_bot_pairs: set[tuple[int, int]] = set()
+
+    for win in (5, 3):
+        peaks, troughs = _find_pivots(bars, win=win)
+        # 雙頂
+        if len(peaks) >= 2 and len(troughs) >= 1:
+            cand_peaks = peaks[-4:]
+            for idx_b in range(len(cand_peaks) - 1, 0, -1):
+                p2 = cand_peaks[idx_b]
+                for idx_a in range(idx_b - 1, -1, -1):
+                    p1 = cand_peaks[idx_a]
+                    if (p1, p2) in seen_top_pairs or (p2 - p1) < 5:
+                        continue
+                    seen_top_pairs.add((p1, p2))
+                    mid = [t for t in troughs if p1 < t < p2]
+                    if not mid:
+                        continue
+                    t_idx = min(mid, key=lambda x: bars[x]["low"])
+                    h1, h2 = float(bars[p1]["high"]), float(bars[p2]["high"])
+                    neckline = float(bars[t_idx]["low"])
+                    if neckline <= 0 or abs(h1 - h2) / max(h1, 1e-9) > tol or neckline >= min(h1, h2):
+                        continue
+                    height = max(h1, h2) - neckline
+                    if height / max(neckline, 1e-9) < 0.04:
+                        continue
+                    break_idx = _find_breakout_index(bars, p2, neckline, "down")
+                    broken = break_idx > 0 and (n - 1 - break_idx) <= max_break_age
+                    stale_break = break_idx > 0 and not broken
+                    if stale_break:
+                        continue
+                    age_bars = (n - 1 - break_idx) if broken else (n - 1 - p2)
+                    if not broken and age_bars > max_forming_age:
+                        continue
+                    target = max(0.01, neckline - height)
+                    stop = max(h1, h2)
+                    if not _is_pattern_alive(
+                        "bearish",
+                        close_now,
+                        neckline,
+                        target,
+                        stop,
+                        confirmed=broken,
+                        neckline=neckline,
+                    ):
+                        continue
                     vr_p1 = _volume_ratio(bars, p1, 20)
                     vr_p2 = _volume_ratio(bars, p2, 20)
-                    vol_pattern_ok = vr_p2 <= vr_p1 * 1.1  # 右頂量能未顯著放大
+                    vol_pattern_ok = vr_p2 <= vr_p1 * 1.1
                     vol_break_ok = _vol_confirm_breakout(bars, break_idx, threshold=1.5) if broken else False
-                    height = max(h1, h2) - neckline
-                    target = max(0.01, neckline - height)
                     base_conf = 0.55
                     if broken:
-                        base_conf += 0.2
+                        base_conf += 0.20
                     if vol_break_ok:
-                        base_conf += 0.1
+                        base_conf += 0.10
                     if vol_pattern_ok:
                         base_conf += 0.05
-                    out.append(
-                        {
-                            "pattern_id": "double_top",
-                            "confidence": round(min(0.95, base_conf), 2),
-                            "anchors": [
-                                _anchor(bars[p1], h1, "Top1"),
-                                _anchor(bars[t_idx], neckline, "Trough"),
-                                _anchor(bars[p2], h2, "Top2"),
-                            ],
-                            "direction": "bearish",
-                            "neckline": round(neckline, 2),
-                            "entry_price": round(neckline, 2),
-                            "target_price": round(target, 2),
-                            "stop_loss": round(max(h1, h2), 2),
-                            "height": round(height, 2),
-                            "confirmed": broken,
-                            "volume_ratio": round(vr_p2, 2),
-                            "volume_ratio_breakout": round(_volume_ratio(bars, break_idx, 20), 2) if broken else 0,
-                            "volume_confirmed": vol_pattern_ok and vol_break_ok,
-                            "volume_note": ("右頂量縮" if vol_pattern_ok else "右頂量能偏大")
-                            + "；" + ("頸線跌破量增" if vol_break_ok else ("頸線未量增確認" if broken else "尚未跌破頸線")),
-                        }
-                    )
-    # 雙底
-    if len(troughs) >= 2 and len(peaks) >= 1:
-        t2, t1 = troughs[-1], troughs[-2]
-        mid = [p for p in peaks if t1 < p < t2]
-        if mid:
-            p_idx = max(mid, key=lambda x: bars[x]["high"])
-            l1, l2 = bars[t1]["low"], bars[t2]["low"]
-            neckline = bars[p_idx]["high"]
-            if abs(l1 - l2) / max(l1, 1e-9) <= tol and neckline > max(l1, l2):
-                break_idx = _find_breakout_index(bars, t2, neckline, "up")
-                broken = break_idx > 0 and (len(bars) - 1 - break_idx) <= 30
-                stale_break = break_idx > 0 and not broken
-                if not stale_break:
+                    if win >= 5:
+                        base_conf += 0.03
+                    base_conf = max(0.45, min(0.95, base_conf - 0.01 * min(age_bars, 10)))
+                    cand_dict = {
+                        "pattern_id": "double_top",
+                        "confidence": round(base_conf, 2),
+                        "anchors": [
+                            _anchor(bars[p1], h1, "Top1"),
+                            _anchor(bars[t_idx], neckline, "Trough"),
+                            _anchor(bars[p2], h2, "Top2"),
+                        ],
+                        "direction": "bearish",
+                        "neckline": round(neckline, 2),
+                        "entry_price": round(neckline, 2),
+                        "target_price": round(target, 2),
+                        "stop_loss": round(stop, 2),
+                        "height": round(height, 2),
+                        "confirmed": broken,
+                        "age_bars": age_bars,
+                        "breakout_age_bars": (n - 1 - break_idx) if broken else None,
+                        "breakout_date": bars[break_idx]["date"] if broken else None,
+                        "signal_status": "confirmed_breakout" if broken else "forming",
+                        "volume_ratio": round(vr_p2, 2),
+                        "volume_ratio_breakout": round(_volume_ratio(bars, break_idx, 20), 2) if broken else 0,
+                        "volume_confirmed": bool(vol_pattern_ok and vol_break_ok) if broken else False,
+                        "volume_note": ("右頂量縮" if vol_pattern_ok else "右頂量能偏大")
+                        + "；"
+                        + ("頸線跌破量增" if vol_break_ok else ("頸線未量增確認" if broken else "尚未跌破頸線")),
+                    }
+                    rank_key = (1 if broken else 0, -age_bars, base_conf, win)
+                    if best_top is None or rank_key > best_top[0]:
+                        best_top = (rank_key, cand_dict)
+
+        # 雙底
+        if len(troughs) >= 2 and len(peaks) >= 1:
+            cand_troughs = troughs[-4:]
+            for idx_b in range(len(cand_troughs) - 1, 0, -1):
+                t2 = cand_troughs[idx_b]
+                for idx_a in range(idx_b - 1, -1, -1):
+                    t1 = cand_troughs[idx_a]
+                    if (t1, t2) in seen_bot_pairs or (t2 - t1) < 5:
+                        continue
+                    seen_bot_pairs.add((t1, t2))
+                    mid = [p for p in peaks if t1 < p < t2]
+                    if not mid:
+                        continue
+                    p_idx = max(mid, key=lambda x: bars[x]["high"])
+                    l1, l2 = float(bars[t1]["low"]), float(bars[t2]["low"])
+                    neckline = float(bars[p_idx]["high"])
+                    if neckline <= 0 or abs(l1 - l2) / max(l1, 1e-9) > tol or neckline <= max(l1, l2):
+                        continue
+                    height = neckline - min(l1, l2)
+                    if height / max(neckline, 1e-9) < 0.04:
+                        continue
+                    break_idx = _find_breakout_index(bars, t2, neckline, "up")
+                    broken = break_idx > 0 and (n - 1 - break_idx) <= max_break_age
+                    stale_break = break_idx > 0 and not broken
+                    if stale_break:
+                        continue
+                    age_bars = (n - 1 - break_idx) if broken else (n - 1 - t2)
+                    if not broken and age_bars > max_forming_age:
+                        continue
+                    target = neckline + height
+                    stop = min(l1, l2)
+                    if not _is_pattern_alive(
+                        "bullish",
+                        close_now,
+                        neckline,
+                        target,
+                        stop,
+                        confirmed=broken,
+                        neckline=neckline,
+                    ):
+                        continue
                     vr_t1 = _volume_ratio(bars, t1, 20)
                     vr_t2 = _volume_ratio(bars, t2, 20)
                     vol_pattern_ok = vr_t2 <= vr_t1 * 1.1
                     vol_break_ok = _vol_confirm_breakout(bars, break_idx, threshold=1.5) if broken else False
-                    height = neckline - min(l1, l2)
-                    target = neckline + height
                     base_conf = 0.58
                     if broken:
-                        base_conf += 0.2
+                        base_conf += 0.20
                     if vol_break_ok:
-                        base_conf += 0.1
+                        base_conf += 0.10
                     if vol_pattern_ok:
                         base_conf += 0.05
-                    out.append(
-                        {
-                            "pattern_id": "double_bottom",
-                            "confidence": round(min(0.95, base_conf), 2),
-                            "anchors": [
-                                _anchor(bars[t1], l1, "Bot1"),
-                                _anchor(bars[p_idx], neckline, "Peak"),
-                                _anchor(bars[t2], l2, "Bot2"),
-                            ],
-                            "direction": "bullish",
-                            "neckline": round(neckline, 2),
-                            "entry_price": round(neckline, 2),
-                            "target_price": round(target, 2),
-                            "stop_loss": round(min(l1, l2), 2),
-                            "height": round(height, 2),
-                            "confirmed": broken,
-                            "volume_ratio": round(vr_t2, 2),
-                            "volume_ratio_breakout": round(_volume_ratio(bars, break_idx, 20), 2) if broken else 0,
-                            "volume_confirmed": vol_pattern_ok and vol_break_ok,
-                            "volume_note": ("右底量縮" if vol_pattern_ok else "右底量能偏大")
-                            + "；" + ("頸線突破量增" if vol_break_ok else ("頸線未量增確認" if broken else "尚未突破頸線")),
-                        }
-                    )
+                    if win >= 5:
+                        base_conf += 0.03
+                    base_conf = max(0.45, min(0.95, base_conf - 0.01 * min(age_bars, 10)))
+                    cand_dict = {
+                        "pattern_id": "double_bottom",
+                        "confidence": round(base_conf, 2),
+                        "anchors": [
+                            _anchor(bars[t1], l1, "Bot1"),
+                            _anchor(bars[p_idx], neckline, "Peak"),
+                            _anchor(bars[t2], l2, "Bot2"),
+                        ],
+                        "direction": "bullish",
+                        "neckline": round(neckline, 2),
+                        "entry_price": round(neckline, 2),
+                        "target_price": round(target, 2),
+                        "stop_loss": round(stop, 2),
+                        "height": round(height, 2),
+                        "confirmed": broken,
+                        "age_bars": age_bars,
+                        "breakout_age_bars": (n - 1 - break_idx) if broken else None,
+                        "breakout_date": bars[break_idx]["date"] if broken else None,
+                        "signal_status": "confirmed_breakout" if broken else "forming",
+                        "volume_ratio": round(vr_t2, 2),
+                        "volume_ratio_breakout": round(_volume_ratio(bars, break_idx, 20), 2) if broken else 0,
+                        "volume_confirmed": bool(vol_pattern_ok and vol_break_ok) if broken else False,
+                        "volume_note": ("右底量縮" if vol_pattern_ok else "右底量能偏大")
+                        + "；"
+                        + ("頸線突破量增" if vol_break_ok else ("頸線未量增確認" if broken else "尚未突破頸線")),
+                    }
+                    rank_key = (1 if broken else 0, -age_bars, base_conf, win)
+                    if best_bot is None or rank_key > best_bot[0]:
+                        best_bot = (rank_key, cand_dict)
+
+    if best_top is not None:
+        out.append(best_top[1])
+    if best_bot is not None:
+        out.append(best_bot[1])
     return out
 
 
-def detect_head_and_shoulders(bars: list[dict], tol: float = 0.03) -> list[dict]:
-    """頭肩頂/底：三個 pivot，中間最高(低)，兩肩接近。
+def detect_head_and_shoulders(
+    bars: list[dict],
+    tol: float = 0.03,
+    max_break_age: int = 10,
+) -> list[dict]:
+    """頭肩頂/底：多尺度 pivot 掃描三個極值，驗證頭部突顯度、最小振幅、突破新鮮度與存活性。
     成交量經典規則：
     - 頭肩頂：左肩量最大、頭次之、右肩最小；跌破頸線放量
     - 頭肩底：左肩量大、頭次之、右肩應放量；突破頸線放量確認
     """
     out: list[dict] = []
-    peaks, troughs = _find_pivots(bars, win=3)
-    # 頭肩頂
-    if len(peaks) >= 3 and len(troughs) >= 2:
-        rs, h, ls = peaks[-1], peaks[-2], peaks[-3]
-        h1 = bars[h]["high"]
-        ls1 = bars[ls]["high"]
-        rs1 = bars[rs]["high"]
-        if h1 > ls1 and h1 > rs1 and abs(ls1 - rs1) / max(ls1, 1e-9) <= tol:
-            left_troughs = [t for t in troughs if ls < t < h]
-            right_troughs = [t for t in troughs if h < t < rs]
-            if left_troughs and right_troughs:
-                t1 = min(left_troughs, key=lambda idx: bars[idx]["low"])
-                t2 = min(right_troughs, key=lambda idx: bars[idx]["low"])
-                neck = (bars[t1]["low"] + bars[t2]["low"]) / 2.0
-                if neck < min(ls1, rs1):
-                    break_idx = _find_breakout_index(bars, rs, neck, "down")
-                    broken = break_idx > 0 and (len(bars) - 1 - break_idx) <= 30
-                    stale_break = break_idx > 0 and not broken
-                    if not stale_break:
-                        v_ls = _volume_ratio(bars, ls, 20)
-                        v_h = _volume_ratio(bars, h, 20)
-                        v_rs = _volume_ratio(bars, rs, 20)
-                        vol_pattern_ok = v_ls >= v_h >= v_rs  # 經典遞減量能
-                        vol_break_ok = _vol_confirm_breakout(bars, break_idx, 1.5) if broken else False
+    n = len(bars)
+    if n < 18:
+        return out
+    close_now = _last_close(bars)
+    max_forming_age = max(max_break_age * 2, 18)
+
+    best_top: tuple[tuple[int, int, float, int], dict] | None = None
+    best_inv: tuple[tuple[int, int, float, int], dict] | None = None
+    seen_top_triplets: set[tuple[int, int, int]] = set()
+    seen_inv_triplets: set[tuple[int, int, int]] = set()
+
+    for win in (5, 3):
+        peaks, troughs = _find_pivots(bars, win=win)
+        # 頭肩頂
+        if len(peaks) >= 3 and len(troughs) >= 2:
+            cand_peaks = peaks[-4:]
+            for idx_r in range(len(cand_peaks) - 1, 1, -1):
+                rs = cand_peaks[idx_r]
+                for idx_h in range(idx_r - 1, 0, -1):
+                    h = cand_peaks[idx_h]
+                    for idx_l in range(idx_h - 1, -1, -1):
+                        ls = cand_peaks[idx_l]
+                        if (ls, h, rs) in seen_top_triplets or (rs - ls) < 8:
+                            continue
+                        seen_top_triplets.add((ls, h, rs))
+                        h1 = float(bars[h]["high"])
+                        ls1 = float(bars[ls]["high"])
+                        rs1 = float(bars[rs]["high"])
+                        if not (h1 > ls1 and h1 > rs1 and abs(ls1 - rs1) / max(ls1, 1e-9) <= tol):
+                            continue
+                        if h1 < max(ls1, rs1) * 1.015:
+                            continue
+                        left_troughs = [t for t in troughs if ls < t < h]
+                        right_troughs = [t for t in troughs if h < t < rs]
+                        if not (left_troughs and right_troughs):
+                            continue
+                        t1 = min(left_troughs, key=lambda idx: bars[idx]["low"])
+                        t2 = min(right_troughs, key=lambda idx: bars[idx]["low"])
+                        neck = (float(bars[t1]["low"]) + float(bars[t2]["low"])) / 2.0
+                        if neck <= 0 or neck >= min(ls1, rs1):
+                            continue
                         height = h1 - neck
+                        if height / max(neck, 1e-9) < 0.04:
+                            continue
+                        break_idx = _find_breakout_index(bars, rs, neck, "down")
+                        broken = break_idx > 0 and (n - 1 - break_idx) <= max_break_age
+                        stale_break = break_idx > 0 and not broken
+                        if stale_break:
+                            continue
+                        age_bars = (n - 1 - break_idx) if broken else (n - 1 - rs)
+                        if not broken and age_bars > max_forming_age:
+                            continue
                         target = max(0.01, neck - height)
-                        base_conf = 0.6
-                        if broken: base_conf += 0.15
-                        if vol_break_ok: base_conf += 0.1
-                        if vol_pattern_ok: base_conf += 0.08
-                        out.append(
-                            {
-                                "pattern_id": "head_and_shoulders_top",
-                                "confidence": round(min(0.95, base_conf), 2),
-                                "anchors": [
-                                    _anchor(bars[ls], ls1, "LS"),
-                                    _anchor(bars[t1], bars[t1]["low"], "T1"),
-                                    _anchor(bars[h], h1, "H"),
-                                    _anchor(bars[t2], bars[t2]["low"], "T2"),
-                                    _anchor(bars[rs], rs1, "RS"),
-                                ],
-                                "direction": "bearish",
-                                "neckline": round(neck, 2),
-                                "entry_price": round(neck, 2),
-                                "target_price": round(target, 2),
-                                "stop_loss": round(h1, 2),
-                                "height": round(height, 2),
-                                "confirmed": broken,
-                                "volume_ratio": round(v_rs, 2),
-                                "volume_ratio_breakout": round(_volume_ratio(bars, break_idx, 20), 2) if broken else 0,
-                                "volume_confirmed": vol_pattern_ok and vol_break_ok,
-                                "volume_note": f"左肩量{v_ls:.1f}x/頭{v_h:.1f}x/右肩{v_rs:.1f}x"
-                                    + ("；符合量能遞減" if vol_pattern_ok else "；未符合量能遞減")
-                                    + "；" + ("頸線跌破量增" if vol_break_ok else ("頸線未放量" if broken else "尚未跌破")),
-                            }
-                        )
-    # 頭肩底
-    if len(troughs) >= 3 and len(peaks) >= 2:
-        rs, h, ls = troughs[-1], troughs[-2], troughs[-3]
-        h1 = bars[h]["low"]
-        ls1 = bars[ls]["low"]
-        rs1 = bars[rs]["low"]
-        if h1 < ls1 and h1 < rs1 and abs(ls1 - rs1) / max(ls1, 1e-9) <= tol:
-            left_peaks = [p for p in peaks if ls < p < h]
-            right_peaks = [p for p in peaks if h < p < rs]
-            if left_peaks and right_peaks:
-                p1 = max(left_peaks, key=lambda idx: bars[idx]["high"])
-                p2 = max(right_peaks, key=lambda idx: bars[idx]["high"])
-                neck = (bars[p1]["high"] + bars[p2]["high"]) / 2.0
-                if neck > max(ls1, rs1):
-                    break_idx = _find_breakout_index(bars, rs, neck, "up")
-                    broken = break_idx > 0 and (len(bars) - 1 - break_idx) <= 30
-                    stale_break = break_idx > 0 and not broken
-                    if not stale_break:
+                        stop = h1
+                        if not _is_pattern_alive(
+                            "bearish",
+                            close_now,
+                            neck,
+                            target,
+                            stop,
+                            confirmed=broken,
+                            neckline=neck,
+                        ):
+                            continue
                         v_ls = _volume_ratio(bars, ls, 20)
                         v_h = _volume_ratio(bars, h, 20)
                         v_rs = _volume_ratio(bars, rs, 20)
-                        vol_pattern_ok = v_rs >= v_h  # 右肩放量才是啟動訊號
+                        vol_pattern_ok = v_ls >= v_h >= v_rs
                         vol_break_ok = _vol_confirm_breakout(bars, break_idx, 1.5) if broken else False
+                        base_conf = 0.60
+                        if broken:
+                            base_conf += 0.15
+                        if vol_break_ok:
+                            base_conf += 0.10
+                        if vol_pattern_ok:
+                            base_conf += 0.08
+                        if win >= 5:
+                            base_conf += 0.03
+                        base_conf = max(0.45, min(0.95, base_conf - 0.01 * min(age_bars, 10)))
+                        cand_dict = {
+                            "pattern_id": "head_and_shoulders_top",
+                            "confidence": round(base_conf, 2),
+                            "anchors": [
+                                _anchor(bars[ls], ls1, "LS"),
+                                _anchor(bars[t1], bars[t1]["low"], "T1"),
+                                _anchor(bars[h], h1, "H"),
+                                _anchor(bars[t2], bars[t2]["low"], "T2"),
+                                _anchor(bars[rs], rs1, "RS"),
+                            ],
+                            "direction": "bearish",
+                            "neckline": round(neck, 2),
+                            "entry_price": round(neck, 2),
+                            "target_price": round(target, 2),
+                            "stop_loss": round(stop, 2),
+                            "height": round(height, 2),
+                            "confirmed": broken,
+                            "age_bars": age_bars,
+                            "breakout_age_bars": (n - 1 - break_idx) if broken else None,
+                            "breakout_date": bars[break_idx]["date"] if broken else None,
+                            "signal_status": "confirmed_breakout" if broken else "forming",
+                            "volume_ratio": round(v_rs, 2),
+                            "volume_ratio_breakout": round(_volume_ratio(bars, break_idx, 20), 2) if broken else 0,
+                            "volume_confirmed": bool(vol_pattern_ok and vol_break_ok) if broken else False,
+                            "volume_note": f"左肩量{v_ls:.1f}x/頭{v_h:.1f}x/右肩{v_rs:.1f}x"
+                            + ("；符合量能遞減" if vol_pattern_ok else "；未符合量能遞減")
+                            + "；"
+                            + ("頸線跌破量增" if vol_break_ok else ("頸線未放量" if broken else "尚未跌破")),
+                        }
+                        rank_key = (1 if broken else 0, -age_bars, base_conf, win)
+                        if best_top is None or rank_key > best_top[0]:
+                            best_top = (rank_key, cand_dict)
+
+        # 頭肩底
+        if len(troughs) >= 3 and len(peaks) >= 2:
+            cand_troughs = troughs[-4:]
+            for idx_r in range(len(cand_troughs) - 1, 1, -1):
+                rs = cand_troughs[idx_r]
+                for idx_h in range(idx_r - 1, 0, -1):
+                    h = cand_troughs[idx_h]
+                    for idx_l in range(idx_h - 1, -1, -1):
+                        ls = cand_troughs[idx_l]
+                        if (ls, h, rs) in seen_inv_triplets or (rs - ls) < 8:
+                            continue
+                        seen_inv_triplets.add((ls, h, rs))
+                        h1 = float(bars[h]["low"])
+                        ls1 = float(bars[ls]["low"])
+                        rs1 = float(bars[rs]["low"])
+                        if not (h1 < ls1 and h1 < rs1 and abs(ls1 - rs1) / max(ls1, 1e-9) <= tol):
+                            continue
+                        if h1 > min(ls1, rs1) * 0.985:
+                            continue
+                        left_peaks = [p for p in peaks if ls < p < h]
+                        right_peaks = [p for p in peaks if h < p < rs]
+                        if not (left_peaks and right_peaks):
+                            continue
+                        p1 = max(left_peaks, key=lambda idx: bars[idx]["high"])
+                        p2 = max(right_peaks, key=lambda idx: bars[idx]["high"])
+                        neck = (float(bars[p1]["high"]) + float(bars[p2]["high"])) / 2.0
+                        if neck <= 0 or neck <= max(ls1, rs1):
+                            continue
                         height = neck - h1
+                        if height / max(neck, 1e-9) < 0.04:
+                            continue
+                        break_idx = _find_breakout_index(bars, rs, neck, "up")
+                        broken = break_idx > 0 and (n - 1 - break_idx) <= max_break_age
+                        stale_break = break_idx > 0 and not broken
+                        if stale_break:
+                            continue
+                        age_bars = (n - 1 - break_idx) if broken else (n - 1 - rs)
+                        if not broken and age_bars > max_forming_age:
+                            continue
                         target = neck + height
-                        base_conf = 0.6
-                        if broken: base_conf += 0.15
-                        if vol_break_ok: base_conf += 0.1
-                        if vol_pattern_ok: base_conf += 0.08
-                        out.append(
-                            {
-                                "pattern_id": "inverse_head_and_shoulders",
-                                "confidence": round(min(0.95, base_conf), 2),
-                                "anchors": [
-                                    _anchor(bars[ls], ls1, "LS"),
-                                    _anchor(bars[p1], bars[p1]["high"], "T1"),
-                                    _anchor(bars[h], h1, "H"),
-                                    _anchor(bars[p2], bars[p2]["high"], "T2"),
-                                    _anchor(bars[rs], rs1, "RS"),
-                                ],
-                                "direction": "bullish",
-                                "neckline": round(neck, 2),
-                                "entry_price": round(neck, 2),
-                                "target_price": round(target, 2),
-                                "stop_loss": round(h1, 2),
-                                "height": round(height, 2),
-                                "confirmed": broken,
-                                "volume_ratio": round(v_rs, 2),
-                                "volume_ratio_breakout": round(_volume_ratio(bars, break_idx, 20), 2) if broken else 0,
-                                "volume_confirmed": vol_pattern_ok and vol_break_ok,
-                                "volume_note": f"左肩量{v_ls:.1f}x/頭{v_h:.1f}x/右肩{v_rs:.1f}x"
-                                    + ("；右肩放量" if vol_pattern_ok else "；右肩未放量")
-                                    + "；" + ("頸線突破量增" if vol_break_ok else ("頸線未放量" if broken else "尚未突破")),
-                            }
-                        )
+                        stop = h1
+                        if not _is_pattern_alive(
+                            "bullish",
+                            close_now,
+                            neck,
+                            target,
+                            stop,
+                            confirmed=broken,
+                            neckline=neck,
+                        ):
+                            continue
+                        v_ls = _volume_ratio(bars, ls, 20)
+                        v_h = _volume_ratio(bars, h, 20)
+                        v_rs = _volume_ratio(bars, rs, 20)
+                        vol_pattern_ok = v_rs >= v_h
+                        vol_break_ok = _vol_confirm_breakout(bars, break_idx, 1.5) if broken else False
+                        base_conf = 0.60
+                        if broken:
+                            base_conf += 0.15
+                        if vol_break_ok:
+                            base_conf += 0.10
+                        if vol_pattern_ok:
+                            base_conf += 0.08
+                        if win >= 5:
+                            base_conf += 0.03
+                        base_conf = max(0.45, min(0.95, base_conf - 0.01 * min(age_bars, 10)))
+                        cand_dict = {
+                            "pattern_id": "inverse_head_and_shoulders",
+                            "confidence": round(base_conf, 2),
+                            "anchors": [
+                                _anchor(bars[ls], ls1, "LS"),
+                                _anchor(bars[p1], bars[p1]["high"], "T1"),
+                                _anchor(bars[h], h1, "H"),
+                                _anchor(bars[p2], bars[p2]["high"], "T2"),
+                                _anchor(bars[rs], rs1, "RS"),
+                            ],
+                            "direction": "bullish",
+                            "neckline": round(neck, 2),
+                            "entry_price": round(neck, 2),
+                            "target_price": round(target, 2),
+                            "stop_loss": round(stop, 2),
+                            "height": round(height, 2),
+                            "confirmed": broken,
+                            "age_bars": age_bars,
+                            "breakout_age_bars": (n - 1 - break_idx) if broken else None,
+                            "breakout_date": bars[break_idx]["date"] if broken else None,
+                            "signal_status": "confirmed_breakout" if broken else "forming",
+                            "volume_ratio": round(v_rs, 2),
+                            "volume_ratio_breakout": round(_volume_ratio(bars, break_idx, 20), 2) if broken else 0,
+                            "volume_confirmed": bool(vol_pattern_ok and vol_break_ok) if broken else False,
+                            "volume_note": f"左肩量{v_ls:.1f}x/頭{v_h:.1f}x/右肩{v_rs:.1f}x"
+                            + ("；右肩放量" if vol_pattern_ok else "；右肩未放量")
+                            + "；"
+                            + ("頸線突破量增" if vol_break_ok else ("頸線未放量" if broken else "尚未突破")),
+                        }
+                        rank_key = (1 if broken else 0, -age_bars, base_conf, win)
+                        if best_inv is None or rank_key > best_inv[0]:
+                            best_inv = (rank_key, cand_dict)
+
+    if best_top is not None:
+        out.append(best_top[1])
+    if best_inv is not None:
+        out.append(best_inv[1])
     return out
 
 
@@ -647,8 +1067,8 @@ def _vol_context_in_pattern(bars: list[dict], start_abs: int, end_abs: int, wind
 
 
 def detect_triangle(bars: list[dict], window: int = 40) -> list[dict]:
-    """三角形（對稱/上升/下降）：近 window 根的 pivot 高低點用線性回歸擬合；兩邊斜率判斷型態。
-    成交量規則：形成期量能應萎縮（apex 逼近）；突破當根放量 >= 1.5x 均量。
+    """三角形（對稱/上升/下降）：近 window 根 pivot 線性回歸擬合，驗證 R^2、最小振幅與近 3 根新鮮突破。
+    成交量規則：形成期量能萎縮；突破當根放量 >= 1.5x 均量（未突破不再給免死金牌）。
     目標價：三角形底部最寬處高度 ± 突破價。
     """
     out: list[dict] = []
@@ -666,7 +1086,14 @@ def detect_triangle(bars: list[dict], window: int = 40) -> list[dict]:
     ty = np.array([recent[i]["low"] for i in troughs], dtype=float)
     slope_p, intercept_p = np.polyfit(px, py, 1)
     slope_t, intercept_t = np.polyfit(tx, ty, 1)
-    price = recent[-1]["close"] or 1.0
+    r2_p = _ols_r2(px, py)
+    r2_t = _ols_r2(tx, ty)
+    flat_p = float(np.std(py) / max(float(np.mean(py)), 1e-9)) <= 0.025
+    flat_t = float(np.std(ty) / max(float(np.mean(ty)), 1e-9)) <= 0.025
+    if (len(peaks) >= 3 and r2_p < 0.55 and not flat_p) or (len(troughs) >= 3 and r2_t < 0.55 and not flat_t):
+        return out
+
+    price = float(recent[-1]["close"] or 1.0)
     sp = float(slope_p) / price
     st = float(slope_t) / price
 
@@ -678,18 +1105,33 @@ def detect_triangle(bars: list[dict], window: int = 40) -> list[dict]:
             _anchor(recent[troughs[-1]], recent[troughs[-1]]["low"], "T2"),
         ]
 
-    # 型態底部最寬處的垂直高度
-    widest = max(recent[peaks[0]]["high"] - recent[troughs[0]]["low"], 1.0)
+    widest = max(float(recent[peaks[0]]["high"]) - float(recent[troughs[0]]["low"]), 0.0)
+    if widest / max(price, 1e-9) < 0.04:
+        return out
     vol_ctx = _vol_context_in_pattern(bars, start_abs, n - 1, 20)
     pattern_vol_ok = vol_ctx["shrinking"]
-    last_close = recent[-1]["close"]
+    last_close = float(recent[-1]["close"])
 
-    upper_at_end = float(intercept_p + slope_p * (len(recent) - 1))
-    lower_at_end = float(intercept_t + slope_t * (len(recent) - 1))
+    w_end = len(recent) - 1
+    upper_at_end = float(intercept_p + slope_p * w_end)
+    lower_at_end = float(intercept_t + slope_t * w_end)
     if upper_at_end <= lower_at_end or lower_at_end <= 0:
         return out
 
-    def _pack_triangle(pid: str, direction: str, base_conf: float) -> dict:
+    def _recent_line_break(side: str) -> int:
+        for j in range(max(0, w_end - 2), w_end + 1):
+            c_j = float(recent[j]["close"])
+            if side == "up":
+                lvl = float(intercept_p + slope_p * j)
+                if c_j > lvl * 1.001:
+                    return j
+            else:
+                lvl = float(intercept_t + slope_t * j)
+                if c_j < lvl * 0.999:
+                    return j
+        return -1
+
+    def _pack_triangle(pid: str, direction: str, base_conf: float) -> dict | None:
         if direction == "bullish":
             entry = upper_at_end
             target = entry + widest
@@ -698,46 +1140,76 @@ def detect_triangle(bars: list[dict], window: int = 40) -> list[dict]:
             entry = lower_at_end
             target = max(0.01, entry - widest)
             stop = upper_at_end
-        else:  # both
+        else:
             entry = None
             target = None
             stop = None
-        # 檢查最後一根是否已突破（若已突破則檢查量能）
+
         vol_break_ok = False
         broken = False
+        break_local = -1
         if direction == "bullish" and last_close > upper_at_end * 1.001:
-            broken = True
-            vol_break_ok = _vol_confirm_breakout(bars, n - 1, 1.5)
+            break_local = _recent_line_break("up")
+            if break_local >= 0:
+                broken = True
+                vol_break_ok = _vol_confirm_breakout(bars, start_abs + break_local, 1.5)
         elif direction == "bearish" and last_close < lower_at_end * 0.999:
-            broken = True
-            vol_break_ok = _vol_confirm_breakout(bars, n - 1, 1.5)
-        # 對稱三角：只看是否已突破任一邊
-        if direction == "both":
+            break_local = _recent_line_break("down")
+            if break_local >= 0:
+                broken = True
+                vol_break_ok = _vol_confirm_breakout(bars, start_abs + break_local, 1.5)
+        elif direction == "both":
             if last_close > upper_at_end * 1.001:
-                broken = True
-                direction = "bullish"
-                entry = upper_at_end
-                target = entry + widest
-                stop = lower_at_end
-                vol_break_ok = _vol_confirm_breakout(bars, n - 1, 1.5)
+                break_local = _recent_line_break("up")
+                if break_local >= 0:
+                    broken = True
+                    direction = "bullish"
+                    entry = upper_at_end
+                    target = entry + widest
+                    stop = lower_at_end
+                    vol_break_ok = _vol_confirm_breakout(bars, start_abs + break_local, 1.5)
             elif last_close < lower_at_end * 0.999:
-                broken = True
-                direction = "bearish"
-                entry = lower_at_end
-                target = max(0.01, entry - widest)
-                stop = upper_at_end
-                vol_break_ok = _vol_confirm_breakout(bars, n - 1, 1.5)
+                break_local = _recent_line_break("down")
+                if break_local >= 0:
+                    broken = True
+                    direction = "bearish"
+                    entry = lower_at_end
+                    target = max(0.01, entry - widest)
+                    stop = upper_at_end
+                    vol_break_ok = _vol_confirm_breakout(bars, start_abs + break_local, 1.5)
 
+        if direction in ("bullish", "bearish"):
+            if not _is_pattern_alive(
+                direction,
+                last_close,
+                entry,
+                target,
+                stop,
+                confirmed=broken,
+                neckline=entry if broken else None,
+            ):
+                return None
+        else:
+            if not (lower_at_end * 0.995 <= last_close <= upper_at_end * 1.005):
+                return None
+
+        break_abs = (start_abs + break_local) if broken and break_local >= 0 else -1
+        age_bars = (w_end - break_local) if broken and break_local >= 0 else 0
         conf = base_conf
-        if pattern_vol_ok: conf += 0.08
-        if broken: conf += 0.1
-        if vol_break_ok: conf += 0.08
+        if pattern_vol_ok:
+            conf += 0.08
+        if broken:
+            conf += 0.10
+        if vol_break_ok:
+            conf += 0.08
         return {
             "pattern_id": pid,
             "confidence": round(min(0.95, conf), 2),
             "anchors": _anchors_top_bot(),
             "direction": direction,
             "slopes": {"upper": round(sp * 100, 2), "lower": round(st * 100, 2)},
+            "r2_upper": round(r2_p, 3),
+            "r2_lower": round(r2_t, 3),
             "upper_level": round(upper_at_end, 2),
             "lower_level": round(lower_at_end, 2),
             "entry_price": round(entry, 2) if entry is not None else None,
@@ -745,25 +1217,35 @@ def detect_triangle(bars: list[dict], window: int = 40) -> list[dict]:
             "stop_loss": round(stop, 2) if stop is not None else None,
             "height": round(widest, 2),
             "confirmed": broken,
+            "age_bars": age_bars,
+            "breakout_age_bars": age_bars if broken else None,
+            "breakout_date": bars[break_abs]["date"] if break_abs >= 0 else None,
+            "signal_status": "confirmed_breakout" if broken else "forming",
             "volume_ratio": vol_ctx["avg_ratio"],
-            "volume_ratio_breakout": round(_volume_ratio(bars, n - 1, 20), 2) if broken else 0,
-            "volume_confirmed": pattern_vol_ok and (vol_break_ok if broken else True),
-            "volume_note": (f"區間平均量比 {vol_ctx['avg_ratio']}x，"
-                            + ("符合縮量" if pattern_vol_ok else "量能未縮")
-                            + "；" + ("突破量增確認" if (broken and vol_break_ok) else ("突破未放量" if broken else "尚未突破"))),
+            "volume_ratio_breakout": round(_volume_ratio(bars, break_abs, 20), 2) if break_abs >= 0 else 0,
+            "volume_confirmed": bool(pattern_vol_ok and vol_break_ok) if broken else False,
+            "volume_note": (
+                f"區間平均量比 {vol_ctx['avg_ratio']}x，"
+                + ("符合縮量" if pattern_vol_ok else "量能未縮")
+                + "；"
+                + ("突破量增確認" if (broken and vol_break_ok) else ("突破未放量" if broken else "尚未突破"))
+            ),
         }
 
+    packed: dict | None = None
     if sp < -0.001 and st > 0.001:
-        out.append(_pack_triangle("symmetric_triangle", "both", 0.55))
+        packed = _pack_triangle("symmetric_triangle", "both", 0.55)
     elif abs(sp) < 0.0008 and st > 0.001:
-        out.append(_pack_triangle("ascending_triangle", "bullish", 0.7))
+        packed = _pack_triangle("ascending_triangle", "bullish", 0.70)
     elif sp < -0.001 and abs(st) < 0.0008:
-        out.append(_pack_triangle("descending_triangle", "bearish", 0.7))
+        packed = _pack_triangle("descending_triangle", "bearish", 0.70)
+    if packed is not None:
+        out.append(packed)
     return out
 
 
 def detect_wedge(bars: list[dict], window: int = 40) -> list[dict]:
-    """上升/下降楔形：兩邊同向但斜率差距大。
+    """上升/下降楔形：兩邊同向但收斂，驗證回歸擬合 R^2、最小振幅與存活性。
     楔形目標價：回測楔形起點價位（上升楔形→看空，目標 = 楔形起點低點；下降楔形→看多，目標 = 楔形起點高點）。
     """
     out: list[dict] = []
@@ -775,10 +1257,32 @@ def detect_wedge(bars: list[dict], window: int = 40) -> list[dict]:
     peaks, troughs = _find_pivots(recent, win=2)
     if len(peaks) < 2 or len(troughs) < 2:
         return out
-    slope_p = np.polyfit(peaks, [recent[i]["high"] for i in peaks], 1)[0]
-    slope_t = np.polyfit(troughs, [recent[i]["low"] for i in troughs], 1)[0]
-    price = recent[-1]["close"] or 1.0
-    sp, st = slope_p / price, slope_t / price
+    px = np.array(peaks, dtype=float)
+    py = np.array([recent[i]["high"] for i in peaks], dtype=float)
+    tx = np.array(troughs, dtype=float)
+    ty = np.array([recent[i]["low"] for i in troughs], dtype=float)
+    slope_p, intercept_p = np.polyfit(px, py, 1)
+    slope_t, intercept_t = np.polyfit(tx, ty, 1)
+    r2_p = _ols_r2(px, py)
+    r2_t = _ols_r2(tx, ty)
+    if (len(peaks) >= 3 and r2_p < 0.55) or (len(troughs) >= 3 and r2_t < 0.55):
+        return out
+
+    price = float(recent[-1]["close"] or 1.0)
+    sp, st = float(slope_p) / price, float(slope_t) / price
+    w_end = len(recent) - 1
+    upper_at_end = float(intercept_p + slope_p * w_end)
+    lower_at_end = float(intercept_t + slope_t * w_end)
+    if upper_at_end <= lower_at_end or lower_at_end <= 0:
+        return out
+
+    max_span = max(
+        float(recent[peaks[0]]["high"]) - float(recent[troughs[0]]["low"]),
+        float(recent[peaks[-1]]["high"]) - float(recent[troughs[-1]]["low"]),
+    )
+    if max_span / max(price, 1e-9) < 0.04:
+        return out
+
     anchors = [
         _anchor(recent[peaks[0]], recent[peaks[0]]["high"], "P1"),
         _anchor(recent[troughs[0]], recent[troughs[0]]["low"], "T1"),
@@ -787,65 +1291,131 @@ def detect_wedge(bars: list[dict], window: int = 40) -> list[dict]:
     ]
     vol_ctx = _vol_context_in_pattern(bars, start_abs, n - 1, 20)
     pattern_vol_ok = vol_ctx["shrinking"]
-    last_close = recent[-1]["close"]
+    last_close = float(recent[-1]["close"])
 
     # 上升楔形：兩邊皆上傾且下緣更陡（看空）；目標 = 楔形起點的低點
     if sp > 0.0005 and st > sp and st > 0.001:
-        entry = float(recent[troughs[-1]]["low"])  # 下緣最近低點
+        entry = float(recent[troughs[-1]]["low"])
         target = float(recent[troughs[0]]["low"])
         stop = float(recent[peaks[-1]]["high"])
-        broken = last_close < entry
-        vol_break_ok = _vol_confirm_breakout(bars, n - 1, 1.5) if broken else False
-        conf = 0.6
-        if pattern_vol_ok: conf += 0.08
-        if broken: conf += 0.1
-        if vol_break_ok: conf += 0.07
-        out.append({
-            "pattern_id": "rising_wedge",
-            "confidence": round(min(0.95, conf), 2),
-            "anchors": anchors,
-            "direction": "bearish",
-            "entry_price": round(entry, 2),
-            "target_price": round(target, 2),
-            "stop_loss": round(stop, 2),
-            "confirmed": broken,
-            "volume_ratio": vol_ctx["avg_ratio"],
-            "volume_confirmed": pattern_vol_ok and (vol_break_ok if broken else True),
-            "volume_note": (f"區間量比 {vol_ctx['avg_ratio']}x，"
-                            + ("符合縮量" if pattern_vol_ok else "未縮量")
-                            + "；" + ("跌破量增" if (broken and vol_break_ok) else ("跌破但未放量" if broken else "尚未跌破"))),
-        })
+        break_local = -1
+        if last_close < entry:
+            for j in range(max(0, w_end - 2), w_end + 1):
+                if float(recent[j]["close"]) < entry:
+                    break_local = j
+                    break
+        broken = break_local >= 0
+        if not _is_pattern_alive(
+            "bearish",
+            last_close,
+            entry,
+            target,
+            stop,
+            confirmed=broken,
+            neckline=entry if broken else None,
+        ):
+            return out
+        break_abs = (start_abs + break_local) if broken else -1
+        age_bars = (w_end - break_local) if broken else 0
+        vol_break_ok = _vol_confirm_breakout(bars, break_abs, 1.5) if break_abs >= 0 else False
+        conf = 0.60
+        if pattern_vol_ok:
+            conf += 0.08
+        if broken:
+            conf += 0.10
+        if vol_break_ok:
+            conf += 0.07
+        out.append(
+            {
+                "pattern_id": "rising_wedge",
+                "confidence": round(min(0.95, conf), 2),
+                "anchors": anchors,
+                "direction": "bearish",
+                "r2_upper": round(r2_p, 3),
+                "r2_lower": round(r2_t, 3),
+                "entry_price": round(entry, 2),
+                "target_price": round(target, 2),
+                "stop_loss": round(stop, 2),
+                "confirmed": broken,
+                "age_bars": age_bars,
+                "breakout_age_bars": age_bars if broken else None,
+                "breakout_date": bars[break_abs]["date"] if break_abs >= 0 else None,
+                "signal_status": "confirmed_breakout" if broken else "forming",
+                "volume_ratio": vol_ctx["avg_ratio"],
+                "volume_ratio_breakout": round(_volume_ratio(bars, break_abs, 20), 2) if break_abs >= 0 else 0,
+                "volume_confirmed": bool(pattern_vol_ok and vol_break_ok) if broken else False,
+                "volume_note": (
+                    f"區間量比 {vol_ctx['avg_ratio']}x，"
+                    + ("符合縮量" if pattern_vol_ok else "未縮量")
+                    + "；"
+                    + ("跌破量增" if (broken and vol_break_ok) else ("跌破但未放量" if broken else "尚未跌破"))
+                ),
+            }
+        )
     # 下降楔形：兩邊皆下傾且上緣更陡（看多）
     elif st < -0.0005 and sp < st and sp < -0.001:
         entry = float(recent[peaks[-1]]["high"])
         target = float(recent[peaks[0]]["high"])
         stop = float(recent[troughs[-1]]["low"])
-        broken = last_close > entry
-        vol_break_ok = _vol_confirm_breakout(bars, n - 1, 1.5) if broken else False
-        conf = 0.6
-        if pattern_vol_ok: conf += 0.08
-        if broken: conf += 0.1
-        if vol_break_ok: conf += 0.07
-        out.append({
-            "pattern_id": "falling_wedge",
-            "confidence": round(min(0.95, conf), 2),
-            "anchors": anchors,
-            "direction": "bullish",
-            "entry_price": round(entry, 2),
-            "target_price": round(target, 2),
-            "stop_loss": round(stop, 2),
-            "confirmed": broken,
-            "volume_ratio": vol_ctx["avg_ratio"],
-            "volume_confirmed": pattern_vol_ok and (vol_break_ok if broken else True),
-            "volume_note": (f"區間量比 {vol_ctx['avg_ratio']}x，"
-                            + ("符合縮量" if pattern_vol_ok else "未縮量")
-                            + "；" + ("突破量增" if (broken and vol_break_ok) else ("突破未放量" if broken else "尚未突破"))),
-        })
+        break_local = -1
+        if last_close > entry:
+            for j in range(max(0, w_end - 2), w_end + 1):
+                if float(recent[j]["close"]) > entry:
+                    break_local = j
+                    break
+        broken = break_local >= 0
+        if not _is_pattern_alive(
+            "bullish",
+            last_close,
+            entry,
+            target,
+            stop,
+            confirmed=broken,
+            neckline=entry if broken else None,
+        ):
+            return out
+        break_abs = (start_abs + break_local) if broken else -1
+        age_bars = (w_end - break_local) if broken else 0
+        vol_break_ok = _vol_confirm_breakout(bars, break_abs, 1.5) if break_abs >= 0 else False
+        conf = 0.60
+        if pattern_vol_ok:
+            conf += 0.08
+        if broken:
+            conf += 0.10
+        if vol_break_ok:
+            conf += 0.07
+        out.append(
+            {
+                "pattern_id": "falling_wedge",
+                "confidence": round(min(0.95, conf), 2),
+                "anchors": anchors,
+                "direction": "bullish",
+                "r2_upper": round(r2_p, 3),
+                "r2_lower": round(r2_t, 3),
+                "entry_price": round(entry, 2),
+                "target_price": round(target, 2),
+                "stop_loss": round(stop, 2),
+                "confirmed": broken,
+                "age_bars": age_bars,
+                "breakout_age_bars": age_bars if broken else None,
+                "breakout_date": bars[break_abs]["date"] if break_abs >= 0 else None,
+                "signal_status": "confirmed_breakout" if broken else "forming",
+                "volume_ratio": vol_ctx["avg_ratio"],
+                "volume_ratio_breakout": round(_volume_ratio(bars, break_abs, 20), 2) if break_abs >= 0 else 0,
+                "volume_confirmed": bool(pattern_vol_ok and vol_break_ok) if broken else False,
+                "volume_note": (
+                    f"區間量比 {vol_ctx['avg_ratio']}x，"
+                    + ("符合縮量" if pattern_vol_ok else "未縮量")
+                    + "；"
+                    + ("突破量增" if (broken and vol_break_ok) else ("突破未放量" if broken else "尚未突破"))
+                ),
+            }
+        )
     return out
 
 
 def detect_rectangle(bars: list[dict], window: int = 40, tol: float = 0.02) -> list[dict]:
-    """矩形（箱型）：上下緣接近水平。
+    """矩形（箱型）：上下緣接近水平，驗證最小箱體高度（>=3.5%）與近 3 根新鮮突破。
     目標價：突破 ± 箱高度。
     """
     out: list[dict] = []
@@ -859,7 +1429,10 @@ def detect_rectangle(bars: list[dict], window: int = 40, tol: float = 0.02) -> l
         return out
     top = float(np.mean([recent[i]["high"] for i in peaks]))
     bot = float(np.mean([recent[i]["low"] for i in troughs]))
-    if top - bot <= 0:
+    if bot <= 0 or top - bot <= 0:
+        return out
+    height = top - bot
+    if height / bot < 0.035:
         return out
     top_var = float(np.std([recent[i]["high"] for i in peaks]) / top)
     bot_var = float(np.std([recent[i]["low"] for i in troughs]) / bot)
@@ -870,172 +1443,343 @@ def detect_rectangle(bars: list[dict], window: int = 40, tol: float = 0.02) -> l
             _anchor(recent[peaks[-1]], top, "P2"),
             _anchor(recent[troughs[-1]], bot, "T2"),
         ]
-        height = top - bot
         vol_ctx = _vol_context_in_pattern(bars, start_abs, n - 1, 20)
-        last_close = recent[-1]["close"]
+        last_close = float(recent[-1]["close"])
+        w_end = len(recent) - 1
         broken = False
         direction = "both"
         entry = None
         target = None
         stop = None
         vol_break_ok = False
+        break_local = -1
+
         if last_close > top * 1.001:
-            broken = True
-            direction = "bullish"
-            entry = top
-            target = top + height
-            stop = bot
-            vol_break_ok = _vol_confirm_breakout(bars, n - 1, 1.5)
+            for j in range(max(0, w_end - 2), w_end + 1):
+                if float(recent[j]["close"]) > top * 1.001:
+                    break_local = j
+                    break
+            if break_local >= 0:
+                broken = True
+                direction = "bullish"
+                entry = top
+                target = top + height
+                stop = bot
+                vol_break_ok = _vol_confirm_breakout(bars, start_abs + break_local, 1.5)
         elif last_close < bot * 0.999:
-            broken = True
-            direction = "bearish"
-            entry = bot
-            target = max(0.01, bot - height)
-            stop = top
-            vol_break_ok = _vol_confirm_breakout(bars, n - 1, 1.5)
-        conf = 0.6
-        if broken: conf += 0.1
-        if vol_break_ok: conf += 0.1
-        out.append({
-            "pattern_id": "rectangle",
-            "confidence": round(min(0.95, conf), 2),
-            "anchors": anchors,
-            "direction": direction,
-            "upper_level": round(top, 2),
-            "lower_level": round(bot, 2),
-            "entry_price": round(entry, 2) if entry is not None else None,
-            "target_price": round(target, 2) if target is not None else None,
-            "stop_loss": round(stop, 2) if stop is not None else None,
-            "height": round(height, 2),
-            "confirmed": broken,
-            "volume_ratio": vol_ctx["avg_ratio"],
-            "volume_ratio_breakout": round(_volume_ratio(bars, n - 1, 20), 2) if broken else 0,
-            "volume_confirmed": vol_break_ok if broken else True,
-            "volume_note": (f"區間量比 {vol_ctx['avg_ratio']}x；"
-                            + ("突破量增確認" if (broken and vol_break_ok) else ("突破未放量" if broken else "尚未突破"))),
-        })
+            for j in range(max(0, w_end - 2), w_end + 1):
+                if float(recent[j]["close"]) < bot * 0.999:
+                    break_local = j
+                    break
+            if break_local >= 0:
+                broken = True
+                direction = "bearish"
+                entry = bot
+                target = max(0.01, bot - height)
+                stop = top
+                vol_break_ok = _vol_confirm_breakout(bars, start_abs + break_local, 1.5)
+
+        if direction in ("bullish", "bearish"):
+            if not _is_pattern_alive(
+                direction,
+                last_close,
+                entry,
+                target,
+                stop,
+                confirmed=broken,
+                neckline=entry if broken else None,
+            ):
+                return out
+        else:
+            if not (bot * 0.995 <= last_close <= top * 1.005):
+                return out
+
+        break_abs = (start_abs + break_local) if broken and break_local >= 0 else -1
+        age_bars = (w_end - break_local) if broken and break_local >= 0 else 0
+        conf = 0.60
+        if broken:
+            conf += 0.12
+        if vol_break_ok:
+            conf += 0.10
+        out.append(
+            {
+                "pattern_id": "rectangle",
+                "confidence": round(min(0.95, conf), 2),
+                "anchors": anchors,
+                "direction": direction,
+                "upper_level": round(top, 2),
+                "lower_level": round(bot, 2),
+                "entry_price": round(entry, 2) if entry is not None else None,
+                "target_price": round(target, 2) if target is not None else None,
+                "stop_loss": round(stop, 2) if stop is not None else None,
+                "height": round(height, 2),
+                "confirmed": broken,
+                "age_bars": age_bars,
+                "breakout_age_bars": age_bars if broken else None,
+                "breakout_date": bars[break_abs]["date"] if break_abs >= 0 else None,
+                "signal_status": "confirmed_breakout" if broken else "forming",
+                "volume_ratio": vol_ctx["avg_ratio"],
+                "volume_ratio_breakout": round(_volume_ratio(bars, break_abs, 20), 2) if break_abs >= 0 else 0,
+                "volume_confirmed": bool(vol_break_ok) if broken else False,
+                "volume_note": (
+                    f"區間量比 {vol_ctx['avg_ratio']}x；"
+                    + ("突破量增確認" if (broken and vol_break_ok) else ("突破未放量" if broken else "尚未突破"))
+                ),
+            }
+        )
     return out
 
 
 def detect_flag(bars: list[dict]) -> list[dict]:
-    """多頭/空頭旗形：急漲或急跌後短暫反向小幅盤整。
-    量能規則：旗桿放量（pole 平均量比 >= 1.3x），旗面縮量（flag 平均量比 <= 0.9x）。
-    目標價：測量旗桿長度，由突破點加（減）。
+    """多頭/空頭旗形：急漲或急跌後短暫反向盤整（彈性旗面 5~12 根），支援「已突破確認」與「醞釀中」。
+    - 以 ATR 與旗面寬度緩衝停損，改善原本貼旗緣 85% 假洗盤停損問題。
+    - 量能規則：旗桿放量（pole >= 1.3x），旗面縮量（flag <= 0.9x），突破放量（>= 1.3x）。
     """
     out: list[dict] = []
-    if len(bars) < 25:
-        return out
     n = len(bars)
-    for pole_len in (10, 8, 6, 5):
-        if n < pole_len + 10:
-            continue
-        pole_start_abs = n - (pole_len + 8)
-        pole_end_abs = n - 8 - 1
-        flag_start_abs = n - 8
-        flag_end_abs = n - 1
-        pole = bars[pole_start_abs : pole_end_abs + 1]
-        flag = bars[flag_start_abs:]
-        if not pole or not flag:
-            continue
-        pole_start = pole[0]["close"]
-        pole_end = pole[-1]["close"]
-        if pole_start <= 0:
-            continue
-        rise = (pole_end - pole_start) / pole_start
-        flag_high = max(b["high"] for b in flag)
-        flag_low = min(b["low"] for b in flag)
-        flag_rng = flag_high - flag_low
-        pole_rng = abs(pole_end - pole_start)
+    if n < 25:
+        return out
+    close_now = _last_close(bars)
+    atr14 = _atr(bars, n - 1, 14)
 
-        pole_ratios = [_volume_ratio(bars, j, 20) for j in range(pole_start_abs, pole_end_abs + 1)]
-        pole_ratios = [r for r in pole_ratios if r > 0]
-        flag_ratios = [_volume_ratio(bars, j, 20) for j in range(flag_start_abs, flag_end_abs + 1)]
-        flag_ratios = [r for r in flag_ratios if r > 0]
-        pole_avg = sum(pole_ratios) / len(pole_ratios) if pole_ratios else 0
-        flag_avg = sum(flag_ratios) / len(flag_ratios) if flag_ratios else 0
-        vol_pattern_ok = pole_avg >= 1.3 and flag_avg <= 0.9
+    best_bull: tuple[tuple[int, float, int], dict] | None = None
+    best_bear: tuple[tuple[int, float, int], dict] | None = None
 
-        if rise > 0.1 and flag_rng < pole_rng * 0.4 and flag[-1]["close"] < pole_end:
-            entry = flag_high
-            target = entry + pole_rng
-            stop = flag_low
-            conf = 0.65 + (0.1 if vol_pattern_ok else -0.05)
-            out.append({
-                "pattern_id": "bull_flag",
-                "confidence": round(min(0.95, conf), 2),
-                "anchors": [
-                    _anchor(pole[0], pole_start, "Pole_Start"),
-                    _anchor(pole[-1], pole_end, "Pole_End"),
-                    _anchor(flag[0], flag[0]["high"], "Flag_Top"),
-                    _anchor(flag[-1], flag[-1]["low"], "Flag_Bot"),
-                ],
-                "direction": "bullish",
-                "entry_price": round(entry, 2),
-                "target_price": round(target, 2),
-                "stop_loss": round(stop, 2),
-                "volume_ratio": round(flag_avg, 2),
-                "volume_confirmed": vol_pattern_ok,
-                "volume_note": f"旗桿量 {pole_avg:.1f}x / 旗面量 {flag_avg:.1f}x；" + ("符合放量-縮量" if vol_pattern_ok else "量能不典型"),
-            })
-            break
-        if rise < -0.1 and flag_rng < pole_rng * 0.4 and flag[-1]["close"] > pole_end:
-            entry = flag_low
-            target = max(0.01, entry - pole_rng)
-            stop = flag_high
-            conf = 0.6 + (0.1 if vol_pattern_ok else -0.05)
-            out.append({
-                "pattern_id": "bear_flag",
-                "confidence": round(min(0.95, conf), 2),
-                "anchors": [
-                    _anchor(pole[0], pole_start, "Pole_Start"),
-                    _anchor(pole[-1], pole_end, "Pole_End"),
-                    _anchor(flag[0], flag[0]["low"], "Flag_Bot"),
-                    _anchor(flag[-1], flag[-1]["high"], "Flag_Top"),
-                ],
-                "direction": "bearish",
-                "entry_price": round(entry, 2),
-                "target_price": round(target, 2),
-                "stop_loss": round(stop, 2),
-                "volume_ratio": round(flag_avg, 2),
-                "volume_confirmed": vol_pattern_ok,
-                "volume_note": f"旗桿量 {pole_avg:.1f}x / 旗面量 {flag_avg:.1f}x；" + ("符合放量-縮量" if vol_pattern_ok else "量能不典型"),
-            })
-            break
+    for flag_len in (6, 8, 5, 10, 7, 12):
+        for pole_len in (10, 8, 6, 5):
+            if n < pole_len + flag_len + 2:
+                continue
+            pole_start_abs = n - (pole_len + flag_len)
+            pole_end_abs = n - flag_len - 1
+            flag_start_abs = n - flag_len
+            flag_end_abs = n - 1
+            pole = bars[pole_start_abs : pole_end_abs + 1]
+            flag = bars[flag_start_abs : flag_end_abs + 1]
+            if len(pole) < 4 or len(flag) < 5:
+                continue
+            pole_start = float(pole[0]["close"])
+            pole_end = float(pole[-1]["close"])
+            if pole_start <= 0:
+                continue
+            rise = (pole_end - pole_start) / pole_start
+            pole_rng = abs(pole_end - pole_start)
+            if pole_rng <= 0:
+                continue
+
+            core = flag[:-1]
+            core_high = max(float(b["high"]) for b in core)
+            core_low = min(float(b["low"]) for b in core)
+            core_rng = core_high - core_low
+            if core_rng <= 0 or core_rng >= pole_rng * 0.45:
+                continue
+
+            pole_ratios = [_volume_ratio(bars, j, 20) for j in range(pole_start_abs, pole_end_abs + 1)]
+            pole_ratios = [r for r in pole_ratios if r > 0]
+            flag_ratios = [_volume_ratio(bars, j, 20) for j in range(flag_start_abs, flag_end_abs)]
+            flag_ratios = [r for r in flag_ratios if r > 0]
+            pole_avg = sum(pole_ratios) / len(pole_ratios) if pole_ratios else 0.0
+            flag_avg = sum(flag_ratios) / len(flag_ratios) if flag_ratios else 0.0
+            vol_pattern_ok = pole_avg >= 1.3 and flag_avg <= 0.9
+            stop_buf = max(core_rng * 0.35, 1.0 * atr14)
+
+            # 多頭旗形
+            if rise > 0.10 and core_low >= pole_start + pole_rng * 0.45:
+                broken = close_now > core_high * 1.001
+                forming = (not broken) and (core_low <= close_now <= core_high) and (close_now < pole_end * 1.01)
+                if broken or forming:
+                    entry = core_high if broken else max(core_high, float(flag[-1]["high"]))
+                    target = entry + pole_rng
+                    raw_stop = max(pole_start * 0.99, core_low - stop_buf)
+                    stop = min(raw_stop, min(entry, close_now) * 0.985)
+                    if _is_pattern_alive(
+                        "bullish",
+                        close_now,
+                        entry,
+                        target,
+                        stop,
+                        confirmed=broken,
+                        neckline=core_high if broken else None,
+                    ):
+                        vol_break_ok = _vol_confirm_breakout(bars, n - 1, 1.3) if broken else False
+                        conf = 0.64 + (0.10 if broken else 0.0) + (0.08 if vol_pattern_ok else -0.04) + (0.07 if vol_break_ok else 0.0)
+                        conf = max(0.45, min(0.95, conf))
+                        cand = {
+                            "pattern_id": "bull_flag",
+                            "confidence": round(conf, 2),
+                            "anchors": [
+                                _anchor(pole[0], pole_start, "Pole_Start"),
+                                _anchor(pole[-1], pole_end, "Pole_End"),
+                                _anchor(flag[0], core_high, "Flag_Top"),
+                                _anchor(flag[-1], core_low, "Flag_Bot"),
+                            ],
+                            "direction": "bullish",
+                            "entry_price": round(entry, 2),
+                            "target_price": round(target, 2),
+                            "stop_loss": round(stop, 2),
+                            "confirmed": broken,
+                            "age_bars": 0,
+                            "breakout_age_bars": 0 if broken else None,
+                            "breakout_date": flag[-1]["date"] if broken else None,
+                            "signal_status": "confirmed_breakout" if broken else "forming",
+                            "volume_ratio": round(flag_avg, 2),
+                            "volume_ratio_breakout": round(_volume_ratio(bars, n - 1, 20), 2) if broken else 0,
+                            "volume_confirmed": bool(vol_break_ok or (broken and vol_pattern_ok)) if broken else False,
+                            "volume_note": f"旗桿量 {pole_avg:.1f}x / 旗面量 {flag_avg:.1f}x；"
+                            + ("符合放量-縮量" if vol_pattern_ok else "量能不典型")
+                            + ("；突破旗面確認" if broken else "；旗面整理中"),
+                        }
+                        rank_key = (1 if broken else 0, conf, -flag_len)
+                        if best_bull is None or rank_key > best_bull[0]:
+                            best_bull = (rank_key, cand)
+
+            # 空頭旗形
+            if rise < -0.10 and core_high <= pole_start - pole_rng * 0.45:
+                broken = close_now < core_low * 0.999
+                forming = (not broken) and (core_low <= close_now <= core_high) and (close_now > pole_end * 0.99)
+                if broken or forming:
+                    entry = core_low if broken else min(core_low, float(flag[-1]["low"]))
+                    target = max(0.01, entry - pole_rng)
+                    raw_stop = min(pole_start * 1.01, core_high + stop_buf)
+                    stop = max(raw_stop, max(entry, close_now) * 1.015)
+                    if _is_pattern_alive(
+                        "bearish",
+                        close_now,
+                        entry,
+                        target,
+                        stop,
+                        confirmed=broken,
+                        neckline=core_low if broken else None,
+                    ):
+                        vol_break_ok = _vol_confirm_breakout(bars, n - 1, 1.3) if broken else False
+                        conf = 0.60 + (0.10 if broken else 0.0) + (0.08 if vol_pattern_ok else -0.04) + (0.07 if vol_break_ok else 0.0)
+                        conf = max(0.45, min(0.95, conf))
+                        cand = {
+                            "pattern_id": "bear_flag",
+                            "confidence": round(conf, 2),
+                            "anchors": [
+                                _anchor(pole[0], pole_start, "Pole_Start"),
+                                _anchor(pole[-1], pole_end, "Pole_End"),
+                                _anchor(flag[0], core_low, "Flag_Bot"),
+                                _anchor(flag[-1], core_high, "Flag_Top"),
+                            ],
+                            "direction": "bearish",
+                            "entry_price": round(entry, 2),
+                            "target_price": round(target, 2),
+                            "stop_loss": round(stop, 2),
+                            "confirmed": broken,
+                            "age_bars": 0,
+                            "breakout_age_bars": 0 if broken else None,
+                            "breakout_date": flag[-1]["date"] if broken else None,
+                            "signal_status": "confirmed_breakout" if broken else "forming",
+                            "volume_ratio": round(flag_avg, 2),
+                            "volume_ratio_breakout": round(_volume_ratio(bars, n - 1, 20), 2) if broken else 0,
+                            "volume_confirmed": bool(vol_break_ok or (broken and vol_pattern_ok)) if broken else False,
+                            "volume_note": f"旗桿量 {pole_avg:.1f}x / 旗面量 {flag_avg:.1f}x；"
+                            + ("符合放量-縮量" if vol_pattern_ok else "量能不典型")
+                            + ("；跌破旗面確認" if broken else "；旗面整理中"),
+                        }
+                        rank_key = (1 if broken else 0, conf, -flag_len)
+                        if best_bear is None or rank_key > best_bear[0]:
+                            best_bear = (rank_key, cand)
+
+    if best_bull is not None:
+        out.append(best_bull[1])
+    if best_bear is not None:
+        out.append(best_bear[1])
     return out
 
 
-def detect_all_rule(bars: list[dict]) -> list[dict]:
-    """集合所有規則型偵測器，去重並附上 catalog 詳細資訊。"""
+_TIER_SORT_RANK = {"proven": 2, "conditional": 1, "low_edge": 0}
+_STATUS_SORT_RANK = {"confirmed_breakout": 2, "confirmed_momentum": 2, "forming": 1, "reference_candle": 0}
+
+
+def _pattern_sort_key(item: dict[str, Any]) -> tuple[int, int, int, float]:
+    tier_rank = _TIER_SORT_RANK.get(str(item.get("empirical_tier") or "conditional"), 1)
+    status = str(item.get("signal_status") or ("confirmed_breakout" if item.get("confirmed") else "forming"))
+    status_rank = _STATUS_SORT_RANK.get(status, 1)
+    trend_rank = 1 if item.get("trend_aligned") else 0
+    age = int(item.get("age_bars") or 0)
+    adj_conf = float(item.get("confidence") or 0.0) - 0.02 * min(max(age, 0), 10)
+    return (tier_rank, status_rank, trend_rank, adj_conf)
+
+
+def _attach_catalog_and_empirical(
+    finding: dict[str, Any],
+    *,
+    tf: str,
+    trend_ctx: dict[str, Any],
+) -> dict[str, Any]:
+    pid = str(finding.get("pattern_id") or "")
+    spec = find_spec(pid)
+    if spec:
+        finding.setdefault("name_zh", spec["name_zh"])
+        finding.setdefault("name_en", spec["name_en"])
+        finding.setdefault("category", spec["category"])
+        finding.setdefault("description", spec["description"])
+        finding.setdefault("confirmation", spec["confirmation"])
+        finding.setdefault("typical_move", spec["typical_move"])
+        finding.setdefault("target_rule", spec["target_rule"])
+        finding.setdefault("success_rate", spec.get("success_rate", ""))
+    direction = str(finding.get("direction") or (spec["direction"] if spec else "both"))
+    finding["direction"] = direction
+    confirmed = bool(finding.get("confirmed", False))
+    finding["confirmed"] = confirmed
+    finding.setdefault("age_bars", 0)
+    if not finding.get("signal_status"):
+        if pid in LOW_EDGE_REVERSAL_CANDLES:
+            finding["signal_status"] = "reference_candle"
+        elif pid in {"three_white_soldiers", "three_black_crows"}:
+            finding["signal_status"] = "confirmed_momentum"
+        else:
+            finding["signal_status"] = "confirmed_breakout" if confirmed else "forming"
+    finding["trend_state"] = trend_ctx["trend_state"]
+    finding["trend_aligned"] = _is_trend_aligned(direction, trend_ctx)
+    emp = get_empirical_profile(pid, timeframe=tf, direction=direction)
+    finding["empirical_tier"] = emp["empirical_tier"]
+    finding["empirical_weight"] = emp["empirical_weight"]
+    finding["taiwan_stats"] = emp
+    return finding
+
+
+def detect_all_rule(bars: list[dict], tf: str = "D") -> list[dict]:
+    """集合所有規則型偵測器，過濾殭屍/過期型態，補上目錄說明與台股 9 年實證評級。"""
+    if not bars:
+        return []
+    tf_norm = "W" if str(tf or "D").upper() == "W" else "D"
+    candle_recent = 3 if tf_norm == "D" else 2
+    max_break_age = 10 if tf_norm == "D" else 5
+    close_now = _last_close(bars)
+    trend_ctx = _bar_trend_context(bars)
+
     findings: list[dict] = []
-    findings += detect_candlesticks(bars, recent=15)
-    findings += detect_double_top_bottom(bars)
-    findings += detect_head_and_shoulders(bars)
+    findings += detect_candlesticks(bars, recent=candle_recent)
+    findings += detect_double_top_bottom(bars, max_break_age=max_break_age)
+    findings += detect_head_and_shoulders(bars, max_break_age=max_break_age)
     findings += detect_triangle(bars)
     findings += detect_wedge(bars)
     findings += detect_rectangle(bars)
     findings += detect_flag(bars)
 
-    # 補上目錄說明
-    enriched: list[dict] = []
-    seen_keys: set[str] = set()
+    best_by_key: dict[str, dict] = {}
     for f in findings:
-        key = f"{f['pattern_id']}:{f['anchors'][-1]['date'] if f.get('anchors') else ''}"
-        if key in seen_keys:
+        _attach_catalog_and_empirical(f, tf=tf_norm, trend_ctx=trend_ctx)
+        if not _is_pattern_alive(
+            f["direction"],
+            close_now,
+            f.get("entry_price"),
+            f.get("target_price"),
+            f.get("stop_loss"),
+            confirmed=bool(f.get("confirmed")),
+            neckline=f.get("neckline"),
+        ):
             continue
-        seen_keys.add(key)
-        spec = find_spec(f["pattern_id"])
-        if spec:
-            f["name_zh"] = spec["name_zh"]
-            f["name_en"] = spec["name_en"]
-            f["category"] = spec["category"]
-            f["description"] = spec["description"]
-            f["confirmation"] = spec["confirmation"]
-            f["typical_move"] = spec["typical_move"]
-            f["target_rule"] = spec["target_rule"]
-            f["success_rate"] = spec.get("success_rate", "")
-        enriched.append(f)
-    # 依信賴度排序
-    enriched.sort(key=lambda x: x.get("confidence", 0), reverse=True)
+        key = f"{f['pattern_id']}:{f['direction']}"
+        prev = best_by_key.get(key)
+        if prev is None or _pattern_sort_key(f) > _pattern_sort_key(prev):
+            best_by_key[key] = f
+
+    enriched = list(best_by_key.values())
+    enriched.sort(key=_pattern_sort_key, reverse=True)
     return enriched
 
 
@@ -1190,8 +1934,10 @@ def _call_ai_detect(bars: list[dict], tf: str) -> list[dict]:
 
 
 def detect_patterns(bars: list[dict], tf: str = "D", use_ai: bool = True) -> dict:
-    """主入口：結合規則法與 AI，返回合併後型態列表。"""
-    rule_list = detect_all_rule(bars)
+    """主入口：結合規則法與 AI，返回合併後型態列表（含台股 9 年實證評級與順勢標記）。"""
+    tf_norm = "W" if str(tf or "D").upper() == "W" else "D"
+    rule_list = detect_all_rule(bars, tf=tf_norm)
+    trend_ctx = _bar_trend_context(bars) if bars else _bar_trend_context([])
     ai_list: list[dict] = []
     if use_ai:
         raw = _call_ai_detect(bars, tf)
@@ -1226,28 +1972,20 @@ def detect_patterns(bars: list[dict], tf: str = "D", use_ai: bool = True) -> dic
                 "rationale": it.get("rationale") or "",
                 "source": "ai",
             }
-            if spec:
-                out["name_zh"] = spec["name_zh"]
-                out["name_en"] = spec["name_en"]
-                out["category"] = spec["category"]
-                out["description"] = spec["description"]
-                out["confirmation"] = spec["confirmation"]
-                out["typical_move"] = spec["typical_move"]
-                out["target_rule"] = spec["target_rule"]
-                out["success_rate"] = spec.get("success_rate", "")
+            _attach_catalog_and_empirical(out, tf=tf_norm, trend_ctx=trend_ctx)
             ai_list.append(out)
 
     # 標記 source=rule
     for r in rule_list:
         r["source"] = "rule"
     merged = ai_list + rule_list
-    # 依 pattern_id + 最末錨點日期去重，保留信賴度較高
+    # 依 pattern_id + 最末錨點日期去重，保留品質較高者
     dedup: dict[str, dict] = {}
     for m in merged:
         last_date = (m.get("anchors") or [{}])[-1].get("date", "")
         key = f"{m['pattern_id']}::{last_date}"
-        if key not in dedup or (m.get("confidence", 0) > dedup[key].get("confidence", 0)):
+        if key not in dedup or _pattern_sort_key(m) > _pattern_sort_key(dedup[key]):
             dedup[key] = m
     result = list(dedup.values())
-    result.sort(key=lambda x: x.get("confidence", 0), reverse=True)
+    result.sort(key=_pattern_sort_key, reverse=True)
     return {"tf": tf, "patterns": result[:20]}

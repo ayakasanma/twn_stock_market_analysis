@@ -1938,6 +1938,9 @@ def api_screen_pattern_rank_backtest(
     hold_days: int = Query(5, ge=1, le=60, description="持有交易日數"),
     min_score: float = Query(0.0, ge=0.0, le=1.0, allow_inf_nan=False, description="最低符合分數"),
     rank_limit: int = Query(20, ge=1, le=50, description="每型態取前幾名"),
+    confirmed_only: bool = Query(False, description="僅回測已突破/動能確認訊號"),
+    apply_costs: bool = Query(False, description="計入台股來回手續費、證交稅與滑價"),
+    avoidance_for_bearish: bool = Query(False, description="空方型態以避險效果評估（不扣放空券費）"),
     db: Session = Depends(get_db),
 ):
     """一鍵型態回測：讀取每日型態排行歷史，隔日開盤進場，持有 N 個交易日後以收盤出場。"""
@@ -1950,6 +1953,9 @@ def api_screen_pattern_rank_backtest(
         hold_days=hold_days,
         min_score=min_score,
         rank_limit=rank_limit,
+        confirmed_only=confirmed_only,
+        apply_costs=apply_costs,
+        avoidance_for_bearish=avoidance_for_bearish,
     )
 
 

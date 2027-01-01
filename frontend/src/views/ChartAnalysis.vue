@@ -976,15 +976,24 @@
         <div
           v-for="(p, idx) in patterns"
           :key="idx"
-          :class="['pattern-item', activeIdx === idx && 'active', 'dir-' + (p.direction || 'both')]"
+          :class="['pattern-item', activeIdx === idx && 'active', 'dir-' + (p.direction || 'both'), p.empirical_tier === 'low_edge' && 'is-low-edge']"
           @click="selectPattern(idx)"
         >
           <div class="ph">
             <span class="tag" :class="'dir-' + p.direction">{{ dirLabel(p.direction) }}</span>
             <span class="tag" :class="'cat-' + p.category">{{ catLabel(p.category) }}</span>
             <strong class="pname">{{ p.name_zh || p.pattern_id }}</strong>
-            <span v-if="p.confirmed != null" class="lvl-mini" :class="p.confirmed ? 'lvl-ok' : 'lvl-pending'">
-              {{ p.confirmed ? '已確認' : '待確認' }}
+            <span v-if="p.empirical_tier" class="lvl-mini" :class="patternTierClass(p.empirical_tier)">
+              {{ patternTierLabel(p.empirical_tier) }}
+            </span>
+            <span v-if="p.confirmed != null || p.signal_status" class="lvl-mini" :class="patternStatusClass(p)">
+              {{ patternStatusLabel(p) }}
+            </span>
+            <span v-if="p.trend_aligned != null" class="lvl-mini" :class="p.trend_aligned ? 'lvl-ok' : 'lvl-warn'">
+              {{ p.trend_aligned ? '順勢' : '逆勢' }}
+            </span>
+            <span v-if="p.age_bars != null" class="lvl-mini lvl-pending num">
+              {{ p.age_bars === 0 ? '當日' : `${p.age_bars}根前` }}
             </span>
             <span class="conf num" title="信賴度">{{ Math.round((p.confidence || 0) * 100) }}%</span>
           </div>
@@ -1003,17 +1012,21 @@
             </span>
           </div>
           <details
-            v-if="p.confirmation || p.typical_move || p.target_rule || p.success_rate || p.rationale || p.volume_note"
+            v-if="p.taiwan_stats || p.confirmation || p.typical_move || p.target_rule || p.success_rate || p.rationale || p.volume_note"
             class="ui-disclosure pattern-details"
             @click.stop
           >
-            <summary>確認條件與統計說明</summary>
+            <summary>確認條件與台股實測統計</summary>
             <div class="ui-disclosure__body">
+              <p class="meta tw-emp-meta" v-if="p.taiwan_stats">
+                <b>台股 9 年實測（2018–2026）：</b>{{ formatTaiwanPatternStats(p.taiwan_stats) }}
+              </p>
+              <p class="meta" v-if="p.taiwan_stats?.taiwan_note"><b>實戰解讀：</b>{{ p.taiwan_stats.taiwan_note }}</p>
               <p class="meta" v-if="p.volume_note"><b>量能說明：</b>{{ p.volume_note }}</p>
               <p class="meta" v-if="p.confirmation"><b>確認條件：</b>{{ p.confirmation }}</p>
               <p class="meta" v-if="p.typical_move"><b>典型後續：</b>{{ p.typical_move }}</p>
               <p class="meta" v-if="p.target_rule"><b>目標估算：</b>{{ p.target_rule }}</p>
-              <p class="meta" v-if="p.success_rate"><b>統計成功率：</b>{{ p.success_rate }}</p>
+              <p class="meta" v-if="p.success_rate"><b>教科書參考（美股 Bulkowski）：</b>{{ p.success_rate }}</p>
               <p class="meta ai-rat" v-if="p.rationale"><b>AI 判讀：</b>{{ p.rationale }}</p>
             </div>
           </details>
@@ -1319,6 +1332,50 @@ function catLabel(c) {
   return ownLookup({ reversal: "反轉", continuation: "整理", bilateral: "雙向", candlestick: "K線組合" }, c, c);
 }
 function dirLabel(d) { return d === "bullish" ? "看多" : d === "bearish" ? "看空" : "雙向"; }
+function patternTierLabel(tier) {
+  if (tier === "proven") return "台股實證有效";
+  if (tier === "low_edge") return "實測偏弱・僅參考";
+  return "需順勢確認";
+}
+function patternTierClass(tier) {
+  if (tier === "proven") return "lvl-ok";
+  if (tier === "low_edge") return "lvl-pending";
+  return "lvl-warn";
+}
+function patternStatusLabel(p) {
+  if (p?.signal_status === "confirmed_momentum") return "動能確認";
+  if (p?.signal_status === "reference_candle") return "K線參考";
+  if (p?.confirmed === true || p?.signal_status === "confirmed_breakout") return "已突破確認";
+  return "醞釀中";
+}
+function patternStatusClass(p) {
+  if (p?.confirmed === true || p?.signal_status === "confirmed_breakout" || p?.signal_status === "confirmed_momentum") {
+    return "lvl-ok";
+  }
+  return "lvl-pending";
+}
+function formatTaiwanPatternStats(st) {
+  if (!st) return "";
+  const fmtSigned = (v) => {
+    const n = Number(v);
+    return Number.isFinite(n) ? `${n > 0 ? "+" : ""}${n.toFixed(2)}%` : "-";
+  };
+  const fmtPct100 = (v) => {
+    const n = Number(v);
+    return Number.isFinite(n) ? `${n.toFixed(1)}%` : "-";
+  };
+  const parts = [];
+  if (st.ct_ex20_pct != null) {
+    parts.push(`確認+順勢 20D超額 ${fmtSigned(st.ct_ex20_pct)}（樣本 ${Number(st.ct_n || 0).toLocaleString()}）`);
+    if (st.ct_t20_hit_pct != null && st.ct_s20_hit_pct != null) {
+      parts.push(`先達標 ${fmtPct100(st.ct_t20_hit_pct)} / 先停損 ${fmtPct100(st.ct_s20_hit_pct)}`);
+    }
+  }
+  if (st.ex20_pct != null) {
+    parts.push(`全樣本 20D超額 ${fmtSigned(st.ex20_pct)}（樣本 ${Number(st.sample_n || 0).toLocaleString()}）`);
+  }
+  return parts.join("；");
+}
 
 function stanceLabel(s) {
   if (s === "buy") return "偏多／買進訊號";
@@ -3613,6 +3670,10 @@ onUnmounted(() => {
 }
 .pattern-item:hover { border-color: var(--accent); box-shadow: var(--shadow); }
 .pattern-item.active { border-color: var(--accent); background: var(--accent-weak); }
+.pattern-item.is-low-edge { opacity: 0.82; border-style: dashed; border-color: var(--border-strong); }
+.pattern-item.is-low-edge:hover,
+.pattern-item.is-low-edge.active { opacity: 1; }
+.pattern-item .tw-emp-meta { color: var(--text-2); }
 .pattern-item .ph { display: flex; align-items: center; flex-wrap: wrap; gap: 0.4rem; }
 .pattern-item .pname { font-size: 0.98rem; color: var(--text); font-weight: 600; }
 .pattern-item .conf { margin-left: auto; font-weight: 700; color: var(--accent); font-size: 0.88rem; }

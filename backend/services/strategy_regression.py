@@ -4777,7 +4777,7 @@ def _compute_pattern_rankings_pit_fast(
                 continue
             close = pattern_ranker._close_price(bars)
             try:
-                patterns = detect_all_rule(bars)
+                patterns = detect_all_rule(bars, tf=tf)
             except Exception:
                 skipped += 1
                 continue
@@ -4860,9 +4860,16 @@ def _compute_pattern_rankings_pit_fast(
                     "direction": direction,
                     "pattern_id": pattern_id,
                     "name_zh": pattern.get("name_zh") or pattern_id,
+                    **pattern_ranker._build_section_meta(tf, direction, pattern_id),
                     "items": [],
                 }
             if len(section_map[key]["items"]) < top_n_int:
+                item_meta = pattern_ranker._extract_item_pattern_meta(
+                    pattern,
+                    tf=tf,
+                    direction=direction,
+                    pattern_id=pattern_id,
+                )
                 section_map[key]["items"].append(
                     {
                         "rank_no": len(section_map[key]["items"]) + 1,
@@ -4879,10 +4886,11 @@ def _compute_pattern_rankings_pit_fast(
                         "volume_ratio": row["volume_ratio"],
                         "volume_confirmed": vol_conf,
                         "source": row["source"],
+                        **item_meta,
                     }
                 )
 
-            if direction in {"bullish", "bearish"}:
+            if direction in {"bullish", "bearish"} and pattern_ranker._is_weighted_eligible(row, pattern):
                 sid = str(row["stock_id"])
                 acc = summary_acc.get(sid)
                 if acc is None:
@@ -4907,7 +4915,7 @@ def _compute_pattern_rankings_pit_fast(
                     acc["bearish_count"] += 1
 
     sections = list(section_map.values())
-    sections.sort(key=lambda s: (s["timeframe"], s["direction"], s["name_zh"]))
+    sections.sort(key=pattern_ranker._section_sort_key)
     weighted_rankings = pattern_ranker._build_weighted_rankings(ranked_rows, top_n_int)
 
     stock_summary: dict[str, dict[str, Any]] = {}
@@ -4938,6 +4946,7 @@ def _compute_pattern_rankings_pit_fast(
         "sections": sections,
         "weighted_rankings": weighted_rankings,
         "stock_summary": stock_summary,
+        "empirical_scorecard": pattern_ranker.get_empirical_scorecard(),
     }
 
 
