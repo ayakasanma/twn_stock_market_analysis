@@ -345,6 +345,44 @@
         </div>
       </div>
 
+      <div v-if="strategyConfirmationOrderActive" class="strategy-confirmation-order">
+        <div class="sco-head">
+          <strong>{{ analysis.strategy_decision.confirmation_order.label || "隔日轉強確認觸價買單（停損限價 +1%～+3%）" }}</strong>
+          <span class="sco-pill num">{{ analysis.strategy_decision.confirmation_order.valid_sessions || 1 }} 日有效 · 智慧條件單</span>
+        </div>
+        <div class="sco-grid num">
+          <div>
+            <span>觸價啟動 → 最高限價</span>
+            <strong>{{ fmtNumber(analysis.strategy_decision.confirmation_order.trigger_price, 2) }} → {{ fmtNumber(analysis.strategy_decision.confirmation_order.limit_cap_price, 2) }}</strong>
+            <small>突破昨收 +{{ fmtNumber(analysis.strategy_decision.confirmation_order.trigger_pct ?? 1, 0) }}% 啟動，不追逾 +{{ fmtNumber(analysis.strategy_decision.confirmation_order.limit_cap_pct ?? 3, 0) }}%</small>
+          </div>
+          <div>
+            <span>對應災難停損</span>
+            <strong>{{ strategyConfirmationStopLabel }}</strong>
+            <small>-{{ fmtNumber(analysis.strategy_decision.confirmation_order.stop_pct, 0) }}% · {{ analysis.strategy_decision.confirmation_order.time_stop_days ?? "-" }} 日時間出場</small>
+          </div>
+          <div>
+            <span>樣本外觸價表現</span>
+            <strong :class="metricTone(analysis.strategy_decision.confirmation_order.oos_comparison?.avg_return_pct)">
+              {{ fmtPct(analysis.strategy_decision.confirmation_order.oos_comparison?.avg_return_pct) }}
+            </strong>
+            <small>
+              成交率 {{ fmtNumber(analysis.strategy_decision.confirmation_order.oos_comparison?.fill_rate_pct, 1) }}%
+              · PF {{ fmtNumber(analysis.strategy_decision.confirmation_order.oos_comparison?.profit_factor, 2) }}
+            </small>
+          </div>
+        </div>
+        <p class="sco-note num">
+          <span v-if="analysis.strategy_decision.confirmation_order.oos_comparison?.slip30_avg_return_pct != null">
+            30bps 重滑價壓力 {{ fmtPct(analysis.strategy_decision.confirmation_order.oos_comparison.slip30_avg_return_pct) }} ·
+          </span>
+          <span v-if="analysis.strategy_decision.confirmation_order.oos_comparison?.missed_signals_open_avg_pct != null">
+            濾除未成交弱勢均報 {{ fmtPct(analysis.strategy_decision.confirmation_order.oos_comparison.missed_signals_open_avg_pct) }} ·
+          </span>
+          須使用券商智慧條件單且具盤中滑價風險；未達觸價或跳空逾上限未回落則自動不成交。
+        </p>
+      </div>
+
       <details class="ui-disclosure strategy-more">
         <summary>
           籌碼確認、綜合分數與規則說明
@@ -1103,6 +1141,7 @@ import {
   buildSignalAlignment,
   describeMarketView,
   effectiveStrategyDecision,
+  hasExecutableConfirmationOrder,
   marketDriverLabel,
   selectMarketViewDrivers,
 } from "../models/strategyEvidenceModel.js";
@@ -1195,6 +1234,20 @@ const strategyDateStatus = computed(() =>
 const strategyExecutionActive = computed(() =>
   isStrategyDecisionExecutable(analysis.value?.strategy_decision, strategyDateContext.value)
 );
+const strategyConfirmationOrderActive = computed(() =>
+  hasExecutableConfirmationOrder(analysis.value?.strategy_decision, strategyDateContext.value)
+);
+const strategyConfirmationStopLabel = computed(() => {
+  const co = analysis.value?.strategy_decision?.confirmation_order;
+  const low = valuationFinite(co?.stop_price_at_trigger);
+  const high = valuationFinite(co?.stop_price_at_cap);
+  if (low != null && high != null) {
+    return low === high ? fmtNumber(low, 2) : `${fmtNumber(low, 2)}–${fmtNumber(high, 2)}`;
+  }
+  if (low != null) return fmtNumber(low, 2);
+  if (high != null) return fmtNumber(high, 2);
+  return "-";
+});
 const strategyBlockingPills = computed(() => {
   const sd = analysis.value?.strategy_decision;
   if (!sd || strategyExecutionActive.value || strategyDateStatus.value.isHistorical || !strategyDateStatus.value.isConsistent) {
@@ -3839,6 +3892,31 @@ onUnmounted(() => {
 .strategy-decision-grid > .strategy-watch-condition { grid-column: span 3; background: var(--panel); }
 .strategy-decision-grid span, .strategy-decision-grid small { display: block; color: var(--muted); font-size: 0.76rem; line-height: 1.45; }
 .strategy-decision-grid strong { display: block; margin: 0.2rem 0; font-size: 0.92rem; overflow-wrap: anywhere; }
+.strategy-confirmation-order {
+  margin-top: 0.65rem;
+  padding: 0.68rem 0.82rem;
+  border: 1px solid rgba(23, 92, 115, 0.3);
+  border-left: 3px solid #175c73;
+  border-radius: var(--radius-sm);
+  background: rgba(23, 92, 115, 0.04);
+  display: flex;
+  flex-direction: column;
+  gap: 0.45rem;
+}
+.sco-head { display: flex; align-items: center; justify-content: space-between; gap: 0.5rem; flex-wrap: wrap; }
+.sco-head strong { font-size: 0.82rem; color: #175c73; }
+.sco-pill { padding: 0.12rem 0.5rem; border-radius: 999px; background: rgba(23, 92, 115, 0.12); color: #175c73; font-size: 0.72rem; font-weight: 700; white-space: nowrap; }
+.sco-grid { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); border: 1px solid var(--border); border-radius: 8px; overflow: hidden; background: var(--card, #fff); }
+.sco-grid > div { min-width: 0; padding: 0.55rem 0.7rem; border-right: 1px solid var(--border); }
+.sco-grid > div:last-child { border-right: 0; }
+.sco-grid span, .sco-grid small { display: block; color: var(--muted); font-size: 0.74rem; line-height: 1.4; }
+.sco-grid strong { display: block; margin: 0.15rem 0; font-size: 0.9rem; }
+.sco-note { margin: 0; color: var(--muted); font-size: 0.74rem; line-height: 1.48; }
+@media (max-width: 680px) {
+  .sco-grid { grid-template-columns: 1fr; }
+  .sco-grid > div { border-right: 0; border-bottom: 1px solid var(--border); }
+  .sco-grid > div:last-child { border-bottom: 0; }
+}
 .strategy-more { margin-top: 0.75rem; }
 .strategy-more-body { display: grid; gap: 0.55rem; }
 .strategy-decision-note { margin: 0; color: var(--muted); font-size: 0.78rem; line-height: 1.5; }

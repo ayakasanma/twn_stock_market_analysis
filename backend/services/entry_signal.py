@@ -850,6 +850,16 @@ def integrate_strategy_decision(
     else:
         final_decision = "wait_integrated_confirmation"
     merged["final_decision"] = final_decision
+    val_tier = str(entry_signal.get("valuation_tier") or "")
+    setup_score_val = _safe_finite_float(entry_signal.get("setup_score"))
+    confirmation_vetoed = (
+        final_decision not in {"buy_on_confirmation", "wait_pullback", "wait_entry_open"}
+        or action == "避開／減碼"
+        or val_tier in {"昂貴", "瘋狂"}
+        or (setup_score_val is not None and setup_score_val < 62.0)
+    )
+    if confirmation_vetoed:
+        merged["confirmation_order"] = None
     if final_decision not in {"buy_on_confirmation", "wait_pullback"}:
         merged["entry"] = {
             **(merged.get("entry") or {}),

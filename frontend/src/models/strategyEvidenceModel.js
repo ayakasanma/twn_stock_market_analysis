@@ -39,6 +39,7 @@ const EXIT_POLICY_LABELS = {
 const EXIT_REASON_LABELS = {
   time_stop: "時間到期出場",
   risk_stop: "風險停損",
+  risk_stop_fill_bar: "盤中成交當日停損",
   gap_stop: "跳空跌破停損",
   stop_first_same_bar: "同根先計停損",
   emergency_stop: "災難停損",
@@ -607,6 +608,48 @@ export function isStressThin(row) {
   return row.stressed.avgReturnPct != null && row.stressed.avgReturnPct > 0 && row.stressed.avgReturnPct < 0.15;
 }
 
+function confirmationOrderModel(raw) {
+  if (!raw || typeof raw !== "object") return null;
+  const gate = raw.evidence_gate && typeof raw.evidence_gate === "object" ? raw.evidence_gate : null;
+  const actionable = typeof gate?.actionable === "boolean" ? gate.actionable : null;
+  const rob = raw.robustness && typeof raw.robustness === "object" ? raw.robustness : null;
+  const stats = raw.execution_stats && typeof raw.execution_stats === "object" ? raw.execution_stats : {};
+  const stressedPf = rob ? evidenceNumber(rob.stressed_profit_factor) : null;
+  return {
+    orderType: typeof raw.order_type === "string" ? raw.order_type : "buy_stop_limit",
+    version: typeof raw.version === "string" ? raw.version : null,
+    status: typeof raw.status === "string" ? raw.status : null,
+    triggerPct: evidenceNumber(raw.trigger_pct),
+    limitCapPct: evidenceNumber(raw.limit_cap_pct),
+    validSessions: count(raw.valid_sessions),
+    buySlippageBps: evidenceNumber(raw.buy_slippage_bps),
+    stressBuySlippageBps: evidenceNumber(raw.stress_buy_slippage_bps),
+    actionable,
+    metrics: metricsModel(raw.metrics),
+    stressed: rob ? {
+      avgReturnPct: evidenceNumber(rob.stressed_avg_return_pct),
+      profitFactor: stressedPf != null && stressedPf >= 0 ? stressedPf : null,
+      costStressPass: typeof rob.cost_stress_pass === "boolean" ? rob.cost_stress_pass : null,
+    } : null,
+    executionStats: {
+      totalSignals: count(stats.total_signals),
+      filledSignals: count(stats.filled_signals),
+      unfilledSignals: count(stats.unfilled_signals),
+      fillRatePct: evidenceNumber(stats.fill_rate_pct),
+      openFillSharePct: evidenceNumber(stats.open_fill_share_pct),
+      intradayStopSharePct: evidenceNumber(stats.intraday_stop_share_pct),
+      intradayCapLimitSharePct: evidenceNumber(stats.intraday_cap_limit_share_pct),
+      evPerSignalPct: evidenceNumber(stats.ev_per_signal_pct),
+      baselineOpenAvgReturnPct: evidenceNumber(stats.baseline_open_avg_return_pct),
+      filledSignalsOpenAvgPct: evidenceNumber(stats.filled_signals_open_avg_pct),
+      missedSignalsOpenAvgPct: evidenceNumber(stats.missed_signals_open_avg_pct),
+      slip30AvgReturnPct: evidenceNumber(stats.slip30_avg_return_pct),
+      slip30ProfitFactor: evidenceNumber(stats.slip30_profit_factor),
+      slip30DailyTStat: evidenceNumber(stats.slip30_daily_t_stat),
+    },
+  };
+}
+
 function familyModel(family, gates) {
   const robustness = family?.robustness?.scope === "selected_walk_forward_test_trades" ? family.robustness : null;
   const testYears = count(robustness?.test_years);
@@ -649,6 +692,7 @@ function familyModel(family, gates) {
     },
     metrics: metricsModel(family.metrics),
     stressed,
+    confirmationOrder: confirmationOrderModel(family.confirmation_order),
     distinctStocks: count(robustness?.distinct_stocks),
     positiveYears: annualCoverageKnown ? positiveYears : null,
     testYears: annualCoverageKnown ? testYears : null,
@@ -724,6 +768,30 @@ export function hasExecutableTradePlan(item, dateContext = null) {
   return assessStrategyDecisionDate(item, dateContext).isConsistent;
 }
 
+/** Strictly enforces both parent & confirmation OOS evidence gates, chip/exit/integrated vetoes, and date consistency. */
+export function hasExecutableConfirmationOrder(item, dateContext = null) {
+  const co = item?.confirmation_order;
+  const effectiveDecision = effectiveStrategyDecision(item);
+  if (
+    !item
+    || item.is_active_signal === false
+    || item.evidence_gate?.actionable !== true
+    || item.exit_alert?.triggered === true
+    || !["buy_on_confirmation", "wait_pullback", "wait_entry_open"].includes(effectiveDecision)
+    || !co
+    || typeof co !== "object"
+    || co.evidence_gate?.actionable !== true
+  ) {
+    return false;
+  }
+  const trigger = evidenceNumber(co.trigger_price);
+  const cap = evidenceNumber(co.limit_cap_price);
+  if (trigger == null || cap == null || trigger <= 0 || cap <= 0 || trigger > cap) {
+    return false;
+  }
+  return assessStrategyDecisionDate(item, dateContext).isConsistent;
+}
+
 export function signalDirection(item) {
   const dir = item?.evidence_gate?.direction;
   if (dir === "long" || dir === "avoid") return dir;
@@ -774,6 +842,7 @@ export function filterAndSortSignals(signals, options = {}) {
     const effDecision = effectiveStrategyDecision(item);
     if (bucket === "actionable" && !actionable) return false;
     if (bucket === "trade_plan" && !hasExecutableTradePlan(item, dateContext)) return false;
+    if (bucket === "confirmation_order" && !hasExecutableConfirmationOrder(item, dateContext)) return false;
     if (bucket === "watch_open" && !(actionable && effDecision === "wait_entry_open")) return false;
     if (bucket === "chip_wait" && !(actionable && effDecision === "wait_chip_confirmation")) return false;
     if (bucket === "integrated_wait" && !(actionable && effDecision === "wait_integrated_confirmation")) return false;
