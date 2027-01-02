@@ -780,31 +780,65 @@
                   <span v-if="item.stock_name" class="etf-summary-stock-name">{{ item.stock_name }}</span>
                 </router-link>
                 <span
+                  v-if="!item.loading && !item.error && item.trendBadge"
+                  class="etf-status etf-trend-badge"
+                  :class="trendBadgeClass(item.trendBadge.tone)"
+                >
+                  {{ item.trendBadge.label }}
+                </span>
+                <span
                   v-if="!item.loading && !item.error && item.exited_etf_count > 0"
                   class="etf-status is-warn num"
                   title="賣出家數已含清倉退場"
                 >
-                  近期清倉 {{ item.exited_etf_count }} 檔
+                  {{ item.window_short_label }}清倉 {{ item.exited_etf_count }} 檔
                 </span>
                 <small v-if="!item.loading && !item.error" class="num">揭露 {{ item.latest_as_of || "待補" }}</small>
               </div>
               <small v-if="item.loading"><LoaderCircle :size="14" class="is-spinning" aria-hidden="true" /> 正在查詢…</small>
               <small v-else-if="item.error" class="negative">查詢失敗</small>
-              <div v-else class="etf-stock-summary-metrics">
-                <div><span>目前持有</span><b class="num">{{ item.holder_count }} 檔 ETF</b></div>
-                <div><span>跨 ETF 權重和</span><b class="num">{{ unsignedPercent(item.total_weight_pct) }}</b></div>
-                <div>
-                  <span>本次淨增減</span>
-                  <b
-                    class="num"
-                    :class="summaryNetChangeTone(item)"
-                    :title="summaryNetChangeTooltip(item) || undefined"
-                  >
-                    {{ summaryNetChangeText(item) }}
-                  </b>
+              <template v-else>
+                <div class="etf-stock-summary-metrics">
+                  <div><span>目前持有</span><b class="num">{{ item.holder_count }} 檔 ETF</b></div>
+                  <div><span>跨 ETF 權重和</span><b class="num">{{ unsignedPercent(item.total_weight_pct) }}</b></div>
+                  <div>
+                    <span>{{ item.window_label }}淨增減</span>
+                    <b
+                      class="num"
+                      :class="summaryNetChangeTone(item)"
+                      :title="summaryNetChangeTooltip(item) || undefined"
+                    >
+                      {{ summaryNetChangeText(item) }}
+                    </b>
+                  </div>
+                  <div>
+                    <span>{{ item.window_short_label }}加減碼</span>
+                    <b class="num">
+                      <em class="positive">{{ item.buying_etf_count }} 買</em>／<em class="negative">{{ item.selling_etf_count }} 賣</em>
+                    </b>
+                  </div>
                 </div>
-                <div><span>加減碼家數</span><b class="num"><em class="positive">{{ item.buying_etf_count }} 買</em>／<em class="negative">{{ item.selling_etf_count }} 賣</em></b></div>
-              </div>
+                <div
+                  v-if="item.windowSummaries.length"
+                  class="etf-period-strip"
+                  role="group"
+                  :aria-label="`${item.stock_id} 多期持股淨變動`"
+                >
+                  <button
+                    v-for="win in item.windowSummaries"
+                    :key="`${item.stock_id}-${win.window}`"
+                    type="button"
+                    class="etf-period-pill num"
+                    :class="{ 'is-active': activeLookupWindow === win.window }"
+                    :aria-pressed="activeLookupWindow === win.window"
+                    :title="periodPillTooltip(win) || undefined"
+                    @click="selectLookupWindow(win.window)"
+                  >
+                    <span>{{ win.shortLabel }}</span>
+                    <strong :class="periodPillTone(win)">{{ periodPillText(win) }}</strong>
+                  </button>
+                </div>
+              </template>
               <button v-if="item.error" type="button" @click="emit('retry-lookup', item.stock_id)">重試</button>
             </article>
           </div>
@@ -813,18 +847,199 @@
           <div v-else-if="stockLookupHasErrors" class="etf-inline-alert" role="alert"><span>部分股票查詢失敗，重試後即可顯示交集。</span></div>
 
           <template v-else-if="selectedLookupIds.length === 1">
-            <div v-if="!singleStockFlowRows.length && !singleStockExitRows.length" class="etf-empty-state etf-empty-state--compact">
+            <div v-if="!singleStockFlowRows.length && !singleStockExitRows.length && !singleStockHasHistory" class="etf-empty-state etf-empty-state--compact">
               <Layers3 :size="28" />
               <strong>目前無追蹤 ETF 持有或近期清倉此股</strong>
               <span>追蹤 ETF 最新揭露名單中未持有此標的，近期亦無清倉紀錄。</span>
             </div>
             <template v-else>
+              <section
+                v-if="singleStockTrendChart"
+                class="etf-trend-panel"
+                aria-label="ETF 持股變動趨勢圖"
+              >
+                <div class="etf-trend-panel__head">
+                  <div>
+                    <h3><LineChart :size="16" aria-hidden="true" /> ETF 持股變動趨勢</h3>
+                    <span class="num">
+                      近 {{ singleStockTrendSeries.points.length }} 個揭露日（{{ singleStockTrendSeries.firstDate }} ～ {{ singleStockTrendSeries.lastDate }}）· 折線為總持股、柱狀為單日淨進出
+                    </span>
+                  </div>
+                  <div class="etf-trend-panel__stats num">
+                    <span :class="metricTone(singleStockTrendSeries.periodNetChange)">
+                      區間淨變動 <b>{{ formatLots(singleStockTrendSeries.periodNetChange, { signed: true, emptyText: "—" }) }}</b>
+                    </span>
+                    <small>
+                      <em class="positive">{{ singleStockTrendSeries.buySessions }} 買</em>／<em class="negative">{{ singleStockTrendSeries.sellSessions }} 賣</em>
+                    </small>
+                  </div>
+                </div>
+
+                <div v-if="activeTrendPoint" class="etf-trend-readout num">
+                  <strong>{{ activeTrendPoint.date }}</strong>
+                  <span>總持股 <b :title="formatExactSharesTooltip(activeTrendPoint.shares) || undefined">{{ formatLots(activeTrendPoint.shares) }}</b></span>
+                  <span>
+                    單日淨變動
+                    <b
+                      :class="metricTone(activeTrendPoint.netChangeShares)"
+                      :title="formatExactSharesTooltip(activeTrendPoint.netChangeShares, { signed: true }) || undefined"
+                    >
+                      {{ activeTrendPoint.netChangeShares === null ? "首期基準" : formatLots(activeTrendPoint.netChangeShares, { signed: true }) }}
+                    </b>
+                  </span>
+                  <span>持有 <b>{{ activeTrendPoint.holderCount }} 檔</b></span>
+                  <span>權重和 <b>{{ unsignedPercent(activeTrendPoint.weightPct) }}</b></span>
+                </div>
+
+                <div class="etf-trend-svg-wrap" @mouseleave="hoveredTrendDate = ''">
+                  <svg
+                    class="etf-trend-svg"
+                    viewBox="0 0 680 212"
+                    role="img"
+                    :aria-label="`${selectedLookupIds[0]} 近 ${singleStockTrendSeries.points.length} 個揭露日 ETF 持股變動趨勢`"
+                  >
+                    <defs>
+                      <linearGradient id="etfTrendAreaGrad" x1="0" y1="0" x2="0" y2="1">
+                        <stop offset="0%" stop-color="var(--accent)" stop-opacity="0.22" />
+                        <stop offset="100%" stop-color="var(--accent)" stop-opacity="0.02" />
+                      </linearGradient>
+                    </defs>
+
+                    <g class="etf-trend-grid">
+                      <line
+                        v-for="tick in singleStockTrendChart.yTicks"
+                        :key="`y-${tick.y}`"
+                        :x1="singleStockTrendChart.left"
+                        :x2="singleStockTrendChart.right"
+                        :y1="tick.y"
+                        :y2="tick.y"
+                      />
+                      <text
+                        v-for="tick in singleStockTrendChart.yTicks"
+                        :key="`yl-${tick.y}`"
+                        :x="singleStockTrendChart.right + 6"
+                        :y="tick.y + 3"
+                        class="etf-trend-axis-text num"
+                      >
+                        {{ tick.label }}
+                      </text>
+                    </g>
+
+                    <path
+                      v-if="singleStockTrendChart.areaPath"
+                      :d="singleStockTrendChart.areaPath"
+                      fill="url(#etfTrendAreaGrad)"
+                    />
+                    <path
+                      v-if="singleStockTrendChart.linePath"
+                      :d="singleStockTrendChart.linePath"
+                      class="etf-trend-line"
+                      fill="none"
+                    />
+
+                    <line
+                      :x1="singleStockTrendChart.left"
+                      :x2="singleStockTrendChart.right"
+                      :y1="singleStockTrendChart.barZeroY"
+                      :y2="singleStockTrendChart.barZeroY"
+                      class="etf-trend-zero-line"
+                    />
+                    <text
+                      :x="singleStockTrendChart.right + 6"
+                      :y="singleStockTrendChart.barZeroY + 3"
+                      class="etf-trend-axis-text"
+                    >
+                      日進出
+                    </text>
+
+                    <g class="etf-trend-bars">
+                      <rect
+                        v-for="pt in singleStockTrendChart.coords"
+                        :key="`bar-${pt.date}`"
+                        :x="pt.barX"
+                        :y="pt.barY"
+                        :width="pt.barW"
+                        :height="pt.barH"
+                        :rx="2"
+                        :class="[
+                          'etf-trend-bar',
+                          pt.barTone,
+                          { 'is-active': activeTrendPoint && activeTrendPoint.date === pt.date },
+                        ]"
+                      />
+                    </g>
+
+                    <line
+                      v-if="activeTrendCoord"
+                      :x1="activeTrendCoord.x"
+                      :x2="activeTrendCoord.x"
+                      :y1="singleStockTrendChart.top"
+                      :y2="singleStockTrendChart.barBottom"
+                      class="etf-trend-crosshair"
+                    />
+
+                    <circle
+                      v-if="activeTrendCoord && activeTrendCoord.y !== null"
+                      :cx="activeTrendCoord.x"
+                      :cy="activeTrendCoord.y"
+                      r="4.2"
+                      class="etf-trend-dot"
+                    />
+
+                    <g class="etf-trend-x-axis">
+                      <text
+                        v-for="tick in singleStockTrendChart.xTicks"
+                        :key="`x-${tick.date}`"
+                        :x="tick.x"
+                        y="206"
+                        text-anchor="middle"
+                        class="etf-trend-axis-text num"
+                      >
+                        {{ tick.label }}
+                      </text>
+                    </g>
+
+                    <g class="etf-trend-hits">
+                      <rect
+                        v-for="pt in singleStockTrendChart.coords"
+                        :key="`hit-${pt.date}`"
+                        :x="pt.hitX"
+                        :y="singleStockTrendChart.top"
+                        :width="pt.hitW"
+                        :height="singleStockTrendChart.barBottom - singleStockTrendChart.top"
+                        fill="transparent"
+                        tabindex="0"
+                        :aria-label="`${pt.date} 總持股 ${formatLots(pt.shares)}，單日淨變動 ${pt.netChangeShares === null ? '首期基準' : formatLots(pt.netChangeShares, { signed: true })}`"
+                        @mouseenter="hoveredTrendDate = pt.date"
+                        @focus="hoveredTrendDate = pt.date"
+                        @click="hoveredTrendDate = pt.date"
+                      />
+                    </g>
+                  </svg>
+                </div>
+              </section>
+              <p v-else-if="singleStockFlowRows.length || singleStockExitRows.length" class="etf-trend-hint">
+                目前此股僅累積 {{ singleStockTrendSeries?.points?.length || 1 }} 期揭露快照，待更多揭露日後將顯示多期持股趨勢圖。
+              </p>
+
               <div class="etf-stock-flow-head etf-stock-flow-head--controls">
                 <div>
                   <h3>ETF 進出紀錄</h3>
-                  <span>最新一期相對前一期揭露 · 有加減碼優先</span>
+                  <span v-if="activeLookupWindow === '1d'">最新一期相對前一期揭露 · 有加減碼優先</span>
+                  <span v-else class="num">{{ activeLookupWindowMeta.label }}累計變動{{ singleStockWindowRangeText }} · 依變動張數排序</span>
                 </div>
                 <div class="etf-flow-filter-bar">
+                  <div class="etf-segmented-control etf-segmented-control--compact" role="group" aria-label="比較區間">
+                    <button
+                      v-for="opt in lookupWindowOptions"
+                      :key="opt.key"
+                      type="button"
+                      :aria-pressed="activeLookupWindow === opt.key"
+                      @click="selectLookupWindow(opt.key)"
+                    >
+                      {{ opt.label }}
+                    </button>
+                  </div>
                   <div class="etf-segmented-control etf-segmented-control--compact" role="group" aria-label="進出 ETF 類型">
                     <button type="button" :aria-pressed="flowTypeFilter === 'all'" @click="flowTypeFilter = 'all'">全部類型</button>
                     <button type="button" :aria-pressed="flowTypeFilter === 'active'" @click="flowTypeFilter = 'active'">主動</button>
@@ -842,7 +1057,17 @@
 
               <div v-if="showSingleStockHoldingsTable" class="etf-table-wrap etf-stock-flow-table">
                 <table>
-                  <thead><tr><th scope="col">ETF</th><th scope="col">類型</th><th scope="col" class="num-col">目前持有</th><th scope="col">最新進出</th><th scope="col" class="num-col">權重</th><th scope="col">揭露日</th></tr></thead>
+                  <thead>
+                    <tr>
+                      <th scope="col">ETF</th>
+                      <th scope="col">類型</th>
+                      <th scope="col" class="num-col">目前持有</th>
+                      <th scope="col">{{ activeLookupWindowMeta.shortLabel }}進出</th>
+                      <th scope="col">近期趨勢</th>
+                      <th scope="col" class="num-col">權重</th>
+                      <th scope="col">揭露日</th>
+                    </tr>
+                  </thead>
                   <tbody>
                     <tr v-for="item in filteredSingleStockFlowRows" :key="item.etf_id">
                       <td>
@@ -856,11 +1081,23 @@
                       <td>
                         <span
                           class="etf-stock-flow-change num"
-                          :class="metricTone(item.change_shares)"
-                          :title="formatExactSharesTooltip(item.change_shares, { signed: true }) || undefined"
+                          :class="metricTone(item.window_change_shares)"
+                          :title="formatExactSharesTooltip(item.window_change_shares, { signed: true }) || undefined"
                         >
-                          <b>{{ flowLabel(item.change_shares) }}</b>{{ formatShareChange(item.change_shares) }}
+                          <b>{{ flowStatusLabel(item) }}</b>
+                          {{ formatShareChange(item.window_change_shares) }}
+                          <small v-if="item.window_weight_change_pct !== null && item.window_weight_change_pct !== 0" class="etf-weight-delta">
+                            ({{ formatWeightDelta(item.window_weight_change_pct) }})
+                          </small>
                         </span>
+                      </td>
+                      <td>
+                        <div class="etf-momentum-cell num">
+                          <b :class="formatTrendMomentum(item).tone">{{ formatTrendMomentum(item).label }}</b>
+                          <small v-if="item.comparable_days_20d > 0">
+                            近 {{ item.comparable_days_20d }} 期 {{ item.buy_days_20d }} 買 {{ item.sell_days_20d }} 賣
+                          </small>
+                        </div>
                       </td>
                       <td class="num-col num">{{ unsignedPercent(item.weight_pct) }}</td>
                       <td class="num">{{ item.as_of || "—" }}</td>
@@ -872,15 +1109,16 @@
               <section
                 v-if="showSingleStockExitsCallout"
                 class="etf-exits-callout"
-                aria-label="近期清倉退場"
+                :aria-label="`${activeLookupWindowMeta.label}清倉退場`"
               >
                 <div class="etf-exits-callout__head">
-                  <h4><TriangleAlert :size="15" aria-hidden="true" /> 近期清倉退場 <small class="num">（{{ filteredSingleStockExitRows.length }} 檔）</small></h4>
-                  <span>前一期持有、最新一期已不在持股名單</span>
+                  <h4><TriangleAlert :size="15" aria-hidden="true" /> {{ activeLookupWindow === "1d" ? "近期清倉退場" : `${activeLookupWindowMeta.label}清倉退場` }} <small class="num">（{{ filteredSingleStockExitRows.length }} 檔）</small></h4>
+                  <span v-if="activeLookupWindow === '1d'">前一期持有、最新一期已不在持股名單</span>
+                  <span v-else>{{ activeLookupWindowMeta.label }}前持有、目前均已出清不在最新持股名單</span>
                 </div>
                 <div class="etf-table-wrap">
                   <table>
-                    <thead><tr><th scope="col">ETF</th><th scope="col">類型</th><th scope="col" class="num-col">清倉前持有</th><th scope="col">清倉變化</th><th scope="col" class="num-col">清倉前權重</th><th scope="col">退場區間</th></tr></thead>
+                    <thead><tr><th scope="col">ETF</th><th scope="col">類型</th><th scope="col" class="num-col">區間初持有</th><th scope="col">清倉變化</th><th scope="col" class="num-col">區間初權重</th><th scope="col">退場區間</th></tr></thead>
                     <tbody>
                       <tr v-for="exit in filteredSingleStockExitRows" :key="`exit-${exit.etf_id}`">
                         <td>
@@ -900,7 +1138,7 @@
                           </span>
                         </td>
                         <td class="num-col num">{{ unsignedPercent(exit.prev_weight_pct) }} → 0%</td>
-                        <td class="num">{{ exit.prev_date || "—" }} → {{ exit.cur_date || "—" }}</td>
+                        <td class="num">{{ exit.last_held_date || exit.prev_date || "—" }} → {{ exit.cur_date || "—" }}</td>
                       </tr>
                     </tbody>
                   </table>
@@ -915,6 +1153,23 @@
           </template>
 
           <template v-else>
+            <div class="etf-stock-flow-head etf-stock-flow-head--controls">
+              <div>
+                <h3>共同持有 ETF 交集</h3>
+                <span>目前顯示{{ activeLookupWindowMeta.label }}股數變動</span>
+              </div>
+              <div class="etf-segmented-control etf-segmented-control--compact" role="group" aria-label="比較區間">
+                <button
+                  v-for="opt in lookupWindowOptions"
+                  :key="`multi-${opt.key}`"
+                  type="button"
+                  :aria-pressed="activeLookupWindow === opt.key"
+                  @click="selectLookupWindow(opt.key)"
+                >
+                  {{ opt.label }}
+                </button>
+              </div>
+            </div>
             <div v-if="!stockLookupRows.length" class="etf-empty-state etf-empty-state--compact"><Layers3 :size="28" /><strong>沒有共同持有的 ETF</strong><span>目前沒有 ETF 同時持有全部所選股票。</span></div>
             <div v-else class="etf-table-wrap etf-stock-flow-table">
               <table>
@@ -934,7 +1189,9 @@
                           <strong>{{ holding.stock_id }}</strong>
                           <span>{{ unsignedPercent(holding.weight_pct) }}</span>
                           <span class="etf-holding-dim" :title="formatExactSharesTooltip(holding.shares) || undefined">{{ formatLots(holding.shares) }}</span>
-                          <em :class="metricTone(holding.change_shares)" :title="formatExactSharesTooltip(holding.change_shares, { signed: true }) || undefined">{{ formatShareChange(holding.change_shares) }}</em>
+                          <em :class="metricTone(holding.window_change_shares)" :title="formatExactSharesTooltip(holding.window_change_shares, { signed: true }) || undefined">
+                            <template v-if="holding.window_status === 'new_entry'">新進 </template>{{ formatShareChange(holding.window_change_shares) }}
+                          </em>
                           <small>{{ holding.as_of || "日期待補" }}</small>
                         </span>
                       </div>
@@ -946,10 +1203,10 @@
               </table>
             </div>
 
-            <section v-if="multiStockExitHighlights.length" class="etf-exits-callout" aria-label="所選股票近期清倉退場">
+            <section v-if="multiStockExitHighlights.length" class="etf-exits-callout" aria-label="所選股票清倉退場">
               <div class="etf-exits-callout__head">
-                <h4><TriangleAlert :size="15" aria-hidden="true" /> 所選股票近期清倉退場</h4>
-                <span>以下標的於最新一期遭追蹤 ETF 全數出清</span>
+                <h4><TriangleAlert :size="15" aria-hidden="true" /> 所選股票{{ activeLookupWindow === "1d" ? "近期" : activeLookupWindowMeta.label }}清倉退場</h4>
+                <span>以下標的於{{ activeLookupWindowMeta.label }}遭追蹤 ETF 全數出清</span>
               </div>
               <ul class="etf-multi-exit-list num">
                 <li v-for="entry in multiStockExitHighlights" :key="`${entry.stock_id}-${entry.etf_id}`">
@@ -965,8 +1222,8 @@
           </template>
 
           <p class="etf-tool-note">
-            依各 ETF 持股揭露計算，非即時成交；跨 ETF 權重加總可超過 100%（滑鼠停駐張數可檢視精確股數）。
-            <template v-if="singleStockFlowRows.length && selectedLookupIds.length === 1">持平代表前後期揭露股數相同。</template>
+            依各 ETF 持股揭露計算，非即時成交；跨 ETF 權重加總可超過 100%（滑鼠停駐張數可檢視精確股數）。趨勢圖依各 ETF 各自揭露日結轉，避免揭露日錯位造成假斷層。
+            <template v-if="singleStockFlowRows.length && selectedLookupIds.length === 1">持平代表區間前後揭露股數相同。</template>
             <template v-else-if="stockLookupRows.length && selectedLookupIds.length > 1">同列內各股揭露日可能不同。</template>
           </p>
         </section>
@@ -1135,10 +1392,12 @@ import {
 import StockSearch from "../StockSearch.vue";
 import EtfPerformanceChart from "./EtfPerformanceChart.vue";
 import {
+  STOCK_TREND_WINDOWS,
   alignSimilarityPair,
   buildStockEtfExitRows,
   buildStockEtfFlowRows,
   buildStockEtfIntersection,
+  buildStockTrendSeries,
   calculateHoldingSimilarity,
   calculateRetirementProjection,
   calculateRetirementSensitivity,
@@ -1156,14 +1415,18 @@ import {
   formatLots,
   formatMetricPercent,
   formatMoney,
+  getStockTrendWindowSummary,
   isSameEtfPair,
   isToolkitPairReady,
   isToolkitPairSameDate,
   performanceValue,
   resolveNormalizedHoldingWeight,
   resolvePerformancePreset,
+  resolveStockTrendWindow,
   retirementBarSegments,
   similarityPairRank,
+  stockTrendWindowMeta,
+  summarizeStockTrendBadge,
 } from "./etfToolModel.js";
 
 const props = defineProps({
@@ -1248,6 +1511,8 @@ const selectedLookupIds = ref([]);
 const lookupStockNames = reactive({});
 const flowTypeFilter = ref("all");
 const flowDirectionFilter = ref("all");
+const lookupWindowUser = ref("");
+const hoveredTrendDate = ref("");
 
 const retirementEtfId = ref("");
 const lastHydratedRetirementEtfId = ref("");
@@ -1439,74 +1704,220 @@ const displayedTopHoldings = computed(() => {
 
 // Stock-lookup (ETF-F4, ETF-F9, ETF-F11)
 const topHoldingIdeas = computed(() => (props.topHoldings?.items || []).slice(0, 16));
+const lookupWindowOptions = STOCK_TREND_WINDOWS.map((key) => stockTrendWindowMeta(key));
+const selectedLookupPayloads = computed(() => selectedLookupIds.value.map((stockId) => props.stockLookups?.[stockId]).filter(Boolean));
+const activeLookupWindow = computed(() => {
+  if (STOCK_TREND_WINDOWS.includes(lookupWindowUser.value)) {
+    return lookupWindowUser.value;
+  }
+  for (const payload of selectedLookupPayloads.value) {
+    const preferred = resolveStockTrendWindow(payload);
+    if (preferred !== "1d") return preferred;
+  }
+  return "1d";
+});
+const activeLookupWindowMeta = computed(() => stockTrendWindowMeta(activeLookupWindow.value));
+
 const stockLookupSummaries = computed(() => selectedLookupIds.value.map((stockId) => {
   const payload = props.stockLookups?.[stockId];
   const items = Array.isArray(payload?.items) ? payload.items : [];
   const recentExits = Array.isArray(payload?.recent_exits) ? payload.recent_exits : [];
-  const comparable = items.filter((item) => parseStrictFinite(item?.change_shares) !== null);
-  const comparableExits = recentExits.filter((item) => parseStrictFinite(item?.change_shares) !== null);
-  const hasComparable = comparable.length > 0 || comparableExits.length > 0;
-  const signal = String(payload?.signal || "");
+  const activeType = selectedLookupIds.value.length === 1 ? flowTypeFilter.value : "all";
+  const winSummary = getStockTrendWindowSummary(payload, activeLookupWindow.value, { typeFilter: activeType });
+  const windowSummaries = STOCK_TREND_WINDOWS.map((key) => (
+    getStockTrendWindowSummary(payload, key, { typeFilter: activeType })
+  ));
+  const trendBadge = payload ? summarizeStockTrendBadge(payload, { window: activeLookupWindow.value, typeFilter: activeType }) : null;
 
-  const parsedNetChange = parseStrictFinite(payload?.net_change_shares);
-  let netChangeShares = null;
-  if (signal === "insufficient_history") {
-    netChangeShares = null;
-  } else if (parsedNetChange !== null) {
-    netChangeShares = parsedNetChange;
-  } else if (hasComparable) {
-    netChangeShares = comparable.reduce((sum, item) => sum + parseStrictFinite(item.change_shares), 0)
-      + comparableExits.reduce((sum, item) => sum + parseStrictFinite(item.change_shares), 0);
-  }
-
-  const parsedWeight = parseStrictFinite(payload?.total_weight_pct)
-    ?? items.reduce((sum, item) => sum + (parseStrictFinite(item?.weight_pct) ?? 0), 0);
-  const holderCount = parseStrictFinite(payload?.holder_count) ?? items.length;
-  const buyingCount = parseStrictFinite(payload?.buying_etf_count)
-    ?? comparable.filter((item) => parseStrictFinite(item.change_shares) > 0).length;
-  const sellingCount = parseStrictFinite(payload?.selling_etf_count)
-    ?? (comparable.filter((item) => parseStrictFinite(item.change_shares) < 0).length
-      + comparableExits.filter((item) => parseStrictFinite(item.change_shares) < 0).length);
-  const exitedCount = parseStrictFinite(payload?.exited_etf_count) ?? recentExits.length;
+  const filteredHoldings = activeType === "active"
+    ? items.filter((it) => Boolean(it?.is_active))
+    : (activeType === "passive" ? items.filter((it) => !it?.is_active) : items);
+  const parsedWeight = activeType === "all"
+    ? (parseStrictFinite(payload?.total_weight_pct) ?? items.reduce((sum, item) => sum + (parseStrictFinite(item?.weight_pct) ?? 0), 0))
+    : filteredHoldings.reduce((sum, item) => sum + (parseStrictFinite(item?.weight_pct) ?? 0), 0);
+  const holderCount = activeType === "all"
+    ? (parseStrictFinite(payload?.holder_count) ?? items.length)
+    : filteredHoldings.length;
 
   const dates = [
     ...items.map((item) => String(item?.as_of || "")),
     ...recentExits.map((item) => String(item?.cur_date || "")),
+    String(payload?.trend?.last_date || ""),
   ].filter(Boolean).sort();
 
   return {
     stock_id: stockId,
     stock_name: lookupNameFor(stockId),
-    signal,
+    signal: winSummary.signal,
     holder_count: holderCount,
-    exited_etf_count: exitedCount,
+    exited_etf_count: winSummary.exited_etf_count,
     total_weight_pct: parsedWeight,
-    net_change_shares: netChangeShares,
-    buying_etf_count: buyingCount,
-    selling_etf_count: sellingCount,
+    net_change_shares: winSummary.net_change_shares,
+    buying_etf_count: winSummary.buying_etf_count,
+    selling_etf_count: winSummary.selling_etf_count,
+    new_entry_count: winSummary.new_entry_count,
+    window_label: winSummary.label,
+    window_short_label: winSummary.shortLabel,
+    window_start_date: winSummary.start_date,
+    window_end_date: winSummary.end_date,
+    trendBadge,
+    windowSummaries,
     latest_as_of: dates.slice(-1)[0] || null,
     loading: props.loadingLookupIds.includes(stockId),
     error: props.stockLookupErrors?.[stockId] || "",
   };
 }));
-const selectedLookupPayloads = computed(() => selectedLookupIds.value.map((stockId) => props.stockLookups?.[stockId]).filter(Boolean));
 const stockLookupPending = computed(() => selectedLookupIds.value.some((stockId) => props.loadingLookupIds.includes(stockId) || (!props.stockLookups?.[stockId] && !props.stockLookupErrors?.[stockId])));
 const stockLookupHasErrors = computed(() => selectedLookupIds.value.some((stockId) => Boolean(props.stockLookupErrors?.[stockId])));
 const stockLookupRows = computed(() => selectedLookupPayloads.value.length === selectedLookupIds.value.length && !stockLookupHasErrors.value
-  ? buildStockEtfIntersection(selectedLookupPayloads.value)
+  ? buildStockEtfIntersection(selectedLookupPayloads.value, { window: activeLookupWindow.value })
   : []);
+const singleStockPayload = computed(() => (
+  selectedLookupIds.value.length === 1 ? (props.stockLookups?.[selectedLookupIds.value[0]] || null) : null
+));
+const singleStockTrendSeries = computed(() => (
+  singleStockPayload.value
+    ? buildStockTrendSeries(singleStockPayload.value, { typeFilter: flowTypeFilter.value })
+    : null
+));
+const singleStockHasHistory = computed(() => Boolean(singleStockTrendSeries.value?.points?.length));
+const singleStockWindowRangeText = computed(() => {
+  const summary = stockLookupSummaries.value[0];
+  if (summary?.window_start_date && summary?.window_end_date) {
+    return `（${summary.window_start_date} ～ ${summary.window_end_date}）`;
+  }
+  return "";
+});
+const singleStockTrendChart = computed(() => {
+  const series = singleStockTrendSeries.value;
+  if (!series || !series.hasEnoughPoints) return null;
+  const pts = series.points;
+  const left = 14;
+  const right = 594;
+  const top = 14;
+  const lineBottom = 114;
+  const barTop = 128;
+  const barBottom = 186;
+  const barZeroY = (barTop + barBottom) / 2;
+  const barHalfH = (barBottom - barTop) / 2 - 2;
+  const plotW = right - left;
+  const stepX = pts.length > 1 ? plotW / (pts.length - 1) : 0;
+  const barW = Math.max(4, Math.min(16, (plotW / Math.max(pts.length, 1)) * 0.62));
+  const hitW = Math.max(12, plotW / Math.max(pts.length, 1));
+  const sharesRange = Math.max(1, series.maxShares - series.minShares);
+  const maxAbsDelta = Math.max(1, series.maxAbsDelta);
+
+  const yForShares = (val) => {
+    if (val === null || !Number.isFinite(val)) return null;
+    const ratio = (val - series.minShares) / sharesRange;
+    return Number((lineBottom - ratio * (lineBottom - top)).toFixed(2));
+  };
+
+  const coords = pts.map((pt, idx) => {
+    const x = Number((pts.length > 1 ? left + idx * stepX : left + plotW / 2).toFixed(2));
+    const y = yForShares(pt.shares);
+    const delta = pt.netChangeShares;
+    let barY = barZeroY - 1;
+    let barH = 2;
+    let barTone = "is-flat";
+    if (delta !== null && delta !== 0) {
+      const scaled = Math.max(2.5, (Math.abs(delta) / maxAbsDelta) * barHalfH);
+      if (delta > 0) {
+        barY = Number((barZeroY - scaled).toFixed(2));
+        barH = Number(scaled.toFixed(2));
+        barTone = "is-buy";
+      } else {
+        barY = Number(barZeroY.toFixed(2));
+        barH = Number(scaled.toFixed(2));
+        barTone = "is-sell";
+      }
+    }
+    return {
+      ...pt,
+      x,
+      y,
+      barX: Number((x - barW / 2).toFixed(2)),
+      barY,
+      barW: Number(barW.toFixed(2)),
+      barH,
+      barTone,
+      hitX: Number((x - hitW / 2).toFixed(2)),
+      hitW: Number(hitW.toFixed(2)),
+    };
+  });
+
+  const validCoords = coords.filter((pt) => pt.y !== null);
+  const linePath = validCoords.length >= 2
+    ? validCoords.map((pt, idx) => `${idx === 0 ? "M" : "L"}${pt.x} ${pt.y}`).join(" ")
+    : "";
+  const areaPath = validCoords.length >= 2
+    ? `${linePath} L${validCoords[validCoords.length - 1].x} ${lineBottom} L${validCoords[0].x} ${lineBottom} Z`
+    : "";
+
+  const midShares = (series.minShares + series.maxShares) / 2;
+  const formatAxisLots = (sharesVal) => {
+    const lots = sharesVal / 1_000;
+    if (!Number.isFinite(lots)) return "—";
+    if (Math.abs(lots) >= 10_000) return `${(lots / 10_000).toFixed(1)}萬張`;
+    if (Math.abs(lots) >= 100) return `${Math.round(lots).toLocaleString("zh-TW")}張`;
+    return `${Number(lots.toFixed(1)).toLocaleString("zh-TW")}張`;
+  };
+  const yTicks = [
+    { y: top, label: formatAxisLots(series.maxShares) },
+    { y: Number(((top + lineBottom) / 2).toFixed(2)), label: formatAxisLots(midShares) },
+    { y: lineBottom, label: formatAxisLots(series.minShares) },
+  ];
+
+  const tickIndices = new Set([0, pts.length - 1]);
+  if (pts.length >= 5) {
+    tickIndices.add(Math.floor((pts.length - 1) * 0.25));
+    tickIndices.add(Math.floor((pts.length - 1) * 0.5));
+    tickIndices.add(Math.floor((pts.length - 1) * 0.75));
+  } else if (pts.length >= 3) {
+    tickIndices.add(Math.floor((pts.length - 1) / 2));
+  }
+  const xTicks = [...tickIndices]
+    .sort((a, b) => a - b)
+    .map((idx) => ({ date: coords[idx].date, x: coords[idx].x, label: coords[idx].shortDate }));
+
+  return {
+    left,
+    right,
+    top,
+    lineBottom,
+    barTop,
+    barBottom,
+    barZeroY,
+    coords,
+    linePath,
+    areaPath,
+    yTicks,
+    xTicks,
+  };
+});
+const activeTrendCoord = computed(() => {
+  const chart = singleStockTrendChart.value;
+  if (!chart || !chart.coords.length) return null;
+  if (hoveredTrendDate.value) {
+    const match = chart.coords.find((pt) => pt.date === hoveredTrendDate.value);
+    if (match) return match;
+  }
+  return chart.coords[chart.coords.length - 1];
+});
+const activeTrendPoint = computed(() => activeTrendCoord.value || null);
+
 const singleStockFlowRows = computed(() => selectedLookupIds.value.length === 1
-  ? buildStockEtfFlowRows(props.stockLookups?.[selectedLookupIds.value[0]])
+  ? buildStockEtfFlowRows(props.stockLookups?.[selectedLookupIds.value[0]], { window: activeLookupWindow.value })
   : []);
 const singleStockExitRows = computed(() => selectedLookupIds.value.length === 1
-  ? buildStockEtfExitRows(props.stockLookups?.[selectedLookupIds.value[0]])
+  ? buildStockEtfExitRows(props.stockLookups?.[selectedLookupIds.value[0]], { window: activeLookupWindow.value })
   : []);
 const filteredSingleStockFlowRows = computed(() => singleStockFlowRows.value.filter((item) => {
   if (flowTypeFilter.value === "active" && !item.is_active) return false;
   if (flowTypeFilter.value === "passive" && item.is_active) return false;
-  if (flowDirectionFilter.value === "buy") return item.change_shares !== null && item.change_shares > 0;
-  if (flowDirectionFilter.value === "sell") return item.change_shares !== null && item.change_shares < 0;
-  if (flowDirectionFilter.value === "flat") return item.change_shares === 0;
+  if (flowDirectionFilter.value === "buy") return item.window_change_shares !== null && item.window_change_shares > 0;
+  if (flowDirectionFilter.value === "sell") return item.window_change_shares !== null && item.window_change_shares < 0;
+  if (flowDirectionFilter.value === "flat") return item.window_change_shares === 0;
   return true;
 }));
 const filteredSingleStockExitRows = computed(() => singleStockExitRows.value.filter((item) => {
@@ -1532,7 +1943,7 @@ const multiStockExitHighlights = computed(() => {
   const list = [];
   for (const stockId of selectedLookupIds.value) {
     const payload = props.stockLookups?.[stockId];
-    const exits = buildStockEtfExitRows(payload);
+    const exits = buildStockEtfExitRows(payload, { window: activeLookupWindow.value });
     const stockName = lookupNameFor(stockId);
     for (const exit of exits) {
       list.push({ stock_id: stockId, stock_name: stockName, ...exit });
@@ -2313,6 +2724,35 @@ function lookupNameFor(stockId) {
 function formatShareChange(value) {
   return formatLots(value, { signed: true, emptyText: "歷史待補" });
 }
+function selectLookupWindow(windowKey) {
+  if (STOCK_TREND_WINDOWS.includes(windowKey)) {
+    lookupWindowUser.value = windowKey;
+  }
+}
+function trendBadgeClass(tone) {
+  if (tone === "positive") return "is-ok";
+  if (tone === "negative") return "is-neg";
+  if (tone === "warn") return "is-warn";
+  return "is-muted";
+}
+function periodPillText(win) {
+  if (!win) return "—";
+  if (win.signal === "insufficient_history") return "不足";
+  if (win.signal === "none") return "—";
+  return formatLots(win.net_change_shares, { signed: true, emptyText: "不足" });
+}
+function periodPillTone(win) {
+  if (!win || win.signal === "insufficient_history" || win.signal === "none") return "neutral";
+  return metricTone(win.net_change_shares);
+}
+function periodPillTooltip(win) {
+  if (!win) return "";
+  if (win.signal === "insufficient_history") return `${win.label}尚無足夠歷史快照可比較`;
+  if (win.signal === "none") return `${win.label}無追蹤 ETF 持有或清倉異動`;
+  const range = win.start_date && win.end_date ? `（${win.start_date} ～ ${win.end_date}）` : "";
+  const exact = formatExactSharesTooltip(win.net_change_shares, { signed: true });
+  return `${win.label}${range}：${exact}（${win.buying_etf_count} 買／${win.selling_etf_count} 賣）`;
+}
 function summaryNetChangeText(item) {
   if (item.signal === "insufficient_history") return "歷史不足";
   if (item.signal === "none") return "—";
@@ -2323,7 +2763,7 @@ function summaryNetChangeTone(item) {
   return metricTone(item.net_change_shares);
 }
 function summaryNetChangeTooltip(item) {
-  if (item.signal === "insufficient_history") return "僅有單期持股快照，尚無前期資料可比較";
+  if (item.signal === "insufficient_history") return `${item.window_label || "此區間"}尚無足夠歷史快照可比較`;
   if (item.signal === "none") return "";
   return formatExactSharesTooltip(item.net_change_shares, { signed: true });
 }
@@ -2334,6 +2774,34 @@ function flowLabel(value) {
   if (parsed < 0) return "減碼";
   return "持平";
 }
+function flowStatusLabel(item) {
+  if (item?.window_status === "new_entry") return "新進";
+  return flowLabel(item?.window_change_shares);
+}
+function formatWeightDelta(value) {
+  const parsed = parseStrictFinite(value);
+  if (parsed === null) return "";
+  const fixed = Math.abs(parsed).toFixed(2);
+  if (Number(fixed) === 0) return "";
+  return `${parsed > 0 ? "+" : "-"}${fixed}%`;
+}
+function formatTrendMomentum(item) {
+  const streak = Math.trunc(parseStrictFinite(item?.streak_days) ?? 0);
+  if (streak >= 2) return { label: `連買 ${streak} 期`, tone: "positive" };
+  if (streak <= -2) return { label: `連賣 ${Math.abs(streak)} 期`, tone: "negative" };
+  if (streak === 1) return { label: "最新買超", tone: "positive" };
+  if (streak === -1) return { label: "最新賣超", tone: "negative" };
+  if (item?.window_status === "new_entry") return { label: "區間新進", tone: "positive" };
+  const buyDays = Math.trunc(parseStrictFinite(item?.buy_days_20d) ?? 0);
+  const sellDays = Math.trunc(parseStrictFinite(item?.sell_days_20d) ?? 0);
+  if (buyDays > 0 && sellDays === 0) return { label: "偏多累計", tone: "positive" };
+  if (sellDays > 0 && buyDays === 0) return { label: "偏空調節", tone: "negative" };
+  if (buyDays === 0 && sellDays === 0 && (item?.comparable_days_20d || 0) > 0) return { label: "穩定持有", tone: "neutral" };
+  return { label: "近期持平", tone: "neutral" };
+}
+watch([selectedLookupIds, flowTypeFilter], () => {
+  hoveredTrendDate.value = "";
+});
 function addLookupStock(value) {
   const stockId = normalizeLookupStock(value);
   if (!stockId) {

@@ -84,6 +84,7 @@
 .etf-link-button span { display: block; max-width: 200px; overflow: hidden; color: var(--muted); font-size: 0.74rem; text-overflow: ellipsis; }
 .etf-status { display: inline-flex !important; width: fit-content; padding: 0.18rem 0.5rem; border-radius: 999px; font-size: 0.73rem !important; font-weight: 700; }
 .etf-status.is-ok { color: var(--positive); background: var(--positive-weak); }
+.etf-status.is-neg { color: var(--negative); background: color-mix(in srgb, var(--negative) 12%, transparent); }
 .etf-status.is-warn { color: var(--warn); background: var(--warn-weak); }
 .etf-status.is-muted { color: var(--muted); background: var(--panel); }
 .etf-status-stack { display: flex; flex-wrap: wrap; gap: 0.25rem; }
@@ -168,7 +169,7 @@
 .etf-stock-summary-grid article { min-width: 0; padding: 0.75rem; border: 1px solid var(--border); border-radius: var(--radius-sm); background: var(--panel); }
 .etf-stock-summary-grid span, .etf-stock-summary-grid small { display: flex; align-items: center; gap: 0.3rem; color: var(--muted); font-size: 0.74rem; }
 .etf-stock-summary-grid strong { display: block; margin: 0.16rem 0; font-size: 1.04rem; }
-.etf-stock-summary-grid button { min-height: 34px; margin-top: 0.45rem; padding: 0.3rem 0.6rem; }
+.etf-stock-summary-grid article > button { min-height: 34px; margin-top: 0.45rem; padding: 0.3rem 0.6rem; }
 .etf-stock-summary-head { display: flex; flex-wrap: wrap; align-items: center; gap: 0.45rem; }
 .etf-stock-summary-link { display: inline-flex; align-items: baseline; gap: 0.35rem; text-decoration: none; }
 .etf-stock-summary-head strong { margin: 0; }
@@ -178,6 +179,36 @@
 .etf-stock-summary-metrics > div { min-width: 0; padding: 0.55rem 0.6rem; border: 1px solid var(--border); border-radius: var(--radius-sm); background: var(--card); }
 .etf-stock-summary-metrics b { display: block; margin-top: 0.18rem; overflow: hidden; font-size: 0.86rem; font-style: normal; text-overflow: ellipsis; white-space: nowrap; }
 .etf-stock-summary-metrics em { font-style: normal; }
+.etf-period-strip { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 0.42rem; margin-top: 0.55rem; }
+.etf-period-pill { display: flex; min-height: 36px; align-items: center; justify-content: space-between; gap: 0.35rem; margin: 0; padding: 0.28rem 0.58rem; border: 1px solid var(--border); border-radius: 7px; color: var(--text-2); background: var(--card); box-shadow: none; font-size: 0.76rem; cursor: pointer; transition: border-color 0.15s ease, background 0.15s ease; }
+.etf-period-pill:hover { border-color: var(--accent); background: var(--accent-weak); }
+.etf-period-pill.is-active { border-color: var(--accent); background: color-mix(in srgb, var(--accent-weak) 75%, var(--card)); box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--accent) 45%, transparent); }
+.etf-period-pill span { color: var(--muted); font-size: 0.72rem; font-weight: 600; }
+.etf-period-pill strong { margin: 0; font-size: 0.79rem; font-weight: 700; white-space: nowrap; }
+.etf-trend-panel { margin-top: 0.85rem; padding: 0.78rem 0.85rem 0.65rem; border: 1px solid var(--border); border-radius: var(--radius-sm); background: var(--panel); }
+.etf-trend-panel__head { display: flex; flex-wrap: wrap; align-items: baseline; justify-content: space-between; gap: 0.35rem 0.8rem; margin-bottom: 0.45rem; }
+.etf-trend-panel__head h3 { display: inline-flex; align-items: center; gap: 0.35rem; margin: 0; font-size: 0.9rem; }
+.etf-trend-panel__head > div:first-child > span { display: block; margin-top: 0.14rem; color: var(--muted); font-size: 0.74rem; }
+.etf-trend-panel__stats { display: inline-flex; flex-wrap: wrap; align-items: baseline; gap: 0.4rem 0.65rem; font-size: 0.78rem; }
+.etf-trend-panel__stats small { color: var(--muted); font-size: 0.74rem; }
+.etf-trend-panel__stats em { font-style: normal; font-weight: 700; }
+.etf-trend-readout { display: flex; flex-wrap: wrap; align-items: center; gap: 0.3rem 0.85rem; margin-bottom: 0.45rem; padding: 0.36rem 0.62rem; border: 1px solid var(--border); border-radius: 6px; background: var(--card); color: var(--text-2); font-size: 0.75rem; }
+.etf-trend-readout strong { color: var(--text); font-size: 0.78rem; }
+.etf-trend-readout b { font-weight: 700; }
+.etf-trend-svg-wrap { width: 100%; overflow: hidden; }
+.etf-trend-svg { display: block; width: 100%; height: auto; max-height: 235px; }
+.etf-trend-grid line { stroke: var(--border); stroke-width: 1; stroke-dasharray: 2 3; }
+.etf-trend-line { stroke: var(--accent); stroke-width: 2.2; stroke-linejoin: round; stroke-linecap: round; }
+.etf-trend-zero-line { stroke: var(--border-strong); stroke-width: 1; }
+.etf-trend-bar.is-buy { fill: color-mix(in srgb, var(--positive) 78%, transparent); }
+.etf-trend-bar.is-sell { fill: color-mix(in srgb, var(--negative) 78%, transparent); }
+.etf-trend-bar.is-flat { fill: var(--border-strong); opacity: 0.45; }
+.etf-trend-bar.is-active { opacity: 1; filter: saturate(1.25); }
+.etf-trend-crosshair { stroke: var(--accent); stroke-width: 1; stroke-dasharray: 3 3; opacity: 0.7; }
+.etf-trend-dot { fill: var(--accent); stroke: var(--card); stroke-width: 2; }
+.etf-trend-axis-text { fill: var(--muted); font-size: 10.5px; }
+.etf-trend-hits rect { cursor: crosshair; outline: none; }
+.etf-trend-hint { margin: 0.65rem 0 0; padding: 0.45rem 0.65rem; border-radius: 6px; background: var(--panel); color: var(--muted); font-size: 0.76rem; }
 .etf-stock-flow-table { margin-top: 0.7rem; }
 .etf-stock-flow-head { display: flex; align-items: baseline; justify-content: space-between; gap: 0.8rem; margin: 0.85rem 0 0.45rem; }
 .etf-stock-flow-head--controls { flex-wrap: wrap; align-items: center; }
@@ -186,6 +217,10 @@
 .etf-flow-filter-bar { display: flex; flex-wrap: wrap; gap: 0.45rem; max-width: 100%; }
 .etf-stock-flow-change { display: inline-flex !important; max-width: none !important; align-items: center; gap: 0.4rem; overflow: visible !important; font-size: 0.82rem !important; text-overflow: clip !important; }
 .etf-stock-flow-change b { padding: 0.14rem 0.42rem; border-radius: 999px; color: currentColor; background: color-mix(in srgb, currentColor 11%, transparent); font-size: 0.72rem; }
+.etf-weight-delta { color: var(--muted); font-size: 0.72rem; font-weight: 500; }
+.etf-momentum-cell { display: grid; gap: 0.1rem; line-height: 1.3; }
+.etf-momentum-cell b { font-size: 0.78rem; font-weight: 700; }
+.etf-momentum-cell small { color: var(--muted); font-size: 0.71rem; }
 .etf-exits-callout { margin-top: 0.85rem; padding: 0.75rem 0.8rem; border: 1px solid color-mix(in srgb, var(--warn) 42%, var(--border)); border-radius: var(--radius-sm); background: color-mix(in srgb, var(--warn) 6%, var(--card)); }
 .etf-exits-callout__head { display: flex; flex-wrap: wrap; align-items: baseline; justify-content: space-between; gap: 0.35rem 0.75rem; margin-bottom: 0.5rem; }
 .etf-exits-callout__head h4 { display: inline-flex; align-items: center; gap: 0.35rem; margin: 0; color: var(--warn); font-size: 0.86rem; }
@@ -276,6 +311,7 @@
   .etf-stock-lookup > button { padding-inline: 0.85rem; }
   .etf-stock-summary-grid { grid-template-columns: minmax(0, 1fr); }
   .etf-stock-summary-metrics { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .etf-period-strip { grid-template-columns: repeat(2, minmax(0, 1fr)); }
   .etf-stock-flow-head { align-items: flex-start; flex-direction: column; }
   .etf-data-readiness { align-items: flex-start; flex-wrap: wrap; }
   .etf-data-readiness button { width: 100%; }

@@ -1,11 +1,13 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import {
+  STOCK_TREND_WINDOWS,
   alignSimilarityPair,
   buildPerformanceSeries,
   buildStockEtfExitRows,
   buildStockEtfFlowRows,
   buildStockEtfIntersection,
+  buildStockTrendSeries,
   calculateHoldingSimilarity,
   calculateRetirementProjection,
   calculateRetirementSensitivity,
@@ -24,14 +26,17 @@ import {
   formatLots,
   formatMetricPercent,
   formatMoney,
+  getStockTrendWindowSummary,
   isSameEtfPair,
   isToolkitPairReady,
   isToolkitPairSameDate,
   performanceValue,
   resolveNormalizedHoldingWeight,
   resolvePerformancePreset,
+  resolveStockTrendWindow,
   retirementBarSegments,
   similarityPairRank,
+  summarizeStockTrendBadge,
 } from "./etfToolModel.js";
 
 test("retirement return auto-fill requires at least three years of evidence", () => {
@@ -985,4 +990,172 @@ test("T5 ETF-R2 Polish: buildPerformanceSeries returns commonStartDate: null whe
     ],
   );
 });
+
+test("stock lookup multi-period trend resolves default window, sorts by selected window, and preserves backward compat", () => {
+  assert.deepEqual(STOCK_TREND_WINDOWS, ["1d", "5d", "10d", "20d"]);
+
+  // Legacy payload without `.trend` falls back to 1d cleanly
+  const legacy = {
+    stock_id: "8358",
+    holder_count: 1,
+    net_change_shares: 0,
+    buying_etf_count: 0,
+    selling_etf_count: 0,
+    signal: "mixed",
+    items: [
+      { etf_id: "00981A", etf_name: "主動統一", is_active: true, shares: 100_000, change_shares: 0, weight_pct: 2.0, as_of: "2026-12-31" },
+    ],
+    recent_exits: [],
+  };
+  assert.equal(resolveStockTrendWindow(legacy), "1d");
+  assert.equal(getStockTrendWindowSummary(legacy, "1d").net_change_shares, 0);
+  assert.equal(getStockTrendWindowSummary(legacy, "5d").signal, "insufficient_history");
+  assert.equal(getStockTrendWindowSummary(legacy, "5d").net_change_shares, null);
+
+  // Full multi-period payload
+  const payload = {
+    stock_id: "8358",
+    holder_count: 3,
+    net_change_shares: 0,
+    buying_etf_count: 0,
+    selling_etf_count: 0,
+    exited_etf_count: 0,
+    signal: "mixed",
+    items: [
+      { etf_id: "00981A", etf_name: "主動統一", is_active: true, shares: 140_000, change_shares: 0, weight_pct: 3.0, as_of: "2026-12-31" },
+      { etf_id: "00982A", etf_name: "主動群益", is_active: true, shares: 30_000, change_shares: 0, weight_pct: 1.5, as_of: "2026-12-31" },
+      { etf_id: "0050", etf_name: "元大台灣50", is_active: false, shares: 200_000, change_shares: 0, weight_pct: 0.5, as_of: "2026-12-31" },
+    ],
+    recent_exits: [],
+    trend: {
+      available_sessions: 3,
+      first_date: "2026-12-26",
+      last_date: "2026-12-31",
+      default_window: "5d",
+      direction: "accumulating",
+      history: [
+        {
+          date: "2026-12-26",
+          total_shares: 340_000,
+          active_shares: 140_000,
+          passive_shares: 200_000,
+          holder_count: 3,
+          active_holder_count: 2,
+          passive_holder_count: 1,
+          total_weight_pct: 4.0,
+          active_weight_pct: 3.5,
+          passive_weight_pct: 0.5,
+          net_change_shares: null,
+          active_net_change_shares: null,
+          passive_net_change_shares: null,
+        },
+        {
+          date: "2026-12-30",
+          total_shares: 370_000,
+          active_shares: 170_000,
+          passive_shares: 200_000,
+          holder_count: 3,
+          active_holder_count: 2,
+          passive_holder_count: 1,
+          total_weight_pct: 5.0,
+          active_weight_pct: 4.5,
+          passive_weight_pct: 0.5,
+          net_change_shares: 30_000,
+          active_net_change_shares: 30_000,
+          passive_net_change_shares: 0,
+        },
+        {
+          date: "2026-12-31",
+          total_shares: 370_000,
+          active_shares: 170_000,
+          passive_shares: 200_000,
+          holder_count: 3,
+          active_holder_count: 2,
+          passive_holder_count: 1,
+          total_weight_pct: 5.0,
+          active_weight_pct: 4.5,
+          passive_weight_pct: 0.5,
+          net_change_shares: 0,
+          active_net_change_shares: 0,
+          passive_net_change_shares: 0,
+        },
+      ],
+      windows: {
+        "1d": { days: 1, start_date: "2026-12-30", end_date: "2026-12-31", comparable_etf_count: 3, net_change_shares: 0, buying_etf_count: 0, selling_etf_count: 0, new_entry_count: 0, exited_etf_count: 0, signal: "mixed", exits: [] },
+        "5d": {
+          days: 5,
+          start_date: "2026-12-23",
+          end_date: "2026-12-31",
+          comparable_etf_count: 4,
+          net_change_shares: 30_000,
+          buying_etf_count: 2,
+          selling_etf_count: 1,
+          new_entry_count: 1,
+          exited_etf_count: 1,
+          signal: "net_inflow",
+          exits: [
+            { etf_id: "00983A", etf_name: "主動退場", is_active: true, prev_date: "2026-12-23", cur_date: "2026-12-29", last_held_date: "2026-12-26", prev_weight_pct: 1.2, prev_shares: 40_000, change_shares: -40_000, change_weight_pct: -1.2 },
+          ],
+        },
+        "10d": { days: 10, start_date: null, end_date: null, comparable_etf_count: 0, net_change_shares: null, buying_etf_count: 0, selling_etf_count: 0, new_entry_count: 0, exited_etf_count: 0, signal: "insufficient_history", exits: [] },
+        "20d": { days: 20, start_date: null, end_date: null, comparable_etf_count: 0, net_change_shares: null, buying_etf_count: 0, selling_etf_count: 0, new_entry_count: 0, exited_etf_count: 0, signal: "insufficient_history", exits: [] },
+      },
+      by_etf: {
+        "00981A": { change_1d: 0, change_5d: 40_000, change_10d: null, change_20d: null, weight_change_5d: 1.0, status_1d: "unchanged", status_5d: "added", streak_days: 0, buy_days_20d: 4, sell_days_20d: 0, comparable_days_20d: 5 },
+        "00982A": { change_1d: 0, change_5d: 30_000, change_10d: null, change_20d: null, weight_change_5d: 1.5, status_1d: "unchanged", status_5d: "new_entry", streak_days: 3, buy_days_20d: 3, sell_days_20d: 0, comparable_days_20d: 5 },
+        "0050": { change_1d: 0, change_5d: 0, change_10d: null, change_20d: null, weight_change_5d: 0, status_1d: "unchanged", status_5d: "unchanged", streak_days: 0, buy_days_20d: 0, sell_days_20d: 0, comparable_days_20d: 5 },
+      },
+    },
+  };
+
+  assert.equal(resolveStockTrendWindow(payload), "5d");
+  assert.equal(resolveStockTrendWindow(payload, "1d"), "1d");
+
+  const rows5d = buildStockEtfFlowRows(payload, { window: "5d" });
+  assert.deepEqual(rows5d.map((r) => r.etf_id), ["00981A", "00982A", "0050"]);
+  assert.equal(rows5d[0].window_change_shares, 40_000);
+  assert.equal(rows5d[0].window_weight_change_pct, 1.0);
+  assert.equal(rows5d[1].window_status, "new_entry");
+  assert.equal(rows5d[1].streak_days, 3);
+
+  // Exits adapt to window (0 on 1d, 1 on 5d with last_held_date)
+  assert.equal(buildStockEtfExitRows(payload, { window: "1d" }).length, 0);
+  const exits5d = buildStockEtfExitRows(payload, { window: "5d" });
+  assert.equal(exits5d.length, 1);
+  assert.equal(exits5d[0].etf_id, "00983A");
+  assert.equal(exits5d[0].last_held_date, "2026-12-26");
+
+  // Type-filtered summaries (active vs passive)
+  const active5d = getStockTrendWindowSummary(payload, "5d", { typeFilter: "active" });
+  assert.equal(active5d.net_change_shares, 30_000);
+  assert.equal(active5d.buying_etf_count, 2);
+  assert.equal(active5d.selling_etf_count, 1);
+  assert.equal(active5d.new_entry_count, 1);
+  assert.equal(active5d.signal, "net_inflow");
+  const passive5d = getStockTrendWindowSummary(payload, "5d", { typeFilter: "passive" });
+  assert.equal(passive5d.net_change_shares, 0);
+  assert.equal(passive5d.signal, "mixed");
+
+  // Trend badge wording
+  assert.equal(summarizeStockTrendBadge(payload, { window: "5d" }).label, "近 5 期偏多加碼");
+  assert.equal(summarizeStockTrendBadge(payload, { window: "1d" }).label, "最新 1 期持股持平");
+  assert.equal(summarizeStockTrendBadge(payload, { window: "20d" }).label, "近 20 期歷史不足");
+
+  // Trend chart series projection
+  const seriesAll = buildStockTrendSeries(payload, { typeFilter: "all" });
+  assert.equal(seriesAll.hasEnoughPoints, true);
+  assert.equal(seriesAll.periodNetChange, 30_000);
+  assert.equal(seriesAll.buySessions, 1);
+  assert.equal(seriesAll.flatSessions, 1);
+  const seriesPassive = buildStockTrendSeries(payload, { typeFilter: "passive" });
+  assert.equal(seriesPassive.periodNetChange, 0);
+  assert.equal(seriesPassive.points[0].shares, 200_000);
+
+  // Intersection carries selected-window delta
+  const inter = buildStockEtfIntersection([payload], { window: "5d" });
+  const h982 = inter.find((r) => r.etf_id === "00982A").holdings[0];
+  assert.equal(h982.window_change_shares, 30_000);
+  assert.equal(h982.window_status, "new_entry");
+});
+
 
