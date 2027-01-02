@@ -117,6 +117,8 @@ runner 固定版本 2.339.1，使用獨立 `twnrunner`（不是 `twnstock` autho
 ```bash
 gh workflow run bootstrap-oci-authorities.yml --ref main
 gh run list --workflow bootstrap-oci-authorities.yml --limit 3
+# Bootstrap 成功且完成第一次手動 backup 後，再啟用每日 03:30 mirror 排程（A1 尚未上線前維持 disabled_manually）：
+gh workflow enable mirror-oci-caches.yml
 ```
 
 若 runner 無法還原 cache，不可從空 DB 建正式站。保留 hosted workflow，等待 GitHub 額度重置後產生可攜 artifact，或最後才以 `full/bootstrap` cold build；cold build 仍必須通過完全相同的 production gates。

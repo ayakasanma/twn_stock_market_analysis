@@ -347,22 +347,35 @@ jobs:
               if len(db_date) != 10:
                   print("RUN:no_db_tdcc")
                   raise SystemExit(0)
-              req = urllib.request.Request(
-                  "https://smart.tdcc.com.tw/opendata/getOD.ashx?id=1-5",
-                  headers={"User-Agent": "Mozilla/5.0 stock-analysis-tdcc-check"},
-              )
-              with urllib.request.urlopen(req, timeout=20) as resp:
-                  sample = resp.read(4096).decode("utf-8-sig", errors="ignore")
-              lines = [line.strip() for line in sample.splitlines() if line.strip()]
               remote_date = None
-              for line in lines[1:10]:
-                  first_col = line.split(",", 1)[0].strip().strip('"')
-                  if re.fullmatch(r"\d{8}", first_col):
-                      remote_date = f"{first_col[:4]}-{first_col[4:6]}-{first_col[6:8]}"
-                      break
-                  if re.fullmatch(r"\d{4}-\d{2}-\d{2}", first_col):
-                      remote_date = first_col
-                      break
+              probe_errors = []
+              for tdcc_url in (
+                  "https://opendata.tdcc.com.tw/getOD.ashx?id=1-5",
+                  "https://smart.tdcc.com.tw/opendata/getOD.ashx?id=1-5",
+              ):
+                  try:
+                      req = urllib.request.Request(
+                          tdcc_url,
+                          headers={"User-Agent": "Mozilla/5.0 stock-analysis-tdcc-check"},
+                      )
+                      with urllib.request.urlopen(req, timeout=20) as resp:
+                          sample = resp.read(4096).decode("utf-8-sig", errors="ignore")
+                      lines = [line.strip() for line in sample.splitlines() if line.strip()]
+                      for line in lines[1:10]:
+                          first_col = line.split(",", 1)[0].strip().strip('"')
+                          if re.fullmatch(r"\d{8}", first_col):
+                              remote_date = f"{first_col[:4]}-{first_col[4:6]}-{first_col[6:8]}"
+                              break
+                          if re.fullmatch(r"\d{4}-\d{2}-\d{2}", first_col):
+                              remote_date = first_col
+                              break
+                      if remote_date:
+                          break
+                      probe_errors.append(f"{tdcc_url}:no_date")
+                  except Exception as url_exc:
+                      probe_errors.append(f"{tdcc_url}:{url_exc}")
+              if not remote_date and probe_errors:
+                  raise RuntimeError("; ".join(probe_errors))
               if remote_date and remote_date <= db_date:
                   print(f"SKIP:tdcc_unchanged:remote={remote_date}:db={db_date}")
               else:

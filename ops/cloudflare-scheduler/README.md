@@ -20,8 +20,8 @@ market holidays burn **zero** GitHub Actions minutes.
 | UTC Cron | Asia/Taipei | Workflow Dispatched | Trading-Day Gate |
 | --- | --- | --- | --- |
 | `55 5 * * 1-5` | 13:55 Mon–Fri | `refresh-market-close.yml` | Yes |
-| `25 8 * * 1-5` | 16:25 Mon–Fri | `refresh-mainforce-latest.yml` | Yes |
-| `15 9 * * 1-5` | 17:15 Mon–Fri | `deploy-cloudflare-pages.yml` (`daily`) | Yes |
+| `45 8 * * 1-5` | 16:45 Mon–Fri | `refresh-mainforce-latest.yml` | Yes |
+| `30 9 * * 1-5` | 17:30 Mon–Fri | `deploy-cloudflare-pages.yml` (`daily`) | Yes |
 | `15 14 * * 1-5` | 22:15 Mon–Fri | `refresh-etf-holdings.yml` | Yes |
 | `30 1 * * 6` | 09:30 Sat | `deploy-cloudflare-pages.yml` (`daily`, TDCC) | No |
 

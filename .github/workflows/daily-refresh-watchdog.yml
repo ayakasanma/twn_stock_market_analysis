@@ -2,9 +2,9 @@ name: Guard daily market refresh schedules
 
 on:
   schedule:
-    # Targeted post-stage recovery checks (Taipei Mon-Fri: 14:35, 16:55, 18:35, 22:05, 23:05).
+    # Targeted post-stage recovery checks (Taipei Mon-Fri: 14:35, 17:25, 18:35, 22:05, 23:05).
     - cron: "35 6 * * 1-5"
-    - cron: "55 8 * * 1-5"
+    - cron: "25 9 * * 1-5"
     - cron: "35 10 * * 1-5"
     - cron: "5 14 * * 1-5"
     - cron: "5 15 * * 1-5"
@@ -289,7 +289,7 @@ jobs:
           rc=0
           check_and_dispatch "Market-close K-lines" 1425 refresh-market-close.yml "13:30:00" "" || rc=$?
           if [ "${rc}" -eq 0 ]; then
-            check_and_dispatch "Mainforce latest" 1650 refresh-mainforce-latest.yml "16:00:00" "" || rc=$?
+            check_and_dispatch "Mainforce latest" 1720 refresh-mainforce-latest.yml "16:00:00" "" || rc=$?
           fi
           if [ "${rc}" -eq 0 ]; then
             check_and_dispatch "Full daily static deploy" 1800 deploy-cloudflare-pages.yml "17:00:00" \

@@ -937,12 +937,19 @@ def refresh_custodian_data(db: Session, progress_cb: Progress | None = None) -> 
         missing_ids = [str(row[0]) for row in missing_rows if row and row[0]]
         if missing_ids:
             _report(progress_cb, "回補集保兩週比較基準", 85)
-            result["history_backfill"] = load_custodian_tdcc_history(
-                db,
-                missing_ids,
-                weeks=2,
-                max_workers=6,
-            )
+            try:
+                result["history_backfill"] = load_custodian_tdcc_history(
+                    db,
+                    missing_ids,
+                    weeks=2,
+                    max_workers=6,
+                )
+            except Exception as hist_exc:
+                db.rollback()
+                result["history_backfill"] = {
+                    "status": "failed",
+                    "error": str(hist_exc)[:300],
+                }
         result["status"] = "tdcc_latest"
         return result
     except Exception as exc:
