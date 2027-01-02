@@ -1,6 +1,9 @@
 from __future__ import annotations
 
-from datetime import datetime
+from concurrent.futures import ThreadPoolExecutor, as_completed
+from datetime import date, datetime, timedelta
+import os
+import threading
 from typing import Any
 
 import requests
@@ -11,6 +14,9 @@ from sqlalchemy.orm import Session
 TPEX_CB_ISSUES_URL = "https://www.tpex.org.tw/openapi/v1/bond_ISSBD5_data"
 TAIFEX_SSF_LIST_URL = "https://openapi.taifex.com.tw/v1/SSFLists"
 TAIFEX_DAILY_FUTURES_URL = "https://openapi.taifex.com.tw/v1/DailyMarketReportFut"
+FINMIND_DATA_URL = "https://api.finmindtrade.com/api/v4/data"
+FINMIND_SSF_FALLBACK_MAX_CONTRACTS_FREE = 260
+FINMIND_SSF_FALLBACK_MAX_WORKERS = 4
 
 
 def _number(value: Any) -> float | None:
@@ -21,6 +27,13 @@ def _number(value: Any) -> float | None:
         return float(raw)
     except Exception:
         return None
+
+
+def _positive_number(value: Any) -> float | None:
+    val = _number(value)
+    if val is None or val <= 0:
+        return None
+    return val
 
 
 def _date_text(value: Any) -> str:
@@ -102,43 +115,47 @@ def load_convertible_bonds(db: Session) -> dict[str, Any]:
     return {"rows_upserted": written, "stocks": len(stocks), "dates": sorted(dates)}
 
 
-def load_stock_futures(db: Session) -> dict[str, Any]:
-    contracts = _get_json(TAIFEX_SSF_LIST_URL)
-    market = _get_json(TAIFEX_DAILY_FUTURES_URL)
-    _, stock_ids = _stock_maps(db)
-    contract_map = {
-        str(row.get("Contract") or "").strip(): str(row.get("StockCode") or "").strip()
-        for row in contracts
-        if str(row.get("StockCode") or "").strip() in stock_ids
-    }
+def _spot_close_for(
+    db: Session,
+    stock_id: str,
+    snapshot_date: str,
+    cache: dict[tuple[str, str], float | None],
+) -> float | None:
+    key = (stock_id, snapshot_date)
+    if key in cache:
+        return cache[key]
+    spot_row = db.execute(
+        text(
+            """
+            SELECT close FROM kline_technical
+            WHERE stock_id=:sid AND date<=:date
+              AND close IS NOT NULL AND close > 0
+              AND (volume IS NULL OR volume > 0)
+            ORDER BY date DESC LIMIT 1
+            """
+        ),
+        {"sid": stock_id, "date": snapshot_date},
+    ).fetchone()
+    spot = float(spot_row[0]) if spot_row and spot_row[0] is not None else None
+    cache[key] = spot
+    return spot
+
+
+def _upsert_stock_futures_records(
+    db: Session,
+    records: list[dict[str, Any]],
+) -> tuple[int, set[str], set[str]]:
     now = datetime.now().isoformat(timespec="seconds")
+    spot_cache: dict[tuple[str, str], float | None] = {}
     written = 0
     stocks: set[str] = set()
     dates: set[str] = set()
-    for row in market:
-        contract = str(row.get("Contract") or "").strip()
-        stock_id = contract_map.get(contract)
-        month = str(row.get("ContractMonth(Week)") or "").strip()
-        if not stock_id or len(month) != 6 or not month.isdigit() or str(row.get("TradingSession") or "") != "一般":
-            continue
-        settlement = _number(row.get("SettlementPrice"))
-        last_price = _number(row.get("Last"))
-        if settlement is None and last_price is None:
-            continue
-        snapshot_date = _date_text(row.get("Date"))
-        spot_row = db.execute(
-            text(
-                """
-                SELECT close FROM kline_technical
-                WHERE stock_id=:sid AND date<=:date
-                  AND close IS NOT NULL AND close > 0
-                  AND (volume IS NULL OR volume > 0)
-                ORDER BY date DESC LIMIT 1
-                """
-            ),
-            {"sid": stock_id, "date": snapshot_date},
-        ).fetchone()
-        spot = float(spot_row[0]) if spot_row and spot_row[0] is not None else None
+    for rec in records:
+        snapshot_date = str(rec["date"])
+        stock_id = str(rec["stock_id"])
+        settlement = rec["settlement_price"]
+        last_price = rec["last_price"]
+        spot = _spot_close_for(db, stock_id, snapshot_date, spot_cache)
         future_price = settlement if settlement is not None else last_price
         basis_pct = ((future_price - spot) / spot * 100.0) if spot and future_price is not None else None
         db.execute(
@@ -164,12 +181,12 @@ def load_stock_futures(db: Session) -> dict[str, Any]:
             {
                 "date": snapshot_date,
                 "stock_id": stock_id,
-                "contract": contract,
-                "contract_month": month,
+                "contract": str(rec["contract"]),
+                "contract_month": str(rec["contract_month"]),
                 "settlement_price": settlement,
                 "last_price": last_price,
-                "volume": int(_number(row.get("Volume")) or 0),
-                "open_interest": int(_number(row.get("OpenInterest")) or 0),
+                "volume": int(rec["volume"]),
+                "open_interest": int(rec["open_interest"]),
                 "spot_close": spot,
                 "basis_pct": basis_pct,
                 "updated_at": now,
@@ -179,7 +196,248 @@ def load_stock_futures(db: Session) -> dict[str, Any]:
         stocks.add(stock_id)
         dates.add(snapshot_date)
     db.commit()
-    return {"rows_upserted": written, "stocks": len(stocks), "dates": sorted(dates)}
+    return written, stocks, dates
+
+
+def _load_existing_primary_ssf_contracts(db: Session) -> list[tuple[str, str, str | None]]:
+    """Return each stock's primary active futures contract from prior snapshots, ordered by liquidity."""
+    rows = db.execute(
+        text(
+            """
+            SELECT f.stock_id, f.contract, MAX(f.date) AS latest_date,
+                   SUM(COALESCE(f.volume, 0)) AS total_vol,
+                   MAX(COALESCE(f.open_interest, 0)) AS max_oi
+            FROM stock_futures_snapshot f
+            JOIN stock_basic s ON s.stock_id = f.stock_id
+            WHERE LENGTH(f.contract_month) = 6
+              AND f.contract IS NOT NULL AND f.contract <> ''
+            GROUP BY f.stock_id, f.contract
+            """
+        )
+    ).fetchall()
+    best_by_stock: dict[str, tuple[str, str | None, int, int]] = {}
+    for sid, contract, latest_date, total_vol, max_oi in rows:
+        sid_s = str(sid).strip()
+        contract_s = str(contract).strip()
+        if not sid_s or not contract_s:
+            continue
+        latest_s = str(latest_date)[:10] if latest_date else None
+        score = (int(total_vol or 0), int(max_oi or 0), latest_s or "")
+        prev = best_by_stock.get(sid_s)
+        if prev is None or score > (prev[2], prev[3], prev[1] or ""):
+            best_by_stock[sid_s] = (contract_s, latest_s, int(total_vol or 0), int(max_oi or 0))
+    ranked = sorted(
+        ((contract, sid, latest_s, vol, oi) for sid, (contract, latest_s, vol, oi) in best_by_stock.items()),
+        key=lambda item: (-item[3], -item[4], item[1]),
+    )
+    return [(contract, sid, latest_s) for contract, sid, latest_s, _, _ in ranked]
+
+
+def _latest_market_kline_date(db: Session) -> str | None:
+    row = db.execute(
+        text(
+            """
+            SELECT MAX(date) FROM kline_technical
+            WHERE close IS NOT NULL AND close > 0 AND volume IS NOT NULL AND volume > 0
+            """
+        )
+    ).fetchone()
+    raw = str(row[0] or "")[:10] if row and row[0] else ""
+    return raw if len(raw) == 10 else None
+
+
+def _fetch_finmind_futures_daily(
+    contract: str,
+    start_date: str,
+    *,
+    token: str = "",
+) -> tuple[list[dict[str, Any]], bool]:
+    """Fetch regular-session rows for one contract from FinMind. Returns (rows, rate_limited)."""
+    params: dict[str, str] = {
+        "dataset": "TaiwanFuturesDaily",
+        "data_id": contract,
+        "start_date": start_date,
+    }
+    if token:
+        params["token"] = token
+    resp = requests.get(
+        FINMIND_DATA_URL,
+        params=params,
+        headers={"User-Agent": "Mozilla/5.0 stock-analysis-data-loader"},
+        timeout=(10, 25),
+    )
+    if resp.status_code in {402, 429}:
+        return [], True
+    resp.raise_for_status()
+    payload = resp.json()
+    if not isinstance(payload, dict):
+        return [], False
+    status_code = payload.get("status")
+    if status_code in {402, 429}:
+        return [], True
+    if status_code != 200:
+        raise RuntimeError(f"FinMind status={status_code}: {payload.get('msg')}")
+    data = payload.get("data")
+    return (data if isinstance(data, list) else []), False
+
+
+def _load_stock_futures_from_finmind(
+    db: Session,
+    *,
+    taifex_error: str,
+) -> dict[str, Any]:
+    contracts = _load_existing_primary_ssf_contracts(db)
+    if not contracts:
+        raise RuntimeError(
+            f"TAIFEX failed ({taifex_error[:180]}) and no cached SSF contracts available for FinMind fallback"
+        )
+    target_date = _latest_market_kline_date(db)
+    if target_date:
+        target_dt = date.fromisoformat(target_date)
+    else:
+        target_dt = date.today()
+        target_date = target_dt.isoformat()
+
+    pending = [
+        (contract, sid, latest_s)
+        for contract, sid, latest_s in contracts
+        if not latest_s or latest_s < target_date
+    ]
+    if not pending:
+        return {
+            "rows_upserted": 0,
+            "stocks": 0,
+            "dates": [target_date],
+            "source": "finmind_cached_current",
+            "contracts_total": len(contracts),
+            "taifex_error": taifex_error[:200],
+        }
+
+    token = os.getenv("FINMIND_TOKEN", "").strip()
+    max_contracts = len(pending) if token else min(len(pending), FINMIND_SSF_FALLBACK_MAX_CONTRACTS_FREE)
+    batch = pending[:max_contracts]
+    default_start = (target_dt - timedelta(days=7)).isoformat()
+    rate_limited = threading.Event()
+    records: list[dict[str, Any]] = []
+    loaded_contracts = 0
+    failed_contracts = 0
+
+    def _worker(item: tuple[str, str, str | None]) -> tuple[str, str, list[dict[str, Any]], bool, bool]:
+        contract, sid, latest_s = item
+        if rate_limited.is_set():
+            return contract, sid, [], True, False
+        start_s = default_start
+        if latest_s and latest_s > default_start:
+            start_s = latest_s
+        try:
+            rows, is_rl = _fetch_finmind_futures_daily(contract, start_s, token=token)
+            if is_rl:
+                rate_limited.set()
+            return contract, sid, rows, is_rl, False
+        except Exception:
+            return contract, sid, [], False, True
+
+    with ThreadPoolExecutor(max_workers=FINMIND_SSF_FALLBACK_MAX_WORKERS) as pool:
+        futures = [pool.submit(_worker, item) for item in batch]
+        for fut in as_completed(futures):
+            contract, sid, rows, is_rl, errored = fut.result()
+            if errored:
+                failed_contracts += 1
+                continue
+            if is_rl and not rows:
+                continue
+            contract_has_row = False
+            for row in rows:
+                if str(row.get("trading_session") or "").strip().lower() != "position":
+                    continue
+                month = str(row.get("contract_date") or "").strip()
+                if len(month) != 6 or not month.isdigit():
+                    continue
+                settlement = _positive_number(row.get("settlement_price"))
+                last_price = _positive_number(row.get("close"))
+                if settlement is None and last_price is None:
+                    continue
+                snapshot_date = _date_text(row.get("date"))
+                if len(snapshot_date) != 10:
+                    continue
+                records.append(
+                    {
+                        "date": snapshot_date,
+                        "stock_id": sid,
+                        "contract": contract,
+                        "contract_month": month,
+                        "settlement_price": settlement,
+                        "last_price": last_price,
+                        "volume": int(_number(row.get("volume")) or 0),
+                        "open_interest": int(_number(row.get("open_interest")) or 0),
+                    }
+                )
+                contract_has_row = True
+            if contract_has_row:
+                loaded_contracts += 1
+
+    if not records and failed_contracts == len(batch):
+        raise RuntimeError(
+            f"TAIFEX failed ({taifex_error[:160]}); FinMind fallback also failed for all {len(batch)} contracts"
+        )
+
+    written, stocks, dates = _upsert_stock_futures_records(db, records)
+    return {
+        "rows_upserted": written,
+        "stocks": len(stocks),
+        "dates": sorted(dates),
+        "source": "finmind_fallback",
+        "contracts_requested": len(batch),
+        "contracts_loaded": loaded_contracts,
+        "contracts_failed": failed_contracts,
+        "rate_limited": rate_limited.is_set(),
+        "taifex_error": taifex_error[:200],
+    }
+
+
+def load_stock_futures(db: Session) -> dict[str, Any]:
+    try:
+        contracts = _get_json(TAIFEX_SSF_LIST_URL)
+        market = _get_json(TAIFEX_DAILY_FUTURES_URL)
+    except Exception as exc:
+        return _load_stock_futures_from_finmind(db, taifex_error=str(exc))
+
+    _, stock_ids = _stock_maps(db)
+    contract_map = {
+        str(row.get("Contract") or "").strip(): str(row.get("StockCode") or "").strip()
+        for row in contracts
+        if str(row.get("StockCode") or "").strip() in stock_ids
+    }
+    records: list[dict[str, Any]] = []
+    for row in market:
+        contract = str(row.get("Contract") or "").strip()
+        stock_id = contract_map.get(contract)
+        month = str(row.get("ContractMonth(Week)") or "").strip()
+        if not stock_id or len(month) != 6 or not month.isdigit() or str(row.get("TradingSession") or "") != "一般":
+            continue
+        settlement = _number(row.get("SettlementPrice"))
+        last_price = _number(row.get("Last"))
+        if settlement is None and last_price is None:
+            continue
+        records.append(
+            {
+                "date": _date_text(row.get("Date")),
+                "stock_id": stock_id,
+                "contract": contract,
+                "contract_month": month,
+                "settlement_price": settlement,
+                "last_price": last_price,
+                "volume": int(_number(row.get("Volume")) or 0),
+                "open_interest": int(_number(row.get("OpenInterest")) or 0),
+            }
+        )
+    written, stocks, dates = _upsert_stock_futures_records(db, records)
+    return {
+        "rows_upserted": written,
+        "stocks": len(stocks),
+        "dates": sorted(dates),
+        "source": "taifex_openapi",
+    }
 
 
 def refresh_derivatives(db: Session) -> dict[str, Any]:

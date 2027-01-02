@@ -32,12 +32,12 @@ export const CRON_ROUTES = Object.freeze({
     inputs: {},
     requireTradingDay: true,
   },
-  "25 8 * * 1-5": {
+  "45 8 * * 1-5": {
     workflow: "refresh-mainforce-latest.yml",
     inputs: {},
     requireTradingDay: true,
   },
-  "15 9 * * 1-5": {
+  "30 9 * * 1-5": {
     workflow: "deploy-cloudflare-pages.yml",
     inputs: { refresh_mode: "daily" },
     requireTradingDay: true,

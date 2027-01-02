@@ -1125,52 +1125,86 @@ def load_twse_public_data(
 
 
 # --- TDCC 集保戶股權分散開放資料（每週五更新一次） ---
-def _fetch_tdcc_custodian_csv() -> list[dict]:
-    r = requests.get(
-        "https://smart.tdcc.com.tw/opendata/getOD.ashx",
-        params={"id": "1-5"},
-        headers=_UA,
-        timeout=(10, 45),
-        verify=False,
-        allow_redirects=True,
-    )
-    r.encoding = "utf-8"
-    text_csv = r.text.lstrip("\ufeff")
-    df = pd.read_csv(StringIO(text_csv))
-    # 欄位：資料日期, 證券代號, 持股分級, 人數, 股數, 占集保庫存數比例%
-    df.columns = [c.strip() for c in df.columns]
-    rename = {
-        "資料日期": "date_raw",
-        "證券代號": "stock_id",
-        "持股分級": "level",
-        "人數": "people",
-        "股數": "shares",
-        "占集保庫存數比例%": "percent",
-    }
-    df = df.rename(columns=rename)
+TDCC_CUSTODIAN_URLS: tuple[str, ...] = (
+    "https://opendata.tdcc.com.tw/getOD.ashx?id=1-5",
+    "https://smart.tdcc.com.tw/opendata/getOD.ashx?id=1-5",
+)
+
+
+def _parse_tdcc_custodian_csv(text_csv: str) -> list[dict]:
+    import csv as _csv
+
+    cleaned = text_csv.lstrip("\ufeff")
+    if not cleaned.strip():
+        return []
+    reader = _csv.DictReader(StringIO(cleaned))
+    if not reader.fieldnames:
+        return []
+    header_map = {str(c).strip(): c for c in reader.fieldnames if c is not None}
+    required = ("資料日期", "證券代號", "持股分級", "人數", "股數", "占集保庫存數比例%")
+    if not all(col in header_map for col in required):
+        return []
+    date_col = header_map["資料日期"]
+    sid_col = header_map["證券代號"]
+    lvl_col = header_map["持股分級"]
+    ppl_col = header_map["人數"]
+    shr_col = header_map["股數"]
+    pct_col = header_map["占集保庫存數比例%"]
+
     records: list[dict] = []
-    for _, row in df.iterrows():
+    for row in reader:
         try:
-            d_raw = str(row["date_raw"]).strip()
+            d_raw = str(row.get(date_col) or "").strip()
             if len(d_raw) != 8 or not d_raw.isdigit():
                 continue
             d = date(int(d_raw[:4]), int(d_raw[4:6]), int(d_raw[6:8]))
-            sid = str(row["stock_id"]).strip()
+            sid = str(row.get(sid_col) or "").strip()
             if not sid.isdigit() or len(sid) < 4:
                 continue
             records.append(
                 {
                     "date": d,
                     "stock_id": sid,
-                    "level": str(row["level"]).strip(),
-                    "people": _to_int(row["people"]),
-                    "shares": _to_int(row["shares"]),
-                    "percent": _to_float(row["percent"]) or 0.0,
+                    "level": str(row.get(lvl_col) or "").strip(),
+                    "people": _to_int(row.get(ppl_col)),
+                    "shares": _to_int(row.get(shr_col)),
+                    "percent": _to_float(row.get(pct_col)) or 0.0,
                 }
             )
         except Exception:
             continue
     return records
+
+
+def _fetch_tdcc_custodian_csv() -> list[dict]:
+    errors: list[str] = []
+    for url in TDCC_CUSTODIAN_URLS:
+        try:
+            try:
+                r = requests.get(
+                    url,
+                    headers=_UA,
+                    timeout=(10, 45),
+                    verify=True,
+                    allow_redirects=True,
+                )
+            except requests.exceptions.SSLError:
+                r = requests.get(
+                    url,
+                    headers=_UA,
+                    timeout=(10, 45),
+                    verify=False,
+                    allow_redirects=True,
+                )
+            r.raise_for_status()
+            r.encoding = "utf-8"
+            records = _parse_tdcc_custodian_csv(r.text)
+            if records:
+                return records
+            errors.append(f"{url}: empty_or_invalid_csv")
+        except Exception as exc:
+            errors.append(f"{url}: {exc}")
+    raise RuntimeError("TDCC custodian CSV unavailable: " + "; ".join(errors))
 
 
 def load_custodian_tdcc(db: Session) -> dict:

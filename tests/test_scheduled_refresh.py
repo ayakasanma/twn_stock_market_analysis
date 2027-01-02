@@ -529,10 +529,10 @@ class ScheduledRefreshWorkflowContractTests(unittest.TestCase):
     def test_lightweight_workflows_preserve_shared_cache_contract(self):
         root = Path(__file__).resolve().parents[1]
         contracts = {
-            "refresh-market-close.yml": 'cron: "20 6 * * 1-5"',
-            "refresh-mainforce-latest.yml": 'cron: "20 8 * * 1-5"',
+            "refresh-market-close.yml": ('cron: "20 6 * * 1-5"', "--attempts 2"),
+            "refresh-mainforce-latest.yml": ('cron: "45 8 * * 1-5"', "--attempts 5"),
         }
-        for filename, cron in contracts.items():
+        for filename, (cron, expected_attempts) in contracts.items():
             body = (root / ".github" / "workflows" / filename).read_text(encoding="utf-8")
             with self.subTest(workflow=filename):
                 self.assertIn(cron, body)
@@ -545,7 +545,7 @@ class ScheduledRefreshWorkflowContractTests(unittest.TestCase):
                 self.assertIn("Upload refresh diagnostics", body)
                 self.assertIn("pip install -r requirements.txt", body)
                 self.assertGreaterEqual(body.count("continue-on-error: true"), 2)
-                self.assertIn("--attempts 2", body)
+                self.assertIn(expected_attempts, body)
                 self.assertIn("--retry-seconds 600", body)
                 self.assertNotIn("export_static_api.py", body)
 
@@ -719,7 +719,7 @@ class ProductionExportPreflightTests(unittest.TestCase):
         )
         for cron in (
             'cron: "35 6 * * 1-5"',
-            'cron: "55 8 * * 1-5"',
+            'cron: "25 9 * * 1-5"',
             'cron: "35 10 * * 1-5"',
             'cron: "5 14 * * 1-5"',
             'cron: "5 15 * * 1-5"',

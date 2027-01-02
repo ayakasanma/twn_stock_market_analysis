@@ -70,14 +70,14 @@ test("weekday trading day dispatches exact workflow with GitHub API headers", as
   };
 
   const result = await handleScheduled(
-    { cron: "15 9 * * 1-5" },
+    { cron: "30 9 * * 1-5" },
     {
       GITHUB_OWNER: "ayakasanma",
       GITHUB_REPO: "twn_stock_market_analysis",
       GITHUB_REF: "main",
       GITHUB_TOKEN: "secret-pat",
     },
-    { fetchImpl, now: new Date("2026-12-24T09:15:00.000Z") }
+    { fetchImpl, now: new Date("2026-12-24T09:30:00.000Z") }
   );
 
   assert.equal(result.dispatched, true);

@@ -2,9 +2,9 @@ name: Refresh latest all-market broker flow
 
 on:
   schedule:
-    # Sinotrade publishes daily broker branch rankings after ~16:00 Asia/Taipei
-    # (UTC 08:20 Mon-Fri).
-    - cron: "20 8 * * 1-5"
+    # Sinotrade routinely finishes publishing daily broker branch rankings
+    # between 16:40 and 17:20 Asia/Taipei (UTC 08:45 Mon-Fri).
+    - cron: "45 8 * * 1-5"
   workflow_dispatch:
 
 permissions:
@@ -18,7 +18,7 @@ concurrency:
 jobs:
   refresh:
     runs-on: ubuntu-latest
-    timeout-minutes: 60
+    timeout-minutes: 75
     env:
       DATABASE_URL: sqlite:///./chip_strategy.db
       SCHEDULER_ENABLED: "false"
@@ -254,7 +254,7 @@ jobs:
         run: |
           python scripts/refresh_daily_stage.py \
             --stage mainforce \
-            --attempts 2 \
+            --attempts 5 \
             --retry-seconds 600 \
             --min-stock-count 1800 \
             --min-kline-stocks 1800 \
