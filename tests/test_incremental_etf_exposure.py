@@ -417,6 +417,14 @@ class IncrementalEtfExposureTests(unittest.TestCase):
                 )
                 self.assertEqual(top_active["items"][0]["etf_count"], 22)
                 self.assertEqual(top_all["items"][0]["etf_count"], 52)
+
+                patched_8358 = json.loads((static_dir / ana_file).read_text(encoding="utf-8"))
+                self.assertIn("trend", patched_8358["etf"])
+                self.assertEqual(
+                    set(patched_8358["etf"]["trend"]["windows"].keys()),
+                    {"1d", "5d", "10d", "20d"},
+                )
+                self.assertGreaterEqual(patched_8358["etf"]["trend"]["available_sessions"], 2)
         finally:
             db.close()
             engine.dispose()

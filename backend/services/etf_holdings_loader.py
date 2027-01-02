@@ -1709,6 +1709,847 @@ def stock_flow_ranking(
     return {"as_of": end_d, "start_date": start_d, "days": days, "buys": buys, "sells": sells}
 
 
+ETF_TREND_WINDOWS: tuple[int, ...] = (1, 5, 10, 20)
+ETF_TREND_MAX_HISTORY_DATES: int = 30
+ETF_TREND_QUERY_DEPTH: int = ETF_TREND_MAX_HISTORY_DATES + 1
+
+
+def _clean_zero(value: float) -> float:
+    return 0.0 if value == 0.0 else value
+
+
+def _clean_nonneg_float(value: Any) -> float | None:
+    parsed = _optional_finite_float(value)
+    if parsed is None or parsed < 0.0:
+        return None
+    return _clean_zero(parsed)
+
+
+def _safe_round(value: float | None, ndigits: int = 2) -> float | None:
+    if value is None or not math.isfinite(value):
+        return None
+    rounded = round(value, ndigits)
+    if not math.isfinite(rounded):
+        return None
+    return _clean_zero(rounded)
+
+
+def _safe_round_int(value: float | None) -> int | None:
+    if value is None or not math.isfinite(value):
+        return None
+    return int(round(value))
+
+
+def _safe_sum(values: list[float]) -> float | None:
+    total = 0.0
+    for val in values:
+        if not math.isfinite(val):
+            return None
+        total += val
+        if not math.isfinite(total):
+            return None
+    return _clean_zero(total)
+
+
+def _empty_trend_window(days: int) -> dict[str, Any]:
+    return {
+        "days": int(days),
+        "start_date": None,
+        "end_date": None,
+        "comparable_etf_count": 0,
+        "net_change_shares": 0,
+        "active_net_change_shares": 0,
+        "passive_net_change_shares": 0,
+        "buying_etf_count": 0,
+        "selling_etf_count": 0,
+        "new_entry_count": 0,
+        "exited_etf_count": 0,
+        "signal": "none",
+        "exits": [],
+    }
+
+
+def empty_etf_trend_payload() -> dict[str, Any]:
+    """Canonical empty multi-period ETF exposure trend contract."""
+    return {
+        "available_sessions": 0,
+        "first_date": None,
+        "last_date": None,
+        "default_window": "1d",
+        "direction": "none",
+        "history": [],
+        "windows": {f"{k}d": _empty_trend_window(k) for k in ETF_TREND_WINDOWS},
+        "by_etf": {},
+    }
+
+
+def _classify_window_signal(
+    buying_count: int,
+    selling_count: int,
+    net_change_fin: float | None,
+) -> str:
+    if (
+        buying_count > 0
+        and net_change_fin is not None
+        and net_change_fin > 0
+        and buying_count >= selling_count
+    ):
+        return "net_inflow"
+    if (
+        selling_count > 0
+        and net_change_fin is not None
+        and net_change_fin < 0
+        and selling_count >= buying_count
+    ):
+        return "net_outflow"
+    return "mixed"
+
+
+def _synthesize_single_step_trend(
+    sorted_items: list[dict[str, Any]],
+    sorted_exits: list[dict[str, Any]],
+    net_change_shares: int | None,
+    buying_etf_count: int,
+    selling_etf_count: int,
+    signal: str,
+) -> dict[str, Any]:
+    """Fallback single-step trend when build_stock_etf_exposure is called without multi-day history."""
+    trend = empty_etf_trend_payload()
+    if not sorted_items and not sorted_exits:
+        return trend
+
+    has_activity = bool(sorted_items or sorted_exits)
+    comparable_items = [
+        row for row in sorted_items if _optional_finite_float(row.get("change_shares")) is not None
+    ]
+    comparable_exits = [
+        row for row in sorted_exits if _optional_finite_float(row.get("change_shares")) is not None
+    ]
+    comparable_all = comparable_items + comparable_exits
+    active_diffs = [
+        _finite_float(row.get("change_shares"), 0.0)
+        for row in comparable_all
+        if bool(row.get("is_active"))
+    ]
+    passive_diffs = [
+        _finite_float(row.get("change_shares"), 0.0)
+        for row in comparable_all
+        if not bool(row.get("is_active"))
+    ]
+    end_dates = [
+        str(row.get("as_of"))
+        for row in comparable_items
+        if row.get("as_of")
+    ] + [
+        str(row.get("cur_date"))
+        for row in comparable_exits
+        if row.get("cur_date")
+    ]
+    start_dates = [
+        str(row.get("prev_date"))
+        for row in comparable_exits
+        if row.get("prev_date")
+    ]
+    window_exits = [
+        {
+            "etf_id": str(row.get("etf_id") or ""),
+            "etf_name": row.get("etf_name"),
+            "is_active": bool(row.get("is_active")),
+            "prev_date": row.get("prev_date"),
+            "cur_date": row.get("cur_date"),
+            "last_held_date": row.get("prev_date"),
+            "prev_weight_pct": _optional_finite_float(row.get("prev_weight_pct")),
+            "prev_shares": _optional_finite_float(row.get("prev_shares")),
+            "change_shares": _optional_finite_float(row.get("change_shares")),
+            "change_weight_pct": _optional_finite_float(row.get("change_weight_pct")),
+        }
+        for row in sorted_exits
+    ]
+    w1 = {
+        "days": 1,
+        "start_date": min(start_dates) if start_dates else None,
+        "end_date": max(end_dates) if end_dates else None,
+        "comparable_etf_count": len(comparable_all),
+        "net_change_shares": net_change_shares,
+        "active_net_change_shares": (
+            None
+            if not comparable_all
+            else (_safe_round_int(_safe_sum(active_diffs)) if active_diffs else 0)
+        ),
+        "passive_net_change_shares": (
+            None
+            if not comparable_all
+            else (_safe_round_int(_safe_sum(passive_diffs)) if passive_diffs else 0)
+        ),
+        "buying_etf_count": buying_etf_count,
+        "selling_etf_count": selling_etf_count,
+        "new_entry_count": 0,
+        "exited_etf_count": len(window_exits),
+        "signal": signal,
+        "exits": window_exits,
+    }
+    trend["windows"]["1d"] = w1
+    for k in ETF_TREND_WINDOWS:
+        if k == 1:
+            continue
+        if has_activity:
+            wk = _empty_trend_window(k)
+            wk["signal"] = "insufficient_history"
+            wk["net_change_shares"] = None
+            wk["active_net_change_shares"] = None
+            wk["passive_net_change_shares"] = None
+            trend["windows"][f"{k}d"] = wk
+
+    by_etf: dict[str, dict[str, Any]] = {}
+    for row in sorted_items:
+        eid = str(row.get("etf_id") or "")
+        if not eid:
+            continue
+        ch1 = _optional_finite_float(row.get("change_shares"))
+        if ch1 is not None:
+            ch1 = _clean_zero(ch1)
+        if ch1 is None:
+            st1 = "insufficient_history"
+        elif ch1 > 0.0:
+            st1 = "added"
+        elif ch1 < 0.0:
+            st1 = "reduced"
+        else:
+            st1 = "unchanged"
+        by_etf[eid] = {
+            "change_1d": ch1,
+            "change_5d": None,
+            "change_10d": None,
+            "change_20d": None,
+            "weight_change_1d": None,
+            "weight_change_5d": None,
+            "weight_change_10d": None,
+            "weight_change_20d": None,
+            "status_1d": st1,
+            "status_5d": "insufficient_history",
+            "status_10d": "insufficient_history",
+            "status_20d": "insufficient_history",
+            "streak_days": 1 if (ch1 is not None and ch1 > 0.0) else (-1 if (ch1 is not None and ch1 < 0.0) else 0),
+            "buy_days_20d": 1 if (ch1 is not None and ch1 > 0.0) else 0,
+            "sell_days_20d": 1 if (ch1 is not None and ch1 < 0.0) else 0,
+            "comparable_days_20d": 1 if ch1 is not None else 0,
+            "snapshots_count": 2 if ch1 is not None else 1,
+        }
+    trend["by_etf"] = by_etf
+    if signal == "net_inflow":
+        trend["direction"] = "accumulating"
+    elif signal == "net_outflow":
+        trend["direction"] = "distributing"
+    elif signal == "insufficient_history":
+        trend["direction"] = "insufficient_history"
+    elif buying_etf_count == 0 and selling_etf_count == 0:
+        trend["direction"] = "flat"
+    else:
+        trend["direction"] = "mixed"
+    return trend
+
+
+def load_etf_exposure_history_snapshot(
+    db: Session,
+    *,
+    stock_id: str | None = None,
+    as_of: date | str | None = None,
+    max_depth: int = ETF_TREND_QUERY_DEPTH,
+) -> tuple[
+    dict[str, list[str]],
+    dict[str, dict[str, Any]],
+    dict[str, dict[str, dict[str, tuple[Any, Any]]]],
+]:
+    """Load recent scoped ETF disclosure timelines and holdings in two bounded SQL CTE queries.
+
+    Shared identically by live `stock_etf_exposure()` (`stock_id` set) and bulk
+    `preload_etf_exposure_by_stock()` (`stock_id=None`) so both paths guarantee
+    exact 1-to-1 parity across all normal, exited, stale, PIT, and corrupt rows.
+    """
+    scoped_ids = _scoped_etf_ids(db)
+    if scoped_ids == []:
+        return {}, {}, {}
+
+    as_of_iso = _normalize_as_of(as_of)
+    where_clauses: list[str] = []
+    params: dict[str, Any] = {"max_depth": max(2, int(max_depth))}
+    if as_of_iso is not None:
+        where_clauses.append("date <= :as_of")
+        params["as_of"] = as_of_iso
+    if scoped_ids is not None:
+        where_clauses.append("etf_id IN :scoped_ids")
+        params["scoped_ids"] = scoped_ids
+    date_where = f"WHERE {' AND '.join(where_clauses)}" if where_clauses else ""
+
+    dates_stmt = text(
+        f"""
+        WITH etf_dates AS (
+          SELECT d.etf_id, d.date,
+                 ROW_NUMBER() OVER (PARTITION BY d.etf_id ORDER BY d.date DESC) AS rn
+          FROM (SELECT DISTINCT etf_id, date FROM etf_holdings {date_where}) d
+          JOIN etf_basic b ON b.etf_id = d.etf_id
+        )
+        SELECT ed.etf_id, b.name, b.is_active, ed.date
+        FROM etf_dates ed
+        JOIN etf_basic b ON b.etf_id = ed.etf_id
+        WHERE ed.rn <= :max_depth
+        ORDER BY ed.etf_id, ed.rn
+        """
+    )
+    if scoped_ids is not None:
+        dates_stmt = dates_stmt.bindparams(bindparam("scoped_ids", expanding=True))
+    date_rows = db.execute(dates_stmt, params).fetchall()
+    if not date_rows:
+        return {}, {}, {}
+
+    etf_dates_desc: dict[str, list[str]] = {}
+    etf_meta: dict[str, dict[str, Any]] = {}
+    for eid_raw, name, is_active, d_raw in date_rows:
+        eid = str(eid_raw)
+        etf_dates_desc.setdefault(eid, []).append(str(d_raw))
+        if eid not in etf_meta:
+            etf_meta[eid] = {
+                "etf_id": eid,
+                "etf_name": name,
+                "is_active": bool(is_active),
+            }
+
+    stock_filter = "AND h.stock_id = :sid" if stock_id is not None else ""
+    hold_params = dict(params)
+    if stock_id is not None:
+        hold_params["sid"] = str(stock_id)
+
+    hold_stmt = text(
+        f"""
+        WITH etf_dates AS (
+          SELECT d.etf_id, d.date,
+                 ROW_NUMBER() OVER (PARTITION BY d.etf_id ORDER BY d.date DESC) AS rn
+          FROM (SELECT DISTINCT etf_id, date FROM etf_holdings {date_where}) d
+          JOIN etf_basic b ON b.etf_id = d.etf_id
+        )
+        SELECT h.stock_id, h.etf_id, h.date, h.weight_pct, h.shares
+        FROM etf_dates ed
+        JOIN etf_holdings h
+          ON h.etf_id = ed.etf_id AND h.date = ed.date {stock_filter}
+        WHERE ed.rn <= :max_depth
+        """
+    )
+    if scoped_ids is not None:
+        hold_stmt = hold_stmt.bindparams(bindparam("scoped_ids", expanding=True))
+    hold_rows = db.execute(hold_stmt, hold_params).fetchall()
+
+    rows_by_stock: dict[str, dict[str, dict[str, tuple[Any, Any]]]] = {}
+    for sid_raw, eid_raw, d_raw, wt_raw, sh_raw in hold_rows:
+        if sid_raw is None:
+            continue
+        sid_s = str(sid_raw)
+        eid = str(eid_raw)
+        if eid not in etf_meta:
+            continue
+        rows_by_stock.setdefault(sid_s, {}).setdefault(eid, {})[str(d_raw)] = (wt_raw, sh_raw)
+    return etf_dates_desc, etf_meta, rows_by_stock
+
+
+def _compute_stock_etf_trend(
+    etf_dates_desc: dict[str, list[str]],
+    etf_meta: dict[str, dict[str, Any]],
+    stock_rows_by_etf_date: dict[str, dict[str, tuple[Any, Any]]],
+    current_etf_ids: set[str],
+) -> dict[str, Any]:
+    """Compute multi-period ETF accumulation/distribution trend from bounded per-ETF snapshots."""
+    relevant_etfs = sorted(
+        eid for eid in stock_rows_by_etf_date if etf_dates_desc.get(eid) and eid in etf_meta
+    )
+    if not relevant_etfs:
+        return empty_etf_trend_payload()
+
+    by_etf: dict[str, dict[str, Any]] = {}
+    for eid in sorted(current_etf_ids):
+        dates = etf_dates_desc.get(eid) or []
+        by_etf[eid] = {
+            "change_1d": None,
+            "change_5d": None,
+            "change_10d": None,
+            "change_20d": None,
+            "weight_change_1d": None,
+            "weight_change_5d": None,
+            "weight_change_10d": None,
+            "weight_change_20d": None,
+            "status_1d": "insufficient_history",
+            "status_5d": "insufficient_history",
+            "status_10d": "insufficient_history",
+            "status_20d": "insufficient_history",
+            "streak_days": 0,
+            "buy_days_20d": 0,
+            "sell_days_20d": 0,
+            "comparable_days_20d": 0,
+            "snapshots_count": min(len(dates), ETF_TREND_MAX_HISTORY_DATES),
+        }
+
+    # 1) Multi-period windows (1d / 5d / 10d / 20d) & per-ETF multi-period deltas
+    windows: dict[str, dict[str, Any]] = {}
+    for k in ETF_TREND_WINDOWS:
+        win_key = f"{k}d"
+        all_diffs: list[float] = []
+        active_diffs: list[float] = []
+        passive_diffs: list[float] = []
+        base_dates: list[str] = []
+        cur_dates: list[str] = []
+        buying_count = 0
+        selling_count = 0
+        new_entry_count = 0
+        window_exits: list[dict[str, Any]] = []
+
+        for eid in relevant_etfs:
+            dates = etf_dates_desc[eid]
+            meta = etf_meta[eid]
+            etf_map = stock_rows_by_etf_date[eid]
+            cur_d = dates[0]
+            held_cur = cur_d in etf_map
+            if len(dates) <= k:
+                continue
+            base_d = dates[k]
+            held_base = base_d in etf_map
+
+            if held_cur:
+                cur_wt_raw, cur_sh_raw = etf_map[cur_d]
+                cur_sh = _finite_float(cur_sh_raw, 0.0)
+                cur_wt = _optional_finite_float(cur_wt_raw)
+                if held_base:
+                    base_wt_raw, base_sh_raw = etf_map[base_d]
+                    base_sh = _finite_float(base_sh_raw, 0.0)
+                    base_wt = _optional_finite_float(base_wt_raw)
+                    raw_diff = cur_sh - base_sh
+                    diff_sh: float | None = (
+                        _clean_zero(raw_diff) if math.isfinite(raw_diff) else None
+                    )
+                    diff_wt = (
+                        _safe_round(cur_wt - base_wt, 2)
+                        if (cur_wt is not None and base_wt is not None)
+                        else None
+                    )
+                    if diff_sh is None:
+                        status = "insufficient_history"
+                    elif diff_sh > 0.0:
+                        status = "added"
+                    elif diff_sh < 0.0:
+                        status = "reduced"
+                    else:
+                        status = "unchanged"
+                else:
+                    diff_sh = _clean_zero(cur_sh) if math.isfinite(cur_sh) else None
+                    diff_wt = _safe_round(cur_wt, 2)
+                    if diff_sh is None:
+                        status = "insufficient_history"
+                    elif diff_sh > 0.0:
+                        status = "new_entry"
+                    elif diff_sh < 0.0:
+                        status = "reduced"
+                    else:
+                        status = "unchanged"
+
+                if eid in by_etf:
+                    by_etf[eid][f"change_{win_key}"] = diff_sh
+                    by_etf[eid][f"weight_change_{win_key}"] = diff_wt
+                    by_etf[eid][f"status_{win_key}"] = status
+
+                if diff_sh is not None:
+                    all_diffs.append(diff_sh)
+                    if meta["is_active"]:
+                        active_diffs.append(diff_sh)
+                    else:
+                        passive_diffs.append(diff_sh)
+                    base_dates.append(base_d)
+                    cur_dates.append(cur_d)
+                    if diff_sh > 0.0:
+                        buying_count += 1
+                        if status == "new_entry":
+                            new_entry_count += 1
+                    elif diff_sh < 0.0:
+                        selling_count += 1
+            elif held_base and base_d < cur_d:
+                last_held_idx = k
+                for idx in range(1, k + 1):
+                    if dates[idx] in etf_map:
+                        last_held_idx = idx
+                        break
+                last_held_date = dates[last_held_idx]
+                exit_date = dates[last_held_idx - 1]
+                base_wt_raw, base_sh_raw = etf_map[base_d]
+                prev_wt_clean = _clean_nonneg_float(base_wt_raw)
+                prev_sh_clean = _clean_nonneg_float(base_sh_raw)
+                change_sh: float | None = (
+                    _clean_zero(-prev_sh_clean)
+                    if prev_sh_clean is not None and math.isfinite(-prev_sh_clean)
+                    else None
+                )
+                change_wt: float | None = (
+                    _clean_zero(-prev_wt_clean)
+                    if prev_wt_clean is not None and math.isfinite(-prev_wt_clean)
+                    else None
+                )
+                window_exits.append(
+                    {
+                        "etf_id": eid,
+                        "etf_name": meta["etf_name"],
+                        "is_active": meta["is_active"],
+                        "prev_date": base_d,
+                        "cur_date": exit_date,
+                        "last_held_date": last_held_date,
+                        "prev_weight_pct": prev_wt_clean,
+                        "prev_shares": prev_sh_clean,
+                        "change_shares": change_sh,
+                        "change_weight_pct": change_wt,
+                    }
+                )
+                if change_sh is not None:
+                    all_diffs.append(change_sh)
+                    if meta["is_active"]:
+                        active_diffs.append(change_sh)
+                    else:
+                        passive_diffs.append(change_sh)
+                    base_dates.append(base_d)
+                    cur_dates.append(cur_d)
+                    if change_sh < 0.0:
+                        selling_count += 1
+
+        window_exits.sort(
+            key=lambda row: (
+                -abs(_finite_float(row.get("change_shares"), 0.0)),
+                -_finite_float(row.get("prev_weight_pct"), 0.0),
+                str(row["etf_id"]),
+            )
+        )
+        comparable_count = len(all_diffs)
+        if comparable_count == 0:
+            has_window_activity = bool(current_etf_ids or window_exits)
+            windows[win_key] = {
+                "days": k,
+                "start_date": None,
+                "end_date": None,
+                "comparable_etf_count": 0,
+                "net_change_shares": None if has_window_activity else 0,
+                "active_net_change_shares": None if has_window_activity else 0,
+                "passive_net_change_shares": None if has_window_activity else 0,
+                "buying_etf_count": 0,
+                "selling_etf_count": 0,
+                "new_entry_count": 0,
+                "exited_etf_count": len(window_exits),
+                "signal": "insufficient_history" if has_window_activity else "none",
+                "exits": window_exits,
+            }
+        else:
+            net_fin = _safe_sum(all_diffs)
+            windows[win_key] = {
+                "days": k,
+                "start_date": min(base_dates) if base_dates else None,
+                "end_date": max(cur_dates) if cur_dates else None,
+                "comparable_etf_count": comparable_count,
+                "net_change_shares": _safe_round_int(net_fin),
+                "active_net_change_shares": (
+                    _safe_round_int(_safe_sum(active_diffs)) if active_diffs else 0
+                ),
+                "passive_net_change_shares": (
+                    _safe_round_int(_safe_sum(passive_diffs)) if passive_diffs else 0
+                ),
+                "buying_etf_count": buying_count,
+                "selling_etf_count": selling_count,
+                "new_entry_count": new_entry_count,
+                "exited_etf_count": len(window_exits),
+                "signal": _classify_window_signal(buying_count, selling_count, net_fin),
+                "exits": window_exits,
+            }
+
+    # 2) Per-ETF consecutive buy/sell streak and 20-session cadence
+    for eid in sorted(current_etf_ids):
+        dates = etf_dates_desc.get(eid) or []
+        etf_map = stock_rows_by_etf_date.get(eid) or {}
+        max_steps = min(20, max(0, len(dates) - 1))
+        streak_days = 0
+        streak_sign = 0
+        streak_open = True
+        buy_days = 0
+        sell_days = 0
+        comparable_days = 0
+        for idx in range(max_steps):
+            d_new = dates[idx]
+            d_old = dates[idx + 1]
+            in_new = d_new in etf_map
+            in_old = d_old in etf_map
+            sh_new = _clean_nonneg_float(etf_map[d_new][1]) if in_new else 0.0
+            sh_old = _clean_nonneg_float(etf_map[d_old][1]) if in_old else 0.0
+            if sh_new is None or sh_old is None:
+                streak_open = False
+                continue
+            step_diff = sh_new - sh_old
+            if not math.isfinite(step_diff):
+                streak_open = False
+                continue
+            comparable_days += 1
+            if step_diff > 0.0:
+                buy_days += 1
+                step_sign = 1
+            elif step_diff < 0.0:
+                sell_days += 1
+                step_sign = -1
+            else:
+                step_sign = 0
+
+            if streak_open:
+                if idx == 0:
+                    if step_sign != 0:
+                        streak_sign = step_sign
+                        streak_days = step_sign
+                    else:
+                        streak_open = False
+                elif step_sign == streak_sign and streak_sign != 0:
+                    streak_days += streak_sign
+                else:
+                    streak_open = False
+
+        by_etf[eid]["streak_days"] = streak_days
+        by_etf[eid]["buy_days_20d"] = buy_days
+        by_etf[eid]["sell_days_20d"] = sell_days
+        by_etf[eid]["comparable_days_20d"] = comparable_days
+
+    # 3) Carry-forward daily history across relevant ETFs (up to 30 latest dates)
+    etf_date_sets = {eid: set(etf_dates_desc[eid]) for eid in relevant_etfs}
+    all_dates_asc = sorted({d for eid in relevant_etfs for d in etf_dates_desc[eid]})
+
+    seen_disclosure: dict[str, bool] = {eid: False for eid in relevant_etfs}
+    last_held: dict[str, bool] = {eid: False for eid in relevant_etfs}
+    last_shares: dict[str, float | None] = {eid: 0.0 for eid in relevant_etfs}
+    last_weight: dict[str, float | None] = {eid: 0.0 for eid in relevant_etfs}
+
+    raw_history: list[dict[str, Any]] = []
+    for d in all_dates_asc:
+        day_deltas: list[float] = []
+        day_active_deltas: list[float] = []
+        day_passive_deltas: list[float] = []
+        day_overflow = False
+        day_active_overflow = False
+        day_passive_overflow = False
+
+        for eid in relevant_etfs:
+            if d not in etf_date_sets[eid]:
+                continue
+            etf_map = stock_rows_by_etf_date[eid]
+            is_act = etf_meta[eid]["is_active"]
+            cur_held = d in etf_map
+            if cur_held:
+                cur_wt = _clean_nonneg_float(etf_map[d][0])
+                cur_sh = _clean_nonneg_float(etf_map[d][1])
+            else:
+                cur_wt = 0.0
+                cur_sh = 0.0
+
+            if seen_disclosure[eid]:
+                prev_sh = last_shares[eid]
+                if cur_sh is not None and prev_sh is not None:
+                    delta = cur_sh - prev_sh
+                    if math.isfinite(delta):
+                        delta_clean = _clean_zero(delta)
+                        day_deltas.append(delta_clean)
+                        if is_act:
+                            day_active_deltas.append(delta_clean)
+                        else:
+                            day_passive_deltas.append(delta_clean)
+                    else:
+                        day_overflow = True
+                        if is_act:
+                            day_active_overflow = True
+                        else:
+                            day_passive_overflow = True
+
+            seen_disclosure[eid] = True
+            last_held[eid] = cur_held
+            last_shares[eid] = cur_sh
+            last_weight[eid] = cur_wt
+
+        held_eids = [eid for eid in relevant_etfs if seen_disclosure[eid] and last_held[eid]]
+        active_held = [eid for eid in held_eids if etf_meta[eid]["is_active"]]
+        passive_held = [eid for eid in held_eids if not etf_meta[eid]["is_active"]]
+
+        total_sh_vals = [last_shares[e] for e in held_eids if last_shares[e] is not None]
+        active_sh_vals = [last_shares[e] for e in active_held if last_shares[e] is not None]
+        passive_sh_vals = [last_shares[e] for e in passive_held if last_shares[e] is not None]
+
+        total_wt_vals = [last_weight[e] for e in held_eids if last_weight[e] is not None]
+        active_wt_vals = [last_weight[e] for e in active_held if last_weight[e] is not None]
+        passive_wt_vals = [last_weight[e] for e in passive_held if last_weight[e] is not None]
+
+        if day_overflow:
+            net_ch = None
+        elif day_deltas:
+            net_ch = _safe_round_int(_safe_sum(day_deltas))
+        else:
+            net_ch = None
+
+        if day_active_overflow:
+            act_net_ch = None
+        elif day_active_deltas:
+            act_net_ch = _safe_round_int(_safe_sum(day_active_deltas))
+        elif day_deltas:
+            act_net_ch = 0
+        else:
+            act_net_ch = None
+
+        if day_passive_overflow:
+            pas_net_ch = None
+        elif day_passive_deltas:
+            pas_net_ch = _safe_round_int(_safe_sum(day_passive_deltas))
+        elif day_deltas:
+            pas_net_ch = 0
+        else:
+            pas_net_ch = None
+
+        raw_history.append(
+            {
+                "date": d,
+                "total_shares": _safe_round_int(_safe_sum(total_sh_vals)),
+                "active_shares": _safe_round_int(_safe_sum(active_sh_vals)),
+                "passive_shares": _safe_round_int(_safe_sum(passive_sh_vals)),
+                "holder_count": len(held_eids),
+                "active_holder_count": len(active_held),
+                "passive_holder_count": len(passive_held),
+                "total_weight_pct": _safe_round(_safe_sum(total_wt_vals), 2),
+                "active_weight_pct": _safe_round(_safe_sum(active_wt_vals), 2),
+                "passive_weight_pct": _safe_round(_safe_sum(passive_wt_vals), 2),
+                "net_change_shares": net_ch,
+                "active_net_change_shares": act_net_ch,
+                "passive_net_change_shares": pas_net_ch,
+            }
+        )
+
+    history = raw_history[-ETF_TREND_MAX_HISTORY_DATES:]
+    first_held_idx = next(
+        (idx for idx, pt in enumerate(history) if pt["holder_count"] > 0),
+        None,
+    )
+    if first_held_idx is None:
+        history = []
+    elif first_held_idx > 1:
+        history = history[first_held_idx - 1 :]
+
+    default_window = "5d" if windows["5d"]["comparable_etf_count"] > 0 else "1d"
+    primary_win = None
+    for candidate_key in ("20d", "10d", "5d", "1d"):
+        if windows[candidate_key]["comparable_etf_count"] > 0:
+            primary_win = windows[candidate_key]
+            break
+
+    if primary_win is None:
+        direction = (
+            "insufficient_history"
+            if (current_etf_ids or any(w["exited_etf_count"] > 0 for w in windows.values()))
+            else "none"
+        )
+    elif primary_win["signal"] == "net_inflow":
+        direction = "accumulating"
+    elif primary_win["signal"] == "net_outflow":
+        direction = "distributing"
+    elif primary_win["buying_etf_count"] == 0 and primary_win["selling_etf_count"] == 0:
+        direction = "flat"
+    else:
+        direction = "mixed"
+
+    return {
+        "available_sessions": len(history),
+        "first_date": history[0]["date"] if history else None,
+        "last_date": history[-1]["date"] if history else None,
+        "default_window": default_window,
+        "direction": direction,
+        "history": history,
+        "windows": windows,
+        "by_etf": by_etf,
+    }
+
+
+def build_stock_etf_exposure_from_history(
+    stock_id: str,
+    etf_dates_desc: dict[str, list[str]],
+    etf_meta: dict[str, dict[str, Any]],
+    stock_rows_by_etf_date: dict[str, dict[str, tuple[Any, Any]]],
+) -> dict[str, Any]:
+    """Build complete per-stock ETF exposure + multi-period trend from bounded snapshot maps."""
+    if not stock_rows_by_etf_date:
+        return empty_etf_exposure_payload(stock_id)
+
+    items: list[dict[str, Any]] = []
+    recent_exits: list[dict[str, Any]] = []
+    current_etf_ids: set[str] = set()
+
+    for eid in sorted(stock_rows_by_etf_date):
+        dates = etf_dates_desc.get(eid) or []
+        meta = etf_meta.get(eid)
+        if not dates or meta is None:
+            continue
+        etf_map = stock_rows_by_etf_date[eid]
+        cur_d = dates[0]
+        prev_d = dates[1] if len(dates) >= 2 else None
+
+        if cur_d in etf_map:
+            current_etf_ids.add(eid)
+            cur_wt_raw, cur_sh_raw = etf_map[cur_d]
+            cur_sh = _finite_float(cur_sh_raw, 0.0)
+            weight_clean = _optional_finite_float(cur_wt_raw)
+            if prev_d is not None:
+                prev_sh_raw = etf_map[prev_d][1] if prev_d in etf_map else None
+                prev_sh = _finite_float(prev_sh_raw, 0.0)
+                raw_diff = cur_sh - prev_sh
+                change_shares: float | None = (
+                    _clean_zero(raw_diff) if math.isfinite(raw_diff) else None
+                )
+            else:
+                change_shares = None
+            items.append(
+                {
+                    "etf_id": eid,
+                    "etf_name": meta["etf_name"],
+                    "is_active": meta["is_active"],
+                    "as_of": cur_d,
+                    "weight_pct": weight_clean,
+                    "shares": cur_sh,
+                    "change_shares": change_shares,
+                }
+            )
+        elif prev_d is not None and prev_d < cur_d and prev_d in etf_map:
+            prev_wt_raw, prev_sh_raw = etf_map[prev_d]
+            prev_wt_clean = _clean_nonneg_float(prev_wt_raw)
+            prev_sh_clean = _clean_nonneg_float(prev_sh_raw)
+            change_sh: float | None = (
+                _clean_zero(-prev_sh_clean)
+                if prev_sh_clean is not None and math.isfinite(-prev_sh_clean)
+                else None
+            )
+            change_wt: float | None = (
+                _clean_zero(-prev_wt_clean)
+                if prev_wt_clean is not None and math.isfinite(-prev_wt_clean)
+                else None
+            )
+            recent_exits.append(
+                {
+                    "etf_id": eid,
+                    "etf_name": meta["etf_name"],
+                    "is_active": meta["is_active"],
+                    "prev_date": prev_d,
+                    "cur_date": cur_d,
+                    "prev_weight_pct": prev_wt_clean,
+                    "prev_shares": prev_sh_clean,
+                    "change_shares": change_sh,
+                    "change_weight_pct": change_wt,
+                }
+            )
+
+    trend = _compute_stock_etf_trend(
+        etf_dates_desc,
+        etf_meta,
+        stock_rows_by_etf_date,
+        current_etf_ids,
+    )
+    return build_stock_etf_exposure(stock_id, items, recent_exits, trend=trend)
+
+
 def stock_etf_reverse_lookup(
     db: Session,
     stock_id: str,
@@ -1799,7 +2640,9 @@ def stock_etf_reverse_lookup(
             if prev_d is not None:
                 prev_sh = _finite_float(prev_sh_raw, 0.0)
                 raw_diff = cur_sh - prev_sh
-                change_shares: float | None = raw_diff if math.isfinite(raw_diff) else None
+                change_shares: float | None = (
+                    _clean_zero(raw_diff) if math.isfinite(raw_diff) else None
+                )
             else:
                 change_shares = None
             items.append({
@@ -1812,17 +2655,15 @@ def stock_etf_reverse_lookup(
                 "change_shares": change_shares,
             })
         else:
-            raw_prev_wt = _optional_finite_float(prev_wt_raw)
-            raw_prev_sh = _optional_finite_float(prev_sh_raw)
-            prev_wt_clean = raw_prev_wt if (raw_prev_wt is not None and raw_prev_wt >= 0.0) else None
-            prev_sh_clean = raw_prev_sh if (raw_prev_sh is not None and raw_prev_sh >= 0.0) else None
+            prev_wt_clean = _clean_nonneg_float(prev_wt_raw)
+            prev_sh_clean = _clean_nonneg_float(prev_sh_raw)
             change_sh: float | None = (
-                (0.0 if prev_sh_clean == 0.0 else -prev_sh_clean)
+                _clean_zero(-prev_sh_clean)
                 if prev_sh_clean is not None and math.isfinite(-prev_sh_clean)
                 else None
             )
             change_wt: float | None = (
-                (0.0 if prev_wt_clean == 0.0 else -prev_wt_clean)
+                _clean_zero(-prev_wt_clean)
                 if prev_wt_clean is not None and math.isfinite(-prev_wt_clean)
                 else None
             )
@@ -1870,6 +2711,7 @@ def empty_etf_exposure_payload(stock_id: str) -> dict[str, Any]:
         "top_holdings": [],
         "top_buying": [],
         "top_selling": [],
+        "trend": empty_etf_trend_payload(),
     }
 
 
@@ -1877,8 +2719,9 @@ def build_stock_etf_exposure(
     stock_id: str,
     items: list[dict[str, Any]],
     recent_exits: list[dict[str, Any]] | None = None,
+    trend: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
-    """Build deterministic per-stock ETF exposure dict from current holders and recent exits."""
+    """Build deterministic per-stock ETF exposure dict from current holders, exits, and trend."""
     sorted_items = sorted(
         list(items or []),
         key=lambda row: (-_finite_float(row.get("weight_pct"), 0.0), str(row.get("etf_id") or "")),
@@ -1892,7 +2735,18 @@ def build_stock_etf_exposure(
         ),
     )
     if not sorted_items and not sorted_exits:
-        return empty_etf_exposure_payload(stock_id)
+        base_empty = empty_etf_exposure_payload(stock_id)
+        if trend is not None:
+            has_trend_data = bool(
+                trend.get("available_sessions")
+                or any(
+                    (w or {}).get("exited_etf_count", 0) > 0
+                    for w in (trend.get("windows") or {}).values()
+                )
+            )
+            if has_trend_data:
+                base_empty["trend"] = trend
+        return base_empty
 
     comparable_items = [
         row for row in sorted_items if _optional_finite_float(row.get("change_shares")) is not None
@@ -1950,25 +2804,22 @@ def build_stock_etf_exposure(
         )
         net_change_fin = raw_net_change if math.isfinite(raw_net_change) else None
         net_change_shares = round(net_change_fin) if net_change_fin is not None else None
-        if (
-            buying_etf_count > 0
-            and net_change_fin is not None
-            and net_change_fin > 0
-            and buying_etf_count >= selling_etf_count
-        ):
-            signal = "net_inflow"
-        elif (
-            selling_etf_count > 0
-            and net_change_fin is not None
-            and net_change_fin < 0
-            and selling_etf_count >= buying_etf_count
-        ):
-            signal = "net_outflow"
-        else:
-            signal = "mixed"
+        signal = _classify_window_signal(buying_etf_count, selling_etf_count, net_change_fin)
 
     raw_total_weight = sum(_finite_float(row.get("weight_pct"), 0.0) for row in sorted_items)
     total_weight_pct = round(raw_total_weight, 2) if math.isfinite(raw_total_weight) else None
+    resolved_trend = (
+        trend
+        if trend is not None
+        else _synthesize_single_step_trend(
+            sorted_items,
+            sorted_exits,
+            net_change_shares,
+            buying_etf_count,
+            selling_etf_count,
+            signal,
+        )
+    )
     return {
         "stock_id": stock_id,
         "holder_count": len(sorted_items),
@@ -1983,6 +2834,7 @@ def build_stock_etf_exposure(
         "top_holdings": sorted_items[:8],
         "top_buying": top_buying,
         "top_selling": top_selling,
+        "trend": resolved_trend,
     }
 
 
@@ -1991,12 +2843,20 @@ def stock_etf_exposure(
     stock_id: str,
     as_of: date | str | None = None,
 ) -> dict[str, Any]:
-    """Compact ETF holding/flow interpretation for one stock workbench."""
-    payload = stock_etf_reverse_lookup(db, stock_id, as_of=as_of)
-    return build_stock_etf_exposure(
+    """Compact ETF holding/flow + multi-period trend interpretation for one stock workbench."""
+    etf_dates_desc, etf_meta, rows_by_stock = load_etf_exposure_history_snapshot(
+        db,
+        stock_id=str(stock_id),
+        as_of=as_of,
+    )
+    stock_rows = rows_by_stock.get(str(stock_id))
+    if not stock_rows:
+        return empty_etf_exposure_payload(stock_id)
+    return build_stock_etf_exposure_from_history(
         stock_id,
-        payload.get("items") or [],
-        payload.get("recent_exits") or [],
+        etf_dates_desc,
+        etf_meta,
+        stock_rows,
     )
 
 

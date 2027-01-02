@@ -161,7 +161,7 @@ class TestT5EtfBackendAdversarial(unittest.TestCase):
                     st_ana, _ = asgi_request_json(main_mod.app, "GET", "/api/stocks/6805/analysis")
                     self.assertEqual(st_ana, 404)
 
-                    # /api/etf/stock/6805 returns 200 with exact 13-key stock_etf_exposure superset
+                    # /api/etf/stock/6805 returns 200 with exact 14-key stock_etf_exposure superset (including trend)
                     st_etf, payload = asgi_request_json(main_mod.app, "GET", "/api/etf/stock/6805")
                     self.assertEqual(st_etf, 200)
                     assert_all_finite(self, payload, path="/api/etf/stock/6805")
@@ -180,6 +180,7 @@ class TestT5EtfBackendAdversarial(unittest.TestCase):
                         "top_holdings",
                         "top_buying",
                         "top_selling",
+                        "trend",
                     }
                     self.assertEqual(set(payload.keys()), expected_keys)
                     self.assertEqual(payload["holder_count"], 1)
@@ -188,6 +189,9 @@ class TestT5EtfBackendAdversarial(unittest.TestCase):
                     self.assertEqual(payload["selling_etf_count"], 1)
                     self.assertEqual(payload["net_change_shares"], 5000)
                     self.assertEqual(payload["signal"], "net_inflow")
+                    self.assertEqual(payload["trend"]["windows"]["1d"]["net_change_shares"], 5000)
+                    self.assertEqual(payload["trend"]["windows"]["1d"]["exited_etf_count"], 1)
+                    self.assertEqual(payload["trend"]["available_sessions"], 2)
                 finally:
                     main_mod.app.dependency_overrides.clear()
 

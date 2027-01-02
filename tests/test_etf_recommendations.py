@@ -1629,6 +1629,181 @@ class EtfBackendAccuracyTests(unittest.TestCase):
             db.close()
             engine.dispose()
 
+    def test_stock_etf_exposure_multi_period_trend_and_carry_forward(self):
+        """Multi-period 1d/5d/10d/20d trend, carry-forward alignment, new entry, window exits, streak, PIT & preload parity."""
+        from scripts.export_static_api import preload_etf_exposure_by_stock
+
+        engine, db = self._make_full_db()
+        try:
+            db.execute(
+                text(
+                    """
+                    INSERT INTO etf_basic(
+                      etf_id, name, issuer, fund_type, is_active, is_domestic, units_outstanding
+                    ) VALUES
+                      ('00981A', '主動統一', '統一', '國內成分證券指數股票型基金（主動式）', 1, 1, 1000000),
+                      ('00982A', '主動群益', '群益', '國內成分證券指數股票型基金（主動式）', 1, 1, 1000000),
+                      ('00983A', '主動退場', '國泰', '國內成分證券指數股票型基金（主動式）', 1, 1, 1000000),
+                      ('0050',   '元大台灣50', '元大', '國內成分證券指數股票型基金', 0, 1, 5000000)
+                    """
+                )
+            )
+            # Build 25 trading dates: 2026-06-01 .. 2026-07-03 (weekdays)
+            dates: list[str] = []
+            cur = date(2026, 6, 1)
+            while len(dates) < 25:
+                if cur.weekday() < 5:
+                    dates.append(cur.isoformat())
+                cur += timedelta(days=1)
+
+            holding_rows: list[dict[str, Any]] = []
+            for idx, d in enumerate(dates):
+                # 00981A discloses all 25 days:
+                #   idx 0..19: flat 100,000 shares (weight 2.0%)
+                #   idx 20: 100,000 shares (baseline for 4-day buy streak: idx 21,22,23,24 add +10k each -> 140k)
+                sh_981 = 100000.0 + max(0, idx - 20) * 10000.0
+                wt_981 = 2.0 + max(0, idx - 20) * 0.25
+                holding_rows.append(
+                    {"d": d, "eid": "00981A", "sid": "8358", "sn": "金居", "wt": wt_981, "sh": sh_981}
+                )
+                holding_rows.append(
+                    {"d": d, "eid": "00981A", "sid": "2330", "sn": "台積電", "wt": 10.0, "sh": 500000.0}
+                )
+
+                # 00982A discloses all 25 days, but ONLY enters 8358 on idx 22..24 (new_entry over 5d/10d/20d!)
+                holding_rows.append(
+                    {"d": d, "eid": "00982A", "sid": "2330", "sn": "台積電", "wt": 12.0, "sh": 400000.0}
+                )
+                if idx >= 22:
+                    sh_982 = 20000.0 + (idx - 22) * 5000.0  # idx22=20k, idx23=25k, idx24=30k
+                    holding_rows.append(
+                        {"d": d, "eid": "00982A", "sid": "8358", "sn": "金居", "wt": 1.5, "sh": sh_982}
+                    )
+
+                # 00983A discloses all 25 days, holds 8358 (40k) through idx 21, then FULLY EXITS on idx 22..24!
+                # -> Not a 1d exit (exited 3 sessions ago), IS a 5d / 10d / 20d window exit!
+                holding_rows.append(
+                    {"d": d, "eid": "00983A", "sid": "2330", "sn": "台積電", "wt": 8.0, "sh": 300000.0}
+                )
+                if idx <= 21:
+                    holding_rows.append(
+                        {"d": d, "eid": "00983A", "sid": "8358", "sn": "金居", "wt": 1.2, "sh": 40000.0}
+                    )
+
+                # 0050 (passive) lags by 1 session (discloses idx 0..23 only, constant 200,000 shares of 8358)
+                # -> Must carry forward on idx 24 so history[-1] total_shares does NOT drop by 200k!
+                if idx <= 23:
+                    holding_rows.append(
+                        {"d": d, "eid": "0050", "sid": "8358", "sn": "金居", "wt": 0.5, "sh": 200000.0}
+                    )
+
+            db.execute(
+                text(
+                    """
+                    INSERT INTO etf_holdings(date, etf_id, stock_id, stock_name, weight_pct, shares)
+                    VALUES (:d, :eid, :sid, :sn, :wt, :sh)
+                    """
+                ),
+                holding_rows,
+            )
+            db.commit()
+
+            exp = stock_etf_exposure(db, "8358")
+            preloaded = preload_etf_exposure_by_stock(db)
+            self.assertIsNotNone(preloaded)
+            self.assertEqual(preloaded["8358"], exp)
+            self.assertEqual(preloaded["2330"], stock_etf_exposure(db, "2330"))
+            self.assertIsInstance(json.dumps(exp, allow_nan=False), str)
+
+            # Top-level 1d contract: 3 current holders (00981A +10k, 00982A +5k, 0050 0), 0 recent 1d exits
+            self.assertEqual(exp["holder_count"], 3)
+            self.assertEqual(exp["exited_etf_count"], 0)
+            self.assertEqual(exp["net_change_shares"], 15000)
+            self.assertEqual(exp["signal"], "net_inflow")
+
+            trend = exp["trend"]
+            self.assertEqual(trend["default_window"], "5d")
+            self.assertEqual(trend["direction"], "accumulating")
+            self.assertEqual(trend["available_sessions"], 25)
+            self.assertEqual(trend["first_date"], dates[0])
+            self.assertEqual(trend["last_date"], dates[-1])
+
+            # Carry-forward check on final day (idx 24): 0050 lagged, still counted in total_shares!
+            # 00981A (140k) + 00982A (30k) + carried-forward 0050 (200k) = 370,000
+            last_pt = trend["history"][-1]
+            self.assertEqual(last_pt["date"], dates[-1])
+            self.assertEqual(last_pt["total_shares"], 370000)
+            self.assertEqual(last_pt["active_shares"], 170000)
+            self.assertEqual(last_pt["passive_shares"], 200000)
+            self.assertEqual(last_pt["holder_count"], 3)
+            self.assertEqual(last_pt["active_holder_count"], 2)
+            self.assertEqual(last_pt["passive_holder_count"], 1)
+            self.assertEqual(last_pt["net_change_shares"], 15000)
+            self.assertEqual(last_pt["active_net_change_shares"], 15000)
+            self.assertEqual(last_pt["passive_net_change_shares"], 0)
+
+            # 1d window matches top-level 1-to-1
+            w1 = trend["windows"]["1d"]
+            self.assertEqual(w1["net_change_shares"], 15000)
+            self.assertEqual(w1["exited_etf_count"], 0)
+            self.assertEqual(w1["buying_etf_count"], 2)
+            self.assertEqual(w1["selling_etf_count"], 0)
+
+            # 5d window (idx 24 vs idx 19 for 981A/982A/983A; idx 23 vs idx 18 for 0050):
+            #   00981A: 140k - 100k = +40k (added)
+            #   00982A: 30k - 0 = +30k (new_entry!)
+            #   00983A: 0 - 40k = -40k (exit! last_held_date=dates[21], cur_date=dates[22])
+            #   0050:   200k - 200k = 0 (unchanged)
+            #   Total 5d net = +40k + 30k - 40k + 0 = +30,000!
+            w5 = trend["windows"]["5d"]
+            self.assertEqual(w5["net_change_shares"], 30000)
+            self.assertEqual(w5["active_net_change_shares"], 30000)
+            self.assertEqual(w5["passive_net_change_shares"], 0)
+            self.assertEqual(w5["buying_etf_count"], 2)
+            self.assertEqual(w5["selling_etf_count"], 1)
+            self.assertEqual(w5["new_entry_count"], 1)
+            self.assertEqual(w5["exited_etf_count"], 1)
+            self.assertEqual(w5["signal"], "net_inflow")
+            self.assertEqual(w5["exits"][0]["etf_id"], "00983A")
+            self.assertEqual(w5["exits"][0]["last_held_date"], dates[21])
+            self.assertEqual(w5["exits"][0]["cur_date"], dates[22])
+            self.assertEqual(w5["exits"][0]["change_shares"], -40000.0)
+
+            # 20d window matches exact +30k net as well
+            w20 = trend["windows"]["20d"]
+            self.assertEqual(w20["net_change_shares"], 30000)
+            self.assertEqual(w20["new_entry_count"], 1)
+            self.assertEqual(w20["exited_etf_count"], 1)
+
+            # Per-ETF by_etf streak & 20d cadence
+            b981 = trend["by_etf"]["00981A"]
+            self.assertEqual(b981["change_1d"], 10000.0)
+            self.assertEqual(b981["change_5d"], 40000.0)
+            self.assertEqual(b981["change_20d"], 40000.0)
+            self.assertEqual(b981["weight_change_5d"], 1.0)
+            self.assertEqual(b981["status_5d"], "added")
+            self.assertEqual(b981["streak_days"], 4)
+            self.assertEqual(b981["buy_days_20d"], 4)
+            self.assertEqual(b981["sell_days_20d"], 0)
+
+            b982 = trend["by_etf"]["00982A"]
+            self.assertEqual(b982["status_5d"], "new_entry")
+            self.assertEqual(b982["status_20d"], "new_entry")
+            self.assertEqual(b982["streak_days"], 3)
+            self.assertEqual(b982["buy_days_20d"], 3)
+
+            # PIT isolation: as_of=dates[21] must NOT see 00982A entry or 00983A exit!
+            pit = stock_etf_exposure(db, "8358", as_of=dates[21])
+            self.assertEqual(pit["trend"]["last_date"], dates[21])
+            self.assertEqual(pit["trend"]["available_sessions"], 22)
+            self.assertNotIn("00982A", pit["trend"]["by_etf"])
+            self.assertIn("00983A", pit["trend"]["by_etf"])
+            self.assertEqual(pit["trend"]["windows"]["5d"]["exited_etf_count"], 0)
+            self.assertEqual(pit["trend"]["windows"]["5d"]["net_change_shares"], 10000)
+        finally:
+            db.close()
+            engine.dispose()
+
 
 if __name__ == "__main__":
     unittest.main()
